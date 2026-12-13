@@ -47,15 +47,15 @@ def _quantize(w, qtype: QuantType, ctx: QuantContext, layer: str, hess: Any, cfg
     if H is None:
         raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
     H = H.to(device)
+    grid = qtype.freeze(w, ctx)
     a = qtype.rotation(w.shape[1], ctx)
     if a is not None:
         a = a.to(w.device)
         w = w @ a.to(w.dtype)
         H = a.T.float() @ H.float() @ a.float()
-    scale = qtype.make_scale(w, ctx)
     damp = float(cfg.calibration.get("damp", 0.01))
-    wq = gptq(w, H, qtype, scale, damp=damp, quiet=quiet)
-    return qtype.quantize(wq, ctx, scale=scale, prepared=True)
+    wq = gptq(w, H, qtype, grid, damp=damp, quiet=quiet)
+    return qtype.quantize(wq, ctx, scale=grid, prepared=True)
 
 
 def _count_weights(srcs, requantize: bool) -> int:

@@ -58,9 +58,21 @@ class QuantType:
     ) -> QuantizedTensor:
         raise NotImplementedError
 
-    def quantize_block(self, w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        """Fixed-scale quantize+dequantize of one [N] column (GPTQ inner loop)."""
+    def quantize_block(self, w: torch.Tensor, grid: Any, col: int | None = None) -> torch.Tensor:
+        """Quantize+dequantize one [N] column onto a fixed grid (GPTQ inner loop)."""
         raise UnsupportedError(f"{self.name} cannot quantize with a fixed block scale")
+
+    def freeze(self, w: torch.Tensor, ctx: QuantContext) -> Any:
+        """Decide the quantization grid up front so GPTQ can stay on it.
+
+        Called on the original weight, before the pipeline rotates: the grid has
+        to describe the space GPTQ works in, so the rotation happens here for
+        formats whose quantizer does not rotate on its own.
+        """
+        a = self.rotation(w.shape[1], ctx)
+        if a is not None:
+            w = w @ a.to(device=w.device, dtype=w.dtype)
+        return self.make_scale(w, ctx)
 
     def rotation(self, k: int, ctx: QuantContext) -> torch.Tensor | None:
         """K x K orthogonal matrix applied to the input dim, or None."""
@@ -81,6 +93,27 @@ class QuantType:
 
 _REGISTRY: dict[str, QuantType] = {}
 _BY_FORMAT: dict[str, QuantType] = {}
+_CONVROT: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def convrot_matrix(k: int, group_size: int = 256) -> torch.Tensor:
+    """The ConvRot matrix, obtained by rotating an identity.
+
+    It is symmetric and its own inverse, which is why the same call both
+    rotates a weight into the quantized basis and back out of it.
+    """
+    key = (k, group_size)
+    if key not in _CONVROT:
+        from comfy_kitchen.registry import registry
+
+        eye = torch.eye(k, dtype=torch.float32)
+        fn = registry.get_implementation(
+            "rotate_int8_convrot_weight",
+            backend="eager",
+            kwargs={"weight": eye, "group_size": group_size},
+        )
+        _CONVROT[key] = fn(eye, group_size)
+    return _CONVROT[key]
 
 
 def register(cls: type[QuantType]) -> type[QuantType]:

@@ -12,16 +12,16 @@
       "prompt": "a red fox sitting in a snowy forest, cinematic light, detailed fur",
       "seed": 0,
       "steps": 8,
-      "width": 512,
-      "height": 512
+      "width": 1024,
+      "height": 1024
     },
     {
       "name": "city",
       "prompt": "a rainy city street at night, neon signs reflected in puddles",
       "seed": 1,
       "steps": 8,
-      "width": 512,
-      "height": 512
+      "width": 1024,
+      "height": 1024
     }
   ]
 }

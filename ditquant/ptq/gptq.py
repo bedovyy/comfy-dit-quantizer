@@ -29,18 +29,15 @@ def _inverse(H: torch.Tensor, damp: float, tries: int = 5) -> torch.Tensor:
     raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
 
 
-def _flatten(scale: torch.Tensor) -> torch.Tensor:
-    return scale.reshape(-1) if scale.numel() > 1 else scale.reshape(())
-
-
 def gptq(
     w: torch.Tensor,
     H: torch.Tensor,
     qtype,
-    scale: torch.Tensor,
+    grid,
     *,
     block: int = 128,
     damp: float = 0.01,
+    carry: bool = False,
     quiet: bool = False,
 ) -> torch.Tensor:
     W = w.detach().float().clone()
@@ -50,18 +47,24 @@ def gptq(
 
     H = H.double()
     Hinv = _inverse(H, damp)
-    diag_inv = torch.diagonal(Hinv).clone()
 
-    s = _flatten(scale).float()
     for i0 in range(0, k, block):
         i1 = min(i0 + block, k)
         W1 = W[:, i0:i1].clone()
-        for j in range(i0, i1):
-            col = W1[:, j - i0]
-            q = qtype.quantize_block(col, s)
-            err = (col - q) / diag_inv[j].clamp_min(1e-8)
-            if j + 1 < i1:
-                W1[:, j - i0 + 1 :] -= err.unsqueeze(1) * Hinv[j, j + 1 : i1].unsqueeze(0)
-            W1[:, j - i0] = q
+        Err1 = torch.zeros_like(W1)
+        Hinv1 = Hinv[i0:i1, i0:i1]
+        for j in range(i1 - i0):
+            col = W1[:, j]
+            q = qtype.quantize_block(col, grid, i0 + j)
+            Err1[:, j] = (col - q) / Hinv1[j, j].clamp_min(1e-8)
+            if j + 1 < i1 - i0:
+                W1[:, j + 1 :] -= Err1[:, j].unsqueeze(1) * Hinv1[j, j + 1 :].unsqueeze(0)
+            W1[:, j] = q
         W[:, i0:i1] = W1
+        # Carrying the block's error into every later column lowers the layer's
+        # own L2 error (w4a8 1.58 -> 1.06%), but measured worse end to end
+        # (int8 39.5 -> 33.8 dB, mxfp8 30.8 -> 28.1): the corrections accumulate
+        # past the frozen amax and clamp. Off unless asked for.
+        if carry and i1 < k:
+            W[:, i1:] -= Err1 @ Hinv[i0:i1, i1:]
     return W.to(w.dtype)

@@ -4,10 +4,19 @@ from __future__ import annotations
 import torch
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreConvRotW4A4Layout
 
-from .base import QuantType, register
+from .base import QuantType, UnsupportedError, convrot_matrix, register
 
 GROUP = 64
 ROT = 256
+LOW, HIGH = -8, 7  # signed int4 storage range
+
+
+def _row_scales(weight_rot: torch.Tensor) -> torch.Tensor:
+    from comfy_kitchen.backends.eager.convrot_w4a4 import (
+        _quantize_signed_int4_rowwise_unpacked,
+    )
+
+    return _quantize_signed_int4_rowwise_unpacked(weight_rot)[1].float()
 
 
 @register
@@ -15,9 +24,41 @@ class ConvRotW4A4(QuantType):
     name = "convrot_w4a4"
     comfy_format = "convrot_w4a4"
     scales = frozenset({"amax", "none"})
-    algorithms = frozenset({"rtn"})
+    algorithms = frozenset({"rtn", "gptq"})
+
+    def rotation(self, k, ctx):
+        if k % ROT:
+            raise UnsupportedError(f"convrot_w4a4: in_features {k} must be divisible by {ROT}")
+        return convrot_matrix(k, ROT)
+
+    def freeze(self, w, ctx):
+        """Per-row scales of the rotated weight, which is all the grid needs."""
+        a = self.rotation(w.shape[1], ctx)
+        return _row_scales(w.float() @ a.to(device=w.device, dtype=torch.float32))
+
+    def quantize_block(self, w, grid, col=None):
+        s = grid.reshape(-1)
+        return (w.float() / s).round().clamp(LOW, HIGH) * s
 
     def quantize(self, w, ctx, *, scale=None, prepared=False):
+        if prepared:
+            from comfy_kitchen.backends.eager.convrot_w4a4 import _pack_int4_row_major
+
+            # The pipeline already rotated w; pack it on the frozen grid so the
+            # stored scale is the one GPTQ compensated against.
+            s = scale.reshape(-1, 1)
+            q = (w.float() / s).round().clamp(LOW, HIGH).to(torch.int32)
+            params = TensorCoreConvRotW4A4Layout.Params(
+                scale=scale,
+                orig_dtype=torch.bfloat16,
+                orig_shape=tuple(w.shape),
+                convrot_groupsize=ROT,
+                quant_group_size=GROUP,
+                linear_dtype="int4",
+            )
+            return QuantizedTensor(
+                _pack_int4_row_major(q), "TensorCoreConvRotW4A4Layout", params
+            )
         q, params = TensorCoreConvRotW4A4Layout.quantize(
             w, convrot_groupsize=ROT, quant_group_size=GROUP
         )

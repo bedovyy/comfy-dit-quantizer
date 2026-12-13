@@ -19,7 +19,7 @@ def percentile(
     w: torch.Tensor,
     maxval: float,
     dim: int | None = None,
-    p: float = 0.999,
+    p: float = 0.99999,
     n_samples: int = 1 << 20,
 ) -> torch.Tensor:
     a = w.abs()
@@ -65,11 +65,12 @@ def resolve(
     maxval: float,
     quant_dequant=None,
     dim: int | None = None,
+    p: float = 0.99999,
 ) -> torch.Tensor:
     if method == "amax":
         return amax(w, maxval, dim)
     if method == "percentile":
-        return percentile(w, maxval, dim)
+        return percentile(w, maxval, dim, p)
     if method == "mse":
         if quant_dequant is None:
             raise ValueError("mse scale requires a quant_dequant callback")

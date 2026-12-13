@@ -130,6 +130,52 @@ Therefore `clip.type` is specified explicitly in the config.
 
 Verification procedure: `load_clip` → `encode_from_tokens_scheduled` → confirm the cond dict keys are normal.
 
+## convrot + scale approach measured (anima-turbo, 1024², seed 39, 8 steps)
+
+Result of changing only the scale method and format, with the same Hessian (`anima-full-fp16`)
+and the same layer policy. T2 = final latent vs the original.
+
+| policy | algorithm | scale | snr_db | cos |
+|---|---|---|---|---|
+| int8_convrot | gptq | percentile 0.999995 | **39.64** | 0.9974 |
+| int8_convrot | gptq | amax | 39.52 | 0.9964 |
+| int8_convrot | gptq | mse | 36.38 | 0.9926 |
+| int8_convrot | rtn | amax | 35.78 | 0.9937 |
+| int8_rowwise | gptq | amax | 26.77 | 0.9673 |
+| mxfp8 | rtn | (kernel) | 26.92 | 0.9719 |
+| w4a8 | rtn | (kernel) | 26.69 | 0.9755 |
+
+- **Rotation is the biggest variable**: rowwise 26.77 → convrot 39.52 (+12.8dB). Rotation spreads
+  outliers out, so per-row amax shrinks.
+- **GPTQ is fine**: on the same convrot, rtn 35.78 → gptq 39.52 (+3.7dB).
+- **percentile is all about p**: p=0.999 clips the top 0.1% to ±127 and drops it to 26.43dB, but
+  at p=0.999995 (convrot) it equals amax (39.64). After rotation the distribution is already Gaussian,
+  so barely clipping is right. Defaults were set to 0.99999 / convrot 0.999995.
+- **mse is a loss** (36.38): its objective directly reduces per-row weight error, which overlaps with
+  GPTQ's output-error correction, and it is actually worse on rotated weights.
+- **mxfp8 / w4a8 are still RTN-only**: `quantize()` builds the scales inside the kernel and accepts no injection.
+  The Hessian itself is format-independent (XᵀX of the input activations X), so it can be used as-is, but
+  GPTQ requires a format-specific fixed-grid quantizer first (v2 item).
+
+## GPTQ for mxfp8 / w4a8 (same conditions, 1024², seed 39)
+
+`freeze()` fixes the grid from the original weights first, and GPTQ only moves within it.
+
+| policy | bits | rtn | gptq |
+|---|---|---|---|
+| int8_convrot | 8 | 35.78 dB | **39.52 dB** |
+| mxfp8 | 8 | 26.92 dB | **30.80 dB** |
+| w4a8 | 4 | 26.69 dB | 24.00 dB |
+| convrot_w4a4 | 4 | 21.19 dB | 18.62 dB |
+
+- **mxfp8 works**: it freezes the block (E8M0, 32-element) scales from the original and
+  rounds each column to E4M3. Our column quantizer **reproduces ck's RTN bit for bit** (validation error 0.0).
+  Re-quantizing GPTQ results with ck leaves the values unchanged (error 0.0) — they are already on the grid.
+- **w4a8 is still a loss**: ck's packer picks the codes and then refits the group scales with ALS
+  (`_quantize_rotated_w4a8_int8_weight`). So the grid GPTQ assumes is not the grid that gets stored.
+  GPTQ only makes sense once there is a packer that accepts fixed scales.
+
+
 ## VRAM
 
 | stage | peak |
@@ -143,3 +189,79 @@ Verification procedure: `load_clip` → `encode_from_tokens_scheduled` → confi
 - nvfp4/mxfp8/convrot_w4a4/w4a8 GPTQ: needs a format-specific fixed-scale quantizer (ck takes no scale injection)
 - `auto`: auto-promote sensitive layers by Hessian NMSE
 - Sequential propagation (block mode)
+
+## Why 4-bit loses to RTN
+
+Both 4-bit formats are fully wired for GPTQ now: the codes we store are the ones
+the loop chose (`_pack_codes` / `_pack_int4_row_major`, so no ALS refit stands
+between the two), and a saved checkpoint holds exactly what GPTQ computed
+(w4a8 difference 0.0). Layer by layer the objective still improves -- w4a8
+1.70 -> 1.06%, w4a4 3.22 -> 1.90% output error on blocks.0 -- yet the sampled
+latent ends up further from the original. At 8 bits the same code gains 3.7 and
+3.9 dB, so the loop is not the problem; the 4-bit grid is.
+
+Two levers were measured, neither helps yet:
+
+- Carrying each block's error into every later column (`carry=True`) lowers the
+  layer objective further and costs 5.8 dB end to end (int8 39.5 -> 33.8). The
+  corrections push later columns past the frozen amax and they clamp.
+- The calibration distribution is the remaining suspect: one prompt, one seed,
+  8 steps. The reference int8 model for this family was built from 182 images,
+  both the caption and the negative prompt, and block-sequential propagation --
+  each quantized block feeding the next block's calibration.
+
+## Standing baseline: int8_convrot
+
+This is the format that ships, so it gets measured every time, on both sample
+sets, RTN and GPTQ:
+
+    P=~/Servers/ComfyUI/venv/bin/python
+    M=/ai/data/sd/models/diffusion_models/anima-turbo-v1.2b.safetensors
+    $P tools/compare_latents.py $M \
+        /ai/ditquant/anima-int8convrot-rtn.safetensors \
+        /ai/ditquant/anima-int8convrot-gptq.safetensors \
+        --input samples/anima-basic.json --comfyui ~/Servers/ComfyUI -q
+
+Both sample sets at 1024, which is the size the current models are trained for:
+
+| sample set | rtn | gptq | gain |
+|---|---|---|---|
+| anima-basic (fox, city) | 43.70 dB | 40.31 dB | -3.4 |
+| anima-cafe | 35.78 dB | **39.52 dB** | +3.7 |
+
+The sign of the gain differs between the two, so GPTQ is not a free win yet.
+Prompt matters far more than resolution: fox and city measured 42.13 and 44.95
+at 512, so the size barely moved them, while cafe is 8 dB harder than either.
+
+The Hessian bundle does not record which prompt it was collected on, and that
+is the one variable that would explain the split -- a calibration distribution
+that does not match the sample gives GPTQ's correlated correction nowhere
+useful to go. Record the samples with the bundle, and re-measure before
+trusting either sign.
+
+## Activation width is its own cost
+
+w4a8 and w4a4 hold the same 4-bit weights and differ in the activation
+quantizer: 26.69 dB for A8 against 21.19 dB for A4, so dropping activations
+from 8 to 4 bits costs about 5.5 dB on its own. It is not what decides whether
+GPTQ pays, though -- at A8 the 8-bit formats gain 2.8-3.9 dB while the 4-bit
+weights lose 2.6-2.7. The activation quantizer is identical across that split.
+
+## Build cost, and which backend runs it
+
+Every comfy_kitchen op we call resolves to the CUDA backend on this box:
+quantize_w4a8_int8_weight, dequantize_w4a8_int8_weight and
+rotate_int8_convrot_weight all land in comfy_kitchen.backends.cuda. Only the
+one-off ConvRot matrix build asks for eager, and it is cached per K.
+
+Per 2048x2048 layer, GPTQ:
+
+| policy | freeze (grid) | rotate + H | GPTQ loop |
+|---|---|---|---|
+| int8_convrot | 0.00 s | 0.00 s | 0.13 s |
+| mxfp8 | 0.02 s | 0.00 s | 0.18 s |
+| w4a8 | 0.12 s | 0.14 s | 0.27 s |
+
+The loop is Python over columns and dominates, so swapping backends is not the
+lever. w4a8's freeze is a real cost because ck's quantizer fits a codebook and
+runs ALS there, once per layer.

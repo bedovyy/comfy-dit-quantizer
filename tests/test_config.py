@@ -33,9 +33,13 @@ class ParseTest(unittest.TestCase):
         with self.assertRaises(UnsupportedError):
             parse({"rules": [{"match": ["a"], "policy": "mxfp8", "scale": "mse"}]}, "t")
 
-    def test_mxfp8_rejects_gptq(self):
+    def test_mxfp8_accepts_gptq(self):
+        parse({"rules": [{"match": ["a"], "policy": "mxfp8", "algorithm": "gptq"}]}, "t")
+
+    def test_uniform_w5a8_rejects_gptq(self):
+        # 5/6-bit storage has no codebook, so there is no grid to freeze for GPTQ.
         with self.assertRaises(UnsupportedError):
-            parse({"rules": [{"match": ["a"], "policy": "mxfp8", "algorithm": "gptq"}]}, "t")
+            parse({"rules": [{"match": ["a"], "policy": "w5a8", "algorithm": "gptq"}]}, "t")
 
     def test_offline_policy_rejected(self):
         with self.assertRaises(UnsupportedError):
