@@ -41,6 +41,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--hessian-load", metavar="DIR", help="reuse a calibration bundle")
     p.add_argument(
+        "--actorder",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Hessian-ordered columns (overrides calibration.actorder)",
+    )
+    p.add_argument("--prompts", metavar="FILE", help="calibration prompts (overrides calibration.prompts)")
+    p.add_argument("--calib-steps", type=int, metavar="N", help="calibration sampling steps")
+    p.add_argument("--calib-resolution", type=int, metavar="N", help="calibration resolution in px")
+    p.add_argument("--clip", metavar="FILE", help="text encoder (overrides calibration.clip.path)")
+    p.add_argument("--clip-type", metavar="TYPE", help="ComfyUI CLIP type, e.g. flux2")
+    p.add_argument("--comfyui", metavar="DIR", help="ComfyUI checkout (overrides calibration.comfyui_path)")
+    p.add_argument(
         "--hessian-dtype",
         choices=["fp32", "fp16"],
         help="bundle storage for --calibrate-only; fp16 halves the file (default)",
@@ -64,6 +76,30 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _calibration_overrides(cfg, args):
+    """Merge command-line calibration flags over the config's own block."""
+    cal = dict(cfg.calibration or {})
+    before = dict(cal)
+    if args.calib_steps is not None:
+        cal["steps"] = args.calib_steps
+    if args.calib_resolution is not None:
+        cal["resolution"] = args.calib_resolution
+    if args.prompts:
+        cal["prompts"] = args.prompts
+    if args.comfyui:
+        cal["comfyui_path"] = args.comfyui
+    if args.actorder is not None:
+        cal["actorder"] = args.actorder
+    if args.clip or args.clip_type:
+        clip = dict(cal.get("clip") or {})
+        if args.clip:
+            clip["path"] = args.clip
+        if args.clip_type:
+            clip["type"] = args.clip_type
+        cal["clip"] = clip
+    return cal if cal != before else None
+
+
 def _overrides(cfg, args):
     changes = {}
     if args.scale:
@@ -74,6 +110,9 @@ def _overrides(cfg, args):
         if args.downcast not in cfgmod.DTYPES:
             raise ConfigError(f"--downcast-fp32: {args.downcast!r} not in bf16/fp16")
         changes["downcast_fp32"] = cfgmod.DTYPES[args.downcast]
+    cal = _calibration_overrides(cfg, args)
+    if cal is not None:
+        changes["calibration"] = cal
     if not changes:
         return cfg
     cfg = dataclasses.replace(cfg, **changes)
@@ -98,8 +137,11 @@ def _load(args):
             return cfg, [], None
         raise ConfigError("need at least one SRC and one DST")
     comfyui = (cfg.calibration or {}).get("comfyui_path")
-    paths = [str(pathsmod.resolve_model(p, comfyui, "diffusion")) for p in paths]
-    return cfg, paths[:-1], paths[-1]
+    folders = (cfg.calibration or {}).get("folders")
+    # Only sources are looked up: the destination does not exist yet.
+    srcs = [str(pathsmod.resolve_model(p, comfyui, "diffusion", folders))
+            for p in paths[:-1]]
+    return cfg, srcs, paths[-1]
 
 
 def _fail_under(text: str) -> tuple[str, float]:

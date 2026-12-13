@@ -9,7 +9,9 @@ calibration:
     path: /ai/data/sd/models/text_encoders/qwen_3_4b.safetensors
     type: flux2
   prompts: /ai/ditquant/prompts/calib-nl.txt
-  steps: 8
+  # Klein's native schedule is 4 steps at cfg 1: single-pass, no CFG batch, so
+  # calibration costs a fifth of what an 8-step cfg-4 run would.
+  steps: 4
   resolution: 1024
   max_gb: 16
   actorder: true

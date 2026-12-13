@@ -1,0 +1,51 @@
+# Preset: Anima base, int8. These are the settings the benchmark settled on.
+#
+# Use it as is, copy it, or override any value on the command line -- flags win
+# over the file, and only the keys you pass are replaced:
+#
+#   ditquant configs/anima-base.yaml anima-base-v1.0.safetensors out.safetensors
+#   ditquant configs/anima-base.yaml anima-base-v1.0.safetensors out.safetensors \
+#       --calib-steps 4 --prompts my-tags.txt --scale percentile
+#
+# Model files are named, not pathed. A bare name is looked up the way ComfyUI
+# looks it up -- `models/diffusion_models`, `models/text_encoders`, `models/vae`
+# under `comfyui_path` (or `$COMFYUI_PATH`). An absolute path still wins if you
+# write one, and `calibration.folders` renames the folders themselves for a box
+# that files models elsewhere.
+scale: amax
+scope: ["net.blocks.", "diffusion_model.blocks."]
+rules:
+  # Anima keeps the first and last block, adaLN and the feed-forward widening
+  # layers in bf16; the attention projections and both MLP linears are quantized.
+  - {match: ["blocks.0.", "blocks.27.", "adaln_modulation", ".1.mlp", ".2.mlp", ".3.mlp"], policy: "keep"}
+  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
+algorithm: gptq
+calibration:
+  comfyui_path: /path/to/ComfyUI
+  # Rename any of these if your install files models differently. The values
+  # below are ComfyUI's own defaults, so most configs can omit this block.
+  # folders:
+  #   diffusion: [diffusion_models, unet]
+  #   clip: [text_encoders, clip]
+  #   vae: [vae]
+  clip:
+    path: qwen_3_06b_base.safetensors
+    type: qwen_image
+  # Recorded so a comparison can decode with the right VAE without repeating it
+  # in the sample spec. Quantization itself never touches it.
+  vae:
+    path: qwen_image_vae.safetensors
+  # Optional. Without it the 64 bundled natural-language prompts are used. Anima
+  # also reads danbooru tags, and a tag set is a reasonable alternative -- but
+  # measured on Anima, tag calibration was no better even when the evaluation
+  # prompts were tags, so natural language is the default here too.
+  # prompts: anima-calib.txt
+  steps: 8
+  resolution: 1024
+  max_gb: 16
+  # At int8 act-order is worth about +0.7 dB on this model, unlike at w4a4/w4a8
+  # where it was not significant.
+  actorder: true
+  save: hessians/anima-base
+# No VAE here: calibration runs in latent space. The VAE belongs to the eval spec,
+# which is the only place an image is decoded.

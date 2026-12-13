@@ -121,7 +121,7 @@ def calibrate(
     started = time.time()
 
     H: dict[str, torch.Tensor] = {}
-    with ComfyEnv(comfyui) as env:
+    with ComfyEnv(comfyui, cal.get("folders")) as env:
         model = env.load_diffusion_model(src)
         clip = None
         if cal.get("clip"):

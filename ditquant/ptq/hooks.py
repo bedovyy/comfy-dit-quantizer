@@ -4,8 +4,11 @@ from __future__ import annotations
 import torch
 
 # Checkpoint roots that ComfyUI renames on load. `anima-base-v1.0` ships its
-# tensors under `net.` while the loaded model exposes `diffusion_model.`.
-_ROOT_ALIASES = (("net.", "diffusion_model."),)
+# tensors under `net.` while the loaded model exposes `diffusion_model.`;
+# `flux-2-klein-base-4b` ships them under no root at all. Both end up under
+# `diffusion_model.`, and the suffix match below can only strip, never add, so
+# the missing prefix has to be an explicit alias.
+_ROOT_ALIASES = (("net.", "diffusion_model."), ("", "diffusion_model."))
 
 
 def resolve_modules(model, names) -> dict[str, object]:

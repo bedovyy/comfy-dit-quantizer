@@ -40,6 +40,46 @@ from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
 METRICS = ("mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outlier_pct")
 
 
+def checkpoint_metadata(path: str | Path) -> dict:
+    """The `ditquant` block a quantized checkpoint carries, or {} if it has none.
+
+    Only the header is read, so this costs a few milliseconds even on a 20 GB
+    file.
+    """
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(path), framework="pt") as f:
+            raw = (f.metadata() or {}).get("ditquant")
+    except Exception:
+        return {}
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+
+
+def inherited_model_facts(models: list[tuple[str, str]]) -> tuple[dict, dict]:
+    """Clip and VAE settings recorded by the quantizer, for a spec that omits them.
+
+    The text encoder is a property of the model, not of the test. Keeping a copy
+    in the sample spec is how one run ended up feeding Anima's encoder to Flux;
+    the checkpoint already knows, so the spec only needs to override.
+    """
+    for _, path in models:
+        cal = checkpoint_metadata(path).get("calibration") or {}
+        clip = cal.get("clip") or {}
+        if clip.get("name"):
+            vae = (cal.get("vae") or {}).get("name")
+            return (
+                {"path": clip["name"], "type": cal.get("clip_type") or "stable_diffusion"},
+                {"path": vae} if vae else {},
+            )
+    return {}, {}
+
+
 def load_spec(path: str) -> tuple[dict, list[dict]]:
     spec = json.loads(Path(path).read_text(encoding="utf-8"))
     raw_samples = spec.get("samples")
@@ -61,6 +101,64 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
             "height": int(raw.get("height", spec.get("height", 512))),
         })
     return spec, samples
+
+
+def apply_overrides(samples: list[dict], args) -> list[dict]:
+    """Command-line sampling settings win over the spec, for every sample.
+
+    Models disagree about what a sane schedule is -- 4 steps at cfg 1 for a
+    distilled model, 30 at cfg 4.5 for a base one -- so the spec carries its own
+    defaults, and these flags let a run be retuned without editing it.
+    """
+    for s in samples:
+        if args.steps is not None:
+            s["steps"] = args.steps
+        if args.cfg is not None:
+            s["cfg"] = args.cfg
+        if args.sampler:
+            s["sampler"] = args.sampler
+        if args.size is not None:
+            s["width"] = s["height"] = args.size
+    return samples
+
+
+def check_leak(samples: list[dict], calib_path: str) -> None:
+    """Warn when the eval set draws prompts from the calibration set.
+
+    Calibrating and evaluating on the same prompts measures how well the
+    quantizer fit those prompts, not how well it generalises, and the number
+    comes out quietly optimistic. Worth a warning, not an error: a deliberate
+    overlap is a legitimate thing to study.
+    """
+    calib = {
+        line.strip() for line in Path(calib_path).read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    shared = [s["name"] for s in samples if s["prompt"].strip() in calib]
+    if shared:
+        print(
+            f"warning: {len(shared)} of {len(samples)} eval prompt(s) also appear in "
+            f"{Path(calib_path).name}: {', '.join(shared[:5])}"
+            + (" ..." if len(shared) > 5 else ""),
+            file=sys.stderr,
+        )
+
+
+def ensure_writable(dest: Path, force: bool) -> None:
+    if dest.exists() and not force:
+        raise SystemExit(
+            f"{dest} already exists; pass --force to overwrite it, or "
+            f"--json with a different name to keep both"
+        )
+
+
+def result_path(args) -> Path | None:
+    """The file to write, or None when the caller only wants the screen table.
+
+    Naming is the caller's business: the WebUI stamps the time and the models
+    into a path under its own results root, and a bare CLI run keeps nothing.
+    """
+    return Path(args.json) if args.json else None
 
 
 def metrics(a: torch.Tensor, b: torch.Tensor) -> dict:
@@ -149,20 +247,46 @@ def main(argv=None) -> int:
     ap.add_argument("quant", nargs="+", help="models to compare against the reference")
     ap.add_argument("--input", required=True, metavar="FILE", help="sample spec JSON")
     ap.add_argument("--comfyui", required=True, help="ComfyUI checkout to import")
-    ap.add_argument("--json", metavar="FILE", help="write the full result table here")
+    ap.add_argument("--json", metavar="FILE", help="also write the result table to this file")
+    ap.add_argument("--force", action="store_true", help="overwrite an existing result file")
     ap.add_argument("--images", metavar="DIR", help="decode latents to PNG here (needs 'vae')")
+    ap.add_argument("--steps", type=int, help="override sampling steps for every sample")
+    ap.add_argument("--cfg", type=float, help="override the CFG scale")
+    ap.add_argument("--sampler", help="override the sampler name, e.g. euler")
+    ap.add_argument("--size", type=int, metavar="PX", help="override width and height")
+    ap.add_argument(
+        "--calib-prompts",
+        metavar="FILE",
+        help="warn when an eval prompt also appears in this calibration set",
+    )
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)
 
+    # Checked before the first forward pass: a comparison takes minutes to an
+    # hour, and discovering an unwritable target at the end wastes all of it.
+    dest = result_path(args)
+    if dest is not None:
+        ensure_writable(dest, args.force)
+
     spec, samples = load_spec(args.input)
+    samples = apply_overrides(samples, args)
+    if args.calib_prompts:
+        check_leak(samples, args.calib_prompts)
     models = [("orig", args.orig)] + [(Path(p).stem, p) for p in args.quant]
     names = [n for n, _ in models]
     if len(set(names)) != len(names):
         raise SystemExit("model names collide; rename the files")
 
-    vae_spec = spec.get("vae") or {}
+    # A spec may leave these out: the checkpoint records which encoder and VAE
+    # built it, and inheriting them is what keeps a comparison honest.
+    inherited_clip, inherited_vae = inherited_model_facts(models)
+    clip_spec = spec.get("clip") or inherited_clip
+    vae_spec = spec.get("vae") or inherited_vae
     if args.images and not vae_spec.get("path"):
-        raise SystemExit("--images needs a 'vae' entry in the input file")
+        raise SystemExit(
+            "--images needs a VAE: name one in the input file, or point at a "
+            "checkpoint whose metadata records it"
+        )
 
     log = (lambda *a: None) if args.quiet else print
     total = len(models) * len(samples)
@@ -171,8 +295,11 @@ def main(argv=None) -> int:
 
     with ComfyEnv(args.comfyui) as env:
         clip = None
-        if spec.get("clip"):
-            clip = env.load_clip(spec["clip"]["path"], spec["clip"].get("type", "stable_diffusion"))
+        if clip_spec:
+            clip = env.load_clip(
+                clip_spec["path"], clip_spec.get("type", "stable_diffusion")
+            )
+            log(f"[clip] {clip_spec['path']} ({clip_spec.get('type')})")
         for name, path in models:
             log(f"[{name}] {path}")
             model = env.load_diffusion_model(path)
@@ -201,16 +328,31 @@ def main(argv=None) -> int:
                         continue
                     rows.append({"model": name, "sample": s["name"], "step": step, **m})
 
-        summary = []
-        for name in names[1:]:
-            mine = [r for r in rows if r["model"] == name]
-            if not mine:
-                continue
-            row = {"model": name}
-            for m in METRICS:
-                values = [float(r[m]) for r in mine]
-                row[m] = sum(values) / len(values)
-            summary.append(row)
+        # The per-step rows average to a number that looks near-lossless because
+        # most of the trajectory is easy: early steps are all 60+ dB. The step
+        # that decides the image is the last one, where the sampler's finished
+        # latent sits. Report that as the headline and keep the trajectory mean
+        # as a second table, since every number recorded before this split was a
+        # trajectory mean.
+        last = max(int(r["step"]) for r in rows) if rows else None
+        final_rows = [r for r in rows if int(r["step"]) == last]
+
+        def aggregate(source: list[dict]) -> list[dict]:
+            out = []
+            for name in names[1:]:
+                mine = [r for r in source if r["model"] == name]
+                if not mine:
+                    continue
+                row = {"model": name}
+                for m in METRICS:
+                    values = [float(r[m]) for r in mine]
+                    row[m] = sum(values) / len(values)
+                out.append(row)
+            return out
+
+        summary = aggregate(final_rows)
+        trajectory = aggregate(rows)
+
 
         images: dict[str, dict[str, list[str]]] = {}
         if args.images:
@@ -234,19 +376,28 @@ def main(argv=None) -> int:
         "samples": samples,
         "metrics": list(METRICS),
         "rows": rows,
+        "final_rows": final_rows,
         "identical_steps": identical,
         "summary": summary,
+        "trajectory_summary": trajectory,
     }
     if images:
         result["images"] = images
         result["images_dir"] = str(args.images)
-    if args.json:
-        dest = Path(args.json)
+    if dest is not None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(result, indent=2), encoding="utf-8")
         log(f"results: {dest}")
 
-    print_table(summary, ref)
+    print_table(summary, f"{ref} (final step {last})")
+    print_table(trajectory, f"{ref} (trajectory mean over every step)")
+    if len(samples) < 32:
+        print(
+            f"\nwarning: {len(samples)} samples. The per-prompt spread of paired SNR is "
+            f"about 3 dB, so {len(samples)} samples resolves roughly "
+            f"{3.0 * 2.8 / math.sqrt(len(samples)):.1f} dB and anything smaller is noise.",
+            file=sys.stderr,
+        )
     return 0
 
 

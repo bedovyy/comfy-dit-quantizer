@@ -64,6 +64,16 @@ def test_resolve_modules_maps_a_bare_net_root():
     assert found["net.blocks.0"] is model.model.diffusion_model.blocks[0]
 
 
+def test_resolve_modules_maps_a_bare_root() -> None:
+    """flux-2-klein ships `double_blocks.` with no root at all."""
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.diffusion_model = torch.nn.Module()
+    model.model.diffusion_model.double_blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+    found = resolve_modules(model, ["double_blocks.0"])
+    assert found["double_blocks.0"] is model.model.diffusion_model.double_blocks[0]
+
+
 def test_resolve_modules_reports_a_missing_layer():
     try:
         resolve_modules(_Tiny(), ["model.diffusion_model.blocks.9"])

@@ -39,6 +39,8 @@ RUN: dict = {"proc": None}          # single global CLI subprocess handle
 RUN_LOCK = threading.Lock()
 CFG = argparse.Namespace()          # parsed command-line config (see main())
 
+# Folder names are ComfyUI's defaults; --model-dirs / --clip-dirs rename them for
+# an install that files models elsewhere, the same override a config gets.
 MODEL_DIRS = ("diffusion_models", "unet")
 CLIP_DIRS = ("text_encoders", "clip")
 CONFIG_EXTS = (".json", ".yaml", ".yml")
@@ -63,6 +65,12 @@ def detect_gpu() -> str | None:
 # ---------------------------------------------------------------------------
 # Path containment helpers
 # ---------------------------------------------------------------------------
+def _slug(text: str) -> str:
+    """Keep a model name usable inside a file name."""
+    keep = "-_."
+    return "".join(c if c.isalnum() or c in keep else "-" for c in text)
+
+
 def resolve_under(root: Path, rel: str) -> Path | None:
     """Resolve *rel* against *root*, or treat it as absolute, and require the
     result to stay under *root*. Returns None on traversal/invalid input."""
@@ -248,16 +256,14 @@ class Handler(BaseHTTPRequestHandler):
         base = CFG.results_dir
         runs = []
         if base.is_dir():
-            for d in sorted(base.iterdir(), reverse=True):
-                f = d / "results.json"
-                if not f.is_file():
-                    continue
+            # One flat file per run, named <stamp>-<orig>-<compared> by the CLI.
+            for f in sorted(base.glob("*.json"), key=lambda q: q.name, reverse=True):
                 try:
                     obj = json.loads(f.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
                 runs.append({
-                    "name": d.name,
+                    "name": f.stem,
                     "created": obj.get("created"),
                     "models": [m.get("name") for m in obj.get("models", [])],
                     "summary": obj.get("summary", []),
@@ -266,7 +272,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(runs)
 
     def _api_t2_result(self, name: str) -> None:
-        p = resolve_under(CFG.results_dir, f"{name}/results.json") if name else None
+        p = resolve_under(CFG.results_dir, f"{name}.json") if name else None
         if p is None or not p.is_file():
             return self._json({"error": "result not found"}, 404)
         try:
@@ -275,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": f"unreadable result: {exc}"}, 500)
 
     def _api_t2_image(self, run: str, file: str) -> None:
-        p = resolve_under(CFG.results_dir, f"{run}/images/{file}") if run and file else None
+        p = resolve_under(CFG.results_dir, f"{run}.images/{file}") if run and file else None
         if p is None or p.suffix.lower() != ".png" or not p.is_file():
             return self._json({"error": "image not found"}, 404)
         body = p.read_bytes()
@@ -419,19 +425,25 @@ class Handler(BaseHTTPRequestHandler):
         spec = resolve_under(CFG.repo_root, str(payload.get("input") or ""))
         if spec is None or not spec.is_file():
             return None, {"error": "invalid sample spec path"}
-        run = str(payload.get("run") or time.strftime("t2-%Y%m%d-%H%M%S"))
-        out = resolve_under(CFG.results_dir, run)
-        if out is None:
+        # One file per run, named so the folder itself says what it holds:
+        # <stamp>-<orig>-<compared>.json, with images beside it in <stem>.images/.
+        if payload.get("run"):
+            run = str(payload["run"])
+        else:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            run = f"{stamp}-" + "-".join(_slug(Path(p).stem) for p in paths)
+        dest = resolve_under(CFG.results_dir, f"{run}.json")
+        if dest is None:
             return None, {"error": "invalid run name"}
         argv = [
             sys.executable, str(CFG.repo_root / "tools" / "compare_latents.py"),
             paths[0], *paths[1:],
             "--input", str(spec),
             "--comfyui", str(CFG.comfyui),
-            "--json", str(out / "results.json"),
+            "--json", str(dest),
         ]
         if payload.get("images", True):
-            argv += ["--images", str(out / "images")]
+            argv += ["--images", str(dest.parent / f"{dest.stem}.images")]
         return argv, None
 
     def _api_t2(self) -> None:
@@ -498,24 +510,39 @@ class Handler(BaseHTTPRequestHandler):
 # Entry point
 # ---------------------------------------------------------------------------
 def main() -> None:
+    global CFG, MODEL_DIRS, CLIP_DIRS
     ap = argparse.ArgumentParser(description="Local WebUI for the comfy-dit-quantizer CLI")
     here = Path(__file__).resolve().parent
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default localhost)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--comfyui", type=Path, default=None, help="optional ComfyUI root")
     ap.add_argument("--models-dir", type=Path, default=Path("/ai/data/sd/models"))
+    ap.add_argument(
+        "--model-dirs",
+        default=",".join(MODEL_DIRS),
+        help=f"comma-separated model subfolders (default {','.join(MODEL_DIRS)})",
+    )
+    ap.add_argument(
+        "--clip-dirs",
+        default=",".join(CLIP_DIRS),
+        help=f"comma-separated text-encoder subfolders (default {','.join(CLIP_DIRS)})",
+    )
     ap.add_argument("--results-dir", type=Path, default=None,
-                    help="where T2 runs are stored (default <repo>/t2-results)")
+                    help="where comparison runs are stored "
+                         "(default <repo>/compare-latents-results)")
     ap.add_argument("--repo-root", type=Path, default=here.parent)
     args = ap.parse_args()
 
     args.repo_root = args.repo_root.resolve()
     args.models_dir = args.models_dir.resolve()
-    args.results_dir = (args.results_dir or (args.repo_root / "t2-results")).resolve()
+    args.results_dir = (
+        args.results_dir or (args.repo_root / "compare-latents-results")
+    ).resolve()
     args.results_dir.mkdir(parents=True, exist_ok=True)
     args.gpu = detect_gpu()
-    global CFG
     CFG = args
+    MODEL_DIRS = tuple(s.strip() for s in args.model_dirs.split(",") if s.strip())
+    CLIP_DIRS = tuple(s.strip() for s in args.clip_dirs.split(",") if s.strip())
 
     if not (args.repo_root / "quantize.py").is_file():
         sys.stderr.write(f"[webui] warning: {args.repo_root / 'quantize.py'} not found\n")

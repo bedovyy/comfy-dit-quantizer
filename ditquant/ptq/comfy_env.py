@@ -10,8 +10,11 @@ from .. import paths
 
 
 class ComfyEnv:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, folders: dict | None = None):
         self.path = Path(path).resolve()
+        # Folder names come from the config so a box that files its models
+        # elsewhere keeps working; the ComfyUI defaults apply otherwise.
+        self.folders = paths.folder_map(folders)
         if not (self.path / "comfy" / "sd.py").is_file():
             raise FileNotFoundError(f"{self.path} does not look like a ComfyUI checkout")
 
@@ -35,20 +38,22 @@ class ComfyEnv:
     # A config should be portable: `qwen_3_4b.safetensors` means whatever
     # ComfyUI's own `models/text_encoders` says it means, not one box's absolute
     # path. An existing path always wins, so absolute paths keep working.
-    def resolve(self, kind: str, value: str | Path) -> Path:
+    def resolve(self, kind: str, value: str | Path,
+                folders: dict | None = None) -> Path:
         p = Path(str(value)).expanduser()
         if p.is_file():
             return p
         import folder_paths
 
-        for folder in paths.FOLDERS[kind]:
+        names = paths.folder_map(folders)[kind] if folders else self.folders[kind]
+        for folder in names:
             try:
                 hit = folder_paths.get_full_path(folder, str(value))
             except KeyError:  # folder not registered in this ComfyUI build
                 continue
             if hit and Path(hit).is_file():
                 return Path(hit)
-        return paths.resolve_model(value, self.path, kind)
+        return paths.resolve_model(value, self.path, kind, folders)
 
     # -- loading -----------------------------------------------------------
     def load_diffusion_model(self, path: str | Path, dtype=torch.bfloat16):

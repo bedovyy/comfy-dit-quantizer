@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ditquant.paths import resolve_model
+from ditquant.paths import folder_map, resolve_model
 
 
 def test_an_existing_path_wins(tmp_path):
@@ -47,3 +47,41 @@ def test_a_missing_name_says_where_it_looked(tmp_path):
 def test_no_root_at_all_asks_for_one():
     with pytest.raises(FileNotFoundError, match="COMFYUI_PATH"):
         resolve_model("nope.safetensors")
+
+
+def test_the_destination_is_never_resolved(tmp_path):
+    """The output file does not exist yet, so looking it up would always fail."""
+    from ditquant import cli
+
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("scale: amax\nrules:\n  - {match: ['q_proj'], policy: int8_convrot}\n")
+    src = tmp_path / "src.safetensors"
+    src.write_bytes(b"")
+    dst = tmp_path / "out" / "new.safetensors"
+
+    args = cli.build_parser().parse_args([str(cfg), str(src), str(dst)])
+    _, srcs, out = cli._load(args)
+    assert srcs == [str(src)]
+    assert out == str(dst)
+
+
+
+def test_folder_names_can_be_overridden(tmp_path):
+    """A box that files its models somewhere else names the folder in the config."""
+    (tmp_path / "models" / "mine").mkdir(parents=True)
+    f = tmp_path / "models" / "mine" / "x.safetensors"
+    f.write_bytes(b"")
+    got = resolve_model("x.safetensors", tmp_path, "diffusion", {"diffusion": ["mine"]})
+    assert got == f
+
+
+def test_one_override_leaves_the_other_kinds_alone():
+    merged = folder_map({"clip": "text_encoders_v2"})
+    assert merged["clip"] == ("text_encoders_v2",)
+    assert merged["vae"] == ("vae",)
+    assert merged["diffusion"] == ("diffusion_models", "unet")
+
+
+def test_an_unknown_folder_kind_is_rejected():
+    with pytest.raises(KeyError, match="unknown folder kind"):
+        folder_map({"weights": ["w"]})

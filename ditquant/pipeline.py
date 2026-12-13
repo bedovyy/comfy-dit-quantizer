@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from .checkpoint import Writer
+from . import provenance
 from .config import Config, ConfigError
 from .metrics import compare, storage_bits, summary
 from .policy import Plan
@@ -121,21 +122,28 @@ def _count_weights(srcs, requantize: bool) -> int:
 
 
 def _block_key(layer: str) -> str:
-    """Sort key that keeps transformer blocks in numeric order, tail last."""
+    """Sort key that keeps transformer blocks in numeric order, tail last.
+
+    Any segment ending in `blocks` counts, not just the literal `blocks`: Flux
+    names its two families `double_blocks` and `single_blocks`, and missing them
+    turns every linear into its own group, which means one calibration pass per
+    linear instead of one per block.
+    """
     parts = layer.split(".")
     for i, part in enumerate(parts):
-        if part == "blocks" and i + 1 < len(parts) and parts[i + 1].isdigit():
-            return f"{'.'.join(parts[:i])}.blocks.{int(parts[i + 1]):04d}"
+        if part.endswith("blocks") and i + 1 < len(parts) and parts[i + 1].isdigit():
+            return f"{'.'.join(parts[:i])}.{part}.{int(parts[i + 1]):04d}"
     return "~" + layer
 
 
-def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started) -> int:
+def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
+            src=None) -> int:
     if verify:
         problems = writer.verify()
         if problems:
             raise ConfigError("output check failed:\n  " + "\n  ".join(problems[:10]))
 
-    writer.save(dst, {"format": "pt"})
+    writer.save(dst, provenance.build(cfg, src))
     log(f"wrote {dst} in {time.time() - started:.1f}s ({len(writer.tensors)} tensors)", quiet)
 
     if dump:
@@ -281,7 +289,7 @@ def _run_sequential(
         )
 
         started = time.time()
-        with ComfyEnv(comfyui) as env:
+        with ComfyEnv(comfyui, cal.get("folders")) as env:
             model = env.load_diffusion_model(src)
             clip = None
             if cal.get("clip"):
@@ -382,7 +390,8 @@ def _run_sequential(
             # `del` here makes pyflakes treat the closure's use as undefined.
             model = None
 
-    return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started)
+    return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
+                   src)
 
 
 def run(
@@ -508,7 +517,8 @@ def run(
                 if device.type == "cuda" and done % 64 == 0:
                     torch.cuda.empty_cache()
 
-    return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started)
+    return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
+                   srcs[0])
 
 
 def self_test(cfg: Config, quiet: bool = False) -> int:
