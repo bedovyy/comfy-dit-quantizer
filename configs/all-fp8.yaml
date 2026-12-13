@@ -1,4 +1,3 @@
 scope: [""]
 rules:
   - {match: [""], policy: "float8_e4m3fn"}
-  - {match: [""], policy: "nvfp4"}

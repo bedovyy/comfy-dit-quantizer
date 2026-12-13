@@ -1,32 +1,72 @@
-"""Command line entry point."""
+"""Command line entry point.
+
+Only `argparse`, the version string and `catalog` are imported at module level:
+`--help` and `--version` must work on a machine that has no torch, which is
+exactly the machine someone reads the help on before installing anything. The
+model stack is imported inside the functions that actually quantize.
+"""
 from __future__ import annotations
 
 import argparse
 import dataclasses
 import json
 import sys
+import textwrap
 
 from . import __version__
-from . import config as cfgmod
-from . import paths as pathsmod
-from .config import ConfigError
-from .quant_type import UnsupportedError
-from .quant_type import get as get_type
-from .quant_type import names as type_names
+from .catalog import ALGORITHMS, DTYPES, POLICIES, SCALES
+
+
+class _Help(argparse.HelpFormatter):
+    """Keep an explicit newline in a help string instead of collapsing it.
+
+    The policy list is the reason: a dozen names on one line wraps into an
+    unreadable block, and a line break the author asked for should survive.
+    """
+
+    def _split_lines(self, text, width):
+        lines = []
+        for part in text.split("\n"):
+            lines.extend(textwrap.wrap(part, width) or [""])
+        return lines
+
+
+def _choices(names, shown=4):
+    """`a | b | c | d | ...` plus a count, so a long list stays one readable line."""
+    head = " | ".join(names[:shown])
+    if len(names) > shown:
+        return f"{head} | ... ({len(names)} total)"
+    return head
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="quantize.py",
         description="Quantize a ComfyUI diffusion model for comfy_kitchen kernels.",
+        formatter_class=_Help,
     )
-    p.add_argument("paths", nargs="+", metavar="[CONFIG] SRC... DST")
-    p.add_argument("--policy", help=f"quantize everything with one policy ({', '.join(type_names())})")
-    p.add_argument("-m", "--scale", "--method", dest="scale", help="amax|mse|percentile|none")
-    p.add_argument("-a", "--algorithm", help="rtn|gptq")
-    p.add_argument("-d", "--downcast-fp32", dest="downcast", help="bf16|fp16")
-    p.add_argument("--requantize", action="store_true", help="source is already quantized")
-    p.add_argument("--calibrate-only", action="store_true", help="collect Hessians and exit")
+    p.add_argument(
+        "paths",
+        nargs="+",
+        metavar="[CONFIG] SRC... DST",
+        help="config first, then one or more checkpoints to merge and the file "
+             "to write; --policy replaces the config",
+    )
+    p.add_argument(
+        "--policy",
+        help="quantize everything with one policy, no config needed\n"
+             + _choices(POLICIES)
+             + "\nsee docs/formats.md for what each one is",
+    )
+    p.add_argument("-m", "--scale", "--method", dest="scale",
+                   help=_choices(SCALES, shown=4))
+    p.add_argument("-a", "--algorithm", help=_choices(ALGORITHMS, shown=4))
+    p.add_argument("-d", "--downcast-fp32", dest="downcast",
+                   help=f"cast fp32 weights on the way out ({' | '.join(DTYPES)})")
+    p.add_argument("--requantize", action="store_true",
+                   help="source is already quantized; rewrite it anyway")
+    p.add_argument("--calibrate-only", action="store_true",
+                   help="collect Hessians and exit; nothing is written")
     p.add_argument(
         "--sequential",
         action="store_true",
@@ -37,21 +77,28 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         metavar="N",
-        help="prompts per block for --sequential (default 2)",
+        help="prompts per block for --sequential (default 2); the file length is free",
     )
-    p.add_argument("--hessian-load", metavar="DIR", help="reuse a calibration bundle")
+    p.add_argument("--hessian-load", metavar="DIR",
+                   help="reuse a calibration bundle instead of measuring again")
     p.add_argument(
         "--actorder",
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Hessian-ordered columns (overrides calibration.actorder)",
     )
-    p.add_argument("--prompts", metavar="FILE", help="calibration prompts (overrides calibration.prompts)")
-    p.add_argument("--calib-steps", type=int, metavar="N", help="calibration sampling steps")
-    p.add_argument("--calib-resolution", type=int, metavar="N", help="calibration resolution in px")
-    p.add_argument("--clip", metavar="FILE", help="text encoder (overrides calibration.clip.path)")
-    p.add_argument("--clip-type", metavar="TYPE", help="ComfyUI CLIP type, e.g. flux2")
-    p.add_argument("--comfyui", metavar="DIR", help="ComfyUI checkout (overrides calibration.comfyui_path)")
+    p.add_argument("--prompts", metavar="FILE",
+                   help="calibration prompts, one per line (overrides calibration.prompts)")
+    p.add_argument("--calib-steps", type=int, metavar="N",
+                   help="calibration sampling steps")
+    p.add_argument("--calib-resolution", type=int, metavar="N",
+                   help="calibration resolution in px")
+    p.add_argument("--clip", metavar="FILE",
+                   help="text encoder (overrides calibration.clip.path)")
+    p.add_argument("--clip-type", metavar="TYPE",
+                   help="ComfyUI CLIP type, e.g. qwen_image or flux2")
+    p.add_argument("--comfyui", metavar="DIR",
+                   help="ComfyUI checkout (overrides calibration.comfyui_path)")
     p.add_argument(
         "--hessian-dtype",
         choices=["fp32", "fp16"],
@@ -64,18 +111,25 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="split calibration into N passes; default auto when the Hessians do not fit in RAM",
     )
-    p.add_argument("--metrics", default="summary", choices=["summary", "layer", "off"])
-    p.add_argument("--fail-under", metavar="KEY=VALUE", help="e.g. sqnr=30")
-    p.add_argument("--dump-resolved-config", metavar="FILE")
+    p.add_argument("--metrics", default="summary", choices=["summary", "layer", "off"],
+                   help="summary prints the worst layers, layer prints every one")
+    p.add_argument("--fail-under", metavar="KEY=VALUE",
+                   help="exit 3 if any layer is below it, e.g. sqnr=30")
+    p.add_argument("--dump-resolved-config", metavar="FILE",
+                   help="write the config with every layer's resolved policy")
     p.add_argument(
         "--metrics-json", metavar="FILE",
-        help="per-layer metrics as JSON; the input to a keep-list decision",
+        help="per-layer metrics as JSON, for inspecting a build",
     )
-    p.add_argument("--validate-only", action="store_true")
-    p.add_argument("--verify", action="store_true")
-    p.add_argument("-q", "--quiet", action="store_true")
-    p.add_argument("-v", "--verbose", action="store_true")
-    p.add_argument("-t", "--test", action="store_true", help="quantize a synthetic tensor")
+    p.add_argument("--validate-only", action="store_true",
+                   help="parse and check the config, print JSON, quantize nothing")
+    p.add_argument("--verify", action="store_true",
+                   help="re-read the output and check it before reporting success")
+    p.add_argument("-q", "--quiet", action="store_true", help="only errors and progress")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="same as --metrics layer")
+    p.add_argument("-t", "--test", action="store_true",
+                   help="quantize a synthetic tensor with every policy in the config")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
 
@@ -105,6 +159,10 @@ def _calibration_overrides(cfg, args):
 
 
 def _overrides(cfg, args):
+    from . import config as cfgmod
+    from .config import ConfigError
+    from .quant_type import get as get_type
+
     changes = {}
     if args.scale:
         changes["scale"] = args.scale
@@ -127,6 +185,10 @@ def _overrides(cfg, args):
 
 
 def _load(args):
+    from . import config as cfgmod
+    from . import paths as pathsmod
+    from .config import ConfigError
+
     paths = list(args.paths)
     if args.policy:
         cfg = cfgmod.single_policy(
@@ -149,6 +211,8 @@ def _load(args):
 
 
 def _fail_under(text: str) -> tuple[str, float]:
+    from .config import ConfigError
+
     key, _, value = text.partition("=")
     if key not in ("sqnr", "cos", "rel_fro", "rel_max"):
         raise ConfigError(f"--fail-under: unknown metric {key!r}")
@@ -157,6 +221,9 @@ def _fail_under(text: str) -> tuple[str, float]:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    from .config import ConfigError
+    from .quant_type import UnsupportedError
+
     metrics_mode = "layer" if args.verbose else args.metrics
     try:
         cfg, srcs, dst = _load(args)
@@ -171,9 +238,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.validate_only:
         print(json.dumps({"ok": True, "config": cfg.as_dict()}))
         return 0
-
-    if args.dump_resolved_config and not args.calibrate_only:
-        pass  # written by the pipeline once layers are resolved
 
     try:
         if args.test:

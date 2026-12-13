@@ -25,7 +25,7 @@ SNR of the final-step latent against the bf16 model, paired per prompt.
 Per layer, `||dW X|| / ||W X||` with `H = X^T X`, so `||dW X||^2 = tr(dW H dW^T)`.
 This is the objective the Hessian algorithms minimise, and it rides along with
 the build at a few milliseconds per layer (`ditquant.metrics.weighted`). A probe
-build of all 448 candidate linears (`configs/anima-turbo-v12b-allint8.yaml`,
+build of all 448 candidate linears (`configs/experiments/anima-turbo-v12b-allint8.yaml`,
 `--metrics-json`) produces the ranking; a small script spent a byte budget on it
 (removed with the automation — git history has it).
 
@@ -93,7 +93,7 @@ it for speed.
 - `--metrics-json` and `metrics.weighted()` stay as diagnostics. The per-layer
   error is worth seeing when a build looks wrong, even though it does not rank
   layers for exemption.
-- The hand list is kept as `configs/anima-turbo-v12b-hand.yaml` for the record.
+- The hand list is kept as `configs/experiments/anima-turbo-v12b-hand.yaml` for the record.
 
 ## What would reopen this
 

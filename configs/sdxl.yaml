@@ -1,5 +1,5 @@
 scope: ["transformer_blocks"]
 rules:
-  - {match: ["transformer_blocks"], policy: "float8_e4m3fn"}
+  # narrow first: a broad rule above this one would shadow it
   - {match: ["attn"], policy: "nvfp4"}
-# dropped: float8_e4m3fn_auto_fallback (was never implemented)
+  - {match: ["transformer_blocks"], policy: "float8_e4m3fn"}

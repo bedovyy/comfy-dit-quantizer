@@ -1,0 +1,131 @@
+# Config
+
+A config is a YAML (or JSON) mapping. It is validated completely before a
+checkpoint is opened: an unknown key, an unknown policy, or a bad regex fails
+immediately and names the key and the allowed values.
+
+## Root keys
+
+| key | default | meaning |
+|---|---|---|
+| `container` | `comfy_quant` | how the per-layer format is stored. `comfy_quant` writes a `<layer>.comfy_quant` tensor per layer; `metadata` writes one `_quantization_metadata` blob into `__metadata__`. |
+| `downcast_fp32` | unset | `bf16` or `fp16`. Casts fp32 tensors that stay unquantized. Unset leaves them untouched. |
+| `scope` | all | Substrings of layer names to consider. A layer outside the scope is copied as is. |
+| `skip` | embedding tables | Substrings that are never quantized, checked before `scope`. Default: `.embed`, `embed_tokens`, `word_embeddings`, `token_embedding`. |
+| `regex` | `false` | Treat `match` entries as regexes (searched, not anchored) instead of substrings. Rules can override it. |
+| `default` | `keep` | What an in-scope layer gets when no rule matches: `keep` (copy), `error` (fail the build), or any policy name. |
+| `scale` | `amax` | Scale search for every rule that does not override it. |
+| `algorithm` | `rtn` | Algorithm for every rule that does not override it. |
+| `rules` | `[]` | Ordered list; see below. |
+| `calibration` | `{}` | See below. |
+| `replace_names` | `{}` | Prefix → prefix renaming applied to every written tensor key. |
+
+## Rules
+
+```yaml
+rules:
+  - match: ["blocks.0.", "blocks.27.", "adaln_modulation"]
+    policy: keep
+  - match: ["self_attn\\.(q|k|v|output)_proj"]
+    policy: convrot_w4a4
+    regex: true
+    algorithm: gptq
+  - match: [".mlp"]
+    policy: int8_rowwise
+```
+
+| key | required | meaning |
+|---|---|---|
+| `policy` | yes | A policy name, or `keep`, or `error`. |
+| `match` | yes | Substrings (or regexes with `regex: true`) of layer names. Empty is rejected: a rule that can never apply is a bug. |
+| `regex` | no | Overrides the root `regex` for this rule. Compiled at load time. |
+| `scale` | no | Overrides the root `scale`. |
+| `algorithm` | no | Overrides the root `algorithm`. |
+| `options` | no | Free-form mapping passed to the format, e.g. a block size. |
+
+`keep` and `error` take no `scale`, `algorithm` or `options`.
+
+### Order
+
+For each layer name, in this order:
+
+1. `skip` matched → copied, done.
+2. `scope` set and not matched → copied, done.
+3. Rules top to bottom; the first match wins.
+4. `default`.
+
+So a broad rule placed above a narrow one shadows it. Put `keep` rules for the
+sensitive layers first — that is what every preset does with `adaln_modulation`.
+
+Patterns match the layer name without the `.weight` suffix, as it appears in the
+checkpoint, e.g. `model.diffusion_model.blocks.5.self_attn.q_proj`.
+
+## Calibration
+
+Only read when some rule asks for a calibrated algorithm (`gptq`, `ldlq`,
+`gptaq`). Everything here is optional if the config file sits next to a prompt
+file and the machine has one ComfyUI.
+
+| key | default | meaning |
+|---|---|---|
+| `comfyui_path` | unset | ComfyUI checkout to import the model classes from. Required for calibration; its presence is also what turns `--sequential` on by default. |
+| `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type. |
+| `vae.path` | from the checkpoint | VAE, needed only when the comparison tools render images. |
+| `prompts` | bundled set | Text file, one prompt per line. A relative path is resolved next to the config first. |
+| `steps` | 8 | Sampling steps during calibration. |
+| `resolution` | 512 | Calibration resolution in pixels. |
+| `folders` | ComfyUI's own | Folder overrides for resolving model names. |
+| `max_gb` | 8 | RAM cap for the Hessians; above it calibration splits into passes. |
+| `groups` | auto | Number of passes, overriding the automatic split. |
+| `save` | unset | Where `--calibrate-only` writes the bundle. |
+| `damp` | 0.01 | Damping added to the Hessian diagonal. Raised automatically if the Cholesky fails. |
+| `actorder` | `false` | Quantize columns in Hessian order rather than left to right. |
+| `block` | 128 | Columns per group for GPTQ error feedback. |
+| `carry` | `true` | Carry the rounding error into the next group. |
+| `alpha` | 1.0 | GPTAQ correction strength. |
+| `refit_channel` | `false` | Re-fit the per-channel scale after quantizing. |
+| `trust` | `true` | Use the trust-region path when solving with the Hessian. |
+| `rtn_frozen` | `false` | Keep the round-to-nearest solution instead of letting the algorithm move it. |
+
+## Provenance
+
+Every written checkpoint carries a `ditquant` entry in `__metadata__`: version,
+UTC timestamp, source file name (never a path), the scale and algorithm, the
+rules, and the calibration inputs (prompt file name, CLIP type, steps,
+resolution, samples per linear). It is enough to reproduce a build without
+recording where the machine kept its files.
+
+## A complete example
+
+```yaml
+container: comfy_quant
+scope: ["model.diffusion_model.blocks."]
+skip: [".embed", "embed_tokens"]
+default: keep
+scale: amax
+algorithm: gptq
+
+rules:
+  # the modulation layers are the most sensitive thing in the model
+  - match: ["adaln_modulation"]
+    policy: keep
+  # attention in a rotation format, MLP in int8
+  - match: ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+            "self_attn.output_proj"]
+    policy: convrot_w4a4
+  - match: [".mlp"]
+    policy: int8_rowwise
+
+calibration:
+  comfyui_path: ~/ComfyUI
+  clip:
+    path: qwen_3_06b_base.safetensors
+    type: qwen_image
+  prompts: prompts/anima-base-64.txt
+  steps: 8
+  resolution: 512
+  actorder: true
+```
+
+`--dump-resolved-config FILE` writes this back out with every layer's resolved
+policy, which is the honest record of what a mixed build did.

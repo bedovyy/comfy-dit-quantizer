@@ -216,6 +216,10 @@ class W5A8(_W4A8):
     bits = 5
     name = "w5a8"
     comfy_format = FORMATS[5]
+    # 5-bit storage is uniform and the kernel keeps no level table, so there is
+    # nothing to freeze a GPTQ loop against. Declared here so the refusal comes
+    # from check() with the supported list, not from deep inside freeze().
+    algorithms = frozenset({"rtn"})
 
 
 @register
@@ -223,3 +227,4 @@ class W6A8(_W4A8):
     bits = 6
     name = "w6a8"
     comfy_format = FORMATS[6]
+    algorithms = frozenset({"rtn"})

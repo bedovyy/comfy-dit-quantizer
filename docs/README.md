@@ -1,0 +1,56 @@
+# comfy-dit-quantizer
+
+Quantizes diffusion-model checkpoints for ComfyUI's `comfy_kitchen` kernels. A
+YAML config decides the format per layer; formats that want second-order
+information calibrate on real activations; the result is a checkpoint ComfyUI
+loads with no plugin.
+
+The tool only touches **weights**. The activation width comes from the format,
+because that is what the kernel at inference time will do with them.
+
+## Install
+
+Python 3.12, torch with CUDA, `safetensors`, `pyyaml`, and a ComfyUI checkout
+(the model classes and the text encoder are loaded from it).
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -e .
+```
+
+## Run
+
+```bash
+# one format, no config file
+python quantize.py --policy int8_convrot --scale amax \
+    model.safetensors model-int8.safetensors
+
+# a preset, calibrated on real activations
+python quantize.py configs/anima-base.yaml model.safetensors out.safetensors
+
+# check a config without loading a checkpoint
+python quantize.py configs/anima-base.yaml --validate-only
+```
+
+`--help` and `--version` work on an interpreter without torch: they are what you
+read before installing anything.
+
+## Documentation
+
+| file | contents |
+|---|---|
+| [cli.md](cli.md) | every option, exit codes, examples |
+| [config.md](config.md) | the YAML schema, rule matching, calibration block |
+| [formats.md](formats.md) | the twelve policies, the three reserved names, and what ComfyUI loads |
+| [presets.md](presets.md) | the configs that ship, and how to pick one |
+| `spec_docs/` | why it is built this way, with the measurements behind each choice |
+| `configs/experiments/` | the configs that produced those measurements |
+
+## Tests
+
+```bash
+pytest -q
+```
+
+The suite needs torch; `test_catalog.py` additionally spawns an interpreter to
+prove that importing the CLI does not.

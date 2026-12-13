@@ -1,131 +1,70 @@
-# 03 — config schema
+# 03 — config: design rationale
 
-## Minimal config
+The schema reference is in `docs/config.md`. Only **why it looks this way** is kept here.
 
-```yaml
-rules:
-  - {match: [""], policy: nvfp4}
-```
+## Everything is validated at load time
 
-`container=comfy_quant`, `scale=amax`, `algorithm=rtn`, `default=keep`.
+`parse()` finishes before opening a single tensor. Unknown keys, unknown policies,
+broken regexes, and impossible combinations (an algorithm a format does not accept) are all caught here.
+Reason: a build takes tens of minutes with model load + calibration. If one typo
+explodes 30 minutes later, those 30 minutes are thrown away entirely. For the same reason `--validate-only`
+runs without a checkpoint.
 
-## Overall
+## Invariants of rule interpretation
 
-```yaml
-version: 1                    # reserved (currently unused)
-container: comfy_quant        # comfy_quant | metadata
-downcast_fp32: bf16           # null | bf16 | fp16
-scope: []                     # empty = all. substring match on layer names
-skip: [".embed", "embed_tokens", "word_embeddings", "token_embedding"]
-regex: false                  # default interpretation of scope/match (per-rule override)
-default: keep                 # keep | error | <policy>
-scale: amax                   # amax | mse | percentile | none
-algorithm: rtn                # rtn | gptq
-replace_names:                # rewrite output key prefixes
-  "model.language_model": "model"
+Application order: `skip` → `scope` → rules (first match from the top) → `default`.
 
-rules:                        # first match from the top
-  - match: ["blocks.0.", "blocks.1."]
-    policy: keep
-  - match: ["v_proj", ".mlp"]
-    policy: float8_e4m3fn
-    scale: mse
-  - match: ["^blocks\\.\\d+\\.attn\\.to_out\\.0$"]
-    regex: true
-    policy: int8_convrot
-    algorithm: gptq
-    options: {convrot_groupsize: 256}
-  - match: ["k_proj", "q_proj", "output_proj"]
-    policy: nvfp4
-
-calibration:                  # only when algorithm=gptq
-  comfyui_path: /opt/ComfyUI
-  clip:
-    path: models/text_encoders/qwen_3_06b_base.safetensors
-    type: qwen_image
-  prompts: null               # null → 64 built-in
-  steps: 8
-  resolution: 512
-  damp: 0.01
-  max_gb: 8
-  save: hessians/<name>
-
-auto:                         # reserved (v2)
-  enabled: false
-```
+- **A dead rule is an error.** `match: []` can never catch any layer, so it is rejected.
+  Conversely `match: [""]` is a full match and is allowed (the empty string is contained in every name).
+- **`skip` comes before rules.** Embedding tables are not Linear, and packed formats
+  change shape. These are constraints the user must not be able to override with rules.
+- **The first match wins.** So a broad rule placed above a narrow one silently shadows
+  the narrow rule below it. The convention of putting `keep` at the top came from this.
+  (`configs/sdxl.yaml` really had this mistake — the order was fixed in December 2026.)
 
 ## Paths: a file name alone is fine
 
-The config file **contains no absolute paths.** Model files are located the way ComfyUI
-locates them:
+The config file **contains no absolute paths.** If a value is an actual file, it is used
+as-is; otherwise it is located the way ComfyUI locates it.
 
-1. If the value is an actual file path, use it as-is (absolute or relative).
-2. Otherwise, search under `comfyui_path/models/`. `$COMFYUI_PATH` is also checked.
-   - diffusion model → `diffusion_models/`, `unet/`
-   - clip → `text_encoders/`, `clip/`
-   - vae → `vae/`
+1. Inside `ComfyEnv`, ask ComfyUI's own `folder_paths` first →
+   paths added via `extra_model_paths.yaml` are recognized too.
+2. If that fails, search under `comfyui_path/models/`
+   (diffusion → `diffusion_models/`, `unet/`; clip → `text_encoders/`, `clip/`).
+3. If that still fails, the error states exactly **where it searched**.
 
-Inside `ComfyEnv` we query ComfyUI's own `folder_paths` first, so
-paths added via `extra_model_paths.yaml` are recognized too. On failure, the error records
-**where it searched** exactly as-is.
-
-If `calibration.prompts` is a relative path, the **directory containing the config file** is checked first.
+If `calibration.prompts` is a relative path, the directory containing the config file is checked first.
 This makes it possible to ship a config and its prompt set together.
 
-**The VAE is not in the config.** Calibration runs in latent space, so no decoding is needed,
-and the VAE is only used by the evaluation spec that produces images (`compare_latents.py --images`). In other words,
-the only things a build needs are `comfyui_path` + `clip`.
+## The VAE is recorded only
 
-`configs/example-*.yaml` are written this way: only model names are listed, so
-dropping the files into `models/` makes them run without any edits.
+Calibration runs in latent space, so no decoding is needed. The reason it still accepts
+`calibration.vae` is that **the evaluation spec inherits the VAE from the checkpoint header**
+(`compare_latents.py --images`). The quantization itself never touches the VAE. What the build
+actually needs is only `comfyui_path` and `clip`.
 
-
-## Rule interpretation
-
-- `match` is a substring match on layer names (`...blocks.0.self_attn.q_proj`); with `regex: true`, `re.search`.
-- `match: []` → validation error (dead rule). `match: [""]` → matches everything.
-- If `policy` is `keep`, the layer is not quantized and kept as-is (only the downcast is applied).
-- With `default: error`, stop on any layer that matches no rule.
-- `scale`/`algorithm`/`options`: rule values override the global defaults.
-- `skip` is applied before rules (embedding protection).
-- Unknown keys/policies/regexes are **an error at load time**.
-
-## What validation catches
-
-```yaml
-rules:
-  - {policy: nvfp4, match: []}          # dead rule
-  - {policy: nvfp5, match: ["x"]}       # unknown policy
-  - {policy: mxfp8, match: ["x"], algorithm: gptq}   # impossible combination
-float8_e4m3fn_auto_fallback: {enable: true}          # unknown key
-```
-
-## CLI
-
-```
-python quantize.py CONFIG SRC [SRC...] DST
-    [--policy NAME] [-m amax|mse|percentile|none] [-a rtn|gptq]
-    [-d bf16|fp16] [--requantize] [--calibrate-only] [--hessian-load DIR]
-    [--hessian-dtype fp32|fp16] [-g N]
-    [--metrics summary|layer|off] [--fail-under sqnr=30]
-    [--dump-resolved-config FILE] [--validate-only] [--verify]
-    [-q] [-v] [-t]
-
-python quantize.py --policy nvfp4 SRC DST        # no config
-python quantize.py CONFIG --validate-only        # JSON result, exit 0/2
-python quantize.py CONFIG --test                 # format smoke test with synthetic tensors
-```
-
-- `-v` is the same as `--metrics layer`.
-- `--validate-only` gives `{"ok":true,"config":{...}}` or `{"ok":false,"errors":[...]}`.
-- Prints `PROGRESS {"i":n,"n":total,"layer":"..."}` one line at a time (parsed by the WebUI).
-- Exit codes: 0 success, 2 config/unsupported error, 3 `--fail-under` not met.
-
-## container
+## Two containers
 
 | value | output |
 |---|---|
 | `comfy_quant` (default) | `<layer>.comfy_quant` uint8 JSON per layer |
 | `metadata` | header `_quantization_metadata = {"format_version":"1.0","layers":{...}}` |
 
-Both confirmed to load in ComfyUI v0.48. `metadata` is read by `convert_old_quants()` and converted to `comfy_quant`.
+Both were confirmed to load in ComfyUI v0.48. `metadata` is a legacy layout read by
+`convert_old_quants()` in ComfyUI and converted to `comfy_quant`, so use it only when
+rewriting a model already distributed in that form.
+
+## CLI contract
+
+- `--validate-only` writes `{"ok":true,"config":{...}}` or `{"ok":false,"errors":[...]}` to
+  stdout and exits with 0/2. WebUIs and scripts only look at this JSON.
+- Writes `PROGRESS {"i":n,"n":total,"layer":"..."}` one line at a time to stdout (parsed by the WebUI).
+- Exit codes: 0 success, 2 config/unsupported error, 3 `--fail-under` not met, 130 interrupted.
+- `--help` and `--version` run without torch (`ditquant/catalog.py`).
+
+## What was removed
+
+- `version:` — was never read once. If a schema version becomes needed, it will be introduced then, with meaning.
+- `auto:` — was a reserved key for automatic mixed-precision. Sensitivity depends on the architecture, so automatic
+  selection does not hold, and it was dropped (decision 41, `14-keep-list.md`). Leaving a dead key behind
+  becomes a lie that "it will do it automatically someday".

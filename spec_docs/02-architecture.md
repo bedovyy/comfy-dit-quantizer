@@ -5,31 +5,37 @@
 ```
 quantize.py            entry point (repo root, backward compatible)
 ditquant/
-  cli.py               argparse → config → pipeline
+  cli.py               argparse → config → pipeline (--help works without torch)
+  catalog.py           policy/algorithm/scale/dtype names only (torch-free)
   config.py            YAML/JSON loading, schema validation, Config/Rule
   policy.py            layer name → (QuantType, QuantContext). first match
   pipeline.py          orchestration, metric collection, --dump
+  paths.py             model name → actual file (ComfyUI folder_paths preferred)
+  provenance.py        build record in the checkpoint header
   source.py            safetensors streaming reader + dequantization (--requantize)
   checkpoint.py        writer (comfy_quant | metadata), replace_names
-  metrics.py           sqnr/cos/rel_err, fp32 per chunk
+  metrics.py           sqnr/cos/rel_err, w_err (activation-weighted), fp32 per chunk
   sample_input.py      load_prompts(); reference images for editing models go here too
-  data/prompts.txt     20 default calibration prompts
+  data/prompts.txt     64 default calibration prompts
   scale/__init__.py    amax | percentile | mse (scalar/rowwise)
   quant_type/
     base.py            QuantType contract + registry
-    fp8.py int8.py nvfp4.py mxfp8.py convrot_w4a4.py w4a8.py offline.py
+    fp8.py int8.py nvfp4.py mxfp8.py convrot_w4a4.py w4a8.py
+    offline.py         unimplemented format names (for validation errors)
   ptq/
     __init__.py        calibrate(): load ComfyUI → hooks → save bundle
     comfy_env.py       sys.path insertion, args_parsing=False, load/unload
     inputs.py          empty_latent / sample / encode (via comfy.sample)
     hooks.py           forward_pre_hook → H accumulation (GPU chunks → CPU)
     hessian.py         bundle save/load, fingerprint
-    gptq.py            GPTQ column loop
+    algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
 webui/server.py        stdlib HTTP + SSE, invokes only the CLI
 webui/index.html       single-file UI
 tools/compare_weights.py   T1: weight-space comparison (model required)
+tools/compare_latents.py   T2: latent agreement
+tools/time_inference.py    median-of-N inference time
 tools/check_comfy_load.py  verify actual ComfyUI load
-tests/                 unittests that run without a model
+tests/                 pytest (no model needed, torch required)
 ```
 
 ## Pipeline
@@ -92,14 +98,14 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 | `convrot_w4a4` | convrot_w4a4 | amax/none | rtn/gptq family | |
 | `w3a8` / `w4a8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=16` |
 | `w5a8` / `w6a8` | w5a8_int8 / w6a8_int8 | amax/none | rtn only | uniform storage: no level table |
-| `awq_w4a16`/`svdquant_w4a4`/`mxfp4` | — | — | — | validation error |
+| `awq_w4a16` / `svdquant_w4a4` / `mxfp4` | — | — | — | **Not implemented**. Only the name is registered, so the config fails with a reason (`quant_type/offline.py`) |
 
 ## Error policy
 
 | situation | handling |
 |---|---|
 | `mxfp8` + `scale: mse` | validation error ("block scale is decided by the kernel") |
-| `mxfp8`/`convrot_w4a4`/`w4a8` + `algorithm: gptq` | validation error (v2) |
+| `w5a8`/`w6a8` + `algorithm: gptq` family | validation error (uniform storage: no grid to freeze) |
 | offline format | validation error (with reason) |
 | `w4a8` + `options.symmetric: false` | validation error (ComfyUI does not use correction) |
 | K not divisible by the rotation group (256) | runtime error (includes layer name) |

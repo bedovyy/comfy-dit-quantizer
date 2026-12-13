@@ -277,7 +277,7 @@ actually used. Sequential propagation closes that gap: walk the blocks in model
 order, and for each one collect the Hessian on a model that already holds the
 earlier blocks' quantized weights, quantize it, install the result, move on.
 
-    $P -m ditquant.cli configs/anima-int8convrot.yaml $M $DST --sequential --per-block 1
+    $P -m ditquant.cli configs/experiments/anima-int8convrot.yaml $M $DST --sequential --per-block 1
 
 `--per-block N` runs N prompts through the sampler per block, rotating the
 window through the prompt file so the blocks do not all see the same caption.

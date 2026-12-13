@@ -17,7 +17,6 @@ from .quant_type import names as type_names
 CONTAINERS = ("comfy_quant", "metadata")
 DEFAULT = ("keep", "error")
 TOP_KEYS = {
-    "version",
     "container",
     "downcast_fp32",
     "scope",
@@ -28,7 +27,6 @@ TOP_KEYS = {
     "algorithm",
     "rules",
     "calibration",
-    "auto",
     "replace_names",
 }
 RULE_KEYS = {"match", "policy", "regex", "scale", "algorithm", "options"}
@@ -71,7 +69,6 @@ class Config:
     algorithm: str = "rtn"
     rules: tuple[Rule, ...] = ()
     calibration: dict = field(default_factory=dict)
-    auto: dict = field(default_factory=dict)
     replace_names: dict = field(default_factory=dict)
     source: str = "<inline>"
 
@@ -106,7 +103,6 @@ class Config:
                 for r in self.rules
             ],
             "calibration": self.calibration,
-            "auto": self.auto,
         }
 
 
@@ -192,7 +188,6 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
         scale=raw.get("scale", "amax"),
         algorithm=raw.get("algorithm", "rtn"),
         calibration=raw.get("calibration") or {},
-        auto=raw.get("auto") or {},
         source=source,
     )
     if base.scale not in ("amax", "mse", "percentile", "none"):
