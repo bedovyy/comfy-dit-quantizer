@@ -90,9 +90,9 @@ def _quantize(
         ctx.algorithm,
         damp=float(cfg.calibration.get("damp", 0.01)),
         block=block,
-        carry=bool(cfg.calibration.get("carry", False)),
+        carry=bool(cfg.calibration.get("carry", True)),
         actorder=bool(cfg.calibration.get("actorder", False)),
-        alpha=float(cfg.calibration.get("alpha", 0.25)),
+        alpha=float(cfg.calibration.get("alpha", 1.0)),
         trust=bool(cfg.calibration.get("trust", True)),
     )
     if extra and "dXXT" in extra:

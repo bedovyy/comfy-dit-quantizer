@@ -11,7 +11,15 @@ import torch
 from .base import Algorithm, hessian_factor
 
 
-def _loop(W: torch.Tensor, U: torch.Tensor, qtype, grid, block: int, carry: bool) -> torch.Tensor:
+def _loop(
+    W: torch.Tensor,
+    U: torch.Tensor,
+    qtype,
+    grid,
+    block: int,
+    carry: bool,
+    index: torch.Tensor | None = None,
+) -> torch.Tensor:
     k = W.shape[1]
     for i0 in range(0, k, block):
         i1 = min(i0 + block, k)
@@ -20,16 +28,23 @@ def _loop(W: torch.Tensor, U: torch.Tensor, qtype, grid, block: int, carry: bool
         U1 = U[i0:i1, i0:i1]
         for j in range(i1 - i0):
             col = W1[:, j]
-            q = qtype.quantize_block(col, grid, i0 + j)
+            # With act-order the loop runs in a permuted column space, so the
+            # index handed to the format has to be the original column: a
+            # per-column scale must not move with the permutation.
+            at = (i0 + j) if index is None else int(index[i0 + j])
+            q = qtype.quantize_block(col, grid, at)
             Err1[:, j] = (col - q) / U1[j, j].clamp_min(1e-8)
             if j + 1 < i1 - i0:
                 W1[:, j + 1 :] -= Err1[:, j].unsqueeze(1) * U1[j, j + 1 :].unsqueeze(0)
             W1[:, j] = q
         W[:, i0:i1] = W1
-        # Carrying the block's error into every later column lowers the layer's
-        # own L2 error (w4a8 1.58 -> 1.06%), but measured worse end to end
-        # (int8 39.5 -> 33.8 dB, mxfp8 30.8 -> 28.1): the corrections accumulate
-        # past the frozen amax and clamp. Off unless asked for.
+        # The block's error also belongs to every column after it; without this
+        # the compensation stops dead at the block edge and the algorithm is
+        # block-local rather than GPTQ. It measured worse once (int8 39.5 ->
+        # 33.8 dB) but that run divided by a dense inverse instead of the
+        # triangular factor, so the term was steering the wrong way. With the
+        # factor it is worth +1.42 dB at w4a8 (25/32 prompts, p=0.002) and
+        # +0.62 dB at w4a4, and it is what llm-compressor's `bmm` term does.
         if carry and i1 < k:
             W[:, i1:] -= Err1 @ U[i0:i1, i1:]
     return W
@@ -39,19 +54,38 @@ class GPTQ(Algorithm):
     name = "gptq"
     family = "gptq"
 
-    def __init__(self, *, block: int = 128, damp: float = 0.01, carry: bool = False):
+    def __init__(
+        self, *, block: int = 128, damp: float = 0.01, carry: bool = True, actorder: bool = False
+    ):
         self.block = block
         self.damp = damp
         self.carry = carry
+        self.actorder = actorder
 
     def prepare(self, w, H, extra=None):
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
-        return hessian_factor(H.double(), self.damp)
+        perm = None
+        if self.actorder:
+            # Quantize the columns the calibration actually uses most first: the
+            # error a column inherits from its predecessors grows along the loop,
+            # so the heaviest directions should arrive early. llm-compressor has
+            # this on by default; GPTQModel keeps it off.
+            perm = torch.argsort(torch.diagonal(H), descending=True)
+            H = H[perm][:, perm]
+        return hessian_factor(H.double(), self.damp), perm
 
     def run(self, w, grid, qtype, state):
-        return _loop(w.detach().float().clone(), state, qtype, grid, self.block, self.carry).to(w.dtype)
+        U, perm = state
+        W = w.detach().float().clone()
+        if perm is None:
+            out = _loop(W, U, qtype, grid, self.block, self.carry)
+            return out.to(w.dtype)
+        permuted = _loop(W[:, perm].clone(), U, qtype, grid, self.block, self.carry, perm)
+        full = torch.empty_like(permuted)
+        full[:, perm] = permuted
+        return full.to(w.dtype)
 
 
 def gptq(
@@ -62,7 +96,7 @@ def gptq(
     *,
     block: int = 128,
     damp: float = 0.01,
-    carry: bool = False,
+    carry: bool = True,
     quiet: bool = False,
 ) -> torch.Tensor:
     """One-shot GPTQ: the class above, prepare and run in one call."""

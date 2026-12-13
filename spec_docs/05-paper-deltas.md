@@ -16,7 +16,7 @@ blocked columns, `Hinv = cholesky_inverse(cholesky(H + λI))`, then per column
 | 1 | scale/zero refit inside the loop | grid frozen before the loop (`qtype.freeze`) | the checkpoint fixes the stored scale and codebook; the loop may only choose which point on that grid |
 | 2 | fixed `λ` added to the diagonal | `damp · mean(diag H)`, ×10 per retry | a bf16-rounded `H` can be indefinite; a relative damp scales with the layer |
 | 3 | `pinv` as a fallback | no `pinv` | its off-diagonals blow up and the column updates diverge into garbage |
-| 4 | feedback limited to the block | same by default; `carry` can extend it | `carry` lowers the layer's own L2 error (w4a8 1.58 → 1.06%) but measured worse end to end (int8 39.5 → 33.8 dB) |
+| 4 | feedback limited to the block | `carry` on by default | without it the compensation stops at the block edge and the algorithm is block-local. It once measured worse (int8 39.5 → 33.8 dB) but that run divided by a dense inverse instead of the triangular factor, so the term steered the wrong way. With the factor: **+1.42 dB at w4a8** (25/32, p=0.002) and **+0.62 dB at w4a4** (22/32, p=0.05) |
 | 5 | one pass per block | sequential propagation by default | the reference implementation (`llama.py`) re-runs the layer per group and replaces weights in place, so later groups see the quantized prefix. Measured: 32-prompt mean 15.33 vs 14.46 for one-shot |
 
 `--per-block` (prompts per calibration group) is ours; the reference uses 128

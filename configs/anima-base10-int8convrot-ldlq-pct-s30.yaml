@@ -1,0 +1,17 @@
+scale: percentile
+scope: ["net.blocks.", "diffusion_model.blocks."]
+rules:
+  - {match: ["blocks.0.", "blocks.27.", "adaln_modulation", ".1.mlp", ".2.mlp", ".3.mlp"], policy: "keep"}
+  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
+algorithm: ldlq
+calibration:
+  comfyui_path: /home/bedovyy/Servers/ComfyUI
+  clip:
+    path: /ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors
+    type: qwen_image
+  prompts: /ai/ditquant/prompts/anima-calib.txt
+  steps: 30
+  resolution: 1024
+  max_gb: 16
+  actorder: false
+  save: /ai/ditquant/hessians/base10-percentile

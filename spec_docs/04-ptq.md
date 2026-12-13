@@ -200,11 +200,14 @@ between the two), and a saved checkpoint holds exactly what GPTQ computed
 latent ends up further from the original. At 8 bits the same code gains 3.7 and
 3.9 dB, so the loop is not the problem; the 4-bit grid is.
 
-Two levers were measured, neither helps yet:
+Two levers were measured:
 
-- Carrying each block's error into every later column (`carry=True`) lowers the
-  layer objective further and costs 5.8 dB end to end (int8 39.5 -> 33.8). The
-  corrections push later columns past the frozen amax and they clamp.
+- Carrying each block's error into every later column (`carry=True`) is now the
+  default and is worth **+1.42 dB at w4a8** and **+0.62 dB at w4a4**. The earlier
+  "costs 5.8 dB end to end" reading was taken while the loop divided by a dense
+  `H⁻¹` rather than the triangular factor `U`; with the wrong divisor the
+  cross-block term steered the error the wrong way. See
+  `11-gptq-hessian-factor.md`.
 - The calibration distribution is the remaining suspect: one prompt, one seed,
   8 steps. The reference int8 model for this family was built from 182 images,
   both the caption and the negative prompt, and block-sequential propagation --

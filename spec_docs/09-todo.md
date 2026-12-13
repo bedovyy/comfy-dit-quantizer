@@ -16,6 +16,52 @@ rather than at the repo root so the decisions and the work left are read togethe
       (`tools/quant_fixtures.py`)
 - [x] Paper-vs-implementation audit (`spec_docs/05-paper-deltas.md`)
 
+## Queued last: compare against other people's int8 checkpoints
+
+`/ai/ditquant/others/` holds three third-party int8 convrot checkpoints. The
+requested comparison is bf16 vs theirs vs ours, where ours is int8 rowwise convrot
+at `scale: amax` and at `scale: percentile` (`p=0.999995`, the convrot default).
+
+What the headers already say, so the plan does not have to guess:
+
+| file | scale | algorithm | metadata |
+|---|---|---|---|
+| `anima-base-v1.0_int8_gptq` | **tensorwise** (no `per_row`) | GPTQ, `act_order: true`, `block 128`, `ls_damp 1e-4` | 224/1133 layers quantized, calibration 182 images / 364 samples / 1.49M tokens per linear |
+| `anima-aesthetic-v1.1-int8convrot-gptaq` | **rowwise** (`per_row: true`) | GPTAQ, `alpha 1.000` | 280/1245 layers quantized |
+| `anima-aesthetic-v1.1-int8convrot-ldlq-all280` | rowwise | LDLQ | still being copied at the time of writing; header read failed mid-copy |
+
+Three things that change the shape of the task:
+
+1. **The two third-party models are not the same format.** Base is tensorwise,
+   aesthetic is rowwise. Ours is rowwise, so only the aesthetic one is
+   apples-to-apples on scale granularity; the base comparison measures their
+   tensorwise choice against our rowwise one, which is still worth knowing but is
+   a format difference, not an algorithm difference.
+2. **Our comparison harness hardcodes `cfg=1.0` and `euler`** (`ptq/inputs.py`).
+   That is right for the turbo model; base 1.0 and aesthetic 1.1 are not turbo
+   models and will need a cfg argument before any number means anything. The
+   sample spec JSON carries `steps`/`width`/`height`/`seed` but no cfg.
+3. **Two bases, two scales = four builds**, not two, if both bases are to be
+   compared. Needs confirming before spending the time.
+
+Their calibration is worth noting on its own: 182 images, 364 samples, 1.49M
+tokens per linear, sigma schedule of 28 steps. Ours is one prompt per block, 8
+sampling steps, ~32k tokens. That is a 45x difference in calibration volume, and
+it is the most likely reason their checkpoints differ from ours regardless of
+algorithm.
+
+**Generation settings for the two non-turbo bases** (from the model card): 30-50
+steps at CFG 4-5, resolutions 512^2 to 1536^2. `euler` is the sampler the card
+calls out for the Aesthetic version, `er_sde` is the neutral default, `euler_a`
+runs softer and tolerates higher CFG. So the comparison spec is **30 steps, CFG
+5.0, euler, 1024x1024** — `prompts/anima-eval16-base.json`, the first 16 prompts
+of the turbo set at half the count, because CFG 5 doubles the cost of every step
+and 30 steps is nearly 4x the turbo schedule.
+
+`compare_latents.py` used to hardcode `cfg=1.0` and `euler`; both are now spec
+fields (`steps`/`cfg`/`sampler`, per sample or per file) with the old values as
+defaults, so the turbo runs are unchanged.
+
 ## Next
 
 - [ ] **w4a4 with the three algorithms.** Nothing blocks it; the formats matrix

@@ -15,9 +15,22 @@ def empty_latent(model, size: int | tuple[int, int], batch: int = 1) -> torch.Te
 
 
 def sample(
-    model, positive, negative, latent, steps: int, seed: int = 0, callback=None
+    model,
+    positive,
+    negative,
+    latent,
+    steps: int,
+    seed: int = 0,
+    callback=None,
+    cfg: float = 1.0,
+    sampler: str = "euler",
 ) -> torch.Tensor:
-    """One denoising pass through ComfyUI's own sampler (cfg=1 keeps it single-pass)."""
+    """One denoising pass through ComfyUI's own sampler.
+
+    `cfg=1` keeps it single-pass, which is what the turbo checkpoints want. The
+    base and aesthetic checkpoints are not distilled and need cfg around 5 with
+    30 steps, so both are arguments rather than constants.
+    """
     import comfy.sample
 
     noise = comfy.sample.prepare_noise(latent, seed)
@@ -25,8 +38,8 @@ def sample(
         model,
         noise,
         steps,
-        1.0,
-        "euler",
+        cfg,
+        sampler,
         "simple",
         positive,
         negative,

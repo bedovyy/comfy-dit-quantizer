@@ -24,8 +24,13 @@ Two things this needs that GPTQ does not:
   block has to be quantized in dependency stages.
 
 `alpha` is a safety factor: the derivation assumes the correction is applied
-exactly, and a too-large alpha makes the update diverge. 1.0 measured best on a
-synthetic problem with the input noise scaled like real quantization error.
+exactly, and a too-large alpha makes the update diverge. On a synthetic problem
+with the input noise scaled like real quantization error, 1.0 lowered the true
+objective to 0.986x of plain GPTQ while 0.25 made it *worse* (1.005x). End to end
+at w4a4, 1.0 beat 0.25 by +0.36 dB. The third-party aesthetic checkpoint in
+`/ai/ditquant/others` also ships `alpha 1.000`. Earlier this defaulted to 0.25,
+borrowed from gptqmodel's `alpha`, which is the AWQ smoothing exponent and has
+nothing to do with this term.
 """
 from __future__ import annotations
 
@@ -45,17 +50,19 @@ def correction(dXXT: torch.Tensor, Hinv: torch.Tensor, alpha: float) -> torch.Te
     return (alpha * ((dXXT.double() @ L).triu(diagonal=1) @ L.T)).float()
 
 
-def _loop(W, U, P, qtype, grid, block: int) -> torch.Tensor:
+def _loop(W, U, P, qtype, grid, block: int, carry: bool = False) -> torch.Tensor:
     k = W.shape[1]
     for i0 in range(0, k, block):
         i1 = min(i0 + block, k)
         W1 = W[:, i0:i1].clone()
+        Err1 = torch.zeros_like(W1)
         U1 = U[i0:i1, i0:i1]
         P1 = P[i0:i1, i0:i1]
         for j in range(i1 - i0):
             col = W1[:, j]
             q = qtype.quantize_block(col, grid, i0 + j)
             err = (col - q) / U1[j, j].clamp_min(1e-8)
+            Err1[:, j] = err
             if j + 1 < i1 - i0:
                 # GPTQ's feedback, then GPTAQ's push back toward the FP output.
                 step = err.unsqueeze(1) * U1[j, j + 1 :].unsqueeze(0)
@@ -63,6 +70,11 @@ def _loop(W, U, P, qtype, grid, block: int) -> torch.Tensor:
                 W1[:, j + 1 :] -= step
             W1[:, j] = q
         W[:, i0:i1] = W1
+        # The block's error also belongs to every column after it. Without this
+        # term the loop is block-local and the compensation stops at the block
+        # edge; with it, GPTQ gains 1.3 dB at w4a8. See gptq._loop.
+        if carry and i1 < k:
+            W[:, i1:] -= Err1 @ U[i0:i1, i1:]
     return W
 
 
@@ -71,11 +83,20 @@ class GPTAQ(Algorithm):
     family = "gptq"
     needs = frozenset({"hessian", "delta"})
 
-    def __init__(self, *, block: int = 128, damp: float = 0.01, alpha: float = 0.25, trust: bool = True):
+    def __init__(
+        self,
+        *,
+        block: int = 128,
+        damp: float = 0.01,
+        alpha: float = 1.0,
+        trust: bool = True,
+        carry: bool = True,
+    ):
         self.block = block
         self.damp = damp
         self.alpha = alpha
         self.trust = trust
+        self.carry = carry
 
     def prepare(self, w, H, extra=None):
         k = w.shape[1]
@@ -114,9 +135,9 @@ class GPTAQ(Algorithm):
         U, P, H, dXXT = state
         base = w.detach().float().clone()
         if not bool(P.abs().any()):
-            return _loop(base, U, P, qtype, grid, self.block).to(w.dtype)
-        plain = _loop(base.clone(), U, torch.zeros_like(P), qtype, grid, self.block)
-        fixed = _loop(base.clone(), U, P, qtype, grid, self.block)
+            return _loop(base, U, P, qtype, grid, self.block, self.carry).to(w.dtype)
+        plain = _loop(base.clone(), U, torch.zeros_like(P), qtype, grid, self.block, self.carry)
+        fixed = _loop(base.clone(), U, P, qtype, grid, self.block, self.carry)
         # Accept the correction only if it lowers the objective it came from.
         # The derivation assumes `Δ` is small and `H` is well conditioned; where
         # that fails the correction is not an improvement but a different error,

@@ -89,5 +89,30 @@ def test_triangular_factor_wins_the_objective_and_the_dense_inverse_does_not():
 
 def test_prepare_returns_the_triangular_factor():
     W, H, _ = _problem()
-    state = GPTQ(block=W.shape[1]).prepare(W, H)
+    state, perm = GPTQ(block=W.shape[1]).prepare(W, H)
+    assert perm is None
     assert torch.allclose(torch.triu(state), state, atol=1e-8)
+
+
+def test_act_order_permutes_and_restores_columns():
+    W, H, grid = _problem()
+    q = Uniform4Bit()
+    plain = GPTQ(block=W.shape[1]).run(W, grid, q, GPTQ(block=W.shape[1]).prepare(W, H))
+    ao = GPTQ(block=W.shape[1], actorder=True)
+    got = ao.run(W, grid, q, ao.prepare(W, H))
+    assert got.shape == W.shape
+    # Every column must still be a point on its own row's grid: a permutation
+    # that leaks into the stored order would break the per-column scale.
+    s = grid.reshape(-1, 1)
+    steps = (got.float() / s).round()
+    assert torch.allclose(steps * s, got.float(), atol=1e-5)
+    assert not torch.allclose(got, plain), "act-order should change which columns move"
+
+
+def test_act_order_lowers_the_objective_on_a_correlated_hessian():
+    W, H, grid = _problem()
+    q = Uniform4Bit()
+    plain = GPTQ(block=W.shape[1]).run(W, grid, q, GPTQ(block=W.shape[1]).prepare(W, H))
+    ao = GPTQ(block=W.shape[1], actorder=True)
+    got = ao.run(W, grid, q, ao.prepare(W, H))
+    assert _objective(W, got, H) < _objective(W, plain, H)

@@ -49,7 +49,10 @@ def test_split_prepare_and_run_match_the_one_shot_call():
 def test_prepare_does_not_depend_on_the_grid():
     w, H = _problem()
     a = GPTQ()
-    assert torch.equal(a.prepare(w, H), a.prepare(w, H))
+    first, perm_a = a.prepare(w, H)
+    second, perm_b = a.prepare(w, H)
+    assert torch.equal(first, second)
+    assert perm_a is None and perm_b is None
 
 
 def test_every_gptq_family_algorithm_maps_to_the_gptq_capability():

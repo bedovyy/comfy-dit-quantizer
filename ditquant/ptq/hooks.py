@@ -3,23 +3,40 @@ from __future__ import annotations
 
 import torch
 
+# Checkpoint roots that ComfyUI renames on load. `anima-base-v1.0` ships its
+# tensors under `net.` while the loaded model exposes `diffusion_model.`.
+_ROOT_ALIASES = (("net.", "diffusion_model."),)
+
 
 def resolve_modules(model, names) -> dict[str, object]:
     """Layer name -> module, matching the longest suffix ComfyUI kept.
 
     The checkpoint prefixes layers with `model.diffusion_model.` and the live
     model drops some of that, so a name is matched from the left until it fits.
+    Checkpoints in the wild also come with a bare `net.` root (`anima-base-v1.0`
+    does), which ComfyUI loads under `diffusion_model.`; that rename is not a
+    suffix, so it needs an explicit alias.
     """
     modules = dict(model.model.named_modules())
     out: dict[str, object] = {}
     missing = []
     for name in names:
-        parts = name.split(".")
-        for i in range(len(parts)):
-            candidate = ".".join(parts[i:])
-            if candidate in modules:
-                out[name] = modules[candidate]
+        candidates = [name]
+        for old, new in _ROOT_ALIASES:
+            if name.startswith(old):
+                candidates.append(new + name[len(old) :])
+        hit = None
+        for cand in candidates:
+            parts = cand.split(".")
+            for i in range(len(parts)):
+                suffix = ".".join(parts[i:])
+                if suffix in modules:
+                    hit = suffix
+                    break
+            if hit:
                 break
+        if hit:
+            out[name] = modules[hit]
         else:
             missing.append(name)
     if missing:

@@ -134,9 +134,27 @@ re-run.
 
 ## Next
 
-1. Re-run w4a8 and w4a4 with the fixed factor, RTN as the control.
-2. Re-measure `carry` and `algo_block` on the corrected factor.
-3. Then, and only then, revisit the remaining llm-compressor deltas: act-order is
-   **on by default** there (we leave it off), dead input columns are **zeroed**
-   rather than damped (we damp), and the weight scale comes from an
-   importance-weighted MSE grid search (we use amax / percentile / mse).
+1. ~~Re-run w4a8 and w4a4 with the fixed factor, RTN as the control.~~ **Done.**
+   The factor alone changed nothing (w4a8 +0.16 dB, 17/32, p=0.86; w4a4 still
+   −0.80 dB, 6/32, p=0.0005). It was correct but it was not the cause.
+2. ~~Re-measure `carry` and `algo_block` on the corrected factor.~~ **`carry` done,
+   and it is the answer.** With the factor, cross-block propagation is worth
+   **+1.42 dB at w4a8** (25/32, p=0.002, CI [+0.67,+2.16]) and **+0.62 dB at w4a4**
+   (22/32, p=0.05, CI [+0.11,+1.13]). That moves GPTQ from below RTN to above it
+   at both widths, and to a statistical tie with LDLQ (+0.49 dB w4a8 p=0.60;
+   +0.20 dB w4a4 p=0.22). It is now on by default. `algo_block` is still unmeasured
+   on its own.
+3. `act-order` was measured at both widths and does **not** earn a default: +0.45 dB
+   at w4a4 (p=0.60) but −0.41 dB at w4a8 (p=0.38). The sign flips with width, which
+   fits the mechanism — w4a8's scale is per 16-column group, so permuting columns
+   scatters a block across group boundaries, while w4a4's scale is per row and is
+   indifferent. Kept as an option, off by default.
+4. GPTAQ's `alpha` was 0.25, borrowed from gptqmodel's `alpha` — which is the AWQ
+   smoothing exponent and unrelated to this correction. It is now 1.0, which lowers
+   the true objective (0.986x vs GPTQ) where 0.25 raised it (1.005x), gains +0.36 dB
+   end to end at w4a4, and matches the third-party aesthetic checkpoint. Even so
+   GPTAQ ties GPTQ (−0.26 dB, p=1.00) and LDLQ (−0.06 dB, p=0.60): the correction
+   is now correct but not measurably useful on this model.
+5. Then, and only then, revisit the remaining llm-compressor deltas: dead input
+   columns are **zeroed** rather than damped (we damp), and the weight scale comes
+   from an importance-weighted MSE grid search (we use amax / percentile / mse).

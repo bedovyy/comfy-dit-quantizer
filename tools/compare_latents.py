@@ -54,7 +54,9 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
             "prompt": str(raw["prompt"]),
             "negative": str(raw.get("negative", "")),
             "seed": int(raw.get("seed", i)),
-            "steps": int(raw.get("steps", 8)),
+            "steps": int(raw.get("steps", spec.get("steps", 8))),
+            "cfg": float(raw.get("cfg", spec.get("cfg", 1.0))),
+            "sampler": str(raw.get("sampler", spec.get("sampler", "euler"))),
             "width": int(raw.get("width", spec.get("width", 512))),
             "height": int(raw.get("height", spec.get("height", 512))),
         })
@@ -93,7 +95,15 @@ def run_sample(model, clip, s: dict) -> dict[int, torch.Tensor]:
         steps[int(step)] = x.detach().to("cpu", dtype=torch.float32).clone()
 
     final = inputs.sample(
-        model, positive, negative, latent, s["steps"], s["seed"], callback=callback
+        model,
+        positive,
+        negative,
+        latent,
+        s["steps"],
+        s["seed"],
+        callback=callback,
+        cfg=s["cfg"],
+        sampler=s["sampler"],
     )
     # The callback reports the state *before* the last denoise, which is still
     # noisy; the sampler's return value is the finished latent. Keep the latter

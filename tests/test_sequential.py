@@ -54,6 +54,16 @@ def test_resolve_modules_matches_the_suffix_comfyui_kept():
     assert found["model.diffusion_model.final_layer.linear"] is model.model.final_layer.linear
 
 
+def test_resolve_modules_maps_a_bare_net_root():
+    """anima-base-v1.0 stores tensors under `net.` but loads under diffusion_model."""
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.diffusion_model = torch.nn.Module()
+    model.model.diffusion_model.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+    found = resolve_modules(model, ["net.blocks.0"])
+    assert found["net.blocks.0"] is model.model.diffusion_model.blocks[0]
+
+
 def test_resolve_modules_reports_a_missing_layer():
     try:
         resolve_modules(_Tiny(), ["model.diffusion_model.blocks.9"])
