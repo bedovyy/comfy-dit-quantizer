@@ -26,8 +26,10 @@ class _FP8(QuantType):
         q, params = TensorCoreFP8Layout.quantize(w, scale=s, dtype=self.dtype)
         return QuantizedTensor(q, "TensorCoreFP8Layout", params)
 
-    def quantize_block(self, w, scale):
-        return self._qd(w, scale)
+    def quantize_block(self, w, grid, col=None):
+        # Per-tensor scale, so the column index is irrelevant — but the loop
+        # passes it, and a format that cannot take it cannot run an algorithm.
+        return self._qd(w, grid)
 
     @classmethod
     def load(cls, prefix, get, conf):

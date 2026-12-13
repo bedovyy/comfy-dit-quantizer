@@ -1,0 +1,64 @@
+# Where our implementation differs from the papers
+
+Every difference below is either forced by what the checkpoint format can store,
+or was measured. Nothing here is an accident, and the ones that could go either
+way are called out with the number that decided them.
+
+## GPTQ — Frantar et al., arXiv:2210.17323
+
+The paper's Algorithm 1 is what `ditquant/ptq/algo/gptq.py::_loop` implements:
+blocked columns, `Hinv = cholesky_inverse(cholesky(H + λI))`, then per column
+`E[:, j] = (W[:, j] − Q(W[:, j])) / Hinv[j, j]` and
+`W[:, j:(i+B)] −= E[:, j] · Hinv[j, j:(i+B)]`. Differences:
+
+| # | Paper | Here | Why |
+|---|---|---|---|
+| 1 | scale/zero refit inside the loop | grid frozen before the loop (`qtype.freeze`) | the checkpoint fixes the stored scale and codebook; the loop may only choose which point on that grid |
+| 2 | fixed `λ` added to the diagonal | `damp · mean(diag H)`, ×10 per retry | a bf16-rounded `H` can be indefinite; a relative damp scales with the layer |
+| 3 | `pinv` as a fallback | no `pinv` | its off-diagonals blow up and the column updates diverge into garbage |
+| 4 | feedback limited to the block | same by default; `carry` can extend it | `carry` lowers the layer's own L2 error (w4a8 1.58 → 1.06%) but measured worse end to end (int8 39.5 → 33.8 dB) |
+| 5 | one pass per block | sequential propagation by default | the reference implementation (`llama.py`) re-runs the layer per group and replaces weights in place, so later groups see the quantized prefix. Measured: 32-prompt mean 15.33 vs 14.46 for one-shot |
+
+`--per-block` (prompts per calibration group) is ours; the reference uses 128
+sequences per block. More prompts measured worse here (1 → 4 → 8 prompts per
+block gave 15.33 → 14.52 → 13.76), so the default is 1.
+
+## LDLQ — Malinovsky et al., arXiv:2307.13304
+
+The paper's Algorithm 3, `Ŵ_k = Q(W_k + (W − Ŵ) Ǔ_k)`, walks the columns last to
+first and feeds the error of the columns already done through the block-LDL
+factor of `H`. `ditquant/ptq/algo/ldlq.py` follows the reference implementation
+in `quip-sharp`, not the paper's pseudocode, because the two differ in ways that
+cost 5 dB (documented in `04-ptq.md`). Differences:
+
+| # | Paper | Here | Why |
+|---|---|---|---|
+| 1 | block size = codebook size (4 for D4) | block size 1 | our `quantize_block` handles one column; int8 has no lattice codebook |
+| 2 | `actorder` via greedy coordinate descent inside the loop | static sort by descending `diag(H)` before the loop | the greedy variant was not implemented; the static sort is QuIP's LDLQ-RG first half. At 8 bits it measured slightly worse (16.15 vs 16.57), so it is off by default |
+| 3 | incoherence processing (random/Hadamard rotations) as part of QuIP | the format's own rotation (`int8_convrot`) | the rotation belongs to the format so the checkpoint can describe it; LDLQ sees only the rotated weight |
+
+## GPTAQ — arXiv:2504.02692
+
+The paper minimises `‖ŴX̃ − WX‖²` instead of `‖ŴX̃ − WX̃‖²`. The extra term is
+linear in the error and lands in the column loop as one more matrix,
+`P = α · ((ΔXXᵀ L) ⊙ M_U) Lᵀ` with `L Lᵀ = H⁻¹`, applied as
+`W[:, j:] += W[:, j] · P[j, j:]`.
+
+| # | Paper | Here | Why |
+|---|---|---|---|
+| 1 | `ΔXXᵀ = (X̃ − X)Xᵀ` | `(X − X̃)ᵀX̃` | measured on a synthetic problem with realistic input noise: `0.983×` the GPTQ objective against `1.043×` for the paper's operand. The reference code uses this one too |
+| 2 | `L = Inverse_Cholesky(H + λI)`, meaning a square root of `H⁻¹` | same | using the plain inverse instead puts `P` on 1/act² and the correction becomes inert — bit-identical output to GPTQ |
+| 3 | `α` unspecified | `1.0` | sweep on synthetic: 0.25 → 1.7% better than GPTQ, 1.0 → best, 4.0 → diverges |
+| 4 | no bound on the correction | capped at half a quantization step | the derivation assumes an unbounded grid. On blocks 13-15 the minimiser sits outside the grid and the loop ran away (sqnr −12 dB); with the cap, worst layer 38.7 dB |
+| 5 | layer-by-layer propagation assumed | 6 dependency stages per block (qkv, out, qkv, out, mlp1, mlp2) | at block granularity `ΔX` is exactly 0 and GPTAQ reduces to GPTQ, byte-identical checkpoints |
+| 6 | `H` from the clean input | same | measuring `H` per stage produced near-singular matrices on the same blocks |
+
+## The caveat that explains the end-to-end results
+
+QuIP §5.2 points out that LDLQ is only optimal on an unbounded grid: with a
+finite grid and clamping it is not. int8 with an amax/percentile clip is exactly
+that case, and so is a 4-bit codebook. This is the honest reading of our own
+numbers — GPTQ cut the H-weighted layer error by 10-90× over RTN while the
+32-prompt result moved by about ±1 dB, and LDLQ improved the layer objective
+another 1.6-2.4× for +1.2 dB. Layer objectives and sampler output are only
+loosely coupled, so a change has to be judged end to end.

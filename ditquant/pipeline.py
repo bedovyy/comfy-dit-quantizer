@@ -29,7 +29,9 @@ def progress(done: int, total: int, layer: str) -> None:
 
 
 def needs_hessian(cfg: Config) -> bool:
-    return cfg.algorithm != "rtn" or any(r.algorithm == "gptq" for r in cfg.rules)
+    if cfg.algorithm != "rtn":
+        return True
+    return any(r.algorithm not in (None, "rtn") for r in cfg.rules)
 
 
 def _downcast(t: torch.Tensor, cfg: Config) -> torch.Tensor:
@@ -38,23 +40,73 @@ def _downcast(t: torch.Tensor, cfg: Config) -> torch.Tensor:
     return t
 
 
-def _quantize(w, qtype: QuantType, ctx: QuantContext, layer: str, hess: Any, cfg: Config, device, quiet: bool):
+def _quantize(
+    w,
+    qtype: QuantType,
+    ctx: QuantContext,
+    layer: str,
+    hess: Any,
+    cfg: Config,
+    device,
+    quiet: bool,
+    extra: dict | None = None,
+):
     if ctx.algorithm == "rtn":
-        return qtype.quantize(w, ctx)
-    from .ptq.gptq import gptq
+        if not bool(cfg.calibration.get("rtn_frozen", False)):
+            return qtype.quantize(w, ctx)
+        # Round on the same grid the algorithms would use, with no ALS refit, so
+        # an rtn-vs-gptq comparison isolates the feedback and nothing else.
+        grid = qtype.freeze(w, ctx)
+        a = qtype.rotation(w.shape[1], ctx)
+        wr = w if a is None else w @ a.to(w.device, w.dtype)
+        return qtype.quantize(wr, ctx, scale=grid, prepared=True)
+    from .ptq import algo
 
     H = hess.get(layer)
     if H is None:
         raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
     H = H.to(device)
     grid = qtype.freeze(w, ctx)
+    if extra and "dXXT" in extra:
+        # The cross product follows the weight to the device, and later through
+        # the rotation; a format without a rotation still needs the first step.
+        extra = {**extra, "dXXT": extra["dXXT"].to(w.device).float()}
     a = qtype.rotation(w.shape[1], ctx)
     if a is not None:
         a = a.to(w.device)
         w = w @ a.to(w.dtype)
         H = a.T.float() @ H.float() @ a.float()
-    damp = float(cfg.calibration.get("damp", 0.01))
-    wq = gptq(w, H, qtype, grid, damp=damp, quiet=quiet)
+        if extra and "dXXT" in extra:
+            # The activations went through the same rotation, so does the pair.
+            af = a.float()
+            extra = {**extra, "dXXT": af.T @ extra["dXXT"] @ af}
+    block = int(cfg.calibration.get("block", 128))
+    if qtype.algo_block:
+        # A per-group scale was fitted before the loop; keep the feedback inside
+        # one group so a pushed column is never re-quantized against a scale
+        # that never saw it.
+        block = min(block, qtype.algo_block)
+    algorithm = algo.get(
+        ctx.algorithm,
+        damp=float(cfg.calibration.get("damp", 0.01)),
+        block=block,
+        carry=bool(cfg.calibration.get("carry", False)),
+        actorder=bool(cfg.calibration.get("actorder", False)),
+        alpha=float(cfg.calibration.get("alpha", 0.25)),
+        trust=bool(cfg.calibration.get("trust", True)),
+    )
+    if extra and "dXXT" in extra:
+        # The trust region bounds the correction against the grid it lands on.
+        extra = {**extra, "grid_step": qtype.grid_step(grid)}
+    state = algorithm.prepare(w, H, extra)
+    wq = algorithm.run(w, grid, qtype, state)
+    if bool(cfg.calibration.get("refit_channel", False)):
+        got = qtype.refit_channel(w, wq, H)
+        if got is not None:
+            # The stored per-channel scale carries the gain, so the codes that
+            # get packed are unchanged — only their dequantisation moves.
+            wq, mul = got
+            grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
     return qtype.quantize(wq, ctx, scale=grid, prepared=True)
 
 
@@ -104,6 +156,61 @@ def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_u
                 log(f"  {n}: {key}={v:.3f}", quiet)
             code = 3
     return code
+
+
+_STAGE = (
+    (".mlp.layer2", 5),
+    (".mlp.layer1", 4),
+)
+
+
+def _stage_index(layer: str) -> int:
+    """Dependency stage inside a block: qkv, out, qkv, out, mlp1, mlp2.
+
+    gptaq only sees a non-zero input delta once earlier layers of the block are
+    already quantized, so a block quantized in one shot reduces it to gptq.
+    """
+    for suffix, idx in _STAGE:
+        if suffix in layer:
+            return idx
+    if ".cross_attn." in layer:
+        return 3 if layer.endswith("output_proj") else 2
+    if ".self_attn." in layer:
+        return 1 if layer.endswith("output_proj") else 0
+    return 0
+
+
+def _split_stages(group: list) -> list[list]:
+    buckets: dict[int, list] = {}
+    for item in group:
+        buckets.setdefault(_stage_index(item[0]), []).append(item)
+    return [buckets[i] for i in sorted(buckets)]
+
+
+def _quantize_stage(stage, s, H, extra, cfg, device, quiet, writer, resolved, rows, metrics_mode, model):
+    from .ptq.hooks import resolve_modules
+
+    modules = resolve_modules(model, [layer for (layer, _, _, _, _) in stage])
+    for layer, key, qtype, ctx, _k in stage:
+        w = s.get(key).to(device, non_blocking=True)
+        # `extra` mirrors `H`: one entry per layer, selected here.
+        layer_extra = {"dXXT": extra["dXXT"][layer]} if extra is not None else None
+        qt = _quantize(w, qtype, ctx, layer, H, cfg, device, quiet, layer_extra)
+        writer.add_quantized(layer, qt, qtype)
+        resolved[layer] = {
+            "policy": qtype.name,
+            "scale": ctx.scale,
+            "algorithm": ctx.algorithm,
+        }
+        if metrics_mode != "off":
+            m = compare(w, qt.dequantize(), storage_bits(qt, w.numel()))
+            rows.append((layer, m))
+            if metrics_mode == "layer":
+                log(f"  {layer}: {m.row()}", quiet)
+        # The next stage calibrates against this weight, so install it.
+        module = modules[layer]
+        module.weight.data.copy_(qt.dequantize().to(module.weight.dtype))
+        del w, qt
 
 
 def _run_sequential(
@@ -182,44 +289,92 @@ def _run_sequential(
                     cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
                 )
             negative = inputs.encode(clip, "") if clip else None
-            for gi, name in enumerate(order):
-                group = groups[name]
-                collector = HessianCollector(
-                    {layer: k for (layer, _, _, _, k) in group}, max_bytes=max_bytes
-                )
-                collector.attach(model)
+            from .ptq import algo as algos
+            from .ptq.hooks import NativeCapture
+
+            def sample_block(gi: int) -> None:
                 start = (gi * per_block) % len(prompts)
                 for n in range(per_block):
                     prompt = prompts[(start + n) % len(prompts)]
                     latent = inputs.empty_latent(model, resolution)
                     positive = inputs.encode(clip, prompt) if clip else None
                     inputs.sample(model, positive, negative, latent, steps, seed=gi * 7 + n)
-                H = collector.finish()
-                modules = resolve_modules(model, [layer for (layer, _, _, _, _) in group])
-                for layer, key, qtype, ctx, _k in group:
-                    w = s.get(key).to(device, non_blocking=True)
-                    qt = _quantize(w, qtype, ctx, layer, H, cfg, device, quiet)
-                    writer.add_quantized(layer, qt, qtype)
-                    resolved[layer] = {
-                        "policy": qtype.name,
-                        "scale": ctx.scale,
-                        "algorithm": ctx.algorithm,
-                    }
-                    if metrics_mode != "off":
-                        m = compare(w, qt.dequantize(), storage_bits(qt, w.numel()))
-                        rows.append((layer, m))
-                        if metrics_mode == "layer":
-                            log(f"  {layer}: {m.row()}", quiet)
-                    # The next group calibrates against this weight, so install it.
-                    module = modules[layer]
-                    module.weight.data.copy_(qt.dequantize().to(module.weight.dtype))
-                    del w, qt
-                del H
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
+
+            for gi, name in enumerate(order):
+                group = groups[name]
+                shapes = {layer: k for (layer, _, _, _, k) in group}
+                needs_delta = any(
+                    ctx.algorithm != "rtn" and "delta" in algos.get(ctx.algorithm).needs
+                    for (_, _, _, ctx, _) in group
+                )
+                if not needs_delta:
+                    # Block at a time: one pass, one Hessian, ten layers. This is
+                    # the path every algorithm but gptaq takes.
+                    collector = HessianCollector(shapes, max_bytes=max_bytes)
+                    collector.attach(model)
+                    sample_block(gi)
+                    H = collector.finish()
+                    _quantize_stage(
+                        group, s, H, None, cfg, device, quiet, writer, resolved, rows, metrics_mode, model
+                    )
+                    del H, collector
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    log(
+                        f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers, "
+                        f"{time.time() - started:.0f}s elapsed",
+                        quiet,
+                    )
+                    continue
+
+                # gptaq needs both the clean input and the input it will really
+                # see. The clean pass also supplies the Hessian: measuring it per
+                # stage instead produced near-singular Hessians on some blocks
+                # and the column loop ran away (block 13: 5.6 dB). The paper's
+                # own H is XX^T, the unperturbed one, so this is also the closer
+                # reading.
+                cap = NativeCapture(shapes)
+                hess = HessianCollector(shapes, max_bytes=max_bytes)
+                cap.attach(model)
+                hess.attach(model)
+                sample_block(gi)
+                native = cap.finish()
+                H = hess.finish()
+                hess.detach()
+
+                stages_list = _split_stages(group)
+                for stage in stages_list:
+                    delta = HessianCollector(
+                        {layer: k for (layer, _, _, _, k) in stage},
+                        max_bytes=max_bytes,
+                        native=native,
+                        delta_only=True,
+                    )
+                    delta.attach(model)
+                    sample_block(gi)
+                    delta.finish()
+                    _quantize_stage(
+                        stage,
+                        s,
+                        H,
+                        {"dXXT": delta.dXXT},
+                        cfg,
+                        device,
+                        quiet,
+                        writer,
+                        resolved,
+                        rows,
+                        metrics_mode,
+                        model,
+                    )
+                    del delta
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                native = None
+                del native, H
                 log(
-                    f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers, "
-                    f"{time.time() - started:.0f}s elapsed",
+                    f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers in "
+                    f"{len(stages_list)} stage(s), {time.time() - started:.0f}s elapsed",
                     quiet,
                 )
             env.unload()

@@ -30,6 +30,9 @@ class MXFP8(QuantType):
     # The kernel derives the block scale; "amax" is what it does internally.
     scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
+    # One E8M0 scale per 32 columns; the feedback must stay inside a block or a
+    # pushed column meets a scale that never saw it.
+    algo_block = BLOCK
 
     def freeze(self, w, ctx):
         """Block scales from the untouched weight, as E8M0 exponents [N, K/32]."""
@@ -38,6 +41,12 @@ class MXFP8(QuantType):
             raise UnsupportedError(f"mxfp8: in_features {k} not divisible by {BLOCK}")
         amax = w.reshape(w.shape[0], k // BLOCK, BLOCK).abs().amax(-1)
         return _exponents(amax)
+
+    def grid_step(self, grid):
+        # The grid is exponents, so the step is the scale they decode to.
+        if not torch.is_tensor(grid):
+            return None
+        return float(_scale_of(grid).abs().mean())
 
     def quantize_block(self, w, grid, col=None):
         if col is None:

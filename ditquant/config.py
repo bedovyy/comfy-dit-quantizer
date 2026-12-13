@@ -194,8 +194,14 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
     )
     if base.scale not in ("amax", "mse", "percentile", "none"):
         raise ConfigError(f"scale: {base.scale!r} unknown")
-    if base.algorithm not in ("rtn", "gptq"):
-        raise ConfigError(f"algorithm: {base.algorithm!r} unknown")
+    # Ask the registry, not a copy of it: adding an algorithm should not need a
+    # second list kept in sync here.
+    from .ptq import algo
+
+    if base.algorithm != "rtn" and base.algorithm not in algo.names():
+        raise ConfigError(
+            f"algorithm: {base.algorithm!r} unknown (known: rtn, {', '.join(algo.names())})"
+        )
 
     rules = raw.get("rules") or []
     if not isinstance(rules, list):

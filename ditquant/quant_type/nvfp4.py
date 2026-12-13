@@ -23,13 +23,22 @@ def _pad(w: torch.Tensor) -> tuple[torch.Tensor, int]:
 class NVFP4(QuantType):
     name = "nvfp4"
     comfy_format = "nvfp4"
-    algorithms = frozenset({"rtn"})
+    algorithms = frozenset({"rtn", "gptq"})
+    # Block scales are per 16 columns and picked by the kernel, so the error
+    # feedback must not carry a column into another block's scale.
+    algo_block = BLOCK
 
     def _qd(self, w, scale):
         wp, pad = _pad(w)
         q, block_scale = quantize_nvfp4(wp, scale, pad_16x=bool(pad))
         out = dequantize_nvfp4(q, scale, block_scale, w.dtype)
         return out[:, : w.shape[1]] if pad else out
+
+    def quantize_block(self, w, grid, col=None):
+        # The column loop passes one column at a time.
+        if w.dim() == 1:
+            return self._qd(w.unsqueeze(1), grid).squeeze(1)
+        return self._qd(w, grid)
 
     def make_scale(self, w, ctx):
         return resolve(w, ctx.scale, F8_MAX * F4_MAX, self._qd)

@@ -10,6 +10,15 @@ from comfy_kitchen.tensor import QuantizedTensor
 SCALES = ("amax", "mse", "percentile", "none")
 ALGORITHMS = ("rtn", "gptq")
 
+#: Algorithm name -> the capability a format must have. Everything that drives
+#: `quantize_block` shares the "gptq" family, so a format declares the family
+#: once instead of listing every algorithm that happens to use the same hook.
+ALGORITHM_FAMILY = {"rtn": "rtn", "gptq": "gptq", "ldlq": "gptq", "gptaq": "gptq"}
+
+
+def algorithm_family(name: str) -> str:
+    return ALGORITHM_FAMILY.get(name, name)
+
 
 class UnsupportedError(ValueError):
     """The requested format / scale / algorithm combination cannot be honored."""
@@ -38,7 +47,7 @@ class QuantType:
             raise UnsupportedError(
                 f"{self.name}: scale={ctx.scale!r} unavailable (supported: {sorted(self.scales)})"
             )
-        if ctx.algorithm not in self.algorithms:
+        if ctx.algorithm not in self.algorithms and algorithm_family(ctx.algorithm) not in self.algorithms:
             raise UnsupportedError(
                 f"{self.name}: algorithm={ctx.algorithm!r} unavailable "
                 f"(supported: {sorted(self.algorithms)})"
@@ -76,6 +85,32 @@ class QuantType:
 
     def rotation(self, k: int, ctx: QuantContext) -> torch.Tensor | None:
         """K x K orthogonal matrix applied to the input dim, or None."""
+        return None
+
+    def grid_step(self, grid) -> float | None:
+        """A representative quantization step, for callers that need a scale.
+
+        Algorithms that bound a correction against the grid need to know how far
+        one step moves a weight. Most formats hand back a scale tensor; the
+        packed ones hand back a dict, so the format answers for itself.
+        """
+        if torch.is_tensor(grid):
+            return float(grid.float().abs().mean())
+        return None
+
+    #: Column block the algorithms should use. None means "whatever the config
+    #: says". A format whose scale is per group must not let the error feedback
+    #: cross a group boundary: the pushed column would be re-quantized against a
+    #: scale fitted before the push, which is how a 4-bit codebook saturates.
+    algo_block: int | None = None
+
+    def refit_channel(self, w, wq, H):
+        """Absorb a per-output-row gain into the stored channel scale.
+
+        `wq` is the quantized weight in the algorithm's space and `H` the
+        matching Gram. Returns `(wq, mul)` where `mul` must also be applied to
+        the stored per-channel scale, or None when the format has no such scale.
+        """
         return None
 
     # -- output ------------------------------------------------------------

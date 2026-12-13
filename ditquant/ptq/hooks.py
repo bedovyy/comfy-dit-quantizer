@@ -27,18 +27,79 @@ def resolve_modules(model, names) -> dict[str, object]:
     return out
 
 
+def _flatten(x: torch.Tensor) -> torch.Tensor:
+    return x.reshape(-1, x.shape[-1]) if x.dim() > 2 else x
+
+
+class NativeCapture:
+    """Record each layer's input while the block is still full precision.
+
+    GPTAQ needs the pair (input the layer was trained to see, input it will
+    really see). The second one is what `HessianCollector` sees once earlier
+    stages are quantized; this captures the first, keyed by hook call so the two
+    passes pair up in order. Kept on the host in fp16 — a block's worth is a few
+    hundred MB, and it is only alive while that block is being quantized.
+    """
+
+    def __init__(self, shapes: dict[str, int]):
+        self.k = dict(shapes)
+        self.out: dict[str, list[torch.Tensor]] = {n: [] for n in self.k}
+        self._handles = []
+
+    def attach(self, model) -> None:
+        for name, module in resolve_modules(model, self.k).items():
+            self._handles.append(module.register_forward_pre_hook(self._hook(name)))
+
+    def _hook(self, name: str):
+        want = self.k[name]
+
+        def hook(_module, args):
+            x = args[0]
+            if not isinstance(x, torch.Tensor) or x.shape[-1] != want:
+                return
+            self.out[name].append(_flatten(x.detach()).to("cpu", torch.float16))
+
+        return hook
+
+    def detach(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+
+    def finish(self) -> dict[str, list[torch.Tensor]]:
+        self.detach()
+        return self.out
+
+
 class HessianCollector:
-    def __init__(self, shapes: dict[str, int], max_bytes: int = 8 << 30, chunk: int = 2048):
+    def __init__(
+        self,
+        shapes: dict[str, int],
+        max_bytes: int = 8 << 30,
+        chunk: int = 2048,
+        native: dict[str, list[torch.Tensor]] | None = None,
+        delta_only: bool = False,
+    ):
         total = sum(k * k * 4 for k in shapes.values())
-        if total > max_bytes:
+        # dXXT is a second k x k accumulator for every layer that needs one.
+        factor = 2 if native else 1
+        if total * factor > max_bytes:
             raise RuntimeError(
-                f"hessians need {total / 2**30:.1f} GiB > limit {max_bytes / 2**30:.1f} GiB; "
+                f"hessians need {total * factor / 2**30:.1f} GiB > limit {max_bytes / 2**30:.1f} GiB; "
                 "narrow the calibrated rules or raise --hessian-max-gb"
             )
         self.k = dict(shapes)
+        self.delta_only = delta_only
         self.H = {n: torch.zeros(k, k, dtype=torch.float32) for n, k in self.k.items()}
         self.tokens = {n: 0 for n in self.k}
         self.chunk = chunk
+        self.native = native
+        self.dXXT = (
+            {n: torch.zeros(k, k, dtype=torch.float32) for n, k in self.k.items()}
+            if native is not None
+            else None
+        )
+        self._calls = {n: 0 for n in self.k}
         self._handles = []
 
     def attach(self, model) -> None:
@@ -49,17 +110,29 @@ class HessianCollector:
     def _hook(self, name: str):
         want = self.k[name]
         H = self.H[name]
+        D = self.dXXT[name] if self.dXXT is not None else None
 
         def hook(_module, args):
             x = args[0]
             if not isinstance(x, torch.Tensor) or x.shape[-1] != want:
                 return
-            x = x.detach()
-            if x.dim() > 2:
-                x = x.reshape(-1, x.shape[-1])
-            x = x.float()
-            for part in x.split(self.chunk):
-                H.add_((part.T @ part).cpu())
+            x = _flatten(x.detach()).float()
+            nat = None
+            if D is not None:
+                captured = self.native.get(name) or []
+                idx = self._calls[name]
+                self._calls[name] = idx + 1
+                if idx < len(captured):
+                    nat = captured[idx].to(x.device, torch.float32)
+                    if nat.shape != x.shape:
+                        nat = None  # token counts differ; skip the correction
+            for n, part in enumerate(x.split(self.chunk)):
+                if not self.delta_only:
+                    H.add_((part.T @ part).cpu())
+                if nat is not None:
+                    ref = nat[n * self.chunk : (n + 1) * self.chunk]
+                    if ref.shape[0] == part.shape[0]:
+                        D.add_(((ref - part).T @ part).cpu())
             self.tokens[name] += x.shape[0]
 
         return hook

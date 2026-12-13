@@ -50,14 +50,16 @@ class _W4A8(QuantType):
     bits: int = 4
     scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
+    # The group scale is fp8 and fitted before the loop, so feedback must stay
+    # inside one group or the pushed column meets a scale that never saw it.
+    algo_block = GROUP
 
     def check(self, ctx):
         super().check(ctx)
         if ctx.opt("symmetric", True) is not True:
             raise UnsupportedError(f"{self.name}: ComfyUI ignores weight_correction, symmetric only")
-        if ctx.algorithm == "gptq" and self.bits not in (3, 4):
-            # 5/6-bit storage is uniform: no codebook to freeze a grid against.
-            raise UnsupportedError(f"{self.name}: GPTQ needs the codebook of a 3/4-bit weight")
+        if ctx.algorithm != "rtn" and self.bits not in (3, 4):
+            raise UnsupportedError(f"{self.name}: uniform storage, no codebook to freeze")
 
     def rotation(self, k, ctx):
         if k % ROT:
@@ -73,7 +75,11 @@ class _W4A8(QuantType):
         codes, so the codes we store have to be chosen here as well.
         """
         if self.bits not in (3, 4):
-            raise UnsupportedError(f"{self.name}: GPTQ needs the codebook of a 3/4-bit weight")
+            # 5/6-bit storage is uniform and the kernel keeps no level table; the
+            # reconstruction we can build from `s_rel` does not reproduce its own
+            # quantization, so these stay out of the algorithm axis rather than
+            # run against a grid the checkpoint does not use.
+            raise UnsupportedError(f"{self.name}: uniform storage, no codebook to freeze")
         _, s_rel, s_channel, correction, codebook = _quantize_weight(w, self.bits)
         if correction is not None:
             raise UnsupportedError(f"{self.name}: GPTQ does not carry the correction term")
@@ -89,6 +95,43 @@ class _W4A8(QuantType):
         """The int8 values the codebook decodes to for group g, per row."""
         n = grid["s_rel"].shape[0]
         return (grid["codebook"].view(1, -1) * grid["s_rel"][:, g].view(n, 1)).round().clamp(-127, 127)
+
+    def grid_step(self, grid) -> float | None:
+        """One codebook step, in weight units.
+
+        The levels are `round(codebook * s_rel) * s_channel`, so the step is the
+        codebook spacing times both scales. Returning `s_channel` alone — as the
+        tensor-scale default would — understates it by the whole `s_rel` factor
+        (50-100 here), which turns a half-step bound into a no-op.
+        """
+        if not isinstance(grid, dict):
+            return None
+        cb, s_rel, s_ch = grid.get("codebook"), grid.get("s_rel"), grid.get("s_channel")
+        if cb is None or s_rel is None or s_ch is None:
+            return None
+        c = cb.flatten().float()
+        spacing = float(c.diff().abs().mean()) if c.numel() > 1 else float(c.abs().mean())
+        return spacing * float(s_rel.float().abs().mean()) * float(s_ch.float().abs().mean())
+
+    def refit_channel(self, w, wq, H):
+        """Least-squares gain per output row, under the calibration Gram.
+
+        `wq` is linear in `s_channel`, so the optimal rescale for row n is
+        `(g H w) / (g H g)` with `g` the unit-scale quantized row. It absorbs the
+        part of the error that is a per-row gain, and it is stored in fp32, so
+        unlike the fp8 group scale it loses nothing.
+        """
+        if not isinstance(wq, torch.Tensor) or wq.shape != w.shape:
+            return None
+        g = wq.float()
+        wf = w.float()
+        Hf = H.float()
+        num = (g * (Hf @ wf.T).T).sum(1)
+        den = (g * (Hf @ g.T).T).sum(1)
+        if not torch.isfinite(den).all() or bool((den <= 0).any()):
+            return None
+        mul = (num / den).clamp(0.5, 2.0)
+        return wq * mul.unsqueeze(1).to(wq.dtype), mul
 
     def quantize_block(self, w, grid, col=None):
         if col is None:

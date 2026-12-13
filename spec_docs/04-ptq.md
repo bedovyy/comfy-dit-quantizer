@@ -338,3 +338,135 @@ Two things that did not go the way we expected:
   not fit on (0.25-0.60%, i.e. it is not overfitting the covariance). The
   sampled latent still moves by under a dB. Whatever the sampler is sensitive
   to, it is not the layer's L2 output error.
+
+## LDLQ
+
+QuIP (Malinovsky et al. 2023) proves GPTQ is one member of a family it calls
+LDLQ, and its own implementation differs from GPTQ in three ways that all
+matter. Getting any of them wrong costs about 5 dB:
+
+- the columns are quantized **last to first**, and the feedback comes from the
+  columns already done, through the unit lower-triangular factor of H;
+- the error propagated is `original - stored`, not `corrected - stored`;
+- the factor is block-normalized with the block size of the codebook (1 here,
+  since `quantize_block` handles one column at a time).
+
+Layer objective on real layers, H-weighted relative output error:
+
+| layer | rtn | gptq | ldlq |
+|---|---|---|---|
+| blocks.01 self_attn.q_proj | 24.47% | 0.269% | **0.110%** |
+| blocks.09 self_attn.q_proj | 4.91% | 0.474% | **0.244%** |
+| blocks.17 self_attn.q_proj | 2.81% | 0.557% | **0.344%** |
+| blocks.25 self_attn.q_proj | 9.60% | 0.648% | **0.400%** |
+
+End to end on the same 32 held-out prompts, final-step SNR:
+
+| model | mean | median | wins vs rtn |
+|---|---|---|---|
+| ldlq | **16.57** | **16.66** | 24/32 |
+| ldlq + actorder | 16.15 | 16.23 | 25/32 |
+| gptq (sequential) | 15.33 | 14.40 | 19/32 |
+| rtn | 14.55 | 14.31 | -- |
+
+For once the layer objective and the sampler agree. `actorder` does not help at
+8 bits, which is the usual report for it, so it stays an option rather than the
+default. Pick the algorithm with `algorithm: ldlq` in the config.
+
+## Prompts per block: more is worse
+
+The reference implementation calibrates every block on the same 128 sequences,
+so raising `--per-block` looked like the obvious way to close the gap. It is
+not. Sequential calibration, 32 held-out prompts, final-step SNR:
+
+| prompts per block | mean | median | wins vs rtn |
+|---|---|---|---|
+| 1 | **15.33** | **14.40** | 19/32 |
+| 4 | 14.52 | 13.16 | 17/32 |
+| 8 | 13.76 | 12.82 | 13/32 |
+
+Monotone in the wrong direction. Averaging the Hessian over more captions makes
+the correction fit a wider distribution than any single prompt actually has.
+The 1-vs-4 gap is inside the prompt-to-prompt spread, but 8 is clearly worse.
+Keep `--per-block 1`.
+
+## Where the time goes, and what a faster loop would have to preserve
+
+Per layer of `blocks.N.self_attn.q_proj` (2048x2048, int8_convrot, gptq, measured
+on the calibration box):
+
+| step | cost | note |
+|---|---|---|
+| `freeze` (rotation + scale) | 2.4 ms | one bf16 matmul and a quantile |
+| Hessian inverse | ~35 ms | `cholesky_inverse` in float64 |
+| column loop | ~159 ms | 2048 iterations of ~8 separate torch calls |
+
+The loop is not doing 159 ms of arithmetic. One column's quantize step costs
+40 us for 2048 elements — a kernel that size runs in under 2 us, so the rest is
+dispatch. Multiply by 2048 columns and the layer spends most of its time telling
+the GPU what to do rather than doing it.
+
+Two easy wins, both measurable in isolation:
+
+- `cholesky_inverse` runs 12x slower in float64 than float32 (17.5 vs 1.5 ms),
+  and the inverse is only done in double for stability. Keeping a float32
+  attempt with a float64 retry on failure keeps the guard and drops most of it.
+- gptaq's `correction` builds two 2048-cubed products in float64: 23 ms, against
+  0.61 ms in float32.
+
+The big one is the loop itself: a kernel that walks the columns inside one
+launch, parallel over output rows, would replace ~16k launches with one. That is
+the Triton-shaped change, and it has to keep the per-element order identical
+(round, clamp, multiply, subtract) to stay bit-exact.
+
+`tools/quant_fixtures.py` is how that is proven. It stores the input weight, the
+Hessian and the output the current code produces for a spread of real layers,
+then `--check` recomputes and reports `identical` / `within tol` / `CHANGED`
+with the max and relative difference. A speed change that does not touch the
+math must come back `identical`; one that does has to be argued for on the
+32-prompt matrix instead.
+
+## GPTAQ: correct, and slower than not doing it
+
+GPTAQ was implemented as the paper describes and it does what it claims at the
+layer level. It does not help this model end to end.
+
+Getting a working implementation took three corrections, each measured:
+
+1. **`P` uses a square root of `H⁻¹`, not `H⁻¹`.** `P = α · triu(ΔXXᵀ L) Lᵀ` with
+   `L Lᵀ = H⁻¹`. Substituting the plain inverse (as the reference code appears to
+   do) puts `P` on 1/act² and the correction becomes inert: the output was
+   bit-identical to GPTQ on a synthetic problem. With the factor, the asymmetric
+   objective `‖ŴX̃ − WX‖²` improved 1.7% at α=1, and diverged by α=4.
+2. **The block has to be quantized in dependency stages.** At block granularity
+   the input to every layer is measured with the same weights, so `ΔX` is exactly
+   zero and GPTAQ reduces to GPTQ — byte-identical checkpoints confirmed it.
+3. **The Hessian must come from the clean pass.** Measuring it per stage instead
+   produced near-singular matrices on blocks 13-15 and the column loop ran away:
+   sqnr -12 dB, min cosine 0.006. With `H` from the single full-precision pass
+   (which is also the paper's `H = XXᵀ`) the worst layer is back to 38.7 dB.
+4. **A trust region is still needed.** Even with a clean `H`, the objective's
+   minimiser sits outside the grid when the upstream shift is large, so the
+   correction is capped at half a quantization step. Without the cap the same
+   blocks diverged again.
+
+With all four, layer quality matches GPTQ (mean sqnr 40.60 dB, worst 38.72,
+min cosine 0.999933) and the end-to-end result is:
+
+| model | mean | median | wins vs rtn |
+|---|---|---|---|
+| ldlq | **16.57** | **16.66** | 24/32 |
+| gptq (sequential) | 15.33 | 14.40 | 19/32 |
+| gptaq | 14.66 | 13.95 | 17/32 |
+| rtn | 14.55 | 14.31 | -- |
+
+So the asymmetric target is 0.7 dB worse than the symmetric one here. Per prompt
+it is not uniformly worse (danbooru-13 27.81 vs 26.77, danbooru-01 23.60 vs
+23.13), but the losses are larger than the wins. The correction direction itself
+looks unhelpful at this bit width: with the trust region already capping the
+magnitude at half a step, a smaller α can only move the result back toward GPTQ.
+Untested: whether a small α lands slightly above GPTQ; a full α sweep is one
+build per value.
+
+Cost: staged calibration is 7 forward passes per block instead of 1, so a gptaq
+build takes ~400 s against ~135 s.

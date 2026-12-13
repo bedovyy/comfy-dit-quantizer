@@ -1,0 +1,137 @@
+"""GPTAQ (arXiv 2504.02692): GPTQ calibrated against the input it will really see.
+
+GPTQ fits `‖ŴX̃ − WX̃‖` — it compares the quantized layer to itself on the
+perturbed input. GPTAQ fits `‖ŴX̃ − WX‖` instead: same input, but the target is
+what the full-precision layer would have produced. The extra term is linear in
+the error, so the column loop needs one more matrix:
+
+    E = Ŵ − W,  Δ = X̃ − X
+    ‖ŴX̃ − WX‖² = tr(E X̃X̃ᵀ Eᵀ) + 2 tr(E X̃Δᵀ Wᵀ) + const
+
+`X̃X̃ᵀ` is the usual Hessian. The cross term turns into a correction matrix,
+using `L` with `H⁻¹ = L Lᵀ`:
+
+    P = alpha · triu(ΔXXᵀ L) Lᵀ,   ΔXXᵀ = (X − X̃)ᵀ X̃
+
+and the update gains `+ w · P[i, i:]` next to `− err · Hinv[i, i:]`.
+
+Two things this needs that GPTQ does not:
+
+* the full-precision input `X` of every layer, captured while the block is
+  untouched (`hooks.NativeCapture`);
+* a non-zero `Δ`, which means earlier layers must already be quantized. At
+  block granularity Δ is exactly zero and GPTAQ collapses into GPTQ, so the
+  block has to be quantized in dependency stages.
+
+`alpha` is a safety factor: the derivation assumes the correction is applied
+exactly, and a too-large alpha makes the update diverge. 1.0 measured best on a
+synthetic problem with the input noise scaled like real quantization error.
+"""
+from __future__ import annotations
+
+import torch
+
+from .base import Algorithm
+from .gptq import _inverse
+
+
+def _sqrt_of_inverse(Hinv: torch.Tensor) -> torch.Tensor:
+    """L with Hinv = L Lᵀ, so that ΔXXᵀ L Lᵀ = ΔXXᵀ Hinv is dimensionless."""
+    return torch.linalg.cholesky(Hinv.double())
+
+
+def correction(dXXT: torch.Tensor, Hinv: torch.Tensor, alpha: float) -> torch.Tensor:
+    """P, the matrix the column loop adds on top of GPTQ's update."""
+    L = _sqrt_of_inverse(Hinv)
+    return (alpha * ((dXXT.double() @ L).triu(diagonal=1) @ L.T)).float()
+
+
+def _loop(W, Hinv, P, qtype, grid, block: int) -> torch.Tensor:
+    k = W.shape[1]
+    for i0 in range(0, k, block):
+        i1 = min(i0 + block, k)
+        W1 = W[:, i0:i1].clone()
+        Hinv1 = Hinv[i0:i1, i0:i1]
+        P1 = P[i0:i1, i0:i1]
+        for j in range(i1 - i0):
+            col = W1[:, j]
+            q = qtype.quantize_block(col, grid, i0 + j)
+            err = (col - q) / Hinv1[j, j].clamp_min(1e-8)
+            if j + 1 < i1 - i0:
+                # GPTQ's feedback, then GPTAQ's push back toward the FP output.
+                step = err.unsqueeze(1) * Hinv1[j, j + 1 :].unsqueeze(0)
+                step = step - col.unsqueeze(1) * P1[j, j + 1 :].unsqueeze(0)
+                W1[:, j + 1 :] -= step
+            W1[:, j] = q
+        W[:, i0:i1] = W1
+    return W
+
+
+class GPTAQ(Algorithm):
+    name = "gptaq"
+    family = "gptq"
+    needs = frozenset({"hessian", "delta"})
+
+    def __init__(self, *, block: int = 128, damp: float = 0.01, alpha: float = 0.25, trust: bool = True):
+        self.block = block
+        self.damp = damp
+        self.alpha = alpha
+        self.trust = trust
+
+    def prepare(self, w, H, extra=None):
+        k = w.shape[1]
+        if H.shape != (k, k):
+            raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
+        if not extra or "dXXT" not in extra:
+            raise ValueError("gptaq needs the (X - X~)^T X~ cross product; calibrate with stages")
+        dXXT = extra["dXXT"]
+        if dXXT.shape != (k, k):
+            raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
+        Hinv = _inverse(H.double(), self.damp)
+        P = correction(dXXT, Hinv, self.alpha)
+        return Hinv, self._trust_region(w, P, extra.get("grid_step")), H, dXXT
+
+    def _trust_region(self, w, P, step):
+        """Cap the correction at half a quantization step.
+
+        The correction is meant to change which grid point a weight lands on, not
+        to move the weight. When the upstream shift is large enough that `X~` is
+        badly conditioned, the objective's minimiser sits far outside the grid
+        and the column loop diverges — measured as -12 dB sqnr on block 15
+        before this cap existed. Scaling P down keeps the direction and bounds
+        the damage to the order of the error it is trying to fix.
+        """
+        if step is None or not self.trust:
+            return P
+        push = float(w.float().abs().max()) * float(P.abs().max())
+        limit = 0.5 * step
+        if push > limit > 0:
+            return P * (limit / push)
+        return P
+
+    def run(self, w, grid, qtype, state):
+        Hinv, P, H, dXXT = state
+        base = w.detach().float().clone()
+        if not bool(P.abs().any()):
+            return _loop(base, Hinv, P, qtype, grid, self.block).to(w.dtype)
+        plain = _loop(base.clone(), Hinv, torch.zeros_like(P), qtype, grid, self.block)
+        fixed = _loop(base.clone(), Hinv, P, qtype, grid, self.block)
+        # Accept the correction only if it lowers the objective it came from.
+        # The derivation assumes `Δ` is small and `H` is well conditioned; where
+        # that fails the correction is not an improvement but a different error,
+        # and the only honest test is the objective itself.
+        if objective(w, fixed, H, dXXT) < objective(w, plain, H, dXXT):
+            return fixed.to(w.dtype)
+        return plain.to(w.dtype)
+
+
+def objective(w, wq, H, dXXT) -> float:
+    """`‖ŴX̃ − WX‖²`, up to the constant `‖W(X̃−X)‖²`.
+
+    Expanding gives `tr(ΔHΔᵀ) + 2tr(Δ X̃(X̃−X)ᵀ Wᵀ)` with `Δ = Ŵ − W`, and the
+    second factor is just `ΔXXᵀᵀ`, so no `X̃` has to be kept around.
+    """
+    d = (wq - w).float()
+    quad = float((d * (H.float() @ d.T).T).sum())
+    cross = float((d * (w.float() @ dXXT.float())).sum())
+    return quad - 2.0 * cross
