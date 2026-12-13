@@ -1,0 +1,4 @@
+scope: ["transformer_blocks"]
+rules:
+  - {match: ["blocks.0.", "blocks.1.", "blocks.46.", "blocks.47."], policy: "keep"}
+  - {match: [".to_", "ff.net."], policy: "mxfp8"}

@@ -1,0 +1,237 @@
+"""YAML/JSON config: load, validate, resolve. Validation happens before any
+tensor is touched, so impossible format/scale/algorithm pairs fail fast."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import torch
+import yaml
+
+from .quant_type import QuantContext, get as get_type, names as type_names
+
+CONTAINERS = ("comfy_quant", "metadata")
+DEFAULT = ("keep", "error")
+TOP_KEYS = {
+    "version",
+    "container",
+    "downcast_fp32",
+    "scope",
+    "skip",
+    "regex",
+    "default",
+    "scale",
+    "algorithm",
+    "rules",
+    "calibration",
+    "auto",
+    "replace_names",
+}
+RULE_KEYS = {"match", "policy", "regex", "scale", "algorithm", "options"}
+DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
+
+# Embedding tables are not Linear: ComfyUI keeps them out of the quantized path,
+# and packed formats (nvfp4/w4a8) change their shape. Patterns match layer names
+# (no ".weight" suffix).
+DEFAULT_SKIP = (
+    ".embed",
+    "embed_tokens",
+    "word_embeddings",
+    "token_embedding",
+)
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Rule:
+    match: tuple[str, ...]
+    policy: str
+    regex: bool = False
+    scale: str | None = None
+    algorithm: str | None = None
+    options: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Config:
+    container: str = "comfy_quant"
+    downcast_fp32: torch.dtype | None = None
+    scope: tuple[str, ...] = ()
+    skip: tuple[str, ...] = DEFAULT_SKIP
+    regex: bool = False
+    default: str = "keep"
+    scale: str = "amax"
+    algorithm: str = "rtn"
+    rules: tuple[Rule, ...] = ()
+    calibration: dict = field(default_factory=dict)
+    auto: dict = field(default_factory=dict)
+    replace_names: dict = field(default_factory=dict)
+    source: str = "<inline>"
+
+    def context(self, rule: Rule) -> QuantContext:
+        return QuantContext(
+            scale=rule.scale or self.scale,
+            algorithm=rule.algorithm or self.algorithm,
+            options=rule.options,
+        )
+
+    def as_dict(self) -> dict:
+        return {
+            "container": self.container,
+            "downcast_fp32": next(
+                (k for k, v in DTYPES.items() if v is self.downcast_fp32), None
+            ),
+            "scope": list(self.scope),
+            "skip": list(self.skip),
+            "regex": self.regex,
+            "default": self.default,
+            "scale": self.scale,
+            "algorithm": self.algorithm,
+            "rules": [
+                {
+                    "match": list(r.match),
+                    "policy": r.policy,
+                    **({"regex": True} if r.regex else {}),
+                    **({"scale": r.scale} if r.scale else {}),
+                    **({"algorithm": r.algorithm} if r.algorithm else {}),
+                    **({"options": r.options} if r.options else {}),
+                }
+                for r in self.rules
+            ],
+            "calibration": self.calibration,
+            "auto": self.auto,
+        }
+
+
+def _unknown(where: str, keys, allowed) -> None:
+    extra = sorted(set(keys) - set(allowed))
+    if extra:
+        raise ConfigError(f"{where}: unknown key(s) {extra} (allowed: {sorted(allowed)})")
+
+
+def _str_list(value, where: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ConfigError(f"{where}: expected a list of strings")
+    return tuple(value)
+
+
+def _check_policy(name: str, where: str) -> None:
+    if name in DEFAULT:
+        return
+    if name not in type_names():
+        raise ConfigError(f"{where}: unknown policy {name!r} (known: {type_names()})")
+
+
+def _parse_rule(raw: dict, idx: int, base: Config) -> Rule:
+    where = f"rules[{idx}]"
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: expected a mapping")
+    _unknown(where, raw, RULE_KEYS)
+    if "policy" not in raw:
+        raise ConfigError(f"{where}: missing 'policy'")
+    match = _str_list(raw.get("match"), f"{where}.match")
+    if not match:
+        raise ConfigError(f"{where}.match: empty rule would never apply")
+    policy = raw["policy"]
+    _check_policy(policy, where)
+    regex = bool(raw.get("regex", base.regex))
+    if regex:
+        import re
+
+        for pat in match:
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                raise ConfigError(f"{where}.match: bad regex {pat!r}: {exc}") from None
+    scale = raw.get("scale")
+    algorithm = raw.get("algorithm")
+    options = raw.get("options") or {}
+    if not isinstance(options, dict):
+        raise ConfigError(f"{where}.options: expected a mapping")
+    rule = Rule(match, policy, regex, scale, algorithm, options)
+    if policy in DEFAULT:
+        if scale or algorithm or options:
+            raise ConfigError(f"{where}: policy {policy!r} takes no scale/algorithm/options")
+        return rule
+    get_type(policy).check(base.context(rule))
+    return rule
+
+
+def parse(raw: dict, source: str = "<inline>") -> Config:
+    if not isinstance(raw, dict):
+        raise ConfigError("config root must be a mapping")
+    _unknown("config", raw, TOP_KEYS)
+
+    container = raw.get("container", "comfy_quant")
+    if container not in CONTAINERS:
+        raise ConfigError(f"container: {container!r} not in {CONTAINERS}")
+
+    down = raw.get("downcast_fp32")
+    if down is not None and down not in DTYPES:
+        raise ConfigError(f"downcast_fp32: {down!r} not in {sorted(DTYPES)}")
+
+    default = raw.get("default", "keep")
+    _check_policy(default, "default")
+
+    base = Config(
+        container=container,
+        downcast_fp32=DTYPES[down] if down else None,
+        scope=_str_list(raw.get("scope"), "scope"),
+        skip=_str_list(raw["skip"], "skip") if "skip" in raw else DEFAULT_SKIP,
+        regex=bool(raw.get("regex", False)),
+        default=default,
+        scale=raw.get("scale", "amax"),
+        algorithm=raw.get("algorithm", "rtn"),
+        calibration=raw.get("calibration") or {},
+        auto=raw.get("auto") or {},
+        source=source,
+    )
+    if base.scale not in ("amax", "mse", "percentile", "none"):
+        raise ConfigError(f"scale: {base.scale!r} unknown")
+    if base.algorithm not in ("rtn", "gptq"):
+        raise ConfigError(f"algorithm: {base.algorithm!r} unknown")
+
+    rules = raw.get("rules") or []
+    if not isinstance(rules, list):
+        raise ConfigError("rules: expected a list")
+    replace = raw.get("replace_names") or {}
+    if not isinstance(replace, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in replace.items()
+    ):
+        raise ConfigError("replace_names: expected a mapping of prefix -> prefix")
+    return Config(
+        **{
+            **base.__dict__,
+            "rules": tuple(_parse_rule(r, i, base) for i, r in enumerate(rules)),
+            "replace_names": replace,
+        }
+    )
+
+
+def load(path: str | Path) -> Config:
+    path = Path(path)
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() in (".yaml", ".yml"):
+        raw = yaml.safe_load(text)
+    elif path.suffix.lower() == ".json":
+        raw = json.loads(text)
+    else:
+        raise ConfigError(f"{path}: expected .yaml/.yml/.json")
+    return parse(raw or {}, source=str(path))
+
+
+def single_policy(policy: str, scale: str = "amax", algorithm: str = "rtn") -> Config:
+    """Config-free path: quantize everything with one policy."""
+    _check_policy(policy, "--policy")
+    if policy in DEFAULT:
+        raise ConfigError(f"--policy {policy!r} is not a quantization format")
+    cfg = Config(scale=scale, algorithm=algorithm, source="<cli>")
+    rule = Rule(("",), policy, False, None, None, {})
+    get_type(policy).check(cfg.context(rule))
+    return Config(**{**cfg.__dict__, "rules": (rule,)})

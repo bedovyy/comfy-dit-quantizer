@@ -1,0 +1,5 @@
+scope: ["blocks"]
+default: "float8_e4m3fn"
+rules:
+  - {match: ["0.img_attn.qkv", "0.txt_attn.qkv"], policy: "keep"}
+  - {match: ["img_attn", "img_mlp", "txt_attn", "txt_mlp", "linear"], policy: "nvfp4"}

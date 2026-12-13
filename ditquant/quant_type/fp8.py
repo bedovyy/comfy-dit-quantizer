@@ -1,0 +1,55 @@
+"""FP8 (E4M3 / E5M2) per-tensor scale."""
+from __future__ import annotations
+
+import torch
+from comfy_kitchen import dequantize_per_tensor_fp8, quantize_per_tensor_fp8
+from comfy_kitchen.tensor import QuantizedTensor, TensorCoreFP8Layout
+
+from ..scale import resolve
+from .base import QuantContext, QuantType, register
+
+
+class _FP8(QuantType):
+    dtype: torch.dtype
+    maxval: float
+    algorithms = frozenset({"rtn", "gptq"})
+
+    def _qd(self, w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        q = quantize_per_tensor_fp8(w, scale, self.dtype)
+        return dequantize_per_tensor_fp8(q, scale, w.dtype)
+
+    def make_scale(self, w, ctx):
+        return resolve(w, ctx.scale, self.maxval, self._qd)
+
+    def quantize(self, w, ctx, *, scale=None, prepared=False):
+        s = self.make_scale(w, ctx) if scale is None else scale
+        q, params = TensorCoreFP8Layout.quantize(w, scale=s, dtype=self.dtype)
+        return QuantizedTensor(q, "TensorCoreFP8Layout", params)
+
+    def quantize_block(self, w, scale):
+        return self._qd(w, scale)
+
+    @classmethod
+    def load(cls, prefix, get, conf):
+        q = get(prefix)
+        s = get(f"{prefix}_scale").float()
+        params = TensorCoreFP8Layout.Params(
+            scale=s, orig_dtype=torch.bfloat16, orig_shape=tuple(q.shape)
+        )
+        return QuantizedTensor(q, "TensorCoreFP8Layout", params).dequantize()
+
+
+@register
+class Float8E4M3(_FP8):
+    name = "float8_e4m3fn"
+    comfy_format = "float8_e4m3fn"
+    dtype = torch.float8_e4m3fn
+    maxval = 448.0
+
+
+@register
+class Float8E5M2(_FP8):
+    name = "float8_e5m2"
+    comfy_format = "float8_e5m2"
+    dtype = torch.float8_e5m2
+    maxval = 57344.0

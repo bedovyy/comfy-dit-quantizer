@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>comfy-dit-quantizer</title>
+<style>
+:root{
+  --bg:#0d1117; --panel:#161b22; --panel2:#0b0f14; --border:#30363d;
+  --text:#c9d1d9; --muted:#8b949e; --accent:#58a6ff; --accent-dim:#1f6feb33;
+  --ok:#3fb950; --err:#f85149; --warn:#d29922;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 var(--sans)}
+header{display:flex;align-items:baseline;gap:12px;padding:10px 14px;
+  border-bottom:1px solid var(--border);background:var(--panel)}
+header h1{font-size:14px;margin:0;color:var(--accent)}
+header .env{color:var(--muted);font:11px var(--mono);overflow:hidden;
+  white-space:nowrap;text-overflow:ellipsis}
+main{display:grid;grid-template-columns:400px minmax(0,1fr);gap:12px;
+  padding:12px;height:calc(100vh - 41px)}
+.col{display:flex;flex-direction:column;gap:10px;min-height:0;overflow-y:auto}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:10px}
+.card h2{margin:0 0 8px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+label{display:block;font-size:11px;color:var(--muted);margin:6px 0 2px}
+input,select,textarea,button{font:12px var(--mono);color:var(--text);
+  background:var(--panel2);border:1px solid var(--border);border-radius:4px;padding:5px 7px;width:100%}
+input[type=checkbox]{width:auto}
+select[multiple]{height:96px}
+textarea{height:150px;resize:vertical;line-height:1.4}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.checks{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:8px}
+.checks label{display:flex;align-items:center;gap:5px;margin:0;color:var(--text);font-size:12px}
+button{cursor:pointer}
+button:hover:not(:disabled){border-color:var(--accent);background:var(--accent-dim)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{border-color:var(--accent);color:var(--accent)}
+.btnbar{display:flex;gap:8px}
+.btnbar button{width:auto;flex:1;padding:7px 10px}
+pre#cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
+  border-radius:4px;padding:8px;font:11px/1.5 var(--mono);color:#9ecbff;
+  white-space:pre-wrap;word-break:break-all;max-height:120px;overflow:auto}
+/* right column */
+#right{overflow:hidden}
+#summary{flex:0 0 auto;min-height:0;max-height:26vh;overflow:auto;display:none}
+#summary.ok{border-color:var(--ok)} #summary.err{border-color:var(--err)}
+#summary .verdict{font-weight:600} #summary .verdict.ok{color:var(--ok)} #summary .verdict.err{color:var(--err)}
+#summary ul{margin:4px 0;padding-left:18px;color:var(--err)}
+#summary pre{margin:6px 0 0;font:11px var(--mono);color:var(--muted);white-space:pre-wrap}
+#progwrap{flex:0 0 auto;padding:8px 10px}
+#progbar{height:10px;background:var(--panel2);border:1px solid var(--border);border-radius:5px;overflow:hidden}
+#progfill{height:100%;width:0%;background:linear-gradient(90deg,#1f6feb,#58a6ff);transition:width .2s}
+#progtext{font:11px var(--mono);color:var(--muted);margin-top:4px}
+#console{flex:1 1 auto;min-height:0;background:var(--panel2);border:1px solid var(--border);
+  border-radius:6px;padding:8px 10px;overflow-y:auto;font:11.5px/1.5 var(--mono);white-space:pre-wrap;word-break:break-all}
+#console .ln{color:var(--text)}
+#console .sys{color:var(--accent)} #console .err{color:var(--err)} #console .exit{color:var(--warn)}
+#exitline{flex:0 0 auto;font:12px var(--mono);color:var(--muted);min-height:18px}
+@media (max-width:900px){main{grid-template-columns:1fr;height:auto}}
+</style>
+</head>
+<body>
+<header>
+  <h1>comfy-dit-quantizer</h1>
+  <span class="env" id="envinfo">loading…</span>
+</header>
+<main>
+  <!-- ================= left: inputs ================= -->
+  <div class="col">
+    <div class="card">
+      <h2>Weights</h2>
+      <label>Models (multi-select)</label>
+      <select id="models" multiple></select>
+      <label>CLIP / text encoder</label>
+      <select id="clip"></select>
+      <label>Output path (under models dir)</label>
+      <input id="dst" placeholder="quantized/model.safetensors" spellcheck="false">
+    </div>
+
+    <div class="card">
+      <h2>Config</h2>
+      <select id="config"></select>
+      <label>Editor</label>
+      <textarea id="configText" spellcheck="false"></textarea>
+      <div class="btnbar" style="margin-top:8px">
+        <button id="saveCfg">Save</button>
+        <button id="reloadCfg">Reload</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>CLI flags</h2>
+      <div class="row3">
+        <div><label>Policy</label>
+          <input id="policy" list="policyList" placeholder="(config default)">
+          <datalist id="policyList"></datalist></div>
+        <div><label>Scale</label>
+          <select id="scale"><option value="">default</option><option>amax</option>
+          <option>mse</option><option>percentile</option></select></div>
+        <div><label>Algorithm</label>
+          <select id="algorithm"><option value="">default</option><option>rtn</option>
+          <option>gptq</option></select></div>
+      </div>
+      <div class="row3">
+        <div><label>Metrics</label>
+          <select id="metrics"><option value="">default</option><option>summary</option>
+          <option>layer</option><option>off</option></select></div>
+        <div><label>Downcast (-d)</label>
+          <select id="downcast"><option value="">none</option><option>bf16</option>
+          <option>fp16</option></select></div>
+        <div><label>Fail-under</label>
+          <input id="failUnder" placeholder="30" spellcheck="false"></div>
+      </div>
+      <label>Hessian-load dir</label>
+      <input id="hessianLoad" placeholder="(none)" spellcheck="false">
+      <div class="checks">
+        <label><input type="checkbox" id="requantize"> requantize</label>
+        <label><input type="checkbox" id="quiet"> quiet</label>
+        <label><input type="checkbox" id="test"> dry-run (-t)</label>
+        <label><input type="checkbox" id="verbose"> verbose</label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Command preview</h2>
+      <pre id="cmdpreview"></pre>
+    </div>
+
+    <div class="btnbar">
+      <button id="validate">Validate</button>
+      <button id="run" class="primary">Run</button>
+      <button id="cancel" disabled>Cancel</button>
+    </div>
+  </div>
+
+  <!-- ================= right: output ================= -->
+  <div class="col" id="right">
+    <div class="card" id="summary"></div>
+    <div class="card" id="progwrap">
+      <div id="progbar"><div id="progfill"></div></div>
+      <div id="progtext">idle</div>
+    </div>
+    <div id="console"></div>
+    <div id="exitline"></div>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const els = {};
+for (const id of ["envinfo","models","clip","dst","config","configText","policy","scale",
+  "algorithm","metrics","downcast","failUnder","hessianLoad","requantize","quiet","test",
+  "verbose","cmdpreview","validate","run","cancel","saveCfg","reloadCfg","summary",
+  "progfill","progtext","console","exitline"]) els[id] = $(id);
+
+let running = false, stickScroll = true;
+els.console.addEventListener("scroll", () => {
+  stickScroll = els.console.scrollHeight - els.console.scrollTop - els.console.clientHeight < 40;
+});
+
+function log(text, cls) {
+  const d = document.createElement("div");
+  d.className = "ln " + (cls || "");
+  d.textContent = text;
+  els.console.appendChild(d);
+  if (stickScroll) els.console.scrollTop = els.console.scrollHeight;
+}
+
+// ---------- env / files / config ----------
+async function getJSON(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + " -> " + r.status); return r.json(); }
+
+async function loadEnv() {
+  try {
+    const e = await getJSON("/api/env");
+    els.envinfo.textContent = `${e.repo_root} · models: ${e.models_dir}` +
+      `${e.gpu ? " · gpu: " + e.gpu : ""} · ${e.configs.length} configs`;
+    fillSelect(els.config, e.configs, els.configText);
+    loadConfig(els.config.value);
+  } catch (err) { els.envinfo.textContent = "env error: " + err.message; }
+}
+
+function fillSelect(sel, items, followText) {
+  sel.innerHTML = "";
+  for (const it of items) {
+    const o = document.createElement("option");
+    o.value = o.textContent = it;
+    sel.appendChild(o);
+  }
+  if (followText && items.length) followText.value = "";
+}
+
+async function loadFiles() {
+  for (const [sel, kind] of [[els.models, "models"], [els.clip, "clip"], [els.config, "config"]]) {
+    try {
+      const items = await getJSON("/api/files?kind=" + kind);
+      fillSelect(sel, items, sel === els.config ? els.configText : null);
+    } catch (err) { log(`load ${kind} failed: ${err.message}`, "err"); }
+  }
+  if (els.config.value) loadConfig(els.config.value);
+  updatePreview();
+}
+
+async function loadConfig(name) {
+  if (!name) return;
+  try {
+    const r = await fetch("/api/config?name=" + encodeURIComponent(name));
+    els.configText.value = r.ok ? await r.text() : "(error " + r.status + ")";
+  } catch (err) { els.configText.value = "(fetch failed: " + err.message + ")"; }
+}
+
+els.config.addEventListener("change", () => loadConfig(els.config.value));
+
+els.saveCfg.addEventListener("click", async () => {
+  try {
+    const r = await fetch("/api/config", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({name: els.config.value, text: els.configText.value})});
+    const j = await r.json();
+    log(j.ok ? `saved ${j.path}` : "save failed: " + j.error, j.ok ? "sys" : "err");
+  } catch (err) { log("save failed: " + err.message, "err"); }
+});
+els.reloadCfg.addEventListener("click", () => loadConfig(els.config.value));
+
+// ---------- flags / preview ----------
+function flags() {
+  return {
+    policy: els.policy.value.trim(), scale: els.scale.value, algorithm: els.algorithm.value,
+    metrics: els.metrics.value, downcast: els.downcast.value, fail_under: els.failUnder.value.trim(),
+    hessian_load: els.hessianLoad.value.trim(),
+    requantize: els.requantize.checked, quiet: els.quiet.checked,
+    test: els.test.checked, verbose: els.verbose.checked,
+  };
+}
+
+function srcList() {
+  const s = [...els.models.selectedOptions].map(o => o.value);
+  if (els.clip.value) s.push(els.clip.value);
+  return s;
+}
+
+function buildArgv() {
+  const f = flags();
+  const a = ["python", "quantize.py", els.config.value || "<config>"];
+  a.push(...(srcList().length ? srcList() : ["<src>"]));
+  a.push(els.dst.value.trim() || "<dst.safetensors>");
+  const add = (opt, v) => { if (v) a.push(opt, v); };
+  add("--policy", f.policy); add("--scale", f.scale); add("--algorithm", f.algorithm);
+  add("--metrics", f.metrics); add("--hessian-load", f.hessian_load);
+  if (f.fail_under) a.push("--fail-under", f.fail_under.includes("=") ? f.fail_under : "sqnr=" + f.fail_under);
+  if (f.requantize) a.push("--requantize");
+  if (f.downcast) a.push("-d", f.downcast);
+  if (f.quiet) a.push("-q");
+  if (f.test) a.push("-t");
+  if (f.verbose) a.push("-v");
+  return a;
+}
+
+function updatePreview() { els.cmdpreview.textContent = buildArgv().join(" "); }
+document.querySelectorAll("input,select,textarea").forEach(el =>
+  el.addEventListener("input", updatePreview));
+
+// ---------- validate ----------
+els.validate.addEventListener("click", async () => {
+  els.validate.disabled = true;
+  setSummary("validating…", null);
+  try {
+    const r = await fetch("/api/validate", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({config: els.config.value, overrides: flags()})});
+    setSummary(await r.json());
+  } catch (err) { setSummary({ok:false, errors:[err.message]}); }
+  els.validate.disabled = false;
+});
+
+function setSummary(res, text) {
+  const box = els.summary;
+  box.style.display = "block";
+  box.className = "card";
+  if (text) { box.innerHTML = `<span class="verdict">${escapeHtml(text)}</span>`; return; }
+  box.classList.add(res.ok ? "ok" : "err");
+  let html = `<span class="verdict ${res.ok ? "ok" : "err"}">${res.ok ? "VALID" : "INVALID"}` +
+             ` <span style="color:var(--muted)">(exit ${res.exit_code})</span></span>`;
+  if (res.errors && res.errors.length)
+    html += "<ul>" + res.errors.map(e => `<li>${escapeHtml(String(e))}</li>`).join("") + "</ul>";
+  if (res.ok && res.config)
+    html += "<pre>" + escapeHtml(JSON.stringify(res.config, null, 2).slice(0, 4000)) + "</pre>";
+  box.innerHTML = html;
+}
+
+function escapeHtml(s) { return s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+// ---------- run / SSE over fetch stream ----------
+els.run.addEventListener("click", async () => {
+  if (running) return;
+  const payload = {config: els.config.value, src: srcList(), dst: els.dst.value.trim(), flags: flags()};
+  if (!payload.src.length) { log("select at least one model", "err"); return; }
+  if (!payload.dst) { log("output path is required", "err"); return; }
+  setRunning(true);
+  els.progfill.style.width = "0%";
+  els.progtext.textContent = "starting…";
+  els.exitline.textContent = "";
+  log("── run: " + buildArgv().join(" "), "sys");
+  try {
+    const res = await fetch("/api/run", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload)});
+    if (res.status === 409) { log("server: a run is already in progress", "err"); setRunning(false); return; }
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}));
+      log("server: " + (j.error || res.status), "err"); setRunning(false); return;
+    }
+    await readSSE(res.body);
+  } catch (err) { log("stream error: " + err.message, "err"); }
+  setRunning(false);
+});
+
+async function readSSE(body) {
+  const reader = body.getReader(), dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, {stream: true});
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      handleFrame(buf.slice(0, i));
+      buf = buf.slice(i + 2);
+    }
+  }
+}
+
+function handleFrame(frame) {
+  let ev = "message", data = [];
+  for (const line of frame.split("\n")) {
+    if (line.startsWith("event:")) ev = line.slice(6).trim();
+    else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+  }
+  const text = data.join("\n");
+  let obj = null;
+  try { obj = JSON.parse(text); } catch (_) {}
+  if (ev === "log") log(obj !== null ? obj : text);
+  else if (ev === "cmd" && obj) els.cmdpreview.textContent = (obj.argv || []).join(" ");
+  else if (ev === "progress" && obj) {
+    const pct = obj.n ? Math.min(100, Math.round(100 * obj.i / obj.n)) : 0;
+    els.progfill.style.width = pct + "%";
+    els.progtext.textContent = `${pct}%  ${obj.i}/${obj.n}  ${obj.layer || ""}`;
+  }
+  else if (ev === "done") {
+    const code = obj ? obj.exit_code : "?";
+    els.exitline.textContent = "exit code: " + code;
+    els.progtext.textContent = code === 0 ? "done" : "finished with errors";
+    log(`── process exited with code ${code}`, code === 0 ? "sys" : "exit");
+  }
+}
+
+els.cancel.addEventListener("click", async () => {
+  try { await fetch("/api/cancel", {method:"POST"}); log("cancel requested", "sys"); }
+  catch (err) { log("cancel failed: " + err.message, "err"); }
+});
+
+function setRunning(on) {
+  running = on;
+  els.run.disabled = on;
+  els.cancel.disabled = !on;
+  els.config.disabled = on;
+}
+
+// ---------- boot ----------
+loadEnv();
+loadFiles();
+updatePreview();
+</script>
+</body>
+</html>

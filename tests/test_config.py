@@ -1,0 +1,54 @@
+import unittest
+
+from ditquant.config import ConfigError, parse
+from ditquant.quant_type import UnsupportedError
+
+
+class ParseTest(unittest.TestCase):
+    def test_minimal(self):
+        cfg = parse({"rules": [{"match": [""], "policy": "nvfp4"}]}, "t")
+        self.assertEqual(cfg.container, "comfy_quant")
+        self.assertEqual(cfg.scale, "amax")
+        self.assertEqual(cfg.algorithm, "rtn")
+        self.assertEqual(len(cfg.rules), 1)
+
+    def test_metadata_container(self):
+        self.assertEqual(parse({"container": "metadata"}, "t").container, "metadata")
+
+    def test_unknown_top_key(self):
+        with self.assertRaises(ConfigError) as cm:
+            parse({"bogus": 1}, "t")
+        self.assertIn("bogus", str(cm.exception))
+
+    def test_unknown_policy(self):
+        with self.assertRaises(ConfigError) as cm:
+            parse({"rules": [{"match": ["a"], "policy": "nvfp5"}]}, "t")
+        self.assertIn("nvfp5", str(cm.exception))
+
+    def test_dead_rule(self):
+        with self.assertRaises(ConfigError):
+            parse({"rules": [{"match": [], "policy": "nvfp4"}]}, "t")
+
+    def test_mxfp8_rejects_mse(self):
+        with self.assertRaises(UnsupportedError):
+            parse({"rules": [{"match": ["a"], "policy": "mxfp8", "scale": "mse"}]}, "t")
+
+    def test_mxfp8_rejects_gptq(self):
+        with self.assertRaises(UnsupportedError):
+            parse({"rules": [{"match": ["a"], "policy": "mxfp8", "algorithm": "gptq"}]}, "t")
+
+    def test_offline_policy_rejected(self):
+        with self.assertRaises(UnsupportedError):
+            parse({"rules": [{"match": ["a"], "policy": "awq_w4a16"}]}, "t")
+
+    def test_bad_regex(self):
+        with self.assertRaises(ConfigError):
+            parse({"rules": [{"match": ["("], "regex": True, "policy": "nvfp4"}]}, "t")
+
+    def test_empty_string_matches_everything(self):
+        cfg = parse({"rules": [{"match": [""], "policy": "nvfp4"}]}, "t")
+        self.assertEqual(cfg.rules[0].match, ("",))
+
+
+if __name__ == "__main__":
+    unittest.main()

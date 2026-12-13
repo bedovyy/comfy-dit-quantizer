@@ -1,0 +1,6 @@
+scope: ["."]
+rules:
+  - {match: ["merger"], policy: "keep"}
+  - {match: ["mlp"], policy: "float8_e4m3fn"}
+  - {match: ["attn"], policy: "nvfp4"}
+# dropped: float8_e4m3fn_auto_fallback (was never implemented)

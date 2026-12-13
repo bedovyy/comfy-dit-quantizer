@@ -1,0 +1,3 @@
+scope: ["layers"]
+rules:
+  - {match: ["mlp", "self_attn"], policy: "float8_e4m3fn"}

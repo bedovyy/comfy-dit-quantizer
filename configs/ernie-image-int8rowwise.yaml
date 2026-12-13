@@ -1,0 +1,4 @@
+scope: ["layers"]
+rules:
+  - {match: ["adaLN", "self_attention.norm"], policy: "keep"}
+  - {match: ["mlp", "self_attention.to"], policy: "int8_rowwise"}

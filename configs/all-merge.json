@@ -1,6 +1,0 @@
-{
-  "block_names": [""],
-  "rules": [
-    { "policy": "keep", "match": [""] }
-  ]
-}

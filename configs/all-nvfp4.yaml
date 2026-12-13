@@ -1,0 +1,3 @@
+scope: [""]
+rules:
+  - {match: [""], policy: "nvfp4"}

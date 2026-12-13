@@ -1,0 +1,4 @@
+scope: ["layers"]
+default: "float8_e4m3fn"
+rules:
+  - {match: ["adaLN_modulation.0", "attention.out", "attention.qkv", "feed_forward"], policy: "nvfp4"}

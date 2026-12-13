@@ -1,0 +1,5 @@
+scope: ["layers"]
+default: "float8_e4m3fn"
+rules:
+  - {match: ["adaLN", "self_attention.norm"], policy: "keep"}
+  - {match: ["mlp", "self_attention.to"], policy: "nvfp4"}

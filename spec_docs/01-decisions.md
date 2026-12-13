@@ -1,0 +1,74 @@
+# 01 — Decision log
+
+Settled for the v2 design. This document takes precedence over the code; when changing anything, fix this file first.
+
+## Scope
+
+| # | Decision |
+|---|---|
+| 1 | input = original ComfyUI checkpoint, output = a single safetensors loaded as-is by ComfyUI |
+| 2 | No output sharding (ComfyUI `load_torch_file` loads the entire single file) |
+| 3 | MoE/3D tensors excluded — quantize only 2D weights, keep the rest as originals |
+| 4 | Streaming: read the input one tensor at a time, accumulate the output in a dict, save once at the end |
+| 5 | VRAM: split Phase 0 (calibration) and Phase 1 (quantization) with an unload between them; Phase 1 keeps only one layer on the GPU |
+| 6 | `dequantize()` uses the original dtype. fp32 only inside metric-computation chunks |
+
+## Formats
+
+| # | Decision |
+|---|---|
+| 7 | Format = one file, `ditquant/quant_type/<name>.py`; auto-discovery via `pkgutil` + `@register` |
+| 8 | nvfp4 4/6 scale search dropped (unsupported by ck; rtn uses `ck.quantize_nvfp4` as-is) |
+| 9 | `w3a8/w4a8/w5a8/w6a8` included (one ck call each; loader supported by ComfyUI v0.32.0+) |
+| 10 | `awq_w4a16`, `svdquant_w4a4`, `mxfp4` are registered but raise an explicit error at config validation |
+| 11 | int8 convrot is a separate policy `int8_convrot` (no option magic) |
+| 12 | Embedding tables are excluded by default (`skip` default) — ComfyUI does not treat them as Linear, and packed formats change the shape |
+
+## Scale / algorithm
+
+| # | Decision |
+|---|---|
+| 13 | `scale` and `algorithm` are orthogonal axes, both under a rule |
+| 14 | `scale` default = `amax` |
+| 15 | `algorithm` default = `rtn`. v1 GPTQ scope = fp8 + int8(tensorwise/rowwise/convrot) |
+| 16 | GPTQ for nvfp4/mxfp8/convrot_w4a4/w4a8 is deferred to v2 (no scale-injection API → fixed-scale quantizer needed) |
+| 17 | Impossible combinations are a **config validation stage error**. No runtime fallback |
+
+## config
+
+| # | Decision |
+|---|---|
+| 18 | YAML by default. Existing JSON is also readable |
+| 19 | `container: comfy_quant \| metadata`; `comfy_quant` when unspecified |
+| 20 | `protected` dropped → `policy: keep` |
+| 21 | `match: []` is a validation error (dead rule), `match: [""]` matches everything |
+| 22 | Unknown policy/key/regex errors are validation errors (no silent pass-through of typos) |
+| 23 | Rules take the first match from the top. YAML sequence order is preserved |
+| 24 | Per-rule regex matching via `regex: true` |
+| 25 | `downcast_fp32` is top-level; `output`/`report` sections removed → CLI options |
+| 26 | `replace_names` retained (TE prefix rewriting) |
+
+## PTQ
+
+| # | Decision |
+|---|---|
+| 27 | Calibration accepts bf16/fp16 originals only; anything else errors, bypassable with `--requantize` |
+| 28 | Calibration uses `sys.path` insertion + `comfy.sample.sample()` without modifying ComfyUI code |
+| 29 | CLIP path/type are specified in the config; `--detect-clip` only suggests |
+| 30 | Hessian bundles are format-independent → skip Phase 0 on reuse (`--hessian-load`) |
+| 31 | Hessian memory cap defaults to 8GB; abort when exceeded |
+| 32 | Sequential propagation (block mode) excluded from v1 |
+| 33 | `input_scale` dropped — ComfyUI handles it with online activation amax, and per-step differences are too large for a fixed gain |
+| 34 | Default prompts come from `ditquant/data/prompts.txt`; `load_prompts()` reads the file (no built-in constants) |
+| 35 | `tests/` holds unit tests that run without a model; `tools/` holds tools that need a model/GPU |
+
+## v2 TODO
+
+1. nvfp4 / mxfp8 / convrot_w4a4 / w4a8 GPTQ — needs format-specific fixed-scale quantizers
+2. `auto` section: auto-promote sensitive layers based on Hessian NMSE (mixed precision)
+3. Sequential propagation (block mode) calibration
+4. T2 latent evaluation harness (`tools/compare_latents.py`) — compare against inference results
+5. int8 K-blockwise scales — requires adding ComfyUI/ck formats first
+6. Shrink Hessian bundles: lower-triangular (lossless) + fp16 (decide the default after measuring)
+7. Calibration group splitting — automatic when RAM is short, announced on the console
+8. Lazy loading of Hessian layers — on by default, no option

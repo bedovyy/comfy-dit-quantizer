@@ -1,0 +1,5 @@
+scope: ["layers"]
+default: "nvfp4"
+rules:
+  - {match: ["layers.0.", "layers.1.", "layers.2.", "layers.29."], policy: "keep"}
+  - {match: ["layers.1", "layers.2"], policy: "float8_e4m3fn"}

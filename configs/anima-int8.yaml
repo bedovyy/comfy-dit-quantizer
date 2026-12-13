@@ -1,0 +1,4 @@
+scope: ["net.blocks.", "diffusion_model.blocks."]
+rules:
+  - {match: ["blocks.0.", "adaln_modulation", ".mlp.layer2"], policy: "keep"}
+  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_tensorwise"}
