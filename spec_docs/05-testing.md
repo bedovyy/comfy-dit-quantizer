@@ -44,7 +44,47 @@ $P quantize.py --policy nvfp4 $O/a-fp8.safetensors $O/a-nvfp4.safetensors --requ
 
 # 7. T1 comparison (weight space)
 $P tools/compare_weights.py $M $O/hessians/<name> $O/a-rtn.safetensors $O/a-gptq.safetensors
+
+# 8. T2 comparison (latent space + images)
+$P tools/compare_latents.py $M $O/a-gptq.safetensors --input samples/anima-basic.json \
+    --comfyui ~/Servers/ComfyUI --json $O/t2/results.json --images $O/t2/images
 ```
+
+## T2 — latent evaluation harness
+
+Sample the original and the quantized model with the same prompt, seed, and steps,
+**comparing the latents at every step**. The first model is the reference.
+
+Sample input is taken from a file (`samples/anima-basic.json`):
+
+```json
+{
+  "clip": {"path": "/ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors", "type": "qwen_image"},
+  "vae":  {"path": "/ai/data/sd/models/VAE/qwen_image_vae.safetensors"},
+  "samples": [
+    {"name": "fox", "prompt": "a red fox in a snowy forest", "negative": "",
+     "seed": 0, "steps": 8, "width": 512, "height": 512}
+  ]
+}
+```
+
+**Anima Turbo recommended settings**: CFG 1, 8–12 steps, euler/simple, `qwen_image_vae` (per the model card).
+Running at 4 steps collapses the latent into pointillist-like noise (measured). The default step count is 8.
+
+Per-step latents are captured via a sampler callback, but the last callback value is taken
+**just before the final denoise**, so it is still noisy. The last step must be overwritten with the
+`sample()` return value. Missing this doubles the high-frequency energy at 1024² (0.11 → 0.21) and everything looks like pointillism.
+
+- `--json FILE` — sample × model × step metrics table (mse, mae, max, rel_rmse, snr_db, cos,
+  var_ratio, outlier_pct). Steps with noise exactly identical to the reference model's (pre-denoise noise) are counted as `identical_steps`.
+- `--images DIR` — PNGs decoded through the VAE, `{model}__{sample}__s{step:03d}.png`. Requires a `vae` entry.
+- Progress goes out as one-line `PROGRESS {...}` JSON, so a WebUI can follow it directly.
+
+The T2 tab in the WebUI runs this tool as a subprocess and shows the result table and images
+(`/api/t2`, `/api/t2/runs`, `/api/t2/result`, `/api/t2/image`). No separate HTML report is produced.
+
+Measured (anima-turbo original vs int8 rowwise GPTQ, 8 steps 512², 2 samples): snr 24.07dB,
+cos 0.9823, rel_rmse 1.33e-01.
 
 ## 2026-12-12 measured results
 

@@ -43,6 +43,12 @@ class ComfyEnv:
             raise ValueError(f"unknown CLIP type {clip_type!r}")
         return comfy.sd.load_clip(ckpt_paths=[str(path)], clip_type=kind, model_options={})
 
+    def load_vae(self, path: str | Path):
+        import comfy.sd
+        import comfy.utils
+
+        return comfy.sd.VAE(sd=comfy.utils.load_torch_file(str(path), safe_load=True))
+
     # -- runtime -----------------------------------------------------------
     def device(self) -> torch.device:
         return self._cm.get_torch_device()

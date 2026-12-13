@@ -27,6 +27,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -185,12 +186,20 @@ class Handler(BaseHTTPRequestHandler):
                 "models_dir": str(CFG.models_dir),
                 "python": sys.executable,
                 "gpu": CFG.gpu,
+                "results_dir": str(CFG.results_dir),
+                "samples": iter_matching(CFG.repo_root / "samples", ("*.json",)),
                 "configs": self._config_names(),
             })
         if url.path == "/api/files":
             return self._api_files(q.get("kind", [""])[0])
         if url.path == "/api/config":
             return self._api_config_get(q.get("name", [""])[0])
+        if url.path == "/api/t2/runs":
+            return self._api_t2_runs()
+        if url.path == "/api/t2/result":
+            return self._api_t2_result(q.get("name", [""])[0])
+        if url.path == "/api/t2/image":
+            return self._api_t2_image(q.get("run", [""])[0], q.get("file", [""])[0])
         return self._json({"error": "not found"}, 404)
 
     def _serve_index(self) -> None:
@@ -234,6 +243,49 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # ---- T2 results --------------------------------------------------------
+    def _api_t2_runs(self) -> None:
+        base = CFG.results_dir
+        runs = []
+        if base.is_dir():
+            for d in sorted(base.iterdir(), reverse=True):
+                f = d / "results.json"
+                if not f.is_file():
+                    continue
+                try:
+                    obj = json.loads(f.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                runs.append({
+                    "name": d.name,
+                    "created": obj.get("created"),
+                    "models": [m.get("name") for m in obj.get("models", [])],
+                    "summary": obj.get("summary", []),
+                    "has_images": bool(obj.get("images")),
+                })
+        return self._json(runs)
+
+    def _api_t2_result(self, name: str) -> None:
+        p = resolve_under(CFG.results_dir, f"{name}/results.json") if name else None
+        if p is None or not p.is_file():
+            return self._json({"error": "result not found"}, 404)
+        try:
+            return self._json(json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError) as exc:
+            return self._json({"error": f"unreadable result: {exc}"}, 500)
+
+    def _api_t2_image(self, run: str, file: str) -> None:
+        p = resolve_under(CFG.results_dir, f"{run}/images/{file}") if run and file else None
+        if p is None or p.suffix.lower() != ".png" or not p.is_file():
+            return self._json({"error": "image not found"}, 404)
+        body = p.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "max-age=3600")
+        self.end_headers()
+        self.wfile.write(body)
+
     # ---- POST --------------------------------------------------------------
     def do_POST(self) -> None:
         url = urlparse(self.path)
@@ -243,6 +295,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_validate()
         if url.path == "/api/run":
             return self._api_run()
+        if url.path == "/api/t2":
+            return self._api_t2()
         if url.path == "/api/cancel":
             return self._api_cancel()
         return self._json({"error": "not found"}, 404)
@@ -345,9 +399,51 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             return self._json(*err)
         argv, verr = self._build_run_argv(payload)
-        if verr:
-            return self._json(verr, 400)
+        if argv is None:
+            return self._json(verr or {"error": "invalid request"}, 400)
+        return self._stream_cli(argv)
 
+    # ---- T2 run ------------------------------------------------------------
+    def _build_t2_argv(self, payload) -> tuple[list[str] | None, dict | None]:
+        if not CFG.comfyui:
+            return None, {"error": "start the server with --comfyui to run T2"}
+        models = payload.get("models") or []
+        if not isinstance(models, list) or len(models) < 2:
+            return None, {"error": "models must name the reference and at least one candidate"}
+        paths: list[str] = []
+        for m in models:
+            p = resolve_under(CFG.models_dir, str(m))
+            if p is None or not p.is_file():
+                return None, {"error": f"invalid model path: {m}"}
+            paths.append(str(p))
+        spec = resolve_under(CFG.repo_root, str(payload.get("input") or ""))
+        if spec is None or not spec.is_file():
+            return None, {"error": "invalid sample spec path"}
+        run = str(payload.get("run") or time.strftime("t2-%Y%m%d-%H%M%S"))
+        out = resolve_under(CFG.results_dir, run)
+        if out is None:
+            return None, {"error": "invalid run name"}
+        argv = [
+            sys.executable, str(CFG.repo_root / "tools" / "compare_latents.py"),
+            paths[0], *paths[1:],
+            "--input", str(spec),
+            "--comfyui", str(CFG.comfyui),
+            "--json", str(out / "results.json"),
+        ]
+        if payload.get("images", True):
+            argv += ["--images", str(out / "images")]
+        return argv, None
+
+    def _api_t2(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        argv, verr = self._build_t2_argv(payload)
+        if argv is None:
+            return self._json(verr or {"error": "invalid request"}, 400)
+        return self._stream_cli(argv)
+
+    def _stream_cli(self, argv: list[str]) -> None:
         with RUN_LOCK:
             if RUN["proc"] is not None and RUN["proc"].poll() is None:
                 return self._json({"error": "a run is already in progress"}, 409)
@@ -380,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
         alive = True
         try:
             alive = sse("cmd", json.dumps({"argv": argv}))
-            for raw in proc.stdout:                       # line-buffered drain
+            for raw in proc.stdout or []:                  # line-buffered drain
                 line = raw.rstrip("\r\n")
                 if line.startswith("PROGRESS "):
                     try:
@@ -408,11 +504,15 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--comfyui", type=Path, default=None, help="optional ComfyUI root")
     ap.add_argument("--models-dir", type=Path, default=Path("/ai/data/sd/models"))
+    ap.add_argument("--results-dir", type=Path, default=None,
+                    help="where T2 runs are stored (default <repo>/t2-results)")
     ap.add_argument("--repo-root", type=Path, default=here.parent)
     args = ap.parse_args()
 
     args.repo_root = args.repo_root.resolve()
     args.models_dir = args.models_dir.resolve()
+    args.results_dir = (args.results_dir or (args.repo_root / "t2-results")).resolve()
+    args.results_dir.mkdir(parents=True, exist_ok=True)
     args.gpu = detect_gpu()
     global CFG
     CFG = args

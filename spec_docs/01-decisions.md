@@ -64,6 +64,8 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 36 | Hessian bundles are lower-triangular + fp16 by default (switch with `--hessian-dtype fp32`); bf16 excluded for poor tail quality |
 | 37 | pinv fallback is forbidden on Cholesky failure — retry with damping raised 10x at a time, and error if it still fails |
 | 38 | Calibration group splitting is automatic (`ΣK²` vs available RAM), forced with `-g N`. Results are bit-identical |
+| 39 | T2 results are viewed in the WebUI; no separate HTML report, the tools emit only JSON + PNG |
+| 40 | T2 sample inputs are `samples/*.json` (clip/vae/samples); metrics cover the latent space only |
 
 ## v2 TODO
 
@@ -72,6 +74,5 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 3. Sequential propagation (block mode) calibration
 4. T2 latent evaluation harness (`tools/compare_latents.py`) — compare against inference results
 5. int8 K-blockwise scales — requires adding ComfyUI/ck formats first
-6. Shrink Hessian bundles: lower-triangular (lossless) + fp16 (decide the default after measuring)
-7. Calibration group splitting — automatic when RAM is short, announced on the console
-8. Lazy loading of Hessian layers — on by default, no option
+
+Done: 6 lower-triangular + fp16 (decision 36) · 7 group splitting (decision 38) · 8 lazy load (no measured gain, reverted)

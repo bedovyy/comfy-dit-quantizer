@@ -1,0 +1,20 @@
+{
+  "clip": {
+    "path": "/ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors",
+    "type": "qwen_image"
+  },
+  "vae": {
+    "path": "/ai/data/sd/models/VAE/qwen_image_vae.safetensors"
+  },
+  "samples": [
+    {
+      "name": "cafe",
+      "prompt": "masterpiece, best quality, score_7, safe, 2girls, two women sitting at a cafe table in a luxurious interior, looking out the window at the rain, rainy street outside, elegant cafe interior, large window, soft warm lighting, detailed background, anime illustration, highres",
+      "negative": "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration",
+      "seed": 39,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    }
+  ]
+}

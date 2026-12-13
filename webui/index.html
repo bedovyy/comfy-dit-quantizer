@@ -14,14 +14,20 @@
 }
 *{box-sizing:border-box}
 html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 var(--sans)}
-header{display:flex;align-items:baseline;gap:12px;padding:10px 14px;
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 var(--sans);
+  display:flex;flex-direction:column}
+header{display:flex;align-items:baseline;gap:12px;padding:10px 14px;flex:0 0 auto;
   border-bottom:1px solid var(--border);background:var(--panel)}
 header h1{font-size:14px;margin:0;color:var(--accent)}
 header .env{color:var(--muted);font:11px var(--mono);overflow:hidden;
   white-space:nowrap;text-overflow:ellipsis}
+nav#tabs{flex:0 0 auto;display:flex;gap:6px;padding:6px 12px 0;background:var(--panel);
+  border-bottom:1px solid var(--border)}
+button.tab{width:auto;flex:0 0 auto;padding:6px 14px;border-bottom:none;margin-bottom:-1px;
+  border-radius:6px 6px 0 0;color:var(--muted)}
+button.tab.active{color:var(--accent);border-color:var(--accent);background:var(--panel2)}
 main{display:grid;grid-template-columns:400px minmax(0,1fr);gap:12px;
-  padding:12px;height:calc(100vh - 41px)}
+  padding:12px;flex:1 1 auto;min-height:0}
 .col{display:flex;flex-direction:column;gap:10px;min-height:0;overflow-y:auto}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:10px}
 .card h2{margin:0 0 8px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
@@ -41,25 +47,38 @@ button:disabled{opacity:.45;cursor:not-allowed}
 button.primary{border-color:var(--accent);color:var(--accent)}
 .btnbar{display:flex;gap:8px}
 .btnbar button{width:auto;flex:1;padding:7px 10px}
-pre#cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
+pre.cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
   border-radius:4px;padding:8px;font:11px/1.5 var(--mono);color:#9ecbff;
   white-space:pre-wrap;word-break:break-all;max-height:120px;overflow:auto}
 /* right column */
-#right{overflow:hidden}
+.rightcol{overflow:hidden}
 #summary{flex:0 0 auto;min-height:0;max-height:26vh;overflow:auto;display:none}
 #summary.ok{border-color:var(--ok)} #summary.err{border-color:var(--err)}
 #summary .verdict{font-weight:600} #summary .verdict.ok{color:var(--ok)} #summary .verdict.err{color:var(--err)}
 #summary ul{margin:4px 0;padding-left:18px;color:var(--err)}
 #summary pre{margin:6px 0 0;font:11px var(--mono);color:var(--muted);white-space:pre-wrap}
-#progwrap{flex:0 0 auto;padding:8px 10px}
-#progbar{height:10px;background:var(--panel2);border:1px solid var(--border);border-radius:5px;overflow:hidden}
-#progfill{height:100%;width:0%;background:linear-gradient(90deg,#1f6feb,#58a6ff);transition:width .2s}
-#progtext{font:11px var(--mono);color:var(--muted);margin-top:4px}
-#console{flex:1 1 auto;min-height:0;background:var(--panel2);border:1px solid var(--border);
+.progwrap{flex:0 0 auto;padding:8px 10px}
+.progbar{height:10px;background:var(--panel2);border:1px solid var(--border);border-radius:5px;overflow:hidden}
+.progfill{height:100%;width:0%;background:linear-gradient(90deg,#1f6feb,#58a6ff);transition:width .2s}
+.progtext{font:11px var(--mono);color:var(--muted);margin-top:4px}
+.console{flex:1 1 auto;min-height:0;background:var(--panel2);border:1px solid var(--border);
   border-radius:6px;padding:8px 10px;overflow-y:auto;font:11.5px/1.5 var(--mono);white-space:pre-wrap;word-break:break-all}
-#console .ln{color:var(--text)}
-#console .sys{color:var(--accent)} #console .err{color:var(--err)} #console .exit{color:var(--warn)}
-#exitline{flex:0 0 auto;font:12px var(--mono);color:var(--muted);min-height:18px}
+.console .ln{color:var(--text)}
+.console .sys{color:var(--accent)} .console .err{color:var(--err)} .console .exit{color:var(--warn)}
+.exitline{flex:0 0 auto;font:12px var(--mono);color:var(--muted);min-height:18px}
+/* result tables / T2 */
+.tbl{width:100%;border-collapse:collapse;font:11.5px var(--mono)}
+.tbl th,.tbl td{border:1px solid var(--border);padding:3px 8px;text-align:left;white-space:nowrap}
+.tbl th{color:var(--muted);font-weight:600;background:var(--panel2)}
+.tbl td.num{text-align:right}
+.tbl tr.click{cursor:pointer}
+.tbl tr.click:hover td,.tbl tr.active td{background:var(--accent-dim)}
+.grp{margin:14px 0 4px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+.muted{color:var(--muted);font:12px var(--mono);padding:3px 0}
+.imggrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;margin:4px 0 8px}
+.imggrid figure{margin:0}
+.imggrid img{width:100%;display:block;border:1px solid var(--border);border-radius:4px;background:var(--panel2)}
+.imggrid figcaption{font:10.5px var(--mono);color:var(--muted);margin-top:3px;word-break:break-all}
 @media (max-width:900px){main{grid-template-columns:1fr;height:auto}}
 </style>
 </head>
@@ -68,7 +87,11 @@ pre#cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
   <h1>comfy-dit-quantizer</h1>
   <span class="env" id="envinfo">loading…</span>
 </header>
-<main>
+<nav id="tabs">
+  <button class="tab active" id="tabQuantize">Quantize</button>
+  <button class="tab" id="tabT2">T2 · latent comparison</button>
+</nav>
+<main id="viewQuantize">
   <!-- ================= left: inputs ================= -->
   <div class="col">
     <div class="card">
@@ -127,7 +150,7 @@ pre#cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
 
     <div class="card">
       <h2>Command preview</h2>
-      <pre id="cmdpreview"></pre>
+      <pre id="cmdpreview" class="cmdpreview"></pre>
     </div>
 
     <div class="btnbar">
@@ -138,14 +161,55 @@ pre#cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
   </div>
 
   <!-- ================= right: output ================= -->
-  <div class="col" id="right">
+  <div class="col rightcol" id="right">
     <div class="card" id="summary"></div>
-    <div class="card" id="progwrap">
-      <div id="progbar"><div id="progfill"></div></div>
-      <div id="progtext">idle</div>
+    <div class="card progwrap" id="progwrap">
+      <div class="progbar"><div class="progfill" id="progfill"></div></div>
+      <div class="progtext" id="progtext">idle</div>
     </div>
-    <div id="console"></div>
-    <div id="exitline"></div>
+    <div class="console" id="console"></div>
+    <div class="exitline" id="exitline"></div>
+  </div>
+</main>
+
+<main id="viewT2" style="display:none">
+  <!-- ================= left: T2 inputs ================= -->
+  <div class="col">
+    <div class="card">
+      <h2>Comparison</h2>
+      <label>Reference model (compared against)</label>
+      <select id="t2Ref"></select>
+      <label>Candidate models (multi-select)</label>
+      <select id="t2Cands" multiple></select>
+      <label>Sample spec (samples/)</label>
+      <select id="t2Samples"></select>
+      <label>Run name (optional)</label>
+      <input id="t2RunName" placeholder="(auto: t2-YYYYmmdd-HHMMSS)" spellcheck="false">
+      <div class="checks">
+        <label><input type="checkbox" id="t2Images" checked> images (decode via VAE)</label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Command preview</h2>
+      <pre id="t2cmdpreview" class="cmdpreview"></pre>
+    </div>
+
+    <div class="btnbar">
+      <button id="t2Run" class="primary">Run comparison</button>
+    </div>
+  </div>
+
+  <!-- ================= right: T2 results ================= -->
+  <div class="col rightcol">
+    <div class="card" id="t2runs" style="flex:0 0 auto;max-height:32vh;overflow:auto"></div>
+    <div class="card" id="t2detail" style="flex:1 1 auto;min-height:0;overflow:auto"></div>
+    <div class="card progwrap">
+      <div class="progbar"><div class="progfill" id="t2progfill"></div></div>
+      <div class="progtext" id="t2progtext">idle</div>
+    </div>
+    <div class="console" id="t2console"></div>
+    <div class="exitline" id="t2exitline"></div>
   </div>
 </main>
 
@@ -156,20 +220,37 @@ const els = {};
 for (const id of ["envinfo","models","clip","dst","config","configText","policy","scale",
   "algorithm","metrics","downcast","failUnder","hessianLoad","requantize","quiet","test",
   "verbose","cmdpreview","validate","run","cancel","saveCfg","reloadCfg","summary",
-  "progfill","progtext","console","exitline"]) els[id] = $(id);
+  "progfill","progtext","console","exitline",
+  "tabQuantize","tabT2","viewQuantize","viewT2","t2Ref","t2Cands","t2Samples","t2RunName",
+  "t2Images","t2cmdpreview","t2Run","t2runs","t2detail","t2progfill","t2progtext",
+  "t2console","t2exitline"]) els[id] = $(id);
 
-let running = false, stickScroll = true;
-els.console.addEventListener("scroll", () => {
-  stickScroll = els.console.scrollHeight - els.console.scrollTop - els.console.clientHeight < 40;
-});
+let running = false, stickScroll = true, view = "quantize";
+function onConsoleScroll() {
+  stickScroll = this.scrollHeight - this.scrollTop - this.clientHeight < 40;
+}
+els.console.addEventListener("scroll", onConsoleScroll);
+els.t2console.addEventListener("scroll", onConsoleScroll);
 
 function log(text, cls) {
+  const box = view === "t2" ? els.t2console : els.console;
   const d = document.createElement("div");
   d.className = "ln " + (cls || "");
   d.textContent = text;
-  els.console.appendChild(d);
-  if (stickScroll) els.console.scrollTop = els.console.scrollHeight;
+  box.appendChild(d);
+  if (stickScroll) box.scrollTop = box.scrollHeight;
 }
+
+// ---------- view tabs ----------
+function showView(v) {
+  view = v;
+  els.viewQuantize.style.display = v === "quantize" ? "" : "none";
+  els.viewT2.style.display = v === "t2" ? "" : "none";
+  els.tabQuantize.classList.toggle("active", v === "quantize");
+  els.tabT2.classList.toggle("active", v === "t2");
+}
+els.tabQuantize.addEventListener("click", () => showView("quantize"));
+els.tabT2.addEventListener("click", () => showView("t2"));
 
 // ---------- env / files / config ----------
 async function getJSON(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + " -> " + r.status); return r.json(); }
@@ -180,6 +261,7 @@ async function loadEnv() {
     els.envinfo.textContent = `${e.repo_root} · models: ${e.models_dir}` +
       `${e.gpu ? " · gpu: " + e.gpu : ""} · ${e.configs.length} configs`;
     fillSelect(els.config, e.configs, els.configText);
+    fillSelect(els.t2Samples, e.samples || []);
     loadConfig(els.config.value);
   } catch (err) { els.envinfo.textContent = "env error: " + err.message; }
 }
@@ -195,7 +277,8 @@ function fillSelect(sel, items, followText) {
 }
 
 async function loadFiles() {
-  for (const [sel, kind] of [[els.models, "models"], [els.clip, "clip"], [els.config, "config"]]) {
+  for (const [sel, kind] of [[els.models, "models"], [els.clip, "clip"], [els.config, "config"],
+                             [els.t2Ref, "models"], [els.t2Cands, "models"]]) {
     try {
       const items = await getJSON("/api/files?kind=" + kind);
       fillSelect(sel, items, sel === els.config ? els.configText : null);
@@ -316,7 +399,8 @@ els.run.addEventListener("click", async () => {
   setRunning(false);
 });
 
-async function readSSE(body) {
+async function readSSE(body, onFrame) {
+  const handle = onFrame || handleFrame;
   const reader = body.getReader(), dec = new TextDecoder();
   let buf = "";
   for (;;) {
@@ -325,13 +409,13 @@ async function readSSE(body) {
     buf += dec.decode(value, {stream: true});
     let i;
     while ((i = buf.indexOf("\n\n")) >= 0) {
-      handleFrame(buf.slice(0, i));
+      handle(buf.slice(0, i));
       buf = buf.slice(i + 2);
     }
   }
 }
 
-function handleFrame(frame) {
+function parseFrame(frame) {
   let ev = "message", data = [];
   for (const line of frame.split("\n")) {
     if (line.startsWith("event:")) ev = line.slice(6).trim();
@@ -340,6 +424,11 @@ function handleFrame(frame) {
   const text = data.join("\n");
   let obj = null;
   try { obj = JSON.parse(text); } catch (_) {}
+  return {ev, text, obj};
+}
+
+function handleFrame(frame) {
+  const {ev, text, obj} = parseFrame(frame);
   if (ev === "log") log(obj !== null ? obj : text);
   else if (ev === "cmd" && obj) els.cmdpreview.textContent = (obj.argv || []).join(" ");
   else if (ev === "progress" && obj) {
@@ -363,14 +452,184 @@ els.cancel.addEventListener("click", async () => {
 function setRunning(on) {
   running = on;
   els.run.disabled = on;
+  els.t2Run.disabled = on;
   els.cancel.disabled = !on;
   els.config.disabled = on;
+}
+
+// ---------- T2: number formatting ----------
+const isNil = (v) => v === null || v === undefined || !Number.isFinite(Number(v));
+const sci = (v) => isNil(v) ? "–" :
+  Number(v).toExponential(2).replace(/e([+-])(\d)$/, "e$10$2");
+const fix = (v, d) => isNil(v) ? "–" : Number(v).toFixed(d);
+const FMT = {mse: sci, mae: sci, max: sci, rel_rmse: sci,
+  snr_db: (v) => fix(v, 2), cos: (v) => fix(v, 6),
+  var_ratio: (v) => fix(v, 3), outlier_pct: (v) => fix(v, 4)};
+const METRICS_COLS = ["mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outlier_pct"];
+const metricTds = (row, cols) => cols.map(c => `<td class="num">${FMT[c](row[c])}</td>`).join("");
+
+// ---------- T2: run / SSE ----------
+const t2State = {runs: [], selected: null};
+
+els.t2Run.addEventListener("click", async () => {
+  if (running) return;
+  if (!els.t2Ref.value) { log("select a reference model", "err"); return; }
+  const cands = [...els.t2Cands.selectedOptions].map(o => o.value);
+  if (!cands.length) { log("select at least one candidate model", "err"); return; }
+  if (!els.t2Samples.value) { log("select a sample spec", "err"); return; }
+  const payload = {models: [els.t2Ref.value, ...cands],
+    input: "samples/" + els.t2Samples.value, images: els.t2Images.checked};
+  const runName = els.t2RunName.value.trim();
+  if (runName) payload.run = runName;
+  setRunning(true);
+  els.t2progfill.style.width = "0%";
+  els.t2progtext.textContent = "starting…";
+  els.t2exitline.textContent = "";
+  log("── t2 run: POST /api/t2 " + JSON.stringify(payload), "sys");
+  try {
+    const res = await fetch("/api/t2", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload)});
+    if (res.status === 409) { log("server: a run is already in progress", "err"); setRunning(false); return; }
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}));
+      log("server: " + (j.error || res.status), "err"); setRunning(false); return;
+    }
+    await readSSE(res.body, t2Frame);
+  } catch (err) { log("stream error: " + err.message, "err"); }
+  setRunning(false);
+});
+
+function t2Frame(frame) {
+  const {ev, text, obj} = parseFrame(frame);
+  if (ev === "log") log(obj !== null ? obj : text);
+  else if (ev === "cmd" && obj) els.t2cmdpreview.textContent = (obj.argv || []).join(" ");
+  else if (ev === "progress" && obj) {
+    const pct = obj.total ? Math.min(100, Math.round(100 * obj.done / obj.total)) : 0;
+    els.t2progfill.style.width = pct + "%";
+    els.t2progtext.textContent = `${pct}%  ${obj.done}/${obj.total}  ${obj.model || ""}/${obj.sample || ""}` +
+      `${obj.seconds !== undefined ? "  " + obj.seconds + "s" : ""}`;
+  }
+  else if (ev === "done") {
+    const code = obj ? obj.exit_code : "?";
+    els.t2exitline.textContent = "exit code: " + code;
+    els.t2progtext.textContent = code === 0 ? "done" : "finished with errors";
+    log(`── t2 process exited with code ${code}`, code === 0 ? "sys" : "exit");
+    if (code === 0) loadT2Runs();
+  }
+}
+
+// ---------- T2: runs list + result rendering ----------
+async function loadT2Runs() {
+  try { t2State.runs = await getJSON("/api/t2/runs"); }
+  catch (err) { t2State.runs = []; log("load t2 runs failed: " + err.message, "err"); }
+  renderT2Runs();
+}
+
+function renderT2Runs() {
+  const box = els.t2runs;
+  const cols = ["mse", "rel_rmse", "snr_db", "cos"];
+  let html = "<h2>Runs</h2>";
+  if (!t2State.runs.length) {
+    box.innerHTML = html + '<div class="muted">no runs yet — start a comparison to populate this table.</div>';
+    return;
+  }
+  html += '<table class="tbl"><thead><tr><th>run</th><th>created</th><th>models</th>' +
+    cols.map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
+  for (const r of t2State.runs) {
+    const sm = (r.summary && r.summary.length) ? r.summary : [{}];
+    const active = r.name === t2State.selected ? " active" : "";
+    sm.forEach((s, i) => {
+      html += `<tr class="click${active}" data-run="${escapeHtml(String(r.name))}">`;
+      if (i === 0) {
+        html += `<td rowspan="${sm.length}">${escapeHtml(String(r.name))}` +
+          (r.has_images ? ' <span class="muted">+img</span>' : "") + "</td>" +
+          `<td rowspan="${sm.length}">${escapeHtml(String(r.created || ""))}</td>` +
+          `<td rowspan="${sm.length}">${escapeHtml((r.models || []).map(String).join(", "))}</td>`;
+      }
+      html += cols.map(c => `<td class="num">${FMT[c](s[c])}</td>`).join("") + "</tr>";
+    });
+  }
+  html += "</tbody></table>";
+  box.innerHTML = html;
+  box.querySelectorAll("tr.click").forEach(tr =>
+    tr.addEventListener("click", () => selectT2Run(tr.dataset.run)));
+}
+
+function selectT2Run(name) {
+  t2State.selected = name;
+  renderT2Runs();
+  loadT2Result(name);
+}
+
+async function loadT2Result(name) {
+  els.t2detail.innerHTML = '<div class="muted">loading ' + escapeHtml(name) + "…</div>";
+  let res;
+  try { res = await getJSON("/api/t2/result?name=" + encodeURIComponent(name)); }
+  catch (err) {
+    els.t2detail.innerHTML = '<div class="muted">load failed: ' + escapeHtml(err.message) + "</div>";
+    return;
+  }
+  els.t2detail.innerHTML = renderT2Result(name, res);
+  els.t2detail.scrollTop = 0;
+}
+
+const stepOf = (f) => { const m = /s(\d+)\.png$/i.exec(String(f)); return m ? Number(m[1]) : -1; };
+
+function renderT2Result(name, res) {
+  let h = `<h2>${escapeHtml(name)}</h2>`;
+  h += `<div class="muted">vs reference ${escapeHtml(String(res.reference || "?"))}` +
+    ` · created ${escapeHtml(String(res.created || "?"))}` +
+    ` · ${(res.samples || []).length} sample(s)` +
+    ` · skipped ${res.identical_steps || 0} identical step(s)</div>`;
+
+  if ((res.summary || []).length) {
+    h += '<div class="grp">Summary (mean over steps)</div><table class="tbl"><thead><tr><th>model</th>' +
+      METRICS_COLS.map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
+    for (const s of res.summary)
+      h += `<tr><td>${escapeHtml(String(s.model))}</td>${metricTds(s, METRICS_COLS)}</tr>`;
+    h += "</tbody></table>";
+  } else h += '<div class="muted">no summary metrics.</div>';
+
+  const rows = (res.rows || []).slice().sort((a, b) =>
+    String(a.model).localeCompare(String(b.model)) ||
+    String(a.sample).localeCompare(String(b.sample)) || Number(a.step) - Number(b.step));
+  h += '<div class="grp">Per-sample / per-step</div>';
+  if (!rows.length) h += '<div class="muted">no per-step rows.</div>';
+  else {
+    h += '<table class="tbl"><thead><tr><th>model</th><th>sample</th><th>step</th>' +
+      METRICS_COLS.map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
+    for (const r of rows)
+      h += `<tr><td>${escapeHtml(String(r.model))}</td><td>${escapeHtml(String(r.sample))}</td>` +
+        `<td>${escapeHtml(String(r.step))}</td>${metricTds(r, METRICS_COLS)}</tr>`;
+    h += "</tbody></table>";
+  }
+
+  const imgs = res.images || {};
+  for (const model of Object.keys(imgs).sort()) {
+    for (const sample of Object.keys(imgs[model]).sort()) {
+      const files = (imgs[model][sample] || []).slice()
+        .sort((a, b) => stepOf(a) - stepOf(b) || String(a).localeCompare(String(b)));
+      if (!files.length) continue;
+      h += `<div class="grp">${escapeHtml(model)} / ${escapeHtml(sample)}</div><div class="imggrid">`;
+      for (const f of files) {
+        const m = /s(\d+)\.png$/i.exec(String(f));
+        const cap = `${model} / ${sample} / step ${m ? Number(m[1]) : "?"}`;
+        const e = escapeHtml(cap);
+        h += `<figure><img src="/api/t2/image?run=${encodeURIComponent(name)}&file=${encodeURIComponent(f)}"` +
+          ` loading="lazy" alt="${e}"><figcaption>${e}</figcaption></figure>`;
+      }
+      h += "</div>";
+    }
+  }
+  return h;
 }
 
 // ---------- boot ----------
 loadEnv();
 loadFiles();
 updatePreview();
+loadT2Runs();
+els.t2cmdpreview.textContent = "POST /api/t2 — argv appears here once the run starts";
 </script>
 </body>
 </html>

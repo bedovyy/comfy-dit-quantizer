@@ -1,0 +1,27 @@
+{
+  "clip": {
+    "path": "/ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors",
+    "type": "qwen_image"
+  },
+  "vae": {
+    "path": "/ai/data/sd/models/VAE/qwen_image_vae.safetensors"
+  },
+  "samples": [
+    {
+      "name": "fox",
+      "prompt": "a red fox sitting in a snowy forest, cinematic light, detailed fur",
+      "seed": 0,
+      "steps": 8,
+      "width": 512,
+      "height": 512
+    },
+    {
+      "name": "city",
+      "prompt": "a rainy city street at night, neon signs reflected in puddles",
+      "seed": 1,
+      "steps": 8,
+      "width": 512,
+      "height": 512
+    }
+  ]
+}
