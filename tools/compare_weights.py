@@ -13,8 +13,8 @@ import torch
 from safetensors import safe_open
 
 sys.path.insert(0, ".")
-from ditquant.quant_type import by_format  # noqa: E402
 from ditquant.ptq.hessian import load_bundle  # noqa: E402
+from ditquant.quant_type import by_format  # noqa: E402
 from ditquant.source import Source  # noqa: E402
 
 

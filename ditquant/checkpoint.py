@@ -56,7 +56,7 @@ class Writer:
     def verify(self) -> list[str]:
         """Structural check of the output before it is written."""
         problems = []
-        for layer, conf in self.layers.items():
+        for layer in self.layers:
             if not any(k.startswith(f"{layer}.weight") for k in self.tensors):
                 problems.append(f"{layer}: metadata entry without weights")
         for key in self.tensors:

@@ -3,3 +3,8 @@ out/
 hessians/
 *.safetensors
 configs/_*.yaml
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/

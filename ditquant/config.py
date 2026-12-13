@@ -9,7 +9,10 @@ from pathlib import Path
 import torch
 import yaml
 
-from .quant_type import QuantContext, get as get_type, names as type_names
+from .ptq.algo import names as algorithm_names
+from .quant_type import QuantContext
+from .quant_type import get as get_type
+from .quant_type import names as type_names
 
 CONTAINERS = ("comfy_quant", "metadata")
 DEFAULT = ("keep", "error")
@@ -196,11 +199,9 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
         raise ConfigError(f"scale: {base.scale!r} unknown")
     # Ask the registry, not a copy of it: adding an algorithm should not need a
     # second list kept in sync here.
-    from .ptq import algo
-
-    if base.algorithm != "rtn" and base.algorithm not in algo.names():
+    if base.algorithm != "rtn" and base.algorithm not in algorithm_names():
         raise ConfigError(
-            f"algorithm: {base.algorithm!r} unknown (known: rtn, {', '.join(algo.names())})"
+            f"algorithm: {base.algorithm!r} unknown (known: rtn, {', '.join(algorithm_names())})"
         )
 
     rules = raw.get("rules") or []

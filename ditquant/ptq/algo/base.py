@@ -15,6 +15,28 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
+
+
+def inverse(H: torch.Tensor, damp: float, tries: int = 5) -> torch.Tensor:
+    """Cholesky inverse with escalating damping.
+
+    H can be near singular (wide dynamic range, correlated activations), and a
+    perturbation as small as bf16 rounding is enough to make the damped matrix
+    indefinite. pinv is not a fallback: its off-diagonals blow up and the column
+    updates diverge into garbage. Damping harder instead, and say so.
+    """
+    k = H.shape[0]
+    eye = torch.eye(k, dtype=H.dtype, device=H.device)
+    base = float(torch.diagonal(H).mean())
+    for i in range(tries):
+        try:
+            d = H + eye * (damp * base * 10.0**i)
+            return torch.cholesky_inverse(torch.linalg.cholesky(d)).float()
+        except Exception:
+            continue
+    raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
+
 
 class Algorithm:
     name: str = ""

@@ -8,27 +8,7 @@ from __future__ import annotations
 
 import torch
 
-from .base import Algorithm
-
-
-def _inverse(H: torch.Tensor, damp: float, tries: int = 5) -> torch.Tensor:
-    """Cholesky inverse with escalating damping.
-
-    H can be near singular (wide dynamic range, correlated activations), and a
-    perturbation as small as bf16 rounding is enough to make the damped matrix
-    indefinite. pinv is not a fallback: its off-diagonals blow up and the
-    column updates diverge into garbage. Damping harder instead, and say so.
-    """
-    k = H.shape[0]
-    eye = torch.eye(k, dtype=H.dtype, device=H.device)
-    base = float(torch.diagonal(H).mean())
-    for i in range(tries):
-        try:
-            d = H + eye * (damp * base * 10.0**i)
-            return torch.cholesky_inverse(torch.linalg.cholesky(d)).float()
-        except Exception:
-            continue
-    raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
+from .base import Algorithm, inverse
 
 
 def _loop(W: torch.Tensor, Hinv: torch.Tensor, qtype, grid, block: int, carry: bool) -> torch.Tensor:
@@ -68,7 +48,7 @@ class GPTQ(Algorithm):
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
-        return _inverse(H.double(), self.damp)
+        return inverse(H.double(), self.damp)
 
     def run(self, w, grid, qtype, state):
         return _loop(w.detach().float().clone(), state, qtype, grid, self.block, self.carry).to(w.dtype)
@@ -90,5 +70,5 @@ def gptq(
     k = W.shape[1]
     if H.shape != (k, k):
         raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
-    Hinv = _inverse(H.double(), damp)
+    Hinv = inverse(H.double(), damp)
     return _loop(W, Hinv, qtype, grid, block, carry).to(w.dtype)

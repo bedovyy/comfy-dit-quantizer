@@ -9,7 +9,9 @@ import sys
 from . import __version__
 from . import config as cfgmod
 from .config import ConfigError
-from .quant_type import UnsupportedError, get as get_type, names as type_names
+from .quant_type import UnsupportedError
+from .quant_type import get as get_type
+from .quant_type import names as type_names
 
 
 def build_parser() -> argparse.ArgumentParser:

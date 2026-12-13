@@ -5,7 +5,6 @@ import importlib
 import pkgutil
 
 from .base import (  # noqa: F401
-    ALGORITHMS,
     SCALES,
     QuantContext,
     QuantType,
@@ -21,7 +20,6 @@ for _mod in pkgutil.iter_modules(__path__):
         importlib.import_module(f"{__name__}.{_mod.name}")
 
 __all__ = [
-    "ALGORITHMS",
     "SCALES",
     "QuantContext",
     "QuantType",

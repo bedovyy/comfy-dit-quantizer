@@ -7,7 +7,7 @@ from comfy_kitchen import dequantize_nvfp4, quantize_nvfp4
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreNVFP4Layout
 
 from ..scale import resolve
-from .base import QuantContext, QuantType, register
+from .base import QuantType, register
 
 F8_MAX = 448.0
 F4_MAX = 6.0

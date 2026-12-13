@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 
-from ditquant.ptq import _estimate_bytes, _passes, _split
+from ditquant.ptq.calibration import _estimate_bytes, _passes, _split
 
 
 class EstimateTest(unittest.TestCase):

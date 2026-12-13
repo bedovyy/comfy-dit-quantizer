@@ -30,7 +30,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, urlparse
 
 # ---------------------------------------------------------------------------
 # Global state
@@ -147,7 +147,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- low-level helpers -------------------------------------------------
     def log_message(self, format: str, *args) -> None:  # compact logs
-        sys.stderr.write("[webui] %s %s\n" % (self.address_string(), format % args))
+        sys.stderr.write(f"[webui] {self.address_string()} {format % args}\n")
 
     def _json(self, obj, status: int = 200) -> None:
         body = json.dumps(obj).encode("utf-8")
@@ -467,7 +467,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def sse(event: str, data: str) -> bool:
             try:
-                self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode("utf-8"))
+                self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode())
                 self.wfile.flush()
                 return True
             except (BrokenPipeError, ConnectionResetError, OSError):

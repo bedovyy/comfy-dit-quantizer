@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "comfy-dit-quantizer"
+version = "0.2.0"
+description = "Quantize ComfyUI diffusion models into checkpoints ComfyUI can load"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+# comfy_kitchen is deliberately absent: it ships inside ComfyUI's own venv and is
+# not installable from an index. Everything runs against that interpreter.
+dependencies = [
+    "torch>=2.4",
+    "pyyaml>=6",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6", "import-linter>=2"]
+
+[project.scripts]
+ditquant = "ditquant.cli:main"
+
+[tool.setuptools]
+packages = ["ditquant", "ditquant.ptq", "ditquant.ptq.algo", "ditquant.quant_type", "ditquant.scale"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+exclude = [".git", "out", "hessians"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+# Long lines are the norm in the measured-example comments; the cap that matters
+# here is McCabe-style function length, which ruff's PLR rules would cover.
+ignore = ["E501", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402"]
+
+[tool.importlinter]
+root_package = "ditquant"
+
+# The layer order spec_docs/02 declares, enforced instead of remembered.
+[[tool.importlinter.contracts]]
+name = "core does not import its consumers"
+type = "layers"
+layers = [
+    "ditquant.cli",
+    "ditquant.pipeline",
+    "ditquant.policy",
+    "ditquant.checkpoint",
+    "ditquant.metrics",
+    "ditquant.source",
+    "ditquant.quant_type",
+    "ditquant.scale",
+]
+
+[[tool.importlinter.contracts]]
+name = "algorithms do not reach into the pipeline"
+type = "forbidden"
+source_modules = ["ditquant.ptq.algo"]
+forbidden_modules = ["ditquant.pipeline", "ditquant.cli", "ditquant.config"]

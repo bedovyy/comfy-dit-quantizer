@@ -1,5 +1,6 @@
 import json
 import sys
+
 from safetensors import safe_open
 
 target_keywords = ['input_scale', 'scale_input', 'weight_scale_2', 'weight_scale', 'scale_weight', 'comfy_quant']

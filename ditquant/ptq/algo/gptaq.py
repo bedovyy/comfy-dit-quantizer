@@ -31,8 +31,7 @@ from __future__ import annotations
 
 import torch
 
-from .base import Algorithm
-from .gptq import _inverse
+from .base import Algorithm, inverse
 
 
 def _sqrt_of_inverse(Hinv: torch.Tensor) -> torch.Tensor:
@@ -87,7 +86,7 @@ class GPTAQ(Algorithm):
         dXXT = extra["dXXT"]
         if dXXT.shape != (k, k):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
-        Hinv = _inverse(H.double(), self.damp)
+        Hinv = inverse(H.double(), self.damp)
         P = correction(dXXT, Hinv, self.alpha)
         return Hinv, self._trust_region(w, P, extra.get("grid_step")), H, dXXT
 

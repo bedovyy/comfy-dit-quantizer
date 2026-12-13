@@ -56,31 +56,42 @@ class QuantType:
     name: str                      # the policy value in the config
     comfy_format: str              # comfy_quant "format"
     scales: frozenset[str]         # {"amax","mse","percentile"} / {"amax","none"}
-    algorithms: frozenset[str]     # {"rtn"} / {"rtn","gptq"}
+    algorithms: frozenset[str]     # informational only: the real gate is family-based (see below)
+    algo_block: int | None         # algorithm column-block cap (block-scale formats)
     offline: bool                  # offline calibration required → error
 
     def check(ctx)                          # config validation (with error messages)
     def make_scale(w, ctx) -> Tensor        # scalar or [N,1]
+    def freeze(w, ctx) -> grid              # freeze the grid before the loop (default: make_scale)
+    def quantize_block(w, grid, col=None) -> Tensor  # one column, fixed grid
     def quantize(w, ctx, *, scale=None, prepared=False) -> QuantizedTensor
-    def quantize_block(w[N], scale) -> Tensor   # GPTQ inner loop (fixed scale)
-    def rotation(k, ctx) -> Tensor | None       # convrot family only
+    def grid_step(grid) -> float | None     # actual step size used by the trust region
+    def refit_channel(w, wq, H) -> (Tensor, Tensor) | None  # absorb the fp32 channel scale
+    def rotation(k, ctx) -> Tensor | None   # convrot family only
     def comfy_conf(qt) -> dict
-    def state_dict(qt, prefix) -> dict          # key convention owned by ck
+    def state_dict(qt, prefix) -> dict      # key convention owned by ck
     @classmethod load(prefix, get, conf) -> Tensor   # --requantize
 ```
 
-## Format matrix (v1)
+A format joins the algorithm axis under three conditions: `freeze` hands back a grid,
+`quantize_block` receives **one column**, and `quantize(..., prepared=True)` stores the codes
+chosen by the loop. `algorithms` is now informational, and the gate is decided by
+`algorithm_family()` (e.g., ldlq/gptaq → gptq family).
+`tests/check_matrix.py` runs every format × algorithm × scale combination through the real path.
+
+## Format matrix
 
 | policy | comfy format | scale | algorithm | notes |
 |---|---|---|---|---|
-| `float8_e4m3fn` / `float8_e5m2` | same | amax/mse/percentile | rtn/gptq | scale injection possible |
-| `int8_tensorwise` | int8_tensorwise | ditto | rtn/gptq | |
-| `int8_rowwise` | int8_tensorwise | ditto | rtn/gptq | amax delegated to ck, otherwise three local lines |
-| `int8_convrot` | int8_tensorwise + convrot | ditto | rtn/gptq | rotation via ck `rotate_int8_convrot_weight` |
-| `nvfp4` | nvfp4 | ditto (tensor scale) | rtn | block scale handled by the kernel |
-| `mxfp8` | mxfp8 | amax/none | rtn | E8M0, decided by the kernel |
-| `convrot_w4a4` | convrot_w4a4 | amax/none | rtn | |
-| `w3a8`/`w4a8`/`w5a8`/`w6a8` | w3a8_int8/asym_w4a8_int8/… | amax/none | rtn | symmetric forced |
+| `float8_e4m3fn` / `float8_e5m2` | same | amax/mse/percentile | rtn/gptq family | scale injection possible |
+| `int8_tensorwise` | int8_tensorwise | ditto | rtn/gptq family | |
+| `int8_rowwise` | int8_tensorwise | ditto | rtn/gptq family | amax delegated to ck, otherwise three local lines |
+| `int8_convrot` | int8_tensorwise + convrot | ditto | rtn/gptq family | per_channel(rowwise) + rotation |
+| `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | block scale handled by the kernel, `algo_block=16` |
+| `mxfp8` | mxfp8 | amax/none | rtn/gptq family | E8M0, `algo_block=32` |
+| `convrot_w4a4` | convrot_w4a4 | amax/none | rtn/gptq family | |
+| `w3a8` / `w4a8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=16` |
+| `w5a8` / `w6a8` | w5a8_int8 / w6a8_int8 | amax/none | rtn only | uniform storage: no level table |
 | `awq_w4a16`/`svdquant_w4a4`/`mxfp4` | — | — | — | validation error |
 
 ## Error policy

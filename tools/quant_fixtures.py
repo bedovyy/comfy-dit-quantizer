@@ -131,7 +131,7 @@ def main() -> int:
         raise SystemExit(f"{manifest_path}: no layers recorded, nothing to check")
     saved = manifest["config"]
     ok = True
-    for layer, entry in manifest["layers"].items():
+    for layer in manifest["layers"]:
         w = load_file(str(out / f"{layer}.w.safetensors"))["w"]
         H = load_file(str(out / f"{layer}.H.safetensors"))["H"]
         want = load_file(str(out / f"{layer}.qt.safetensors"))["qt"]

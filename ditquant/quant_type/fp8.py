@@ -6,7 +6,7 @@ from comfy_kitchen import dequantize_per_tensor_fp8, quantize_per_tensor_fp8
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreFP8Layout
 
 from ..scale import resolve
-from .base import QuantContext, QuantType, register
+from .base import QuantType, register
 
 
 class _FP8(QuantType):

@@ -1,5 +1,8 @@
 # TODO
 
+Architecture review follow-ups and the open questions behind them. Lives here
+rather than at the repo root so the decisions and the work left are read together.
+
 ## Done
 
 - [x] Algorithm axis split from the format axis (`rtn` / `gptq` / `ldlq` / `gptaq`)

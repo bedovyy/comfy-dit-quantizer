@@ -12,7 +12,7 @@ from .checkpoint import Writer
 from .config import Config, ConfigError
 from .metrics import compare, storage_bits, summary
 from .policy import Plan
-from .quant_type import QuantContext, QuantType, UnsupportedError
+from .quant_type import QuantContext, QuantType
 from .source import Source
 
 QUANT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -234,7 +234,7 @@ def _run_sequential(
     """
     from .ptq import inputs
     from .ptq.comfy_env import ComfyEnv
-    from .ptq.hooks import HessianCollector, resolve_modules
+    from .ptq.hooks import HessianCollector
 
     cal = cfg.calibration or {}
     comfyui = cal.get("comfyui_path")
@@ -378,7 +378,9 @@ def _run_sequential(
                     quiet,
                 )
             env.unload()
-            del model
+            # Drop the reference so the allocator can have the weights back;
+            # `del` here makes pyflakes treat the closure's use as undefined.
+            model = None
 
     return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started)
 
@@ -442,7 +444,7 @@ def run(
             hess = load_bundle(hessian_dir)
             log(f"hessians: {len(hess)} layers from {hessian_dir}", quiet)
         if calibrate_only:
-            from .ptq import calibrate
+            from .ptq.calibration import calibrate
 
             calibrate(
                 cfg, srcs[0], hessian_dir, quiet=quiet, dtype=hessian_dtype, groups=groups

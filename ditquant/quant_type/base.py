@@ -1,14 +1,14 @@
 """QuantType contract: one file per comfy_kitchen storage format."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 import torch
 from comfy_kitchen.tensor import QuantizedTensor
 
 SCALES = ("amax", "mse", "percentile", "none")
-ALGORITHMS = ("rtn", "gptq")
 
 #: Algorithm name -> the capability a format must have. Everything that drives
 #: `quantize_block` shares the "gptq" family, so a format declares the family

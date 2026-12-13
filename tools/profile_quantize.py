@@ -71,7 +71,7 @@ def main() -> int:
         x = torch.randn(4096, in_dim, generator=g).to(device, torch.bfloat16)
         H = (x.T.float() @ x.float()).cpu()
 
-        dt, _ = timeit(lambda: qt.freeze(w, ctx))
+        dt, _ = timeit(lambda w=w: qt.freeze(w, ctx))
         totals["freeze"] += dt
 
         dt, _ = timeit(lambda: qt.rotation(in_dim, ctx))
@@ -81,10 +81,14 @@ def main() -> int:
         Hr = (a.T.float() @ H.to(device) @ a.float()).cpu()
 
         algorithm = algos.get(args.algo, block=args.block)
-        dt, state = timeit(lambda: algorithm.prepare(wr, Hr.to(device)))
+        dt, state = timeit(lambda algorithm=algorithm, wr=wr, Hr=Hr: algorithm.prepare(wr, Hr.to(device)))
         totals["inverse"] += dt
 
-        dt, _ = timeit(lambda: algorithm.run(wr, qt.freeze(w, ctx), qt, state))
+        dt, _ = timeit(
+            lambda algorithm=algorithm, wr=wr, w=w, state=state: algorithm.run(
+                wr, qt.freeze(w, ctx), qt, state
+            )
+        )
         totals["loop"] += dt
         print(f"  layer {i}: loop {dt:6.2f}s   gpu {gpu_util()}")
 

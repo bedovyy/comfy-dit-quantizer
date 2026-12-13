@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 
 from .config import Config, ConfigError, Rule
-from .quant_type import QuantContext, QuantType, get as get_type
+from .quant_type import QuantContext, QuantType
+from .quant_type import get as get_type
 
 
 class Plan:
