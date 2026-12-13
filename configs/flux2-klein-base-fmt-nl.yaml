@@ -1,0 +1,16 @@
+scale: amax
+scope: ["double_blocks.", "single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
+rules:
+  - {match: ["double_blocks", "single_blocks"], policy: "int8_convrot"}
+algorithm: gptq
+calibration:
+  comfyui_path: /home/bedovyy/Servers/ComfyUI
+  clip:
+    path: /ai/data/sd/models/text_encoders/qwen_3_4b.safetensors
+    type: flux2
+  prompts: /ai/ditquant/prompts/calib-nl.txt
+  steps: 8
+  resolution: 1024
+  max_gb: 16
+  actorder: true
+  save: /ai/ditquant/hessians/flux-fmt-nl

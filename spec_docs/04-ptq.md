@@ -393,6 +393,37 @@ the correction fit a wider distribution than any single prompt actually has.
 The 1-vs-4 gap is inside the prompt-to-prompt spread, but 8 is clearly worse.
 Keep `--per-block 1`.
 
+### That was w4a4 on turbo. At int8 on base 1.0 it reverses.
+
+Repeated after `carry` and `act-order` landed, on base 1.0 at int8 with 64
+held-out prompts (16 prompts cannot resolve this; the per-prompt spread of paired
+SNR is ~3 dB):
+
+| build | samples per linear | distinct prompts | snr_db |
+|---|---|---|---|
+| `--per-block 1`, 64-prompt file | 208 | 26 | 38.53 |
+| `--per-block 2` | 416 | 52 | 38.85 |
+| `--per-block 4` | 832 | 64 | **39.32** |
+| `--per-block 4`, 20-prompt file | 832 | 20 | 38.96 |
+
+Paired: 4x samples +0.78 dB (40/64, p=0.060), and at a fixed sample count the
+longer prompt file is +0.46 dB (40/64, p=0.060). Both are at the edge of what 64
+prompts can resolve, so treat this as a direction rather than a settled number --
+but it points opposite to the turbo result, and the honest reading is that the
+optimum depends on bit width and model. Do not port `per_block` between them
+without measuring.
+
+One part is not ambiguous: **lengthening the prompt file is free.** The sample
+count is `blocks x per_block x steps`; the file only decides which prompts get
+drawn, because the pipeline walks it with `(gi * per_block) % len(prompts)`. A
+longer file buys diversity at no extra calibration cost, so the shipped default
+is 64 prompts.
+
+Also note `mean_sqnr` moved the wrong way across this sweep (39.19 -> 38.88 dB
+while end-to-end went 38.53 -> 39.32). Calibration size cannot be picked by
+watching the layer metric.
+
+
 ## Where the time goes, and what a faster loop would have to preserve
 
 Per layer of `blocks.N.self_attn.q_proj` (2048x2048, int8_convrot, gptq, measured

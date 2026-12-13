@@ -6,6 +6,8 @@ from pathlib import Path
 
 import torch
 
+from .. import paths
+
 
 class ComfyEnv:
     def __init__(self, path: str | Path):
@@ -29,11 +31,32 @@ class ComfyEnv:
             sys.path.remove(str(self.path))
         return False
 
+    # -- path resolution ---------------------------------------------------
+    # A config should be portable: `qwen_3_4b.safetensors` means whatever
+    # ComfyUI's own `models/text_encoders` says it means, not one box's absolute
+    # path. An existing path always wins, so absolute paths keep working.
+    def resolve(self, kind: str, value: str | Path) -> Path:
+        p = Path(str(value)).expanduser()
+        if p.is_file():
+            return p
+        import folder_paths
+
+        for folder in paths.FOLDERS[kind]:
+            try:
+                hit = folder_paths.get_full_path(folder, str(value))
+            except KeyError:  # folder not registered in this ComfyUI build
+                continue
+            if hit and Path(hit).is_file():
+                return Path(hit)
+        return paths.resolve_model(value, self.path, kind)
+
     # -- loading -----------------------------------------------------------
     def load_diffusion_model(self, path: str | Path, dtype=torch.bfloat16):
         import comfy.sd
 
-        return comfy.sd.load_diffusion_model(str(path), model_options={"dtype": dtype})
+        return comfy.sd.load_diffusion_model(
+            str(self.resolve("diffusion", path)), model_options={"dtype": dtype}
+        )
 
     def load_clip(self, path: str | Path, clip_type: str):
         import comfy.sd
@@ -41,13 +64,16 @@ class ComfyEnv:
         kind = getattr(comfy.sd.CLIPType, clip_type.upper(), None)
         if kind is None:
             raise ValueError(f"unknown CLIP type {clip_type!r}")
-        return comfy.sd.load_clip(ckpt_paths=[str(path)], clip_type=kind, model_options={})
+        return comfy.sd.load_clip(
+            ckpt_paths=[str(self.resolve("clip", path))], clip_type=kind, model_options={}
+        )
 
     def load_vae(self, path: str | Path):
         import comfy.sd
         import comfy.utils
 
-        return comfy.sd.VAE(sd=comfy.utils.load_torch_file(str(path), safe_load=True))
+        sd = comfy.utils.load_torch_file(str(self.resolve("vae", path)), safe_load=True)
+        return comfy.sd.VAE(sd=sd)
 
     # -- runtime -----------------------------------------------------------
     def device(self) -> torch.device:

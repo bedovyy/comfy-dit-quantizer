@@ -230,7 +230,17 @@ def load(path: str | Path) -> Config:
         raw = json.loads(text)
     else:
         raise ConfigError(f"{path}: expected .yaml/.yml/.json")
-    return parse(raw or {}, source=str(path))
+    raw = raw or {}
+    # A prompt file named next to the config is meant to be found there, so a
+    # shipped config and its prompt set can travel together.
+    cal = raw.get("calibration") or {}
+    prompts = cal.get("prompts")
+    if prompts and not Path(prompts).expanduser().is_absolute():
+        beside = path.parent / str(prompts)
+        if beside.is_file():
+            cal["prompts"] = str(beside)
+            raw["calibration"] = cal
+    return parse(raw, source=str(path))
 
 
 def single_policy(policy: str, scale: str = "amax", algorithm: str = "rtn") -> Config:

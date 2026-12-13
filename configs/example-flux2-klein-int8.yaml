@@ -1,0 +1,39 @@
+# Starting point for a Flux 2 Klein 4B int8 build.
+#
+# Model files are named, not pathed. A bare name is looked up the way ComfyUI
+# looks it up -- `models/diffusion_models`, `models/text_encoders`, `models/vae`
+# under `comfyui_path` (or `$COMFYUI_PATH`) -- so this file works on any box that
+# has the files. An absolute path still wins if you write one.
+#
+# Where to get them: the Comfy-Org repositories on Hugging Face publish
+# single-file checkpoints for ComfyUI. Put the diffusion model in
+# models/diffusion_models, the text encoder in models/text_encoders, the VAE in
+# models/vae, and the names below resolve with no editing.
+#
+# There is no VAE here on purpose: calibration runs in latent space, so only the
+# text encoder is needed. The VAE is named in the eval spec instead, because it
+# is only used to decode images for `compare_latents.py --images`.
+scale: amax
+scope: ["double_blocks.", "single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
+rules:
+  # Flux 2 puts every linear inside these two block families: fused qkv and
+  # attention projections in double_blocks, fused qkv+mlp in single_blocks.
+  # final_layer, time_in and the embedders stay bf16, which is what keeps the
+  # file loadable and the bits where they cost least.
+  - {match: ["double_blocks", "single_blocks"], policy: "int8_convrot"}
+algorithm: gptq
+calibration:
+  comfyui_path: /path/to/ComfyUI
+  clip:
+    path: qwen_3_4b.safetensors
+    type: flux2
+  # 64 prompts ship with the package, so this key is optional. The file length is
+  # free: samples per linear is blocks x per_block x steps, and the file only
+  # decides which prompts get drawn, so a longer file buys diversity at no extra
+  # cost. Point it at a model-specific set when the model has its own prompt style.
+  # prompts: my-prompts.txt
+  steps: 8
+  resolution: 1024
+  max_gb: 16
+  actorder: true
+  save: hessians/flux2-klein

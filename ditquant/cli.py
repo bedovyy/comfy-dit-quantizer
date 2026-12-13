@@ -8,6 +8,7 @@ import sys
 
 from . import __version__
 from . import config as cfgmod
+from . import paths as pathsmod
 from .config import ConfigError
 from .quant_type import UnsupportedError
 from .quant_type import get as get_type
@@ -96,6 +97,8 @@ def _load(args):
         if args.test or args.validate_only:
             return cfg, [], None
         raise ConfigError("need at least one SRC and one DST")
+    comfyui = (cfg.calibration or {}).get("comfyui_path")
+    paths = [str(pathsmod.resolve_model(p, comfyui, "diffusion")) for p in paths]
     return cfg, paths[:-1], paths[-1]
 
 

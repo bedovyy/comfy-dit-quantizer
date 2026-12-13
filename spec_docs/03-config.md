@@ -43,7 +43,7 @@ calibration:                  # only when algorithm=gptq
   clip:
     path: models/text_encoders/qwen_3_06b_base.safetensors
     type: qwen_image
-  prompts: null               # null → 20 built-in
+  prompts: null               # null → 64 built-in
   steps: 8
   resolution: 512
   damp: 0.01
@@ -53,6 +53,32 @@ calibration:                  # only when algorithm=gptq
 auto:                         # reserved (v2)
   enabled: false
 ```
+
+## Paths: a file name alone is fine
+
+The config file **contains no absolute paths.** Model files are located the way ComfyUI
+locates them:
+
+1. If the value is an actual file path, use it as-is (absolute or relative).
+2. Otherwise, search under `comfyui_path/models/`. `$COMFYUI_PATH` is also checked.
+   - diffusion model → `diffusion_models/`, `unet/`
+   - clip → `text_encoders/`, `clip/`
+   - vae → `vae/`
+
+Inside `ComfyEnv` we query ComfyUI's own `folder_paths` first, so
+paths added via `extra_model_paths.yaml` are recognized too. On failure, the error records
+**where it searched** exactly as-is.
+
+If `calibration.prompts` is a relative path, the **directory containing the config file** is checked first.
+This makes it possible to ship a config and its prompt set together.
+
+**The VAE is not in the config.** Calibration runs in latent space, so no decoding is needed,
+and the VAE is only used by the evaluation spec that produces images (`compare_latents.py --images`). In other words,
+the only things a build needs are `comfyui_path` + `clip`.
+
+`configs/example-*.yaml` are written this way: only model names are listed, so
+dropping the files into `models/` makes them run without any edits.
+
 
 ## Rule interpretation
 
