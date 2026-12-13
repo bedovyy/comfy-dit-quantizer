@@ -25,6 +25,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--requantize", action="store_true", help="source is already quantized")
     p.add_argument("--calibrate-only", action="store_true", help="collect Hessians and exit")
     p.add_argument("--hessian-load", metavar="DIR", help="reuse a calibration bundle")
+    p.add_argument(
+        "--hessian-dtype",
+        choices=["fp32", "fp16"],
+        help="bundle storage for --calibrate-only; fp16 halves the file (default)",
+    )
+    p.add_argument(
+        "-g",
+        "--calibration-groups",
+        type=int,
+        metavar="N",
+        help="split calibration into N passes; default auto when the Hessians do not fit in RAM",
+    )
     p.add_argument("--metrics", default="summary", choices=["summary", "layer", "off"])
     p.add_argument("--fail-under", metavar="KEY=VALUE", help="e.g. sqnr=30")
     p.add_argument("--dump-resolved-config", metavar="FILE")
@@ -113,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
             dst,
             requantize=args.requantize,
             hessian_dir=args.hessian_load,
+            hessian_dtype=args.hessian_dtype,
+            groups=args.calibration_groups,
             calibrate_only=args.calibrate_only,
             metrics_mode=metrics_mode,
             fail_under=fail_under,

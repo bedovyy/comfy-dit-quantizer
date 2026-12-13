@@ -80,6 +80,7 @@ float8_e4m3fn_auto_fallback: {enable: true}          # unknown key
 python quantize.py CONFIG SRC [SRC...] DST
     [--policy NAME] [-m amax|mse|percentile|none] [-a rtn|gptq]
     [-d bf16|fp16] [--requantize] [--calibrate-only] [--hessian-load DIR]
+    [--hessian-dtype fp32|fp16] [-g N]
     [--metrics summary|layer|off] [--fail-under sqnr=30]
     [--dump-resolved-config FILE] [--validate-only] [--verify]
     [-q] [-v] [-t]

@@ -61,6 +61,9 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 33 | `input_scale` dropped — ComfyUI handles it with online activation amax, and per-step differences are too large for a fixed gain |
 | 34 | Default prompts come from `ditquant/data/prompts.txt`; `load_prompts()` reads the file (no built-in constants) |
 | 35 | `tests/` holds unit tests that run without a model; `tools/` holds tools that need a model/GPU |
+| 36 | Hessian bundles are lower-triangular + fp16 by default (switch with `--hessian-dtype fp32`); bf16 excluded for poor tail quality |
+| 37 | pinv fallback is forbidden on Cholesky failure — retry with damping raised 10x at a time, and error if it still fails |
+| 38 | Calibration group splitting is automatic (`ΣK²` vs available RAM), forced with `-g N`. Results are bit-identical |
 
 ## v2 TODO
 

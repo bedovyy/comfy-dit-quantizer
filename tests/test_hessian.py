@@ -1,0 +1,73 @@
+import unittest
+
+import torch
+
+from ditquant.ptq.hessian import pack, unpack
+
+
+class PackTest(unittest.TestCase):
+    def test_roundtrip_exact_for_symmetric(self):
+        torch.manual_seed(0)
+        for k in (1, 2, 3, 7, 16, 33):
+            a = torch.randn(k, k)
+            H = a + a.t()  # exactly symmetric
+            v = pack(H)
+            self.assertEqual(v.numel(), k * (k + 1) // 2)
+            self.assertTrue(torch.equal(unpack(v), H), f"k={k}")
+
+    def test_roundtrip_close_for_covariance(self):
+        # BLAS covariances are symmetric only to float noise; the mirror step
+        # keeps the lower half and reuses it for the upper half.
+        torch.manual_seed(0)
+        for k in (7, 33):
+            a = torch.randn(64, k)
+            H = a.t() @ a
+            self.assertTrue(torch.allclose(unpack(pack(H)), H, atol=1e-6))
+
+    def test_size_is_half(self):
+        self.assertEqual(pack(torch.eye(64)).numel() * 2, 64 * 65)
+
+    def test_fp16_roundtrip(self):
+        torch.manual_seed(0)
+        a = torch.randn(256, 256)
+        H = a.t() @ a
+        s = H.abs().max()
+        back = unpack(pack(H / s).to(torch.float16)).float() * s
+        self.assertTrue(torch.allclose(back, H, rtol=2e-3, atol=1e-3))
+
+    def test_rejects_bad_length(self):
+        with self.assertRaises(ValueError):
+            unpack(torch.zeros(9))  # 9 is not a triangular number
+
+
+class BundleTest(unittest.TestCase):
+    def test_default_bundle_is_fp16(self):
+        import tempfile
+
+        from ditquant.ptq.hessian import load_bundle, save_bundle
+
+        torch.manual_seed(0)
+        a = torch.randn(64, 64)
+        ref = a.t() @ a
+        with tempfile.TemporaryDirectory() as d:
+            save_bundle(d, {"layer": ref.clone()}, {"layers": ["layer"]})
+            b = load_bundle(d)
+            self.assertEqual(b.meta["dtype"], "fp16")
+            self.assertEqual(b.meta["layout"], "triangle")
+            got = b["layer"]
+            self.assertLess(float((got - ref).abs().max() / ref.abs().max()), 5e-3)
+
+    def test_missing_layer_returns_none(self):
+        import tempfile
+
+        from ditquant.ptq.hessian import load_bundle, save_bundle
+
+        with tempfile.TemporaryDirectory() as d:
+            save_bundle(d, {"a": torch.eye(4)}, {"layers": ["a"]})
+            b = load_bundle(d)
+            self.assertIsNone(b.get("b"))
+            self.assertIn("a", b)
+
+
+if __name__ == "__main__":
+    unittest.main()

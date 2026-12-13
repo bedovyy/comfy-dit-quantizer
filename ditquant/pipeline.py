@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -37,7 +38,7 @@ def _downcast(t: torch.Tensor, cfg: Config) -> torch.Tensor:
     return t
 
 
-def _quantize(w, qtype: QuantType, ctx: QuantContext, layer: str, hess: dict, cfg: Config, device, quiet: bool):
+def _quantize(w, qtype: QuantType, ctx: QuantContext, layer: str, hess: Any, cfg: Config, device, quiet: bool):
     if ctx.algorithm == "rtn":
         return qtype.quantize(w, ctx)
     from .ptq.gptq import gptq
@@ -74,6 +75,8 @@ def run(
     *,
     requantize: bool = False,
     hessian_dir: str | None = None,
+    hessian_dtype: str | None = None,
+    groups: int | None = None,
     calibrate_only: bool = False,
     metrics_mode: str = "summary",
     fail_under: tuple[str, float] | None = None,
@@ -82,7 +85,7 @@ def run(
     quiet: bool = False,
 ) -> int:
     plan = Plan(cfg)
-    hess: dict = {}
+    hess: Any = {}
 
     if needs_hessian(cfg):
         from .ptq.hessian import load_bundle
@@ -93,7 +96,9 @@ def run(
         if calibrate_only:
             from .ptq import calibrate
 
-            calibrate(cfg, srcs[0], hessian_dir, quiet=quiet)
+            calibrate(
+                cfg, srcs[0], hessian_dir, quiet=quiet, dtype=hessian_dtype, groups=groups
+            )
             return 0
         if not hess:
             raise ConfigError(
