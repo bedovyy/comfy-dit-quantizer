@@ -24,6 +24,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-d", "--downcast-fp32", dest="downcast", help="bf16|fp16")
     p.add_argument("--requantize", action="store_true", help="source is already quantized")
     p.add_argument("--calibrate-only", action="store_true", help="collect Hessians and exit")
+    p.add_argument(
+        "--sequential",
+        action="store_true",
+        help="quantize block by block, calibrating each on the blocks already quantized",
+    )
+    p.add_argument(
+        "--per-block",
+        type=int,
+        default=2,
+        metavar="N",
+        help="prompts per block for --sequential (default 2)",
+    )
     p.add_argument("--hessian-load", metavar="DIR", help="reuse a calibration bundle")
     p.add_argument(
         "--hessian-dtype",
@@ -128,6 +140,8 @@ def main(argv: list[str] | None = None) -> int:
             hessian_dtype=args.hessian_dtype,
             groups=args.calibration_groups,
             calibrate_only=args.calibrate_only,
+            sequential=args.sequential,
+            per_block=args.per_block,
             metrics_mode=metrics_mode,
             fail_under=fail_under,
             dump=args.dump_resolved_config,

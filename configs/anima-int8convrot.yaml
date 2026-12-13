@@ -1,0 +1,15 @@
+scope: ["net.blocks.", "diffusion_model.blocks."]
+rules:
+  - {match: ["blocks.0.", "blocks.27.", "adaln_modulation", ".1.mlp", ".2.mlp", ".3.mlp"], policy: "keep"}
+  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
+algorithm: gptq
+calibration:
+  comfyui_path: /home/bedovyy/Servers/ComfyUI
+  clip:
+    path: /ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors
+    type: qwen_image
+  prompts: /ai/ditquant/prompts/anima-calib.txt
+  steps: 8
+  resolution: 1024
+  max_gb: 16
+  save: /ai/ditquant/hessians/anima-danbooru

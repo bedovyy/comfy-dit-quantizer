@@ -265,3 +265,76 @@ Per 2048x2048 layer, GPTQ:
 The loop is Python over columns and dominates, so swapping backends is not the
 lever. w4a8's freeze is a real cost because ck's quantizer fits a codebook and
 runs ALS there, once per layer.
+
+## Sequential propagation
+
+Quantizing a block changes what the next block sees, so a Hessian collected on
+the clean model describes a distribution that is gone by the time the block is
+actually used. Sequential propagation closes that gap: walk the blocks in model
+order, and for each one collect the Hessian on a model that already holds the
+earlier blocks' quantized weights, quantize it, install the result, move on.
+
+    $P -m ditquant.cli configs/anima-int8convrot.yaml $M $DST --sequential --per-block 1
+
+`--per-block N` runs N prompts through the sampler per block, rotating the
+window through the prompt file so the blocks do not all see the same caption.
+The install is `dequantize()` written back into the live weight, which keeps the
+weight error the quantizer chose without paying for the activation quantizer on
+every calibration step; the runtime path is unchanged.
+
+Cost is one sampling run per block. At 8 steps and 1024 px that is ~55 s per
+block, so a 28-block model takes ~26 minutes against ~2 minutes for a single
+global pass. `--calibrate-only` plus `--hessian-load` stays as the reference
+path: it is how you measure what sequential buys.
+
+The bundle we had been using (`anima-full-fp16`) came from 4 steps at 384 px
+while inference runs 8 steps at 1024 px. That mismatch is the likeliest reason
+the GPTQ gain changed sign between sample sets, and it is why the calibration
+config now matches the inference settings.
+
+### Prompts
+
+Calibration and evaluation prompts come from danbooru tag captions
+(`CaptionEmporium/anime-caption-danbooru-2021-sfw-5m-hq`) fetched as rows only,
+never images:
+
+    $P tools/fetch_captions.py --out /ai/ditquant/prompts --calib 64 --eval 8
+
+The tool spreads its offsets across the dataset so the sample is not one
+artist's neighbourhood, drops captions outside 12-40 tags, dedupes on the tag
+set, and writes `anima-calib.txt` plus `anima-eval.json` (a normal samples file).
+Keep the output outside the repo.
+
+### What sequential buys, on 32 danbooru prompts
+
+Same policy (int8_convrot), same source model, four ways. 32 held-out tag
+captions at 1024 px, 8 steps, final-step SNR against the unquantized model:
+
+| model | mean | median | p10 | p90 | wins vs rtn |
+|---|---|---|---|---|---|
+| sequential, 1 prompt/block | **15.33** | **14.40** | 9.78 | 24.19 | 19/32 |
+| rtn | 14.55 | 14.31 | 9.00 | 23.67 | -- |
+| gptq, old bundle (20 prompts, 4 steps, 384 px) | 14.46 | 14.17 | 8.87 | 22.36 | 15/32 |
+| gptq, global (16 prompts, 8 steps, 1024 px) | 12.79 | 11.52 | 8.16 | 20.70 | 13/32 |
+
+Averaged over every step instead of the last one the order is the same:
+37.05 / 36.34 / 35.85 / 33.71 dB.
+
+Sequential is the best of the four and the only GPTQ variant above RTN, which is
+why it is now what `algorithm: gptq` does when no `--hessian-load` is given. The
+margin is thin though -- 19 of 32 prompts, +0.8 dB on the mean, +0.1 dB on the
+median -- so treat it as "the best thing we have", not "GPTQ solved".
+
+Two things that did not go the way we expected:
+
+- **Matching the inference resolution made the global bundle worse**, 14.46 ->
+  12.79. Collecting at 1024 px with 8 steps should describe the sampler better
+  than 384 px with 4 steps and it does not. Prompt diversity may be what
+  actually mattered: the old bundle saw 20 prompts, the new one 16, and the
+  sequential run effectively saw 26 different ones.
+- **Layer error and sampled output barely talk to each other.** GPTQ lowers the
+  H-weighted layer error by 10-90x -- `blocks.01.q_proj` goes 24.5% -> 0.27%,
+  `blocks.25.q_proj` 9.6% -> 0.65% -- and the gain survives on a Hessian it was
+  not fit on (0.25-0.60%, i.e. it is not overfitting the covariance). The
+  sampled latent still moves by under a dB. Whatever the sampler is sensitive
+  to, it is not the layer's L2 output error.

@@ -4,6 +4,29 @@ from __future__ import annotations
 import torch
 
 
+def resolve_modules(model, names) -> dict[str, object]:
+    """Layer name -> module, matching the longest suffix ComfyUI kept.
+
+    The checkpoint prefixes layers with `model.diffusion_model.` and the live
+    model drops some of that, so a name is matched from the left until it fits.
+    """
+    modules = dict(model.model.named_modules())
+    out: dict[str, object] = {}
+    missing = []
+    for name in names:
+        parts = name.split(".")
+        for i in range(len(parts)):
+            candidate = ".".join(parts[i:])
+            if candidate in modules:
+                out[name] = modules[candidate]
+                break
+        else:
+            missing.append(name)
+    if missing:
+        raise KeyError(f"layers not found in the model: {missing[:5]}")
+    return out
+
+
 class HessianCollector:
     def __init__(self, shapes: dict[str, int], max_bytes: int = 8 << 30, chunk: int = 2048):
         total = sum(k * k * 4 for k in shapes.values())
@@ -19,20 +42,7 @@ class HessianCollector:
         self._handles = []
 
     def attach(self, model) -> None:
-        modules = dict(model.model.named_modules())
-        resolved: dict[str, object] = {}
-        missing = []
-        for name in self.k:
-            parts = name.split(".")
-            for i in range(len(parts)):
-                candidate = ".".join(parts[i:])
-                if candidate in modules:
-                    resolved[name] = modules[candidate]
-                    break
-            else:
-                missing.append(name)
-        if missing:
-            raise KeyError(f"layers not found in the model: {missing[:5]}")
+        resolved = resolve_modules(model, self.k)
         for name, module in resolved.items():
             self._handles.append(module.register_forward_pre_hook(self._hook(name)))
 
