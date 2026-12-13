@@ -1,0 +1,27 @@
+# Mixed precision, quarter: 7 of the 26 quantized blocks run 4-bit activations.
+#
+# The point of the exercise is speed: int8_convrot and convrot_w4a4 both dispatch
+# per layer, so a block can change format without touching its neighbours. The
+# odd block indices spread the 4-bit blocks across depth instead of stacking them
+# at one end, so the result is not confounded with "early blocks are cheap".
+#
+# Everything that is not in the 4-bit set stays exactly as the int8 baseline:
+# same scale, same algorithm, same bf16 exemptions.
+scale: amax
+scope: ["net.blocks.", "diffusion_model.blocks."]
+rules:
+  - {match: ["blocks.0.", "blocks.27.", "adaln_modulation", ".1.mlp", ".2.mlp", ".3.mlp"], policy: "keep"}
+  - {match: ["blocks\\.(1|5|9|13|17|21|25)\\."], regex: true, policy: "convrot_w4a4"}
+  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
+algorithm: ldlq
+calibration:
+  comfyui_path: /home/bedovyy/Servers/ComfyUI
+  clip:
+    path: /ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors
+    type: qwen_image
+  prompts: /ai/ditquant/prompts/anima-calib.txt
+  steps: 8
+  resolution: 1024
+  max_gb: 16
+  actorder: false
+  save: /ai/ditquant/hessians/base10-mixed-quarter

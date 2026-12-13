@@ -1,0 +1,30 @@
+# Anima Turbo preset: int8_convrot + LDLQ, modulation layers left in bf16.
+#
+# Measured on v1.2b at 8 steps, cfg 1.0, 1024 px: 1.62x faster than bf16 with a
+# final-step latent SNR of 16.72 dB against it.
+#
+# The one exemption is adaln_modulation, and it is worth 4.4 dB. Those layers are
+# small, so they never look important by weight error, but their output scales a
+# whole block before it is used. Exempting blocks 0/27 and the mlp of the first
+# blocks as well -- the older hand-written list -- measures 0.88 dB *worse* and
+# costs 0.23 GB. See spec_docs/14-keep-list.md.
+scale: amax
+scope: ["net.blocks.", "diffusion_model.blocks."]
+rules:
+  - {match: ["adaln_modulation"], policy: "keep"}
+  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
+algorithm: ldlq
+calibration:
+  comfyui_path: /home/bedovyy/Servers/ComfyUI
+  clip:
+    path: qwen_3_06b_base.safetensors
+    type: qwen_image
+  vae:
+    path: qwen_image_vae.safetensors
+  # Optional: the 64 bundled natural-language prompts are the default, and file
+  # length costs nothing (only per_block and steps do).
+  # prompts: my-prompts.txt
+  steps: 8
+  resolution: 1024
+  max_gb: 16
+  actorder: false

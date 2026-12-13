@@ -66,11 +66,12 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 38 | Calibration group splitting is automatic (`ΣK²` vs available RAM), forced with `-g N`. Results are bit-identical |
 | 39 | T2 results are viewed in the WebUI; no separate HTML report, the tools emit only JSON + PNG |
 | 40 | T2 sample inputs are `samples/*.json` (clip/vae/samples); metrics cover the latent space only |
+| 41 | **mixed precision automation dropped.** Sensitivity depends on the model structure, so a universal automatic choice is not viable. Layer error rankings are unrelated to end-to-end results (`13`, `14`), and per-class sensitivity tables must be re-measured for every structure. Provided only via per-model presets (`configs/*.yaml`) |
 
 ## v2 TODO
 
 1. nvfp4 / mxfp8 / convrot_w4a4 / w4a8 GPTQ — needs format-specific fixed-scale quantizers
-2. `auto` section: auto-promote sensitive layers based on Hessian NMSE (mixed precision)
+2. ~~`auto` section: auto-promote sensitive layers~~ — discarded (decision 41). `spec_docs/13`, `14`
 3. Sequential propagation (block mode) calibration
 4. T2 latent evaluation harness (`tools/compare_latents.py`) — compare against inference results
 5. int8 K-blockwise scales — requires adding ComfyUI/ck formats first

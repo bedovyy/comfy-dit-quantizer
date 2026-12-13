@@ -67,10 +67,11 @@ defaults, so the turbo runs are unchanged.
 - [ ] **w4a4 with the three algorithms.** Nothing blocks it; the formats matrix
       says it already runs. Build rtn/gptq/ldlq/gptaq, 32 prompts, same protocol
       as w4a8, and store metrics + images under `t2runs/t2-w4a4/`.
-- [ ] **Automatic quantization-type selection** (`spec_docs/06-mixed-plan.md`).
-      Per-block sensitivity first (26 blocks × 8 prompts), then 3-4 candidate
-      allocations on 32 prompts. Do not ship an allocation that only the layer
-      proxy likes.
+- [x] ~~**Automatic quantization-type selection.**~~ Dropped. Both routes were
+      measured and both failed: w4a4 is slower than int8 even in pure form
+      (`13`), and ranking layers by their own output error scores 3 dB below a
+      hand-written list at equal bytes (`14`). Class-level sensitivity would have
+      to be re-measured per architecture, which is a preset, not an automation.
 - [ ] **Measure the speed claim.** 4-bit activations only pay off if the runtime
       dispatches to a 4-bit kernel. Same prompt, timed, int8 vs w4a4 vs nvfp4.
       Byte counts are not a speed argument.

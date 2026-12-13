@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -18,12 +18,19 @@ class Metrics:
     rel_max: float
     rel_fro: float
     bits: float
+    # Relative output error over the calibration activations; 0 when no Hessian
+    # was available. Weight-space SQNR says how wrong the weight is, this says
+    # how wrong the layer's output is on the inputs the model actually feeds it.
+    w_err: float = 0.0
 
     def row(self) -> str:
-        return (
+        out = (
             f"sqnr={self.sqnr:6.2f}dB cos={self.cos:.6f} "
             f"rel_max={self.rel_max:.4f} rel_fro={self.rel_fro:.5f} bits={self.bits:.2f}"
         )
+        if self.w_err:
+            out += f" w_err={self.w_err:.5f}"
+        return out
 
 
 def compare(orig: torch.Tensor, deq: torch.Tensor, bits: float) -> Metrics:
@@ -52,6 +59,33 @@ def compare(orig: torch.Tensor, deq: torch.Tensor, bits: float) -> Metrics:
         rel_fro=math.sqrt(err / sig) if sig else 0.0,
         bits=bits,
     )
+
+
+def weighted(orig: torch.Tensor, deq: torch.Tensor, H: torch.Tensor) -> float:
+    """Relative output error over the calibration activations.
+
+    ``||dW X|| / ||W X||`` with ``H = X^T X``, so ``||dW X||^2 = tr(dW H dW^T)``.
+    This is the objective the Hessian algorithms minimise, which makes it the
+    right quantity for ranking layers: an input channel the model never drives
+    contributes nothing, however badly its weights were rounded.
+
+    One (out x in) @ (in x in) matmul per layer, a few milliseconds at these
+    shapes, so it rides along with the build instead of needing its own pass.
+    """
+    w = orig.float()
+    d = w - deq.float()
+    hf = H.to(w.device).float()
+    num = torch.sum((d @ hf) * d).item()
+    den = torch.sum((w @ hf) * w).item()
+    return math.sqrt(num / den) if den > 0 else 0.0
+
+
+def measure(orig: torch.Tensor, deq: torch.Tensor, bits: float, H=None) -> Metrics:
+    """Weight-space metrics, plus the activation-weighted error when H is known."""
+    m = compare(orig, deq, bits)
+    if H is None:
+        return m
+    return replace(m, w_err=weighted(orig, deq, H))
 
 
 def storage_bits(qt, numel: int) -> float:

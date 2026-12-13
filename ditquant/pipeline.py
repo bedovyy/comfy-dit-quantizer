@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ import torch
 from .checkpoint import Writer
 from . import provenance
 from .config import Config, ConfigError
-from .metrics import compare, storage_bits, summary
+from .metrics import compare, measure, storage_bits, summary
 from .policy import Plan
 from .quant_type import QuantContext, QuantType
 from .source import Source
@@ -137,7 +138,7 @@ def _block_key(layer: str) -> str:
 
 
 def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-            src=None) -> int:
+            src=None, metrics_json=None) -> int:
     if verify:
         problems = writer.verify()
         if problems:
@@ -151,6 +152,14 @@ def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_u
             json.dumps({"config": cfg.as_dict(), "layers": resolved}, indent=2), encoding="utf-8"
         )
         log(f"resolved config: {dump}", quiet)
+
+    if metrics_json and rows:
+        # The per-layer table is what a keep-list gets derived from, so it has to
+        # survive the run in a form another program can read.
+        Path(metrics_json).write_text(
+            json.dumps([{"layer": n, **asdict(m)} for n, m in rows], indent=2), encoding="utf-8"
+        )
+        log(f"layer metrics: {metrics_json}", quiet)
 
     code = 0
     if rows and metrics_mode == "summary":
@@ -211,7 +220,8 @@ def _quantize_stage(stage, s, H, extra, cfg, device, quiet, writer, resolved, ro
             "algorithm": ctx.algorithm,
         }
         if metrics_mode != "off":
-            m = compare(w, qt.dequantize(), storage_bits(qt, w.numel()))
+            deq = qt.dequantize()
+            m = measure(w, deq, storage_bits(qt, w.numel()), H.get(layer) if H else None)
             rows.append((layer, m))
             if metrics_mode == "layer":
                 log(f"  {layer}: {m.row()}", quiet)
@@ -233,6 +243,7 @@ def _run_sequential(
     dump: str | None,
     verify: bool,
     quiet: bool,
+    metrics_json: str | None = None,
 ) -> int:
     """Quantize block by block, calibrating each on the blocks already quantized.
 
@@ -391,7 +402,7 @@ def _run_sequential(
             model = None
 
     return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-                   src)
+                   src, metrics_json)
 
 
 def run(
@@ -411,6 +422,7 @@ def run(
     dump: str | None = None,
     verify: bool = False,
     quiet: bool = False,
+    metrics_json: str | None = None,
 ) -> int:
     plan = Plan(cfg)
     hess: Any = {}
@@ -444,6 +456,7 @@ def run(
             dump=dump,
             verify=verify,
             quiet=quiet,
+            metrics_json=metrics_json,
         )
 
     if needs_hessian(cfg):
@@ -507,7 +520,8 @@ def run(
                     "algorithm": ctx.algorithm,
                 }
                 if metrics_mode != "off":
-                    m = compare(w, qt.dequantize(), storage_bits(qt, w.numel()))
+                    deq = qt.dequantize()
+                    m = measure(w, deq, storage_bits(qt, w.numel()), hess.get(layer))
                     rows.append((layer, m))
                     if metrics_mode == "layer":
                         log(f"  {layer}: {m.row()}", quiet)
@@ -518,7 +532,7 @@ def run(
                     torch.cuda.empty_cache()
 
     return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-                   srcs[0])
+                   srcs[0], metrics_json)
 
 
 def self_test(cfg: Config, quiet: bool = False) -> int:

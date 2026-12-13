@@ -1,0 +1,58 @@
+"""The activation-weighted error must equal the thing it claims to measure."""
+import math
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from ditquant.metrics import measure, weighted  # noqa: E402
+
+
+def test_weighted_matches_a_direct_forward_pass():
+    torch.manual_seed(0)
+    X = torch.randn(64, 32) * 0.5          # 64 activations of 32 inputs
+    W = torch.randn(16, 32) * 0.1
+    H = X.T @ X
+    noise = torch.randn_like(W) * 0.01
+    got = weighted(W, W + noise, H)
+    want = ((noise @ X.T).norm() / (W @ X.T).norm()).item()
+    assert math.isclose(got, want, rel_tol=1e-5)
+
+
+def test_an_error_in_a_dead_channel_is_free():
+    """A column the model never drives must not count, however wrong it is."""
+    torch.manual_seed(0)
+    X = torch.randn(32, 8)
+    X[:, 3] = 0.0                           # input 3 never fires
+    H = X.T @ X
+    W = torch.randn(4, 8) * 0.1
+    bad = W.clone()
+    bad[:, 3] += 5.0                        # ...yet its weight is badly wrong
+    assert weighted(W, bad, H) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_a_live_channel_is_not_free():
+    torch.manual_seed(0)
+    X = torch.randn(32, 8)
+    H = X.T @ X
+    W = torch.randn(4, 8) * 0.1
+    bad = W.clone()
+    bad[:, 0] += 0.5
+    assert weighted(W, bad, H) > 0.1
+
+
+def test_measure_leaves_w_err_at_zero_without_a_hessian():
+    torch.manual_seed(0)
+    W = torch.randn(8, 8)
+    m = measure(W, W + 0.01, 8.0)
+    assert m.w_err == 0.0
+    assert "w_err" not in m.row()
+
+
+def test_measure_reports_w_err_when_a_hessian_is_given():
+    torch.manual_seed(0)
+    X = torch.randn(16, 8)
+    W = torch.randn(4, 8)
+    m = measure(W, W + 0.01, 8.0, X.T @ X)
+    assert m.w_err > 0
+    assert "w_err=" in m.row()

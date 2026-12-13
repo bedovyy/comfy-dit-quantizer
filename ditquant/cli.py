@@ -67,6 +67,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--metrics", default="summary", choices=["summary", "layer", "off"])
     p.add_argument("--fail-under", metavar="KEY=VALUE", help="e.g. sqnr=30")
     p.add_argument("--dump-resolved-config", metavar="FILE")
+    p.add_argument(
+        "--metrics-json", metavar="FILE",
+        help="per-layer metrics as JSON; the input to a keep-list decision",
+    )
     p.add_argument("--validate-only", action="store_true")
     p.add_argument("--verify", action="store_true")
     p.add_argument("-q", "--quiet", action="store_true")
@@ -192,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
             metrics_mode=metrics_mode,
             fail_under=fail_under,
             dump=args.dump_resolved_config,
+            metrics_json=args.metrics_json,
             verify=args.verify,
             quiet=args.quiet,
         )

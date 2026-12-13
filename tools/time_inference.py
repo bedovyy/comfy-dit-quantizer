@@ -1,0 +1,101 @@
+#!/usr/bin/env python
+"""Seconds per image, per checkpoint.
+
+The only honest way to answer "is this format faster". A byte count is not a
+speed argument: 4-bit weights only pay off if the runtime reaches a kernel that
+reads them, and per-layer dispatch means the answer is the sum of the layers,
+not the average of the format names.
+
+Each model is warmed up once and then timed on the same prompt and seed, with a
+device synchronisation on both sides of the clock so the number is sampling and
+not launch overhead.
+"""
+from __future__ import annotations
+
+import argparse
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from compare_latents import inherited_model_facts, load_spec  # noqa: E402
+from ditquant.ptq import inputs  # noqa: E402
+from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
+
+
+def _sync() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def timed_sample(model, clip, s: dict) -> float:
+    latent = inputs.empty_latent(model, (s["width"], s["height"]))
+    positive = inputs.encode(clip, s["prompt"]) if clip else None
+    negative = inputs.encode(clip, s["negative"]) if clip else None
+    _sync()
+    started = time.perf_counter()
+    inputs.sample(
+        model, positive, negative, latent, s["steps"], s["seed"],
+        cfg=s["cfg"], sampler=s["sampler"],
+    )
+    _sync()
+    return time.perf_counter() - started
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("models", nargs="+", help="checkpoints to time")
+    ap.add_argument("--input", required=True, metavar="FILE", help="sample spec JSON")
+    ap.add_argument("--comfyui", required=True, help="ComfyUI checkout to import")
+    ap.add_argument("--sample", default=None, help="which sample to time (default: the first)")
+    ap.add_argument("--repeat", type=int, default=3, help="timed runs after the warmup (default 3)")
+    ap.add_argument("--warmup", type=int, default=1, help="untimed runs first (default 1)")
+    args = ap.parse_args(argv)
+
+    spec, samples = load_spec(args.input)
+    if args.sample:
+        samples = [s for s in samples if s["name"] == args.sample]
+        if not samples:
+            raise SystemExit(f"--sample {args.sample!r} is not in {args.input}")
+    s = samples[0]
+
+    names = [Path(p).stem for p in args.models]
+    if len(set(names)) != len(names):
+        raise SystemExit("model names collide; rename the files")
+    models = [(Path(p).stem, p) for p in args.models]
+
+    clip_spec, _ = inherited_model_facts(models)
+    clip_spec = spec.get("clip") or clip_spec
+
+    rows = []
+    with ComfyEnv(args.comfyui) as env:
+        clip = None
+        if clip_spec:
+            clip = env.load_clip(clip_spec["path"], clip_spec.get("type", "stable_diffusion"))
+            print(f"[clip] {clip_spec['path']} ({clip_spec.get('type')})")
+        for name, path in models:
+            model = env.load_diffusion_model(path)
+            for _ in range(args.warmup):
+                timed_sample(model, clip, s)
+            times = [timed_sample(model, clip, s) for _ in range(args.repeat)]
+            rows.append((name, statistics.median(times), min(times), max(times)))
+            print(f"  {name}: {rows[-1][1]:.2f}s median of {args.repeat}")
+            del model
+            env.unload()
+
+    base = rows[0][1]
+    print()
+    print(f"{'model':34s} {'median':>8s} {'min':>8s} {'max':>8s} {'speedup':>8s} {'it/s':>7s}")
+    print("-" * 78)
+    for name, med, lo, hi in rows:
+        print(f"{name:34s} {med:8.2f} {lo:8.2f} {hi:8.2f} {base / med:7.2f}x "
+              f"{s['steps'] / med:7.2f}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

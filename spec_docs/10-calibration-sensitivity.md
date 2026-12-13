@@ -65,3 +65,36 @@ different draw. LDLQ is the one claim that survives: it wins by +0.87 dB, it win
 Deciding this needs **repeated independent draws** — several disjoint 64-prompt
 files, each run through the same algorithm — not more prompts inside one file.
 Until then the 4-bit ranking should be quoted with that caveat attached.
+
+## What the count actually costs (settled)
+
+Two different knobs were being discussed as if they were one.
+
+**Prompt file length is free.** `pipeline.py` draws
+
+```python
+start = (gi * per_block) % len(prompts)
+prompt = prompts[(start + n) % len(prompts)]
+```
+
+so a group always sees `per_block` prompts, whatever the file holds. The file
+length only decides *which* prompts appear. Going from 20 to 64 to 128 costs
+nothing in build time.
+
+**`per_block` is the cost axis.** 2 → 4 doubles the samples per group and
+measured +0.46 dB on the 64-prompt file (p = 0.06, nested-prefix comparison).
+
+Decision, therefore: **file length 64, `per_block` 2**. 64 is chosen for
+coverage (8 categories × 8) at zero cost; `per_block` 2 is chosen because the
+2.3× build time for +0.46 dB is not established above noise.
+
+The +0.46 dB figure compares nested subsets — 20 ⊂ 32 ⊂ 64 of one shuffle — so it
+measures *the effect of the extra prompts*, not the spread between independent
+draws. That spread remains unmeasured for the 64-vs-20 question; the caveat
+above still applies to it. It is not worth a GPU run to close, because file
+length is free: 64 costs the same as 20, so the default cannot be wrong in the
+direction that matters.
+
+The shipped file (`ditquant/data/prompts.txt`) is a curated 64, not a random
+draw, so draw variance does not describe it.
+
