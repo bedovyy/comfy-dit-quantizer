@@ -8,22 +8,22 @@ from __future__ import annotations
 
 import torch
 
-from .base import Algorithm, inverse
+from .base import Algorithm, hessian_factor
 
 
-def _loop(W: torch.Tensor, Hinv: torch.Tensor, qtype, grid, block: int, carry: bool) -> torch.Tensor:
+def _loop(W: torch.Tensor, U: torch.Tensor, qtype, grid, block: int, carry: bool) -> torch.Tensor:
     k = W.shape[1]
     for i0 in range(0, k, block):
         i1 = min(i0 + block, k)
         W1 = W[:, i0:i1].clone()
         Err1 = torch.zeros_like(W1)
-        Hinv1 = Hinv[i0:i1, i0:i1]
+        U1 = U[i0:i1, i0:i1]
         for j in range(i1 - i0):
             col = W1[:, j]
             q = qtype.quantize_block(col, grid, i0 + j)
-            Err1[:, j] = (col - q) / Hinv1[j, j].clamp_min(1e-8)
+            Err1[:, j] = (col - q) / U1[j, j].clamp_min(1e-8)
             if j + 1 < i1 - i0:
-                W1[:, j + 1 :] -= Err1[:, j].unsqueeze(1) * Hinv1[j, j + 1 :].unsqueeze(0)
+                W1[:, j + 1 :] -= Err1[:, j].unsqueeze(1) * U1[j, j + 1 :].unsqueeze(0)
             W1[:, j] = q
         W[:, i0:i1] = W1
         # Carrying the block's error into every later column lowers the layer's
@@ -31,7 +31,7 @@ def _loop(W: torch.Tensor, Hinv: torch.Tensor, qtype, grid, block: int, carry: b
         # (int8 39.5 -> 33.8 dB, mxfp8 30.8 -> 28.1): the corrections accumulate
         # past the frozen amax and clamp. Off unless asked for.
         if carry and i1 < k:
-            W[:, i1:] -= Err1 @ Hinv[i0:i1, i1:]
+            W[:, i1:] -= Err1 @ U[i0:i1, i1:]
     return W
 
 
@@ -48,7 +48,7 @@ class GPTQ(Algorithm):
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
-        return inverse(H.double(), self.damp)
+        return hessian_factor(H.double(), self.damp)
 
     def run(self, w, grid, qtype, state):
         return _loop(w.detach().float().clone(), state, qtype, grid, self.block, self.carry).to(w.dtype)
@@ -70,5 +70,5 @@ def gptq(
     k = W.shape[1]
     if H.shape != (k, k):
         raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
-    Hinv = inverse(H.double(), damp)
-    return _loop(W, Hinv, qtype, grid, block, carry).to(w.dtype)
+    U = hessian_factor(H.double(), damp)
+    return _loop(W, U, qtype, grid, block, carry).to(w.dtype)

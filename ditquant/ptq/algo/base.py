@@ -18,21 +18,58 @@ from typing import Any
 import torch
 
 
-def inverse(H: torch.Tensor, damp: float, tries: int = 5) -> torch.Tensor:
-    """Cholesky inverse with escalating damping.
+def hessian_factor(H: torch.Tensor, damp: float, tries: int = 5) -> torch.Tensor:
+    """The object GPTQ's column loop indexes: `U` upper triangular, `UᵀU = H⁻¹`.
 
-    H can be near singular (wide dynamic range, correlated activations), and a
-    perturbation as small as bf16 rounding is enough to make the damped matrix
-    indefinite. pinv is not a fallback: its off-diagonals blow up and the column
-    updates diverge into garbage. Damping harder instead, and say so.
+    The reference chain is three steps, and stopping at the second one is not a
+    detail. `cholesky_inverse` returns the dense symmetric `H⁻¹`; GPTQ needs its
+    upper Cholesky factor, because the loop reads `U[j, j]` as the pivot and
+    `U[j, j+1:]` as the coefficients that spread column `j`'s error forward.
+    Those are conditional coefficients along a triangular system, not the
+    entries of `H⁻¹`, and the two disagree by more than a rounding error: with
+    the dense inverse the update is not the least-squares step at all.
+
+    The official implementation is
+    ``cholesky(H) -> cholesky_inverse -> cholesky(upper=True)`` and GPTQModel
+    documents the result as "the GPT-QModel Hessian factor U with U^T U = H^-1"
+    (`utils/mlx_linalg.py:inverse_cholesky_factor`). The same three steps appear
+    in llm-compressor (`modifiers/gptq/helpers.py:factorize_hessian`).
+
+    Using the dense inverse is nearly invisible at 8-bit, where the compensation
+    is small next to the step, and destroys accuracy at 4-bit, where it is not.
+
+    Damping escalates because H can be near singular: a perturbation as small as
+    bf16 rounding is enough to make the damped matrix indefinite. pinv is not a
+    fallback, its off-diagonals blow up and the updates diverge into garbage.
     """
+    L = _damped_cholesky(H, damp, tries)
+    return torch.linalg.cholesky(torch.cholesky_inverse(L), upper=True).float()
+
+
+def hessian_inverse(H: torch.Tensor, damp: float, tries: int = 5) -> torch.Tensor:
+    """`H⁻¹` itself, for callers that need a square root rather than a factor.
+
+    GPTAQ builds its correction from `L` with `H⁻¹ = L Lᵀ`, which only makes
+    sense for the symmetric inverse; its column loop still needs
+    `hessian_factor`. Ask for both through `hessian_pair` to factorize once.
+    """
+    return torch.cholesky_inverse(_damped_cholesky(H, damp, tries)).float()
+
+
+def hessian_pair(H: torch.Tensor, damp: float, tries: int = 5):
+    """`(U, H⁻¹)` from a single damped factorization."""
+    L = _damped_cholesky(H, damp, tries)
+    Hinv = torch.cholesky_inverse(L)
+    return torch.linalg.cholesky(Hinv, upper=True).float(), Hinv.float()
+
+
+def _damped_cholesky(H: torch.Tensor, damp: float, tries: int) -> torch.Tensor:
     k = H.shape[0]
     eye = torch.eye(k, dtype=H.dtype, device=H.device)
     base = float(torch.diagonal(H).mean())
     for i in range(tries):
         try:
-            d = H + eye * (damp * base * 10.0**i)
-            return torch.cholesky_inverse(torch.linalg.cholesky(d)).float()
+            return torch.linalg.cholesky(H + eye * (damp * base * 10.0**i))
         except Exception:
             continue
     raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")

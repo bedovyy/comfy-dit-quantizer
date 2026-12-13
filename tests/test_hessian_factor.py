@@ -1,0 +1,93 @@
+"""The Hessian factor GPTQ indexes must be the triangular one, not H⁻¹.
+
+GPTQ's column loop reads `Hinv[j, j]` as a pivot and `Hinv[j, j+1:]` as the
+coefficients that spread column `j`'s error forward. Those only mean anything for
+`U` with `UᵀU = H⁻¹` and `U` upper triangular, which is what
+``cholesky(H) -> cholesky_inverse -> cholesky(upper=True)`` produces. Stopping at
+`cholesky_inverse` hands the loop the dense symmetric inverse instead, and the
+update stops being the least-squares step.
+
+The failure is quiet at 8-bit, where the compensation is small next to the grid
+step, and loud at 4-bit. These tests pin both halves: the object's shape, and the
+fact that the dense inverse loses the objective it is supposed to minimise.
+"""
+from __future__ import annotations
+
+import torch
+
+from ditquant.ptq.algo.base import hessian_factor, hessian_inverse, hessian_pair
+from ditquant.ptq.algo.gptq import GPTQ, _loop
+
+
+class Uniform4Bit:
+    """Per-row uniform int4, the shape of grid every 4-bit format here uses."""
+
+    def quantize_block(self, w, grid, col=None):
+        s = grid.reshape(-1)
+        return (w.float() / s).round().clamp(-8, 7) * s
+
+
+def _problem(k: int = 64, n: int = 512, seed: int = 0):
+    g = torch.Generator().manual_seed(seed)
+    # Correlated inputs: without them GPTQ has nothing to compensate and the
+    # test would pass for the wrong reason.
+    shared = torch.randn(n, 1, generator=g) * 3.0
+    X = shared @ torch.randn(1, k, generator=g) + torch.randn(n, k, generator=g)
+    H = (X.T @ X / n).double()
+    W = torch.randn(32, k, generator=g) * 0.02
+    grid = W.abs().amax(dim=1).clamp_min(1e-8) / 7.0
+    return W, H, grid
+
+
+def _objective(w, wq, H):
+    e = (wq - w).double()
+    return float((e * (H @ e.T).T).sum())
+
+
+def test_factor_is_upper_triangular_and_squares_to_the_inverse():
+    _, H, _ = _problem()
+    U = hessian_factor(H, damp=0.01)
+    assert torch.allclose(torch.triu(U), U, atol=1e-8), "U must be upper triangular"
+    Hinv = hessian_inverse(H, damp=0.01)
+    assert torch.allclose(U.T.double() @ U.double(), Hinv.double(), rtol=1e-5, atol=1e-8)
+    D = H + torch.eye(H.shape[0], dtype=H.dtype) * (0.01 * float(torch.diagonal(H).mean()))
+    want = torch.linalg.inv(D)
+    assert float((Hinv.double() - want).norm() / want.norm()) < 1e-4
+
+
+def test_pair_agrees_with_the_two_single_purpose_helpers():
+    _, H, _ = _problem()
+    U, Hinv = hessian_pair(H, damp=0.01)
+    assert torch.allclose(U, hessian_factor(H, damp=0.01), atol=1e-9)
+    assert torch.allclose(Hinv, hessian_inverse(H, damp=0.01), atol=1e-9)
+
+
+def test_triangular_factor_wins_the_objective_and_the_dense_inverse_does_not():
+    W, H, grid = _problem()
+    q = Uniform4Bit()
+
+    rtn = _loop(W.clone(), torch.eye(H.shape[0]).double(), q, grid, block=W.shape[1], carry=False)
+    got_rtn = _objective(W, rtn, H)
+
+    U = hessian_factor(H, damp=0.01)
+    gptq = _loop(W.clone(), U, q, grid, block=W.shape[1], carry=False)
+    got_factor = _objective(W, gptq, H)
+
+    dense = hessian_inverse(H, damp=0.01)
+    broken = _loop(W.clone(), dense, q, grid, block=W.shape[1], carry=False)
+    got_dense = _objective(W, broken, H)
+
+    assert got_factor < got_rtn * 0.9, (
+        f"GPTQ with the triangular factor should clearly beat RTN: "
+        f"{got_factor:.4e} vs {got_rtn:.4e}"
+    )
+    assert got_dense > got_factor * 1.5, (
+        f"the dense inverse should lose to the factor by a wide margin: "
+        f"{got_dense:.4e} vs {got_factor:.4e}"
+    )
+
+
+def test_prepare_returns_the_triangular_factor():
+    W, H, _ = _problem()
+    state = GPTQ(block=W.shape[1]).prepare(W, H)
+    assert torch.allclose(torch.triu(state), state, atol=1e-8)

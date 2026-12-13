@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import torch
 
-from .base import Algorithm, inverse
+from .base import Algorithm, hessian_pair
 
 
 def _sqrt_of_inverse(Hinv: torch.Tensor) -> torch.Tensor:
@@ -45,20 +45,20 @@ def correction(dXXT: torch.Tensor, Hinv: torch.Tensor, alpha: float) -> torch.Te
     return (alpha * ((dXXT.double() @ L).triu(diagonal=1) @ L.T)).float()
 
 
-def _loop(W, Hinv, P, qtype, grid, block: int) -> torch.Tensor:
+def _loop(W, U, P, qtype, grid, block: int) -> torch.Tensor:
     k = W.shape[1]
     for i0 in range(0, k, block):
         i1 = min(i0 + block, k)
         W1 = W[:, i0:i1].clone()
-        Hinv1 = Hinv[i0:i1, i0:i1]
+        U1 = U[i0:i1, i0:i1]
         P1 = P[i0:i1, i0:i1]
         for j in range(i1 - i0):
             col = W1[:, j]
             q = qtype.quantize_block(col, grid, i0 + j)
-            err = (col - q) / Hinv1[j, j].clamp_min(1e-8)
+            err = (col - q) / U1[j, j].clamp_min(1e-8)
             if j + 1 < i1 - i0:
                 # GPTQ's feedback, then GPTAQ's push back toward the FP output.
-                step = err.unsqueeze(1) * Hinv1[j, j + 1 :].unsqueeze(0)
+                step = err.unsqueeze(1) * U1[j, j + 1 :].unsqueeze(0)
                 step = step - col.unsqueeze(1) * P1[j, j + 1 :].unsqueeze(0)
                 W1[:, j + 1 :] -= step
             W1[:, j] = q
@@ -86,9 +86,11 @@ class GPTAQ(Algorithm):
         dXXT = extra["dXXT"]
         if dXXT.shape != (k, k):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
-        Hinv = inverse(H.double(), self.damp)
+        # Two different objects: the loop indexes the triangular factor, the
+        # correction takes a square root of the symmetric inverse.
+        U, Hinv = hessian_pair(H.double(), self.damp)
         P = correction(dXXT, Hinv, self.alpha)
-        return Hinv, self._trust_region(w, P, extra.get("grid_step")), H, dXXT
+        return U, self._trust_region(w, P, extra.get("grid_step")), H, dXXT
 
     def _trust_region(self, w, P, step):
         """Cap the correction at half a quantization step.
@@ -109,12 +111,12 @@ class GPTAQ(Algorithm):
         return P
 
     def run(self, w, grid, qtype, state):
-        Hinv, P, H, dXXT = state
+        U, P, H, dXXT = state
         base = w.detach().float().clone()
         if not bool(P.abs().any()):
-            return _loop(base, Hinv, P, qtype, grid, self.block).to(w.dtype)
-        plain = _loop(base.clone(), Hinv, torch.zeros_like(P), qtype, grid, self.block)
-        fixed = _loop(base.clone(), Hinv, P, qtype, grid, self.block)
+            return _loop(base, U, P, qtype, grid, self.block).to(w.dtype)
+        plain = _loop(base.clone(), U, torch.zeros_like(P), qtype, grid, self.block)
+        fixed = _loop(base.clone(), U, P, qtype, grid, self.block)
         # Accept the correction only if it lowers the objective it came from.
         # The derivation assumes `Δ` is small and `H` is well conditioned; where
         # that fails the correction is not an improvement but a different error,
