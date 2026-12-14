@@ -26,27 +26,37 @@ read the same variable.
 
 | mode | what it does | time, 1.2B on a 5090 | int8_convrot + ldlq, final-step SNR |
 |---|---|---|---|
+| `rtn` | no calibration: per-row scales, no second moments | 6 s | 14.96 dB |
 | `global` (default) | one pass over the clean model, all layers at once | 5.3 min calibrate + 1.4 min quantize | 15.89 dB |
 | `sequential` | one pass per block, on a model that already holds the earlier quantized blocks | ~26 min | 14.88 dB |
 
 Measured on anima-turbo-v1.2b, the 280-layer catch-all selection, 64 calibration
 prompts at 1024 px, against the unquantized model on 32 held-out prompts: same
-selection, same prompts, same text encoder, `mode` the only difference. Earlier
-runs on a 254-layer selection and a 16-prompt bundle landed in the same order
-(16.71 vs 16.57 dB) but are not comparable to these. Details and the per-prompt
-spread are in
+selection, same prompts, same text encoder, the algorithm and mode the only
+differences. Earlier runs on a 254-layer selection and a 16-prompt bundle landed
+in a different order (global 16.71, sequential 16.57, rtn 14.55) and do not carry
+over. Details and the per-prompt spread are in
 [spec_docs/04-ptq.md](../spec_docs/04-ptq.md#what-sequential-buys-on-32-danbooru-prompts).
 
-Per-layer error disagrees with sample quality here: sequential scored slightly
-better on the layers (mean SQNR 39.20 vs 39.09 dB) and worse on the samples.
-Judge a mode by what it renders.
+What the three numbers actually say, since the means hide it:
 
-**`gptq` and `mode: global` are a poor pair.** 12.79 dB is below plain RTN
-(14.55 dB, both on the 254-layer selection): the correction is fitted on inputs
-the quantized model will never produce, and at int8 that costs more than the
-correction buys. Use `mode: sequential` for `gptq`. LDLQ does not have the
-problem — it is the one case where global is both faster and slightly better —
-which is why the shipped `all-int8-convrot-ldlq.yaml` uses it.
+- **Global LDLQ over RTN: +0.93 dB**, median +0.75. But it wins on only 16 of 32
+  prompts and the mean is carried by the tail (best prompt 31.6 vs 26.7 dB). On
+  half the prompts the calibration buys nothing you would see.
+- **Sequential LDLQ is RTN.** 14.88 against 14.96 mean, 14.27 against 14.32
+  median; it wins 20 of 32 prompts, which is a coin toss at this sample size.
+  Whatever sequential buys, it is not visible at 280 layers.
+- Per-layer error disagrees with sample quality: sequential scored slightly
+  better on the layers (mean SQNR 39.20 vs 39.09 dB) and worse on the samples.
+  Judge a mode by what it renders.
+
+**`gptq` and `mode: global` are a poor pair.** 12.79 dB is below RTN (14.55 dB,
+both on the older 254-layer selection): the correction is fitted on inputs the
+quantized model will never produce, and at int8 that costs more than the
+correction buys. That was measured on the 254-layer selection, not the 280-layer
+one above, and has not been re-run since. LDLQ does not have the problem — it is
+the one case where global is both faster and better — which is why the shipped
+`all-int8-convrot-ldlq.yaml` uses it.
 
 The tool does not warn about this at run time: the mode is one line in the
 config and the numbers are here.
