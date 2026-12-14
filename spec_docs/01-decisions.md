@@ -55,7 +55,7 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 27 | Calibration accepts bf16/fp16 originals only; anything else errors, bypassable with `--requantize` |
 | 28 | Calibration uses `sys.path` insertion + `comfy.sample.sample()` without modifying ComfyUI code |
 | 29 | CLIP path/type are specified in the config; `--detect-clip` only suggests |
-| 30 | Hessian bundles are format-independent → skip Phase 0 on reuse (`--hessian-load`) |
+| 30 | Hessian bundles are format-independent → content-addressed cache, skip Phase 0 on a key hit (`--hessian-dir`) |
 | 31 | Hessian memory cap defaults to 8GB; abort when exceeded |
 | 32 | Sequential propagation (block mode) excluded from v1 |
 | 33 | `input_scale` dropped — ComfyUI handles it with online activation amax, and per-step differences are too large for a fixed gain |

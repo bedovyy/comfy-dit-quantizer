@@ -1,9 +1,16 @@
-"""Calibration bundles: H matrices + the metadata needed to trust them."""
+"""Calibration bundles: H matrices + the record that says what they describe.
+
+A bundle is one safetensors file. The triangles are tensors in it, the manifest
+is a JSON string in `__metadata__["ditquant"]` -- the same place a quantized
+checkpoint keeps its own record. One file is easier to copy, and it cannot end
+up paired with a manifest from a different run.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import struct
 from functools import lru_cache
 from pathlib import Path
 
@@ -11,8 +18,8 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-MANIFEST = "manifest.json"
-TENSORS = "h.safetensors"
+MANIFEST_KEY = "ditquant"
+SUFFIX = ".safetensors"
 
 
 @lru_cache(maxsize=4)
@@ -42,28 +49,16 @@ def unpack(v: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def fingerprint(src) -> str:
-    """Cheap identity of a checkpoint: key list + three sampled tensors."""
-    h = hashlib.sha256()
-    h.update("\n".join(src.keys).encode())
-    picks = {0, len(src.keys) // 2, len(src.keys) - 1}
-    for idx in sorted(picks):
-        t = src.get(src.keys[idx]).contiguous()
-        h.update(f"{t.dtype}{tuple(t.shape)}".encode())
-        h.update(t.view(torch.uint8).numpy().tobytes()[: 1 << 20])
-    return h.hexdigest()[:16]
+def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
+                dtype: str = "fp16") -> None:
+    """Write the triangles and the manifest as one file, atomically.
 
-
-def save_bundle(
-    out_dir: str | Path, H: dict[str, torch.Tensor], meta: dict, dtype: str = "fp16"
-) -> None:
-    """Write lower triangles, freeing each matrix as it is packed.
-
-    fp16 halves the file again. Each layer carries its own scale so the largest
-    entry maps to 1.0 and never overflows.
+    The tensors go to a temporary name first: a 3 GB write that dies halfway
+    would otherwise leave a file whose header promises data that is not there.
     """
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
     half = dtype == "fp16"
 
     packed: dict[str, torch.Tensor] = {}
@@ -80,34 +75,56 @@ def save_bundle(
         else:
             packed[f"{layer}.H"] = pack(m)
         del m
-    save_file(packed, str(out / TENSORS))
-    (out / MANIFEST).write_text(
-        json.dumps({**meta, "layout": "triangle", "dtype": dtype}, indent=2),
-        encoding="utf-8",
-    )
+
+    record = json.dumps({**meta, "layout": "triangle", "dtype": dtype},
+                        separators=(",", ":"))
+    try:
+        save_file(packed, str(tmp), metadata={MANIFEST_KEY: record})
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
-def read_manifest(in_dir: str | Path) -> dict:
-    path = Path(in_dir) / MANIFEST
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+def read_manifest(path: str | Path) -> dict:
+    """The record inside a bundle, read with the stdlib only.
+
+    Torch-free so the inspection tool runs anywhere the file is.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        with p.open("rb") as f:
+            (length,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(length))
+    except (OSError, struct.error, ValueError):
+        return {}
+    raw = (header.get("__metadata__") or {}).get(MANIFEST_KEY)
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {}
 
 
 class Bundle:
-    """Lazy view of h.safetensors: one matrix is decoded at a time.
+    """Lazy view of a bundle file: one matrix is decoded at a time.
 
     Decoding allocates, so an eager dict of unpacked matrices would hold the
     whole K x K set in RAM (13GB for a 6.6GB triangle bundle).
     """
 
-    def __init__(self, in_dir: str | Path):
-        path = Path(in_dir) / TENSORS
-        if not path.is_file():
-            raise FileNotFoundError(f"{path} missing; run --calibrate-only first")
-        self.dir = Path(in_dir)
-        self.meta = read_manifest(in_dir)
+    def __init__(self, path: str | Path):
+        p = Path(path)
+        if not p.is_file():
+            raise FileNotFoundError(f"{p} missing; run --calibrate-only first")
+        self.path = p
+        self._file = safe_open(str(p), framework="pt", device="cpu")
+        raw = (self._file.metadata() or {}).get(MANIFEST_KEY)
+        self.meta = json.loads(raw) if raw else {}
         self._triangle = self.meta.get("layout") == "triangle"
         self._scaled = self.meta.get("dtype") == "fp16"
-        self._file = safe_open(str(path), framework="pt", device="cpu")
         self._layers = {k[: -len(".H")] for k in self._file.keys() if k.endswith(".H")}
 
     def __contains__(self, layer: str) -> bool:
@@ -133,5 +150,14 @@ class Bundle:
         return sorted(self._layers)
 
 
-def load_bundle(in_dir: str | Path) -> Bundle:
-    return Bundle(in_dir)
+def load_bundle(path: str | Path) -> Bundle:
+    return Bundle(path)
+
+
+def file_sha16(path: str | Path) -> str:
+    """Content identity of a checkpoint: a name can be changed, its bytes cannot."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]

@@ -9,19 +9,20 @@ from __future__ import annotations
 
 import hashlib
 import math
+import sys
 import time
 from pathlib import Path
 
 import torch
 
-from .. import paths
+from .. import __version__, paths, provenance
 from ..config import Config, ConfigError, calibration_settings
 from ..policy import Plan
 from ..selection import quantizable
 from ..source import Source
 from . import inputs
 from .comfy_env import ComfyEnv
-from .hessian import fingerprint, save_bundle
+from .hessian import file_sha16, load_bundle, save_bundle
 from .hooks import HessianCollector
 
 
@@ -93,26 +94,172 @@ def _targets(cfg: Config, src: str) -> dict[str, tuple[int, ...]]:
     return out
 
 
+def _signature(shapes: dict[str, tuple[int, ...]]) -> str:
+    blob = "\n".join(
+        f"{layer}:{','.join(str(d) for d in dims)}" for layer, dims in sorted(shapes.items())
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def target_signature(cfg: Config, src: str) -> tuple[dict[str, tuple[int, ...]], str]:
+    """The layers a calibrated run would fit, and a hash of their names + shapes."""
+    shapes = _targets(cfg, src)
+    return shapes, _signature(shapes)
+
+
+def _clip_identity(cfg: Config, comfyui) -> dict | None:
+    cal = calibration_settings(cfg)
+    path = (cal.get("clip") or {}).get("path")
+    if not path:
+        return None
+    try:
+        path = paths.resolve_model(path, comfyui, "clip", cal.get("folders"))
+    except FileNotFoundError:
+        pass
+    return provenance._file(path)
+
+
+def _differs(a: dict, b: dict) -> bool:
+    if a.get("name") != b.get("name"):
+        return True
+    for key in ("bytes", "sha256_16"):
+        if a.get(key) is not None and b.get(key) is not None and a[key] != b[key]:
+            return True
+    return False
+
+
+def bundle_identity(cfg: Config, src: str, comfyui=None,
+                    shapes: dict[str, tuple[int, ...]] | None = None) -> dict:
+    """What this run's Hessians would describe, and the key that names them.
+
+    The key covers exactly the inputs that change the matrices: the checkpoint's
+    bytes, the layer selection and shapes, the text encoder, the sampling
+    settings, and the prompts. `damp`, `max_gb` and `groups` are not in it --
+    they change how the numbers are used or how memory is spent, not the
+    numbers -- so tuning them reuses the bundle instead of re-measuring.
+    """
+    if shapes is None:
+        shapes, selection = target_signature(cfg, src)
+    else:
+        selection = _signature(shapes)
+    cal = calibration_settings(cfg)
+    clip = _clip_identity(cfg, comfyui)
+    prompts_hash = hashlib.sha256(
+        "\n".join(inputs.prompts(cal.get("prompts"))).encode()
+    ).hexdigest()[:16]
+    source = {
+        "name": Path(src).name,
+        "bytes": Path(src).stat().st_size,
+        "sha256_16": file_sha16(src),
+    }
+    parts = "|".join([
+        source["sha256_16"],
+        selection,
+        (clip or {}).get("sha256_16") or (clip or {}).get("name") or "-",
+        str(cal.get("steps")),
+        str(cal.get("resolution")),
+        prompts_hash,
+    ])
+    return {
+        "key": hashlib.sha256(parts.encode()).hexdigest()[:12],
+        "source": source,
+        "selection": selection,
+        "clip": clip,
+        "steps": cal.get("steps"),
+        "resolution": cal.get("resolution"),
+        "prompts": prompts_hash,
+        "shapes": shapes,
+    }
+
+
+def bundle_path(hessian_dir: str | Path, identity: dict) -> Path:
+    """<dir>/<model>-<key>.safetensors -- the model half is for human eyes."""
+    return Path(hessian_dir) / (
+        f"{identity['source']['sha256_16']}-{identity['key']}.safetensors"
+    )
+
+
+def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
+    """Check a bundle against the run before a single matrix is used.
+
+    A Hessian describes one model's activations and nothing else. The wrong one
+    produces finite numbers, a successful build and a worse checkpoint, so
+    nothing about it looks like an error. The key in the file name already
+    proves identity when the cache found it; this is what catches a file that
+    was renamed, truncated or hand-edited.
+    """
+    if not meta:
+        return
+
+    wrong: list[str] = []
+    odd: list[str] = []
+
+    stored_source = (meta.get("source") or {}).get("sha256_16")
+    want_source = identity["source"]["sha256_16"]
+    if stored_source and stored_source != want_source:
+        wrong.append("the bundle describes a different checkpoint")
+    elif not stored_source:
+        odd.append("the bundle records no source hash")
+
+    if meta.get("selection") not in (None, identity["selection"]):
+        wrong.append("the layer selection or a layer's shape differs")
+
+    stored_layers = meta.get("layers")
+    if stored_layers:
+        missing = sorted(set(identity["shapes"]) - set(stored_layers))
+        if missing:
+            wrong.append(
+                f"{len(missing)} layer(s) this config quantizes have no Hessian "
+                f"(e.g. {missing[0]})"
+            )
+        extra = sorted(set(stored_layers) - set(identity["shapes"]))
+        if extra:
+            odd.append(f"{len(extra)} Hessian(s) unused by this config (e.g. {extra[0]})")
+
+    have_clip, want_clip = meta.get("clip"), identity.get("clip")
+    if have_clip and want_clip and _differs(want_clip, have_clip):
+        wrong.append(
+            f"the bundle was measured with {have_clip.get('name')!r}, "
+            f"the config names {want_clip.get('name')!r}"
+        )
+
+    for key in ("steps", "resolution", "prompts"):
+        have, want = meta.get(key), identity.get(key)
+        if have is not None and want is not None and have != want:
+            odd.append(f"measured with {key}={have}, this run uses {want}")
+
+    if not quiet:
+        for note in odd:
+            print(f"note: {note}", file=sys.stderr, flush=True)
+    if wrong:
+        raise ConfigError(
+            "this Hessian bundle does not match the run: "
+            + "; ".join(wrong)
+            + " -- delete it and calibrate again"
+        )
+
+
 def calibrate(
     cfg: Config,
     src: str,
-    out_dir: str | None,
+    out_path: str | Path,
     quiet: bool = False,
     dtype: str | None = None,
     groups: int | None = None,
-) -> None:
+    identity: dict | None = None,
+) -> dict:
+    """Measure the Hessians and write one bundle file. Returns its identity."""
     cal = calibration_settings(cfg)
     try:
         comfyui = paths.comfyui_root()
     except FileNotFoundError as exc:
         raise ConfigError(str(exc)) from exc
-    out_dir = out_dir or cal.get("save")
-    if not out_dir:
-        raise ConfigError("calibration.save (or --hessian-load DIR) is required")
 
     shapes = _targets(cfg, src)
     if not shapes:
         raise ConfigError("no layer uses a calibrated algorithm")
+    if identity is None:
+        identity = bundle_identity(cfg, src, comfyui, shapes=shapes)
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
     log(f"calibration: {len(shapes)} layers, source={src}")
 
@@ -149,15 +296,23 @@ def calibrate(
         del model
 
     meta = {
-        "fingerprint": fingerprint(Source(src)),
-        "source": str(src),
+        "version": __version__,
+        "mode": "global",
+        "source": identity["source"],
         "layers": sorted(H),
-        "prompts": hashlib.sha256("\n".join(prompts).encode()).hexdigest()[:16],
+        "selection": identity["selection"],
+        "clip": identity["clip"],
+        "attention": provenance.attention(),
+        "prompts": identity["prompts"],
         "n_prompts": len(prompts),
-        "steps": steps,
-        "resolution": resolution,
+        "steps": identity["steps"],
+        "resolution": identity["resolution"],
         "damp": float(cal.get("damp", 0.01)),
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-    save_bundle(out_dir, H, meta, dtype=dtype or cal.get("hessian_dtype", "fp16"))
-    log(f"hessians: {len(meta['layers'])} layers -> {out_dir} in {time.time() - started:.1f}s")
+    save_bundle(out_path, H, meta, dtype=dtype or cal.get("hessian_dtype", "fp16"))
+    log(
+        f"hessians: {len(meta['layers'])} layers -> {out_path} "
+        f"in {time.time() - started:.1f}s"
+    )
+    return identity

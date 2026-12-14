@@ -43,6 +43,7 @@ class PackTest(unittest.TestCase):
 class BundleTest(unittest.TestCase):
     def test_default_bundle_is_fp16(self):
         import tempfile
+        from pathlib import Path
 
         from ditquant.ptq.hessian import load_bundle, save_bundle
 
@@ -50,21 +51,52 @@ class BundleTest(unittest.TestCase):
         a = torch.randn(64, 64)
         ref = a.t() @ a
         with tempfile.TemporaryDirectory() as d:
-            save_bundle(d, {"layer": ref.clone()}, {"layers": ["layer"]})
-            b = load_bundle(d)
+            path = Path(d) / "b.safetensors"
+            save_bundle(path, {"layer": ref.clone()}, {"layers": ["layer"]})
+            self.assertEqual([p.name for p in Path(d).iterdir()], ["b.safetensors"])
+            b = load_bundle(path)
             self.assertEqual(b.meta["dtype"], "fp16")
             self.assertEqual(b.meta["layout"], "triangle")
             got = b["layer"]
             self.assertLess(float((got - ref).abs().max() / ref.abs().max()), 5e-3)
 
+    def test_manifest_is_readable_without_torch(self):
+        import tempfile
+        from pathlib import Path
+
+        from ditquant.ptq.hessian import read_manifest, save_bundle
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "b.safetensors"
+            save_bundle(path, {"a": torch.eye(4)}, {"layers": ["a"], "steps": 8})
+            meta = read_manifest(path)
+            self.assertEqual(meta["layers"], ["a"])
+            self.assertEqual(meta["steps"], 8)
+            self.assertEqual(meta["layout"], "triangle")
+
+    def test_a_failed_write_leaves_no_file(self):
+        import tempfile
+        from pathlib import Path
+
+        from ditquant.ptq.hessian import save_bundle
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "b.safetensors"
+            with self.assertRaises(TypeError):
+                save_bundle(path, {"a": torch.eye(4)}, {"layers": [object()]})
+            self.assertFalse(path.exists())
+            self.assertEqual(list(Path(d).iterdir()), [])
+
     def test_missing_layer_returns_none(self):
         import tempfile
+        from pathlib import Path
 
         from ditquant.ptq.hessian import load_bundle, save_bundle
 
         with tempfile.TemporaryDirectory() as d:
-            save_bundle(d, {"a": torch.eye(4)}, {"layers": ["a"]})
-            b = load_bundle(d)
+            path = Path(d) / "b.safetensors"
+            save_bundle(path, {"a": torch.eye(4)}, {"layers": ["a"]})
+            b = load_bundle(path)
             self.assertIsNone(b.get("b"))
             self.assertIn("a", b)
 

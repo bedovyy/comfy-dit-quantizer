@@ -14,4 +14,4 @@ calibration:
   resolution: 1024
   max_gb: 16
   actorder: true
-  save: /ai/ditquant/hessians/base10-gptq-ao-tw
+  hessian_dir: /ai/ditquant/hessians

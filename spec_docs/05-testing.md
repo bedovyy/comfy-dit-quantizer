@@ -36,8 +36,8 @@ $P quantize.py --policy nvfp4 $M $O/a-nvfp4.safetensors
 $P tools/check_comfy_load.py ~/Servers/ComfyUI $O/a-nvfp4.safetensors
 
 # 5. calibration → GPTQ
-$P quantize.py cfg.yaml $M $O/x.safetensors --calibrate-only
-$P quantize.py cfg.yaml $M $O/x.safetensors --hessian-load $O/hessians/<name>
+$P quantize.py cfg.yaml $M --calibrate-only --hessian-dir $O/hessians
+$P quantize.py cfg.yaml $M $O/x.safetensors --hessian-dir $O/hessians
 
 # 6. requantization
 $P quantize.py --policy nvfp4 $O/a-fp8.safetensors $O/a-nvfp4.safetensors --requantize

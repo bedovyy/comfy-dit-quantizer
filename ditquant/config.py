@@ -47,7 +47,7 @@ CALIBRATION_KEYS = {
     "folders",
     "max_gb",
     "groups",
-    "save",
+    "hessian_dir",
     "damp",
     "actorder",
     "block",

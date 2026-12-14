@@ -13,4 +13,4 @@ calibration:
   steps: 8
   resolution: 1024
   max_gb: 16
-  save: /ai/ditquant/hessians/anima-w4a4-rtn
+  hessian_dir: /ai/ditquant/hessians

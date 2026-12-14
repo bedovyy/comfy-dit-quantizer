@@ -13,4 +13,4 @@ calibration:
   resolution: 1024
   max_gb: 16
   alpha: 1.0
-  save: /ai/ditquant/hessians/anima-gptaq
+  hessian_dir: /ai/ditquant/hessians

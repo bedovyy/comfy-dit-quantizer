@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Print what a calibration bundle contains: prompts, settings, layer coverage.
 
-A bundle is a directory written by ditquant.ptq.hessian: manifest.json plus
-h.safetensors ("<layer>.H" lower triangles, fp16 adds "<layer>.H_scale").
-This reads those files directly with stdlib only -- no torch, no ditquant --
-so it runs on any box that holds a bundle.
+A bundle is one safetensors file written by ditquant.ptq.hessian: the lower
+triangles of the Hessians as tensors, and the manifest as a JSON string in
+`__metadata__["ditquant"]`. This reads that header directly with stdlib only --
+no torch, no ditquant -- so it runs on any box that holds a bundle.
 
-Keys missing from older bundles never crash the report: algorithm defaults
-to "gptq" (bundles predating that field were all plain GPTQ), anything else
+Keys missing from older bundles never crash the report: anything absent
 displays as "-" (null in JSON).
 """
 from __future__ import annotations
@@ -18,8 +17,7 @@ import struct
 import sys
 from pathlib import Path
 
-MANIFEST = "manifest.json"
-DEFAULT_ALGORITHM = "gptq"
+MANIFEST_KEY = "ditquant"
 
 # A per-layer tensor with one of these names is a GPTAQ-style correction
 # matrix. Plain bundles only ever carry ".H"/".H_scale", so unknown extras
@@ -38,45 +36,55 @@ def tensor_names(path: Path) -> list[str]:
     files (wrong format, truncated copy) yield no names instead of failing
     the whole report -- the manifest still describes the bundle.
     """
+    return [name for name in _header(path) if name != "__metadata__"]
+
+
+def _header(path: Path) -> dict:
     try:
         with path.open("rb") as f:
             (length,) = struct.unpack("<Q", f.read(8))
-            header = json.loads(f.read(length))
-        return [name for name in header if name != ""]
+            return json.loads(f.read(length))
     except Exception:
-        return []
+        return {}
 
 
 def collect(bundle: Path) -> dict:
-    """Gather the report fields, oldest-key-first. Raises BundleError."""
-    if not bundle.is_dir():
-        raise BundleError(f"{bundle}: no such directory")
-    manifest = bundle / MANIFEST
-    if not manifest.is_file():
-        raise BundleError(f"{manifest}: missing; not a calibration bundle dir")
-    meta = json.loads(manifest.read_text(encoding="utf-8"))
+    """Gather the report fields. Raises BundleError."""
+    if not bundle.is_file():
+        raise BundleError(f"{bundle}: not a file")
+    header = _header(bundle)
+    raw = (header.get("__metadata__") or {}).get(MANIFEST_KEY)
+    if not raw:
+        raise BundleError(f"{bundle}: no {MANIFEST_KEY} metadata; not a calibration bundle")
+    try:
+        meta = json.loads(raw)
+    except ValueError as exc:
+        raise BundleError(f"{bundle}: metadata is not JSON ({exc})") from exc
     if not isinstance(meta, dict):
-        raise BundleError(f"{manifest}: expected a JSON object")
+        raise BundleError(f"{bundle}: metadata is not an object")
 
-    names = [n for f in sorted(bundle.rglob("*.safetensors")) for n in tensor_names(f)]
+    names = tensor_names(bundle)
     layers = meta.get("layers")
     count = len(layers) if isinstance(layers, list) else sum(n.endswith(".H") for n in names)
 
     return {
         "bundle": str(bundle),
-        "source": meta.get("source"),
-        "fingerprint": meta.get("fingerprint"),
+        "source": (meta.get("source") or {}).get("name"),
+        "source_sha": (meta.get("source") or {}).get("sha256_16"),
+        "selection": meta.get("selection"),
+        "mode": meta.get("mode"),
+        "clip": (meta.get("clip") or {}).get("name"),
+        "attention": meta.get("attention"),
         "prompts_hash": meta.get("prompts"),
         "n_prompts": meta.get("n_prompts"),
         "steps": meta.get("steps"),
         "resolution": meta.get("resolution"),
         "damp": meta.get("damp"),
-        "algorithm": meta.get("algorithm") or DEFAULT_ALGORITHM,
         "dtype": meta.get("dtype"),
         "layout": meta.get("layout"),
         "created": meta.get("created"),
         "layers": count,
-        "size_bytes": sum(f.stat().st_size for f in bundle.rglob("*") if f.is_file()),
+        "size_bytes": bundle.stat().st_size,
         "corrections": any(n.endswith(CORRECTION_SUFFIXES) for n in names),
     }
 
@@ -107,7 +115,7 @@ def render(info: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("bundle", type=Path, help="calibration bundle directory")
+    parser.add_argument("bundle", type=Path, help="calibration bundle file")
     parser.add_argument("--json", action="store_true", help="print the same info as JSON")
     args = parser.parse_args(argv)
 

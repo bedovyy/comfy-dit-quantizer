@@ -48,6 +48,5 @@ calibration:
   # At int8 act-order is worth about +0.7 dB on this model, unlike at w4a4/w4a8
   # where it was not significant.
   actorder: true
-  save: hessians/anima-base
 # No VAE here: calibration runs in latent space. The VAE belongs to the eval spec,
 # which is the only place an image is decoded.

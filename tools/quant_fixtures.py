@@ -62,7 +62,7 @@ def _run(layer: str, w, H, *, algo: str, scale: str, block: int, damp: float, al
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", help="checkpoint to pull weights from")
-    ap.add_argument("--hessian", help="calibration bundle directory")
+    ap.add_argument("--hessian", help="calibration bundle file")
     ap.add_argument("--layers", default="", help="comma separated layer names")
     ap.add_argument("--out", required=True)
     ap.add_argument("--algo", default="gptq")

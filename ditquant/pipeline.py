@@ -480,6 +480,7 @@ def run(
     cal = calibration_settings(cfg)
     mode = mode or str(cal["mode"])
     per_block = int(per_block or cal["per_block"])
+    hessian_dir = hessian_dir or cal.get("hessian_dir")
 
     if mode == "sequential":
         if calibrate_only:
@@ -488,7 +489,9 @@ def run(
             )
         if hessian_dir:
             raise ConfigError(
-                "calibration.mode=sequential builds its own Hessians; drop --hessian-load"
+                "calibration.mode=sequential builds its own Hessians block by "
+                "block and never reuses a bundle; drop calibration.hessian_dir "
+                "or use mode: global"
             )
         return _run_sequential(
             cfg,
@@ -505,44 +508,59 @@ def run(
         )
 
     if needs_hessian(cfg):
+        from .ptq.calibration import (
+            bundle_identity,
+            bundle_path,
+            calibrate,
+            verify_bundle,
+        )
         from .ptq.hessian import load_bundle
 
-        # Calibration writes a bundle; it must not try to read one first, or a
-        # fresh --hessian-load DIR fails before the run that would fill it.
-        if calibrate_only:
-            from .ptq.calibration import calibrate
+        identity: dict | None = None
+        target: Path | None = None
+        if hessian_dir:
+            identity = bundle_identity(cfg, srcs[0])
+            target = bundle_path(hessian_dir, identity)
 
+        if calibrate_only:
+            if target is None:
+                raise ConfigError(
+                    "--calibrate-only writes a bundle: set calibration.hessian_dir "
+                    "or pass --hessian-dir DIR"
+                )
             calibrate(
-                cfg, srcs[0], hessian_dir, quiet=quiet, dtype=hessian_dtype, groups=groups
+                cfg, srcs[0], target, quiet=quiet, dtype=hessian_dtype,
+                groups=groups, identity=identity,
             )
             return 0
-        if hessian_dir:
-            hess = load_bundle(hessian_dir)
-            log(f"hessians: {len(hess)} layers from {hessian_dir}", quiet)
+
+        if identity is not None and target is not None and target.is_file():
+            hess = load_bundle(target)
+            verify_bundle(hess.meta, identity, quiet=quiet)
+            log(f"hessians: {len(hess)} layers from {target.name}", quiet)
         else:
-            # Global mode: one pass over the clean model, then quantize against
-            # it. The bundle is the only large temporary, so it lands where the
-            # config says, and nowhere at all when the config says nothing.
+            # A miss is a measurement, not a problem: the key names the inputs,
+            # so a bundle for other settings lives under another name.
             import shutil
             import tempfile
 
-            from .ptq.calibration import calibrate
-
-            target = cal.get("save")
-            tmp = None if target else tempfile.mkdtemp(prefix="ditquant-hessians-")
-            target = str(target or tmp)
-            log(f"calibrating globally -> {target} (pass --hessian-load to reuse it)", quiet)
+            if target is not None:
+                path, tmp = target, None
+            else:
+                tmp = tempfile.mkdtemp(prefix="ditquant-h-")
+                path = Path(tmp) / "bundle.safetensors"
+            log(f"calibrating -> {path}", quiet)
             try:
-                calibrate(cfg, srcs[0], target, quiet=quiet, dtype=hessian_dtype, groups=groups)
-                hess = load_bundle(target)
+                calibrate(cfg, srcs[0], path, quiet=quiet, dtype=hessian_dtype,
+                          groups=groups, identity=identity)
+                hess = load_bundle(path)
             finally:
                 if tmp:
                     shutil.rmtree(tmp, ignore_errors=True)
         if not hess:
             raise ConfigError(
                 "a calibrated algorithm (gptq, ldlq, gptaq) is in use but no "
-                "Hessian was produced: check the calibration block, or pass "
-                "--hessian-load DIR"
+                "Hessian was produced: check the calibration block"
             )
     elif calibrate_only:
         raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")

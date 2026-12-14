@@ -160,7 +160,7 @@ def build_flag_args(flags: dict) -> list[str]:
         ("policy", "--policy"),
         ("scale", "--scale"),
         ("algorithm", "--algorithm"),
-        ("hessian_load", "--hessian-load"),
+        ("hessian_dir", "--hessian-dir"),
         ("metrics", "--metrics"),
     )
     for key, opt in simple:

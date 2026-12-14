@@ -138,8 +138,8 @@ pre.cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
         <div><label>Fail-under</label>
           <input id="failUnder" placeholder="30" spellcheck="false"></div>
       </div>
-      <label>Hessian-load dir</label>
-      <input id="hessianLoad" placeholder="(none)" spellcheck="false">
+      <label>Hessian cache dir</label>
+      <input id="hessianDir" placeholder="(none)" spellcheck="false">
       <div class="checks">
         <label><input type="checkbox" id="requantize"> requantize</label>
         <label><input type="checkbox" id="quiet"> quiet</label>
@@ -218,7 +218,7 @@ pre.cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
 const $ = (id) => document.getElementById(id);
 const els = {};
 for (const id of ["envinfo","models","clip","dst","config","configText","policy","scale",
-  "algorithm","metrics","downcast","failUnder","hessianLoad","requantize","quiet","test",
+  "algorithm","metrics","downcast","failUnder","hessianDir","requantize","quiet","test",
   "verbose","cmdpreview","validate","run","cancel","saveCfg","reloadCfg","summary",
   "progfill","progtext","console","exitline",
   "tabQuantize","tabT2","viewQuantize","viewT2","t2Ref","t2Cands","t2Samples","t2RunName",
@@ -320,7 +320,7 @@ function flags() {
   return {
     policy: els.policy.value.trim(), scale: els.scale.value, algorithm: els.algorithm.value,
     metrics: els.metrics.value, downcast: els.downcast.value, fail_under: els.failUnder.value.trim(),
-    hessian_load: els.hessianLoad.value.trim(),
+    hessian_dir: els.hessianDir.value.trim(),
     requantize: els.requantize.checked, quiet: els.quiet.checked,
     test: els.test.checked, verbose: els.verbose.checked,
   };
@@ -339,7 +339,7 @@ function buildArgv() {
   a.push(els.dst.value.trim() || "<dst.safetensors>");
   const add = (opt, v) => { if (v) a.push(opt, v); };
   add("--policy", f.policy); add("--scale", f.scale); add("--algorithm", f.algorithm);
-  add("--metrics", f.metrics); add("--hessian-load", f.hessian_load);
+  add("--metrics", f.metrics); add("--hessian-dir", f.hessian_dir);
   if (f.fail_under) a.push("--fail-under", f.fail_under.includes("=") ? f.fail_under : "sqnr=" + f.fail_under);
   if (f.requantize) a.push("--requantize");
   if (f.downcast) a.push("-d", f.downcast);

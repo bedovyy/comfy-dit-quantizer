@@ -30,9 +30,12 @@ calling `apply_model`, and its input is captured by the hook.
 ## Bundles
 
 ```
-hessians/<name>/manifest.json   fingerprint, source, layers, prompts hash, steps, resolution, damp, layout, dtype
-hessians/<name>/h.safetensors   "<layer>.H" — lower triangle (K(K+1)/2), fp16 + "<layer>.H_scale"
+<hessian_dir>/<model>-<key>.safetensors
+    __metadata__["ditquant"]   source sha, selection, layers, prompts hash, steps, resolution, damp, layout, dtype
+    "<layer>.H"                lower triangle (K(K+1)/2), fp16 + "<layer>.H_scale"
 ```
+
+The file name is the cache key: a hash of the checkpoint's bytes, the layer selection and shapes, the text encoder, the prompts and the sampling settings — everything that changes the matrices. `damp`, `max_gb` and `groups` are not in it: they change how the numbers are used, not the numbers.
 
 - H is symmetric, so only the lower triangle is stored. The file becomes exactly half, and is mirrored on load.
 - The BLAS covariance is asymmetric by as much as floating-point noise, so the upper triangle is made by copying the lower
@@ -72,9 +75,9 @@ exploded, the GPTQ column updates diverged, and the output was completely broken
 elapsed 9s → 187s). Now the damping is raised 10x at a time and retried, and if it still fails an error is raised.
 This bug could also silently apply to ill-conditioned layers even in fp32.
 
-- `fingerprint` = sha256(key list + 3 sample tensors). Reused only from the same original.
+- `source.sha256_16` = sha256 of the checkpoint's bytes. A renamed copy still matches; another model never does.
 - Format-independent: H collected with int8 is also used for nvfp4/convrot. Rotation families convert via `H' = Aᵀ H A`.
-- With `--hessian-load DIR`, Phase 0 is skipped. `--calibrate-only` produces just the bundle.
+- With `--hessian-dir DIR`, Phase 0 is skipped when the key names a file that exists. `--calibrate-only` produces just the bundle.
 
 ## GPTQ
 
@@ -293,7 +296,7 @@ every calibration step; the runtime path is unchanged.
 
 Cost is one sampling run per block. At 8 steps and 1024 px that is ~55 s per
 block, so a 28-block model takes ~26 minutes against ~2 minutes for a single
-global pass. `--calibrate-only` plus `--hessian-load` stays as the reference
+global pass. `--calibrate-only` plus `--hessian-dir` stays as the reference
 path: it is how you measure what sequential buys.
 
 The bundle we had been using (`anima-full-fp16`) came from 4 steps at 384 px
@@ -330,7 +333,7 @@ Averaged over every step instead of the last one the order is the same:
 37.05 / 36.34 / 35.85 / 33.71 dB.
 
 Sequential is the best of the four and the only GPTQ variant above RTN, which is
-why it is now what `algorithm: gptq` does when no `--hessian-load` is given. The
+why it is now what `algorithm: gptq` does when no `--hessian-dir` bundle matches. The
 margin is thin though -- 19 of 32 prompts, +0.8 dB on the mean, +0.1 dB on the
 median -- so treat it as "the best thing we have", not "GPTQ solved".
 

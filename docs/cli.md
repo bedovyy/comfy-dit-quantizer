@@ -41,8 +41,8 @@ model on real prompts and records the second moment of each linear layer's input
 |---|---|
 | `--mode {sequential,global}` | Overrides `calibration.mode`. `global` is one pass over the clean model; `sequential` is block by block, on the blocks already quantized. Default: the config's value, `global` when it sets none. |
 | `--per-block N` | Prompts per block in sequential mode. Overrides `calibration.per_block`, default 1. |
-| `--calibrate-only` | collect the Hessians, write nothing. Takes `CONFIG SRC` and no DST. Produces a bundle for `--hessian-load`. |
-| `--hessian-load DIR` | reuse a bundle instead of measuring again. |
+| `--calibrate-only` | collect the Hessians, write nothing but the bundle. Takes `CONFIG SRC` and no DST, and needs `--hessian-dir`. |
+| `--hessian-dir DIR` | directory of bundles: reuse the one this run's calibration settings name, measure it when it is missing. Overrides `calibration.hessian_dir`. |
 | `-g, --calibration-groups N` | split calibration into N passes. Default is automatic when the Hessians fit in neither VRAM nor RAM. |
 | `--prompts FILE` | calibration prompts: a text file, one per line. Blank lines and `#` comments are skipped. |
 | `--calib-steps N` | sampling steps used during calibration. |
@@ -56,7 +56,8 @@ names the model.
 
 `--mode sequential` and `--calibrate-only` are mutually exclusive: sequential
 calibrates as it goes, so there is nothing left to hand back. `--mode
-sequential` with `--hessian-load` is refused for the same reason. Sequential
+sequential` with `--hessian-dir` is refused for the same reason: its Hessians
+belong to the run that measured them. Sequential
 quantizes the first source only.
 
 ## Output
@@ -101,10 +102,11 @@ python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safe
 python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors \
     --mode sequential --per-block 2
 
-# separate the two halves of a calibration, to reuse it across builds
-python quantize.py configs/anima-base.yaml model.safetensors --calibrate-only
-python quantize.py configs/anima-base.yaml model.safetensors out.safetensors \
-    --hessian-load hessians/
+# keep the Hessians, then reuse them across builds
+python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors \
+    --calibrate-only --hessian-dir hessians/
+python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors \
+    --hessian-dir hessians/
 
 # which models ComfyUI can see, with their absolute paths
 python quantize.py --dump-paths

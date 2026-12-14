@@ -24,26 +24,29 @@ read the same variable.
 
 `calibration.mode` decides how the Hessians are collected.
 
-| mode | what it does | time, 1.2B on a 5090 | int8, final-step SNR |
+| mode | what it does | time, 1.2B on a 5090 | int8_convrot + ldlq, final-step SNR |
 |---|---|---|---|
-| `global` (default) | one pass over the clean model, all layers at once | ~5 min | ldlq 16.71 dB, gptq 12.79 dB |
-| `sequential` | one pass per block, on a model that already holds the earlier quantized blocks | ~26 min | ldlq 16.57 dB, gptq 15.33 dB |
+| `global` (default) | one pass over the clean model, all layers at once | 5.3 min calibrate + 1.4 min quantize | 15.89 dB |
+| `sequential` | one pass per block, on a model that already holds the earlier quantized blocks | ~26 min | 14.88 dB |
 
-Measured on anima-turbo-v1.2b, 32 held-out prompts, against the unquantized
-model. Both LDLQ rows use the same 254-layer selection (`anima-base.yaml` with
-`-a ldlq`) and the same evaluation prompts, but not the same calibration
-prompts: the global row's Hessians came from a 16-prompt danbooru bundle, the
-sequential row's from the 64-prompt `anima-calib.txt`. Read the two as the same
-ballpark rather than a controlled A/B. The catch-all preset selects 280 layers
-and has not been measured end to end. Details and the per-prompt spread are in
+Measured on anima-turbo-v1.2b, the 280-layer catch-all selection, 64 calibration
+prompts at 1024 px, against the unquantized model on 32 held-out prompts: same
+selection, same prompts, same text encoder, `mode` the only difference. Earlier
+runs on a 254-layer selection and a 16-prompt bundle landed in the same order
+(16.71 vs 16.57 dB) but are not comparable to these. Details and the per-prompt
+spread are in
 [spec_docs/04-ptq.md](../spec_docs/04-ptq.md#what-sequential-buys-on-32-danbooru-prompts).
 
+Per-layer error disagrees with sample quality here: sequential scored slightly
+better on the layers (mean SQNR 39.20 vs 39.09 dB) and worse on the samples.
+Judge a mode by what it renders.
+
 **`gptq` and `mode: global` are a poor pair.** 12.79 dB is below plain RTN
-(14.55 dB): the correction is fitted on inputs the quantized model will never
-produce, and at int8 that costs more than the correction buys. Use
-`mode: sequential` for `gptq`. LDLQ does not have the problem — it is the one
-case where global is both faster and slightly better — which is why the shipped
-`all-int8-convrot-ldlq.yaml` uses it.
+(14.55 dB, both on the 254-layer selection): the correction is fitted on inputs
+the quantized model will never produce, and at int8 that costs more than the
+correction buys. Use `mode: sequential` for `gptq`. LDLQ does not have the
+problem — it is the one case where global is both faster and slightly better —
+which is why the shipped `all-int8-convrot-ldlq.yaml` uses it.
 
 The tool does not warn about this at run time: the mode is one line in the
 config and the numbers are here.
@@ -62,7 +65,7 @@ Everything below lives under `calibration:` and every key is optional.
 | `steps` | `8` | Sampling steps during calibration. |
 | `resolution` | `512` | Calibration resolution in pixels. |
 | `folders` | ComfyUI's own | Folder overrides, e.g. `{diffusion: [unet]}`. |
-| `save` | unset | Where the bundle is written. Unset means a temporary directory, deleted when the run ends. |
+| `hessian_dir` | unset | Directory of bundles: reuse the one this run's settings name, measure it when it is missing. Unset means a temporary file, deleted when the run ends. |
 | `max_gb` | `8` | RAM cap for the Hessians. Above it, calibration splits into passes. |
 | `groups` | automatic | Number of passes, overriding the automatic split. |
 | `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |
@@ -111,7 +114,7 @@ calibration:
   prompts: prompts/anima-calib.txt
   steps: 8
   resolution: 1024
-  save: hessians/anima-turbo
+  hessian_dir: hessians/
   max_gb: 16
   actorder: true
 ```
@@ -123,34 +126,75 @@ python quantize.py my.yaml model.safetensors out.safetensors \
     --mode global --per-block 1 --calib-steps 4
 ```
 
-## Reusing a bundle
+## The bundle cache
 
-The bundle is format-independent — one calibration serves every format and
-every build of that model — so a sweep should measure once.
+A bundle is format-independent — one calibration serves every format and every
+build of that model — so a sweep should measure once. Point `hessian_dir` at a
+directory and each run looks for the bundle its settings name:
 
 ```bash
-# measure only; takes CONFIG SRC and no DST
-python quantize.py my.yaml model.safetensors --calibrate-only --hessian-load hessians/anima-turbo
-
-# every build after that reuses it
+# first run: nothing matches, so it measures and keeps the bundle
 python quantize.py w4a4.yaml model.safetensors out-w4a4.safetensors \
-    --hessian-load hessians/anima-turbo
+    --hessian-dir hessians/
+
+# later runs: same model, same calibration settings, no re-measurement
+python quantize.py w4a8.yaml model.safetensors out-w4a8.safetensors \
+    --hessian-dir hessians/
 ```
 
-`--calibrate-only` writes to `--hessian-load DIR` when given, else to
-`calibration.save`. `--mode sequential` refuses both flags: it calibrates as it
-quantizes, so there is nothing to hand back.
+The second run reads the file the first one wrote, because nothing that changes
+the matrices changed. Change `steps`, `resolution`, `prompts`, `clip`, the
+source checkpoint or the layer selection and the name changes with them: the run
+measures a new bundle beside the old one rather than reusing a stale one.
+`damp`, `max_gb` and `groups` are not in the name — they change how the numbers
+are used, not the numbers — so tuning them is free.
+
+Measuring without quantizing is the same command:
+
+```bash
+python quantize.py w4a4.yaml model.safetensors --calibrate-only --hessian-dir hessians/
+```
+
+`--calibrate-only` needs a `hessian_dir` and writes nothing else.
+`--mode sequential` refuses one: it measures each block against the
+already-quantized prefix, so its Hessians describe that run and nothing else.
 
 ## What it costs
 
 | | |
 |---|---|
 | time | ~5 min global, ~26 min sequential for a 1.2B model on a 5090 with the bundled 64 prompts at 1024 px. Scales with `prompts x steps x resolution`. |
-| disk | the bundle is one matrix per layer, `in_features² x 2` bytes at `hessian_dtype: fp16`. An int8 build of a 1.2B model is 3.1 GB; `fp32` doubles it. |
+| disk | the bundle is one matrix per layer, `in_features² x 2` bytes at `hessian_dtype: fp16`. An int8 build of a 1.2B model is 3.1 GB; `fp32` doubles it. Each distinct set of calibration settings keeps its own file. |
 | RAM | `max_gb` (8 by default) caps the accumulators; above it the run splits into `groups` passes and re-runs the sampler for each. |
 
-A bundle written to a temporary directory is deleted at the end of the run. Set
-`calibration.save` to keep it.
+Without `hessian_dir` the bundle goes to a temporary directory and is deleted
+when the run ends: fine for a one-off, wasteful for a sweep.
+
+## What a bundle is
+
+One safetensors file named `<model hash>-<key>.safetensors`: the lower triangles
+of the Hessians as tensors, and the record below as JSON in
+`__metadata__["ditquant"]` — the same place a quantized checkpoint keeps its own
+record. The key is a hash of the settings that change the matrices, so the file
+name is the cache lookup, and the record is what a run checks before using a
+single matrix.
+
+A Hessian describes one model's activations; the wrong one produces finite
+numbers, a successful build and a worse model, so nothing about it looks like an
+error.
+
+| field | checked how |
+|---|---|
+| `source.sha256_16` | hash of the checkpoint's bytes, so a renamed copy still matches — **error** if it is a different model |
+| `selection` | hash of the layer names and shapes — **error** if a calibrated layer changed shape |
+| `layers` | every layer the config quantizes must be present — **error**, naming the first one missing |
+| `clip` | name, size and hash of the text encoder — **error** if the config names another |
+| `steps`, `resolution`, `prompts` | **note** only: they are part of the key, so a mismatch means the file was renamed or edited |
+| `damp`, `mode`, `attention`, `n_prompts`, `version`, `created`, `dtype`, `layout` | recorded, not compared |
+
+Extra layers in the bundle are a note rather than an error: a config that
+quantizes fewer layers than the bundle holds is using a valid subset.
+`tools/inspect_bundle.py` prints the record without importing torch.
 
 ## Prompts
 

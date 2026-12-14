@@ -98,11 +98,14 @@ The one rule worth knowing before you pick: `gptq` with `mode: global` measured
 prefers global. [docs/calibration.md](docs/calibration.md) has the numbers, the
 option table and the cost of a bundle.
 
-A calibration bundle is format-independent, so a sweep should measure once:
+A calibration bundle is format-independent, so a sweep should measure once.
+`--hessian-dir` is a cache: a run reuses the bundle its settings name and
+measures one when it is missing.
 
 ```bash
-python quantize.py cfg.yaml model.safetensors --calibrate-only --hessian-load hessians/my-model
-python quantize.py cfg.yaml model.safetensors out.safetensors --hessian-load hessians/my-model
+python quantize.py cfg.yaml model.safetensors --calibrate-only --hessian-dir hessians/
+python quantize.py w4a4.yaml model.safetensors out.safetensors --hessian-dir hessians/
+python quantize.py w4a8.yaml model.safetensors out.safetensors --hessian-dir hessians/
 ```
 
 The ComfyUI source is not modified (`sys.path` insertion + `comfy.sample.sample`).

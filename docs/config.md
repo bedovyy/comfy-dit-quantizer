@@ -125,7 +125,7 @@ run costs, and what the measurements say; this is the schema.
 | `steps` | 8 | Sampling steps during calibration. |
 | `resolution` | 512 | Calibration resolution in pixels. |
 | `folders` | ComfyUI's own | Folder overrides for resolving model names. |
-| `save` | unset | Where the bundle is written. Unset means a temporary directory, removed when the run ends. |
+| `hessian_dir` | unset | Directory of calibration bundles: reuse the one this run's settings name, measure it when it is missing. Unset means a temporary file, removed when the run ends. |
 | `max_gb` | 8 | RAM cap for the Hessians; above it calibration splits into passes. Only applies when the accumulators cannot stay on the GPU. |
 | `groups` | auto | Number of passes, overriding the automatic split. |
 | `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |

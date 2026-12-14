@@ -27,7 +27,7 @@ ditquant/
     comfy_env.py       sys.path insertion, args_parsing=False, load/unload
     inputs.py          empty_latent / sample / encode (via comfy.sample)
     hooks.py           forward_pre_hook → H accumulation (GPU chunks → CPU)
-    hessian.py         bundle save/load, fingerprint
+    hessian.py         bundle save/load, cache key
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
 webui/server.py        stdlib HTTP + SSE, invokes only the CLI
 webui/index.html       single-file UI

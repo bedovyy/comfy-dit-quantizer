@@ -12,4 +12,4 @@ calibration:
   steps: 8
   resolution: 1024
   max_gb: 16
-  save: /ai/ditquant/hessians/anima-danbooru
+  hessian_dir: /ai/ditquant/hessians

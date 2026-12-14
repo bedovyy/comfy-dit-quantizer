@@ -82,8 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="prompts per block in sequential mode (calibration.per_block, default 1)",
     )
-    p.add_argument("--hessian-load", metavar="DIR",
-                   help="reuse a calibration bundle instead of measuring again")
+    p.add_argument(
+        "--hessian-dir",
+        metavar="DIR",
+        help="directory of calibration bundles: reuse the one this run's settings "
+             "name, measure it when it is missing (calibration.hessian_dir)",
+    )
     p.add_argument(
         "--actorder",
         action=argparse.BooleanOptionalAction,
@@ -277,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
             srcs,
             dst,
             requantize=args.requantize,
-            hessian_dir=args.hessian_load,
+            hessian_dir=args.hessian_dir,
             groups=args.calibration_groups,
             calibrate_only=args.calibrate_only,
             mode=args.mode,
