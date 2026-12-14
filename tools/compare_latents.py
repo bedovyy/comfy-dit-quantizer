@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ditquant.ptq import inputs  # noqa: E402
 from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
+from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 
 METRICS = ("mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outlier_pct")
 
@@ -101,25 +102,6 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
             "height": int(raw.get("height", spec.get("height", 512))),
         })
     return spec, samples
-
-
-def apply_overrides(samples: list[dict], args) -> list[dict]:
-    """Command-line sampling settings win over the spec, for every sample.
-
-    Models disagree about what a sane schedule is -- 4 steps at cfg 1 for a
-    distilled model, 30 at cfg 4.5 for a base one -- so the spec carries its own
-    defaults, and these flags let a run be retuned without editing it.
-    """
-    for s in samples:
-        if args.steps is not None:
-            s["steps"] = args.steps
-        if args.cfg is not None:
-            s["cfg"] = args.cfg
-        if args.sampler:
-            s["sampler"] = args.sampler
-        if args.size is not None:
-            s["width"] = s["height"] = args.size
-    return samples
 
 
 def check_leak(samples: list[dict], calib_path: str) -> None:
@@ -250,10 +232,7 @@ def main(argv=None) -> int:
     ap.add_argument("--json", metavar="FILE", help="also write the result table to this file")
     ap.add_argument("--force", action="store_true", help="overwrite an existing result file")
     ap.add_argument("--images", metavar="DIR", help="decode latents to PNG here (needs 'vae')")
-    ap.add_argument("--steps", type=int, help="override sampling steps for every sample")
-    ap.add_argument("--cfg", type=float, help="override the CFG scale")
-    ap.add_argument("--sampler", help="override the sampler name, e.g. euler")
-    ap.add_argument("--size", type=int, metavar="PX", help="override width and height")
+    add_sampling_overrides(ap)
     ap.add_argument(
         "--calib-prompts",
         metavar="FILE",

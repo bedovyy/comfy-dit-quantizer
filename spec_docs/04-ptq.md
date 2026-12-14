@@ -30,12 +30,12 @@ calling `apply_model`, and its input is captured by the hook.
 ## Bundles
 
 ```
-<hessian_dir>/<model>-<key>.safetensors
-    __metadata__["ditquant"]   source sha, selection, layers, prompts hash, steps, resolution, damp, layout, dtype
+<hessian_dir>/<model sha16>-<key12>.safetensors
+    __metadata__["ditquant"]   source (name, bytes, sha16), selection, shapes, clip, steps, resolution, prompts hash, layout, dtype
     "<layer>.H"                lower triangle (K(K+1)/2), fp16 + "<layer>.H_scale"
 ```
 
-The file name is the cache key: a hash of the checkpoint's bytes, the layer selection and shapes, the text encoder, the prompts and the sampling settings — everything that changes the matrices. `damp`, `max_gb` and `groups` are not in it: they change how the numbers are used, not the numbers.
+The file name is the cache key: the model half is the checkpoint's first 16 sha256 hex digits for human eyes, and the second half is 12 hex digits of a hash over the checkpoint's bytes, the layer selection and shapes, the text encoder, the prompts and the sampling settings — everything that changes the matrices. `damp`, `max_gb` and `groups` are not in it: they change how the numbers are used, not the numbers.
 
 - H is symmetric, so only the lower triangle is stored. The file becomes exactly half, and is mirrored on load.
 - The BLAS covariance is asymmetric by as much as floating-point noise, so the upper triangle is made by copying the lower
@@ -123,7 +123,7 @@ Average NMSE per K:
 - Weight SQNR is not a decision criterion (rowwise GPTQ 42.02dB > convrot GPTQ 41.66dB, but NMSE is the opposite).
 
 The GPTQ objective is not weight MSE but `Tr(ΔW H ΔWᵀ)/Tr(W H Wᵀ)`, so the NMSE above is the decision criterion.
-Reproduce it with `tests/compare_outputs.py ORIG HESS_DIR CKPT...`.
+Reproduce it with `tools/compare_weights.py ORIG BUNDLE CKPT...`.
 
 ## CLIP types
 

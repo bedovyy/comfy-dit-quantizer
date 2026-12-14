@@ -55,6 +55,7 @@ CALIBRATION_KEYS = {
     "alpha",
     "refit_channel",
     "trust",
+    "rtn_frozen",
     "hessian_dtype",
 }
 CALIBRATION_MODES = ("sequential", "global")
@@ -71,6 +72,7 @@ CALIBRATION_DEFAULTS = {
     "alpha": 1.0,
     "refit_channel": False,
     "trust": True,
+    "rtn_frozen": False,
     "hessian_dtype": "fp16",
 }
 
@@ -188,6 +190,9 @@ def _check_calibration(cal) -> None:
         raise ConfigError(f"calibration.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']")
     if "clip" in cal and not isinstance(cal["clip"], dict):
         raise ConfigError("calibration.clip: expected a mapping with path/type")
+    for key in ("rtn_frozen", "actorder", "carry", "trust", "refit_channel"):
+        if key in cal and not isinstance(cal[key], bool):
+            raise ConfigError(f"calibration.{key}: expected true or false")
 
 
 def calibration_settings(cfg: Config) -> dict:

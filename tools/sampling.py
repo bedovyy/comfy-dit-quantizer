@@ -1,0 +1,37 @@
+"""Sampling overrides shared by the comparison tools.
+
+`--steps` means "sampling steps" in every tool here, so the ones that walk a
+trajectory take the flags from one place instead of each declaring a copy.
+`compare_images.py` is the exception by nature: it reports *existing* steps, so
+it takes `--at` rather than `--steps`.
+"""
+from __future__ import annotations
+
+import argparse
+
+
+def add_sampling_overrides(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    ap.add_argument("--steps", type=int, help="override sampling steps for every sample")
+    ap.add_argument("--cfg", type=float, help="override the CFG scale")
+    ap.add_argument("--sampler", help="override the sampler name, e.g. euler")
+    ap.add_argument("--size", type=int, metavar="PX", help="override width and height")
+    return ap
+
+
+def apply_overrides(samples: list[dict], args) -> list[dict]:
+    """Command-line sampling settings win over the spec, for every sample.
+
+    Models disagree about what a sane schedule is -- 4 steps at cfg 1 for a
+    distilled model, 30 at cfg 4.5 for a base one -- so the spec carries its own
+    defaults, and these flags let a run be retuned without editing it.
+    """
+    for s in samples:
+        if args.steps is not None:
+            s["steps"] = args.steps
+        if args.cfg is not None:
+            s["cfg"] = args.cfg
+        if args.sampler:
+            s["sampler"] = args.sampler
+        if args.size is not None:
+            s["width"] = s["height"] = args.size
+    return samples

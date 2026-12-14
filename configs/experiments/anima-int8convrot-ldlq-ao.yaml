@@ -4,7 +4,6 @@ rules:
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
 algorithm: ldlq
 calibration:
-  comfyui_path: /home/bedovyy/Servers/ComfyUI
   clip:
     path: /ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors
     type: qwen_image

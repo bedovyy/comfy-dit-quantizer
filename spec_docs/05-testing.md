@@ -33,7 +33,7 @@ $P quantize.py configs/<any>.yaml --validate-only
 $P quantize.py --policy nvfp4 $M $O/a-nvfp4.safetensors
 
 # 4. real ComfyUI load (key contract validation)
-$P tools/check_comfy_load.py ~/Servers/ComfyUI $O/a-nvfp4.safetensors
+$P tools/check_comfy_load.py $O/a-nvfp4.safetensors --comfyui ~/Servers/ComfyUI
 
 # 5. calibration → GPTQ
 $P quantize.py cfg.yaml $M --calibrate-only --hessian-dir $O/hessians
@@ -43,7 +43,8 @@ $P quantize.py cfg.yaml $M $O/x.safetensors --hessian-dir $O/hessians
 $P quantize.py --policy nvfp4 $O/a-fp8.safetensors $O/a-nvfp4.safetensors --requantize
 
 # 7. T1 comparison (weight space)
-$P tools/compare_weights.py $M $O/hessians/<name> $O/a-rtn.safetensors $O/a-gptq.safetensors
+$P tools/compare_weights.py $M $O/hessians/<sha16>-<key>.safetensors \
+    $O/a-rtn.safetensors $O/a-gptq.safetensors
 
 # 8. T2 comparison (latent space + images)
 $P tools/compare_latents.py $M $O/a-gptq.safetensors --input webui/samples/anima-basic.json \

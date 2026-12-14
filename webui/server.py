@@ -11,6 +11,7 @@ Endpoints:
   GET  /api/files?kind=...   -> relative paths (models|clip|config)
   GET  /api/config?name=X    -> raw config text
   POST /api/config           -> {name, text}: write config (configs dir only)
+  POST /api/preview          -> {config, src, dst, flags}: the argv a run would use
   POST /api/validate         -> {config, overrides}: CLI --validate-only JSON
   POST /api/run              -> {config, src, dst, flags}: SSE stream
   POST /api/cancel           -> terminate the running CLI process
@@ -45,6 +46,24 @@ MODEL_DIRS = ("diffusion_models", "unet")
 CLIP_DIRS = ("text_encoders", "clip")
 CONFIG_EXTS = (".json", ".yaml", ".yml")
 MAX_BODY = 8 * 1024 * 1024          # 8 MB request-body cap
+
+
+def catalog_names() -> dict | None:
+    """The CLI's own vocabulary, so this form cannot drift from it.
+
+    ditquant.catalog imports nothing, but the server is started from wherever
+    the user is, so the repo root goes on sys.path first. A failure here only
+    costs the dropdowns their extra entries; /api/env still answers.
+    """
+    try:
+        root = str(CFG.repo_root)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from ditquant.catalog import ALGORITHMS, SCALES
+
+        return {"algorithms": list(ALGORITHMS), "scales": list(SCALES)}
+    except Exception:
+        return None
 
 
 def detect_gpu() -> str | None:
@@ -89,41 +108,58 @@ def resolve_under(root: Path, rel: str) -> Path | None:
     return resolved
 
 
-_INDEX: dict | None = None
+#: dump-paths answers, keyed by the config that asked ("" = none).
+_INDEX: dict[str, dict] = {}
 
 
-def comfyui_index() -> dict | None:
-    """Ask the CLI which models ComfyUI resolves, once per server.
+def comfyui_index(config: str | None = None) -> dict | None:
+    """Ask the CLI which models ComfyUI resolves, once per config.
 
-    Only ComfyUI knows what extra_model_paths.yaml adds, so the dropdowns ask it
-    instead of re-implementing the lookup. An empty dict caches a failed ask, so
-    a broken checkout costs one subprocess, not one per request.
+    Only ComfyUI knows what extra_model_paths.yaml adds, and only the config
+    knows what `calibration.folders` adds on top of it, so the question carries
+    the config and the answer is cached under it. An empty dict caches a failed
+    ask, so a broken checkout costs one subprocess, not one per request.
     """
-    global _INDEX
-    if _INDEX is None:
-        _INDEX = {}
+    key = config or ""
+    if key not in _INDEX:
+        _INDEX[key] = {}
         if CFG.comfyui:
             argv = [sys.executable, str(CFG.repo_root / "quantize.py"),
                     "--dump-paths", "--comfyui", str(CFG.comfyui)]
+            path = resolve_config(config) if config else None
+            if path is not None:
+                argv.append(str(path))
             try:
                 done = subprocess.run(argv, capture_output=True, text=True, timeout=300)
                 if done.returncode == 0:
-                    _INDEX = json.loads(done.stdout)
+                    _INDEX[key] = json.loads(done.stdout)
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
-    return _INDEX or None
+    return _INDEX[key] or None
 
 
-def model_roots() -> list[Path]:
-    """Every directory a model may live in: --models-dir plus ComfyUI's own."""
+def model_roots(config: str | None = None) -> list[Path]:
+    """Every directory a model may live in: --models-dir plus ComfyUI's own.
+
+    With a config, only that config's answer counts: two configs can add folders
+    that hold the same file name, and a run must get the one its own folders
+    point at. Without one -- T2, the file browser -- every answer we have.
+    """
     roots = [CFG.models_dir]
-    for root in (comfyui_index() or {}).get("roots", []):
-        roots.append(Path(root))
+    indexes = (
+        [comfyui_index(config) or {}] if config
+        else list(_INDEX.values()) + [comfyui_index() or {}]
+    )
+    for index in indexes:
+        for root in index.get("roots", []):
+            p = Path(root)
+            if p not in roots:
+                roots.append(p)
     return roots
 
 
-def resolve_model_path(value: str) -> Path | None:
-    for root in model_roots():
+def resolve_model_path(value: str, config: str | None = None) -> Path | None:
+    for root in model_roots(config):
         found = resolve_under(root, value)
         if found is not None:
             return found
@@ -157,7 +193,6 @@ def build_flag_args(flags: dict) -> list[str]:
     argv: list[str] = []
     f = flags or {}
     simple = (
-        ("policy", "--policy"),
         ("scale", "--scale"),
         ("algorithm", "--algorithm"),
         ("hessian_dir", "--hessian-dir"),
@@ -231,6 +266,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/env":
             return self._json({
                 "repo_root": str(CFG.repo_root),
+                "catalog": catalog_names(),
                 "comfyui": str(CFG.comfyui) if CFG.comfyui else None,
                 "models_dir": str(CFG.models_dir),
                 "python": sys.executable,
@@ -240,7 +276,7 @@ class Handler(BaseHTTPRequestHandler):
                 "configs": self._config_names(),
             })
         if url.path == "/api/files":
-            return self._api_files(q.get("kind", [""])[0])
+            return self._api_files(q.get("kind", [""])[0], q.get("config", [""])[0] or None)
         if url.path == "/api/config":
             return self._api_config_get(q.get("name", [""])[0])
         if url.path == "/api/t2/runs":
@@ -266,16 +302,18 @@ class Handler(BaseHTTPRequestHandler):
     def _config_names() -> list[str]:
         return iter_matching(CFG.repo_root / "configs", tuple("*" + e for e in CONFIG_EXTS))
 
-    def _api_files(self, kind: str) -> None:
+    def _api_files(self, kind: str, config: str | None = None) -> None:
         if kind in ("models", "clip"):
-            return self._json(self._model_items("diffusion" if kind == "models" else "clip"))
+            return self._json(
+                self._model_items("diffusion" if kind == "models" else "clip", config)
+            )
         if kind == "config":
             return self._json(self._config_names())
         return self._json({"error": "kind must be models|clip|config"}, 400)
 
-    def _model_items(self, kind: str) -> list[dict]:
+    def _model_items(self, kind: str, config: str | None = None) -> list[dict]:
         """Names to show, absolute paths to hand back to the CLI."""
-        index = comfyui_index()
+        index = comfyui_index(config)
         listed = (index or {}).get("models", {}).get(kind) or []
         if listed:
             return listed
@@ -346,6 +384,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path == "/api/config":
             return self._api_config_post()
+        if url.path == "/api/preview":
+            return self._api_preview()
         if url.path == "/api/validate":
             return self._api_validate()
         if url.path == "/api/run":
@@ -372,6 +412,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "config name must end in .json/.yaml/.yml"}, 400)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+        # calibration.folders may have changed: every cached answer is suspect.
+        _INDEX.clear()
         return self._json({"ok": True, "path": str(path.relative_to(CFG.repo_root))})
 
     def _api_validate(self) -> None:
@@ -428,7 +470,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- run / SSE ---------------------------------------------------------
     def _build_run_argv(self, payload) -> tuple[list[str] | None, dict | None]:
-        config = resolve_config(str(payload.get("config") or ""))
+        config_name = str(payload.get("config") or "")
+        config = resolve_config(config_name)
         if config is None:
             return None, {"error": "config not found or outside configs dir"}
         srcs_raw = payload.get("src") or []
@@ -436,7 +479,7 @@ class Handler(BaseHTTPRequestHandler):
             srcs_raw = [srcs_raw]
         srcs: list[str] = []
         for s in srcs_raw:
-            p = resolve_model_path(str(s))
+            p = resolve_model_path(str(s), config_name)
             if p is None or not p.is_file():
                 return None, {"error": f"invalid src path: {s}"}
             srcs.append(str(p))
@@ -450,6 +493,30 @@ class Handler(BaseHTTPRequestHandler):
             argv += ["--comfyui", str(CFG.comfyui)]
         argv += [str(config), *srcs, str(dst)] + build_flag_args(payload.get("flags") or {})
         return argv, None
+
+    def _preview_argv(self, payload: dict) -> list[str]:
+        """The argv a run would use, with placeholders for what is still empty.
+
+        Built from the same flag mapping as the real run, so the preview cannot
+        drift from it; only the positionals are allowed to be missing, so typing
+        a destination does not make the preview fail.
+        """
+        argv = [sys.executable, str(CFG.repo_root / "quantize.py")]
+        if CFG.comfyui:
+            argv += ["--comfyui", str(CFG.comfyui)]
+        argv.append(str(payload.get("config") or "<config>"))
+        srcs = payload.get("src") or []
+        if isinstance(srcs, str):
+            srcs = [srcs]
+        argv += [str(s) for s in srcs] or ["<src>"]
+        argv.append(str(payload.get("dst") or "<dst.safetensors>"))
+        return argv + build_flag_args(payload.get("flags") or {})
+
+    def _api_preview(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        return self._json({"argv": self._preview_argv(payload)})
 
     def _api_run(self) -> None:
         payload, err = self._read_json_body()

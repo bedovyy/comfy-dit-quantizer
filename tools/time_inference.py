@@ -20,9 +20,10 @@ from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from compare_latents import inherited_model_facts, load_spec  # noqa: E402
+from tools.compare_latents import inherited_model_facts, load_spec  # noqa: E402
+from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 from ditquant.ptq import inputs  # noqa: E402
 from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
 
@@ -54,9 +55,11 @@ def main(argv=None) -> int:
     ap.add_argument("--sample", default=None, help="which sample to time (default: the first)")
     ap.add_argument("--repeat", type=int, default=3, help="timed runs after the warmup (default 3)")
     ap.add_argument("--warmup", type=int, default=1, help="untimed runs first (default 1)")
+    add_sampling_overrides(ap)
     args = ap.parse_args(argv)
 
     spec, samples = load_spec(args.input)
+    samples = apply_overrides(samples, args)
     if args.sample:
         samples = [s for s in samples if s["name"] == args.sample]
         if not samples:

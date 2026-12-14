@@ -7,7 +7,6 @@ calibration:
   refit_channel: true
   carry: true
   actorder: true
-  comfyui_path: /home/bedovyy/Servers/ComfyUI
   clip:
     path: /ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors
     type: qwen_image

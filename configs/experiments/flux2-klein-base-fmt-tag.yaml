@@ -4,7 +4,6 @@ rules:
   - {match: ["double_blocks", "single_blocks"], policy: "int8_convrot"}
 algorithm: gptq
 calibration:
-  comfyui_path: /home/bedovyy/Servers/ComfyUI
   clip:
     path: /ai/data/sd/models/text_encoders/qwen_3_4b.safetensors
     type: flux2

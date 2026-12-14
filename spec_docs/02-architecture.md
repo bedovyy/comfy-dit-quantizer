@@ -9,7 +9,7 @@ ditquant/
   catalog.py           policy/algorithm/scale/dtype names only (torch-free)
   config.py            YAML/JSON loading, schema validation, Config/Rule
   policy.py            layer name → (QuantType, QuantContext). first match
-  pipeline.py          orchestration, metric collection, --dump
+  pipeline.py          orchestration, metric collection, --dump-resolved-config
   paths.py             model name → actual file (ComfyUI folder_paths preferred)
   provenance.py        build record in the checkpoint header
   source.py            safetensors streaming reader + dequantization (--requantize)
@@ -116,4 +116,4 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 
 1. Write `ditquant/quant_type/mxfp4.py`: `@register class MXFP4(QuantType)` + `name`, `comfy_format`, `scales`, `algorithms`, `quantize`, `comfy_conf`, `load`
 2. Add a rule in `configs/`. Done. (registry auto-discovery, no other files modified)
-3. Verify with synthetic tensors via `python quantize.py <cfg> --test` → verify loading via `tests/check_comfy_load.py`
+3. Verify with synthetic tensors via `python quantize.py <cfg> --test` → verify loading via `tools/check_comfy_load.py`

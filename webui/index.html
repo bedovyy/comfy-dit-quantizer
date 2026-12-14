@@ -118,15 +118,14 @@ pre.cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
     <div class="card">
       <h2>CLI flags</h2>
       <div class="row3">
-        <div><label>Policy</label>
-          <input id="policy" list="policyList" placeholder="(config default)">
-          <datalist id="policyList"></datalist></div>
+        <!-- /api/env replaces these with ditquant.catalog's names; the list is
+             here so a server that cannot import it still leaves a usable form. -->
         <div><label>Scale</label>
           <select id="scale"><option value="">default</option><option>amax</option>
-          <option>mse</option><option>percentile</option></select></div>
+          <option>mse</option><option>percentile</option><option>none</option></select></div>
         <div><label>Algorithm</label>
           <select id="algorithm"><option value="">default</option><option>rtn</option>
-          <option>gptq</option></select></div>
+          <option>gptq</option><option>ldlq</option><option>gptaq</option></select></div>
       </div>
       <div class="row3">
         <div><label>Metrics</label>
@@ -217,7 +216,7 @@ pre.cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
 "use strict";
 const $ = (id) => document.getElementById(id);
 const els = {};
-for (const id of ["envinfo","models","clip","dst","config","configText","policy","scale",
+for (const id of ["envinfo","models","clip","dst","config","configText","scale",
   "algorithm","metrics","downcast","failUnder","hessianDir","requantize","quiet","test",
   "verbose","cmdpreview","validate","run","cancel","saveCfg","reloadCfg","summary",
   "progfill","progtext","console","exitline",
@@ -262,8 +261,25 @@ async function loadEnv() {
       `${e.gpu ? " · gpu: " + e.gpu : ""} · ${e.configs.length} configs`;
     fillSelect(els.config, e.configs, els.configText);
     fillSelect(els.t2Samples, e.samples || []);
+    if (e.catalog) {
+      fillOptions(els.algorithm, e.catalog.algorithms);
+      fillOptions(els.scale, e.catalog.scales);
+    }
     loadConfig(els.config.value);
   } catch (err) { els.envinfo.textContent = "env error: " + err.message; }
+}
+
+// Keep the "default" entry and take the rest from ditquant.catalog, so a new
+// algorithm or scale shows up here without a second list to maintain.
+function fillOptions(sel, names) {
+  const keep = sel.querySelector('option[value=""]');
+  sel.innerHTML = "";
+  if (keep) sel.appendChild(keep);
+  for (const n of names) {
+    const o = document.createElement("option");
+    o.value = o.textContent = n;
+    sel.appendChild(o);
+  }
 }
 
 function fillSelect(sel, items, followText) {
@@ -283,14 +299,24 @@ function fillSelect(sel, items, followText) {
   if (followText && items.length) followText.value = "";
 }
 
-async function loadFiles() {
-  for (const [sel, kind] of [[els.models, "models"], [els.clip, "clip"], [els.config, "config"],
+// The config can add folders (calibration.folders), so the model lists are
+// asked for with it -- one place decides where models live.
+async function loadModels() {
+  const cfg = els.config.value;
+  const q = cfg ? "&config=" + encodeURIComponent(cfg) : "";
+  for (const [sel, kind] of [[els.models, "models"], [els.clip, "clip"],
                              [els.t2Ref, "models"], [els.t2Cands, "models"]]) {
     try {
-      const items = await getJSON("/api/files?kind=" + kind);
-      fillSelect(sel, items, sel === els.config ? els.configText : null);
+      fillSelect(sel, await getJSON("/api/files?kind=" + kind + q), null);
     } catch (err) { log(`load ${kind} failed: ${err.message}`, "err"); }
   }
+}
+
+async function loadFiles() {
+  try {
+    fillSelect(els.config, await getJSON("/api/files?kind=config"), els.configText);
+  } catch (err) { log(`load config failed: ${err.message}`, "err"); }
+  await loadModels();
   if (els.config.value) loadConfig(els.config.value);
   updatePreview();
 }
@@ -303,7 +329,11 @@ async function loadConfig(name) {
   } catch (err) { els.configText.value = "(fetch failed: " + err.message + ")"; }
 }
 
-els.config.addEventListener("change", () => loadConfig(els.config.value));
+els.config.addEventListener("change", () => {
+  loadConfig(els.config.value);
+  loadModels();
+  updatePreview();
+});
 
 els.saveCfg.addEventListener("click", async () => {
   try {
@@ -311,6 +341,9 @@ els.saveCfg.addEventListener("click", async () => {
       body: JSON.stringify({name: els.config.value, text: els.configText.value})});
     const j = await r.json();
     log(j.ok ? `saved ${j.path}` : "save failed: " + j.error, j.ok ? "sys" : "err");
+    // calibration.folders may have just changed: the server dropped its cache,
+    // so re-ask or the list on screen keeps showing the old folders.
+    if (j.ok) loadModels();
   } catch (err) { log("save failed: " + err.message, "err"); }
 });
 els.reloadCfg.addEventListener("click", () => loadConfig(els.config.value));
@@ -318,7 +351,7 @@ els.reloadCfg.addEventListener("click", () => loadConfig(els.config.value));
 // ---------- flags / preview ----------
 function flags() {
   return {
-    policy: els.policy.value.trim(), scale: els.scale.value, algorithm: els.algorithm.value,
+    scale: els.scale.value, algorithm: els.algorithm.value,
     metrics: els.metrics.value, downcast: els.downcast.value, fail_under: els.failUnder.value.trim(),
     hessian_dir: els.hessianDir.value.trim(),
     requantize: els.requantize.checked, quiet: els.quiet.checked,
@@ -332,26 +365,32 @@ function srcList() {
   return s;
 }
 
-function buildArgv() {
-  const f = flags();
-  const a = ["python", "quantize.py", els.config.value || "<config>"];
-  a.push(...(srcList().length ? srcList() : ["<src>"]));
-  a.push(els.dst.value.trim() || "<dst.safetensors>");
-  const add = (opt, v) => { if (v) a.push(opt, v); };
-  add("--policy", f.policy); add("--scale", f.scale); add("--algorithm", f.algorithm);
-  add("--metrics", f.metrics); add("--hessian-dir", f.hessian_dir);
-  if (f.fail_under) a.push("--fail-under", f.fail_under.includes("=") ? f.fail_under : "sqnr=" + f.fail_under);
-  if (f.requantize) a.push("--requantize");
-  if (f.downcast) a.push("-d", f.downcast);
-  if (f.quiet) a.push("-q");
-  if (f.test) a.push("-t");
-  if (f.verbose) a.push("-v");
-  return a;
+let previewSeq = 0;
+let previewTimer = null;
+
+// The server builds this: build_flag_args() is the only place that knows how a
+// flag dict becomes argv, so the preview cannot drift from the run.
+async function updatePreview() {
+  const seq = ++previewSeq;
+  const body = {config: els.config.value, src: srcList(), dst: els.dst.value.trim(), flags: flags()};
+  try {
+    const r = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(body)});
+    const data = await r.json();
+    if (seq !== previewSeq) return;                 // a newer keystroke already asked
+    els.cmdpreview.textContent = (data.argv || []).join(" ") || "(preview unavailable)";
+  } catch (err) {
+    if (seq === previewSeq) els.cmdpreview.textContent = "(preview unavailable: " + err.message + ")";
+  }
 }
 
-function updatePreview() { els.cmdpreview.textContent = buildArgv().join(" "); }
+function schedulePreview() {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(updatePreview, 120);
+}
+
 document.querySelectorAll("input,select,textarea").forEach(el =>
-  el.addEventListener("input", updatePreview));
+  el.addEventListener("input", schedulePreview));
 
 // ---------- validate ----------
 els.validate.addEventListener("click", async () => {
@@ -392,7 +431,7 @@ els.run.addEventListener("click", async () => {
   els.progfill.style.width = "0%";
   els.progtext.textContent = "starting…";
   els.exitline.textContent = "";
-  log("── run: " + buildArgv().join(" "), "sys");
+  log("── run", "sys");
   try {
     const res = await fetch("/api/run", {method:"POST",
       headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload)});

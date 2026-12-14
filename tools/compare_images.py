@@ -76,7 +76,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("images", help="directory written by compare_latents.py --images")
     ap.add_argument("--ref", default="orig", help="reference model prefix (default: orig)")
-    ap.add_argument("--steps", default="", help="comma-separated steps to report (default: all)")
+    ap.add_argument("--at", default="", metavar="I,J",
+                    help="step indices to report, not sampling steps (default: all)")
     ap.add_argument("--lpips", action="store_true", help="also compute LPIPS")
     ap.add_argument("--no-ssim", action="store_true", help="skip SSIM")
     ap.add_argument("--json", help="write the full table here")
@@ -95,7 +96,7 @@ def main() -> int:
     steps = sorted({k[2] for k in files})
     if args.ref not in models:
         raise SystemExit(f"reference {args.ref!r} not among {models}")
-    want = [int(s) for s in args.steps.split(",") if s.strip()] or steps
+    want = [int(s) for s in args.at.split(",") if s.strip()] or steps
 
     ssim = None if args.no_ssim else make_ssim()
     lpips = make_lpips() if args.lpips else None

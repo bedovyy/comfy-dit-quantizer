@@ -41,6 +41,20 @@ class ParseTest(unittest.TestCase):
         with self.assertRaises(ConfigError):
             parse({"calibration": {"per_block": 0}}, "t")
 
+    def test_rtn_frozen_is_a_calibration_key(self):
+        # pipeline.py reads it and both docs list it; it was missing from the
+        # schema, so setting it was an unknown-key error and the branch was dead.
+        from ditquant.config import calibration_settings
+
+        cfg = parse({"calibration": {"rtn_frozen": True}}, "t")
+        self.assertIs(calibration_settings(cfg)["rtn_frozen"], True)
+
+    def test_calibration_booleans_are_checked(self):
+        for key in ("rtn_frozen", "actorder", "carry", "trust", "refit_channel"):
+            with self.assertRaises(ConfigError) as cm:
+                parse({"calibration": {key: "yes"}}, "t")
+            self.assertIn(key, str(cm.exception))
+
     def test_unknown_policy(self):
         with self.assertRaises(ConfigError) as cm:
             parse({"rules": [{"match": ["a"], "policy": "nvfp5"}]}, "t")

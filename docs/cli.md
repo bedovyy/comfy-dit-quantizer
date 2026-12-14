@@ -42,6 +42,7 @@ model on real prompts and records the second moment of each linear layer's input
 | `--mode {sequential,global}` | Overrides `calibration.mode`. `global` is one pass over the clean model; `sequential` is block by block, on the blocks already quantized. Default: the config's value, `global` when it sets none. |
 | `--per-block N` | Prompts per block in sequential mode. Overrides `calibration.per_block`, default 1. |
 | `--calibrate-only` | collect the Hessians, write nothing but the bundle. Takes `CONFIG SRC` and no DST, and needs `--hessian-dir`. |
+| `--hessian-dtype {fp16,fp32}` | bundle storage. Overrides `calibration.hessian_dtype`; `fp32` doubles the file. |
 | `--hessian-dir DIR` | directory of bundles: reuse the one this run's calibration settings name, measure it when it is missing. Overrides `calibration.hessian_dir`. |
 | `-g, --calibration-groups N` | split calibration into N passes. Default is automatic when the Hessians fit in neither VRAM nor RAM. |
 | `--prompts FILE` | calibration prompts: a text file, one per line. Blank lines and `#` comments are skipped. |
@@ -76,7 +77,7 @@ quantizes the first source only.
 | option | meaning |
 |---|---|
 | `--validate-only` | parse and check the config, print the resolved JSON, quantize nothing. It still imports the model stack, so unlike `--help` it needs torch. |
-| `--dump-paths` | print every model ComfyUI resolves as JSON, with absolute paths, and exit. `extra_model_paths.yaml` is included, which is how you find the name to put in a config. |
+| `--dump-paths` | print every model ComfyUI resolves as JSON, with absolute paths, and exit. `extra_model_paths.yaml` is included, which is how you find the name to put in a config. Pass a CONFIG too and its `calibration.folders` are added, so the list matches what that build will see. |
 | `-t, --test` | quantize a synthetic tensor with every policy in the config, to check the code path on a new machine. |
 | `--version` | print the version. Also works without torch. |
 

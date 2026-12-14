@@ -83,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="prompts per block in sequential mode (calibration.per_block, default 1)",
     )
     p.add_argument(
+        "--hessian-dtype",
+        choices=["fp16", "fp32"],
+        help="bundle storage dtype (overrides calibration.hessian_dtype)",
+    )
+    p.add_argument(
         "--hessian-dir",
         metavar="DIR",
         help="directory of calibration bundles: reuse the one this run's settings "
@@ -125,7 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--dump-paths",
         action="store_true",
         help="print the models ComfyUI resolves (extra_model_paths.yaml included) "
-             "as JSON, with absolute paths, and exit",
+             "as JSON, with absolute paths, and exit; give a CONFIG to include "
+             "its calibration.folders",
     )
     p.add_argument("--verify", action="store_true",
                    help="re-read the output and check it before reporting success")
@@ -243,12 +249,26 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["COMFYUI_PATH"] = str(Path(args.comfyui).expanduser())
 
     if args.dump_paths:
+        from . import config as cfgmod
         from . import paths as pathsmod
 
+        # A CONFIG here is optional and only adds calibration.folders: the
+        # folders a build uses are the folders the pickers must show.
+        folders = None
+        if args.paths:
+            # A missing file or broken YAML must read as a config error here,
+            # not as a traceback: this branch is also the WebUI's model lookup.
+            # yaml.YAMLError is not a ValueError, so the catch is deliberately
+            # broad -- the only thing this block does is read a config.
+            try:
+                folders = (cfgmod.load(args.paths[0]).calibration or {}).get("folders")
+            except Exception as exc:  # noqa: BLE001
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
         try:
             from .ptq.comfy_env import model_index
 
-            print(json.dumps(model_index(pathsmod.comfyui_root()), indent=2))
+            print(json.dumps(model_index(pathsmod.comfyui_root(), folders), indent=2))
         except Exception as exc:  # ComfyUI import errors are the common case
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -282,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
             dst,
             requantize=args.requantize,
             hessian_dir=args.hessian_dir,
+            hessian_dtype=args.hessian_dtype,
             groups=args.calibration_groups,
             calibrate_only=args.calibrate_only,
             mode=args.mode,

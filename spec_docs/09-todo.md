@@ -61,8 +61,10 @@ rather than at the repo root so the decisions and the work left are read togethe
 - [ ] **GPTAQ's `alpha`.** 0.25 is the reference default and 1.0 won the synthetic
       sweep. With the accept-if-better gate the risk is bounded, but the value is
       untuned on real layers.
-- [ ] **Fixtures for ldlq and gptaq.** `tools/quant_fixtures.py` covers int8-gptq
-      only, so a regression in those paths is not caught by `--check`.
+- [ ] **Fixtures for gptaq.** `tools/quant_fixtures.py` pins gptq and ldlq (the
+      format and the knobs come from a config, per layer), but gptaq needs the
+      delta cross-product from full-precision activations, which a fixture of
+      (w, H) cannot carry; both tools refuse it rather than measure a stand-in.
 - [ ] **Base (non-turbo) keep-list.** `configs/anima-base.yaml` still carries the
       older hand-written list. The adaln-only preset was measured on Turbo only;
       applying it to base without measuring would be a guess.

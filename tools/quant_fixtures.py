@@ -7,24 +7,48 @@ layers gives that check without re-running a 30-minute calibration and a
 32-prompt comparison every time.
 
     # once, on the current code
-    python tools/quant_fixtures.py --write --model M --hessian DIR --out DIR2 \
+    python tools/quant_fixtures.py --write --model M --hessian BUNDLE --out DIR2 \
+        --config configs/my.yaml \
         --layers blocks.01.self_attn.q_proj,blocks.09.self_attn.q_proj
 
     # after the change
     python tools/quant_fixtures.py --check --out DIR2
 
-Tensors live outside the repo (they are ~34 MB per layer); the manifest that
-records their hashes is small enough to commit.
+With `--config` each layer takes the format and the algorithm knobs a build
+would give it -- `Plan.resolve()` is the same call the pipeline makes -- and the
+settings are recorded per layer, so `--check` replays that build rather than a
+lookalike. Tensors live outside the repo (~34 MB per layer); the manifest that
+records their hashes and settings is small enough to commit.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 from safetensors.torch import load_file, save_file
+
+#: What a layer gets when neither the config nor a flag says otherwise.
+DEFAULTS = {
+    "policy": "int8_convrot",
+    "algo": "gptq",
+    "scale": "amax",
+    "block": 128,
+    "damp": 0.01,
+    "alpha": 1.0,
+    "carry": True,
+    "actorder": False,
+    "trust": True,
+    "options": {},
+}
+
+KNOBS = ("policy", "algo", "scale", "block", "damp", "alpha",
+         "carry", "actorder", "trust", "options")
 
 
 def _sha(path: Path) -> str:
@@ -35,23 +59,64 @@ def _sha(path: Path) -> str:
     return h.hexdigest()
 
 
-def _run(layer: str, w, H, *, algo: str, scale: str, block: int, damp: float, alpha: float):
+def settings_for(layer: str, config_path: str | None, overrides: dict) -> dict:
+    """The settings a build would use for one layer, plus any explicit override."""
+    s = dict(DEFAULTS)
+    if config_path:
+        from ditquant.config import calibration_settings, load as load_config
+        from ditquant.policy import Plan
+
+        cfg = load_config(config_path)
+        cal = calibration_settings(cfg)
+        qtype, ctx, _ = Plan(cfg).resolve(layer)
+        if qtype is None or ctx is None:
+            raise SystemExit(f"{layer}: this config keeps the layer as it is")
+        s.update(
+            policy=qtype.name,
+            algo=ctx.algorithm,
+            scale=ctx.scale,
+            block=int(cal["block"]),
+            damp=float(cal["damp"]),
+            alpha=float(cal["alpha"]),
+            carry=bool(cal["carry"]),
+            actorder=bool(cal["actorder"]),
+            trust=bool(cal["trust"]),
+            options=dict(ctx.options),
+        )
+    s.update({k: v for k, v in overrides.items() if v is not None})
+    if s["algo"] == "rtn":
+        raise SystemExit(f"{layer}: rtn has no algorithm to pin; name gptq or ldlq")
+    if s["algo"] == "gptaq":
+        raise SystemExit(
+            f"{layer}: gptaq needs the delta cross-product (needs = hessian + delta), "
+            "which comes from full-precision activations; a fixture holds w and H only. "
+            "Pin gptq or ldlq instead."
+        )
+    return s
+
+
+def _run(w, H, *, policy, algo, scale, block, damp, alpha, carry, actorder, trust,
+         options=None):
     from ditquant.ptq import algo as algos
     from ditquant.quant_type import get as get_type
     from ditquant.quant_type.base import QuantContext
 
-    ctx = QuantContext(scale=scale, algorithm=algo)
-    qtype = get_type("int8_convrot")
-    device = w.device
+    ctx = QuantContext(scale=scale, algorithm=algo, options=options or {})
+    qtype = get_type(policy)
+    if qtype.algo_block:
+        # Keep the error feedback inside one scale group, as the pipeline does.
+        block = min(block, qtype.algo_block)
     grid = qtype.freeze(w, ctx)
     a = qtype.rotation(w.shape[1], ctx)
-    wr = w
-    Hr = H.float()
+    wr, Hr = w, H.float()
     if a is not None:
-        a = a.to(device)
+        a = a.to(w.device)
         wr = w @ a.to(w.dtype)
         Hr = a.T.float() @ Hr @ a.float()
-    algorithm = algos.get(algo, block=block, damp=damp, alpha=alpha)
+    algorithm = algos.get(
+        algo, block=block, damp=damp, alpha=alpha,
+        carry=carry, actorder=actorder, trust=trust,
+    )
     state = algorithm.prepare(wr, Hr, None)
     out = algorithm.run(wr, grid, qtype, state)
     if a is not None:
@@ -62,14 +127,18 @@ def _run(layer: str, w, H, *, algo: str, scale: str, block: int, damp: float, al
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", help="checkpoint to pull weights from")
-    ap.add_argument("--hessian", help="calibration bundle file")
+    ap.add_argument("--hessian", help="one bundle file from the calibration cache")
     ap.add_argument("--layers", default="", help="comma separated layer names")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--algo", default="gptq")
-    ap.add_argument("--scale", default="amax")
-    ap.add_argument("--block", type=int, default=128)
-    ap.add_argument("--damp", type=float, default=0.01)
-    ap.add_argument("--alpha", type=float, default=1.0)
+    ap.add_argument("--config", help="resolve each layer's format and knobs from this config (--write only)")
+    ap.add_argument("--policy", help="override the format for every layer")
+    ap.add_argument("--algorithm", help="override the algorithm for every layer")
+    ap.add_argument("--scale", help="override the scale for every layer")
+    # None means "not given": --write falls back to the config or the default,
+    # --check keeps whatever the fixture was written with.
+    ap.add_argument("--block", type=int, default=None, help="default 128")
+    ap.add_argument("--damp", type=float, default=None, help="default 0.01")
+    ap.add_argument("--alpha", type=float, default=None, help="default 1.0")
     ap.add_argument("--tol", type=float, default=0.0, help="allowed max abs diff when checking")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--check", action="store_true")
@@ -79,16 +148,10 @@ def main() -> int:
 
     out = Path(args.out)
     manifest_path = out / "manifest.json"
-    cfg = {
-        "algo": args.algo,
-        "scale": args.scale,
-        "policy": "int8_convrot",
-        "block": args.block,
-        "damp": args.damp,
-        "alpha": args.alpha,
+    overrides = {
+        "policy": args.policy, "algo": args.algorithm, "scale": args.scale,
+        "block": args.block, "damp": args.damp, "alpha": args.alpha,
     }
-    # `_run` takes the algorithm knobs only; `policy` is recorded for the record.
-    run_cfg = {k: cfg[k] for k in ("algo", "scale", "block", "damp", "alpha")}
 
     if args.write:
         from safetensors import safe_open
@@ -110,34 +173,49 @@ def main() -> int:
                     continue
                 w = f.get_tensor(key)
                 H = bundle[layer]
+                settings = settings_for(layer, args.config, overrides)
                 save_file({"w": w}, str(out / f"{layer}.w.safetensors"))
                 save_file({"H": H.float()}, str(out / f"{layer}.H.safetensors"))
-                qt = _run(layer, w, H, **run_cfg)
+                qt = _run(w, H, **settings)
                 save_file({"qt": qt}, str(out / f"{layer}.qt.safetensors"))
                 entries[layer] = {
                     "shape": list(w.shape),
+                    "settings": settings,
                     "sha": {
                         part: _sha(out / f"{layer}.{part}.safetensors")
                         for part in ("w", "H", "qt")
                     },
                 }
-                print(f"  wrote {layer} {tuple(w.shape)}")
-        manifest_path.write_text(json.dumps({"config": cfg, "layers": entries}, indent=2))
+                print(f"  wrote {layer} {tuple(w.shape)} {settings['policy']}/{settings['algo']}")
+        manifest_path.write_text(json.dumps({"layers": entries}, indent=2))
         print(f"manifest: {manifest_path} ({len(entries)} layers)")
         return 0
+
+    if args.config:
+        ap.error("--config describes what to write; --check replays the manifest")
 
     manifest = json.loads(manifest_path.read_text())
     if not manifest["layers"]:
         raise SystemExit(f"{manifest_path}: no layers recorded, nothing to check")
-    saved = manifest["config"]
+    # Manifests written before the settings were recorded per layer kept one
+    # config for the whole fixture; use it, or say how to get a usable one.
+    legacy = manifest.get("config") or {}
     ok = True
-    for layer in manifest["layers"]:
+    for layer, entry in manifest["layers"].items():
         w = load_file(str(out / f"{layer}.w.safetensors"))["w"]
         H = load_file(str(out / f"{layer}.H.safetensors"))["H"]
         want = load_file(str(out / f"{layer}.qt.safetensors"))["qt"]
-        check_cfg = {k: saved[k] for k in ("algo", "scale", "block", "damp", "alpha")}
-        check_cfg.update({k: cfg[k] for k in ("block", "damp", "alpha")})
-        got = _run(layer, w, H, **check_cfg)
+        # The manifest is the fixture; a flag on the command line overrides it,
+        # silence does not.
+        saved = entry.get("settings") or legacy
+        if not saved:
+            raise SystemExit(
+                f"{manifest_path}: {layer} records no settings; "
+                "regenerate the fixture with --write"
+            )
+        settings = {k: saved.get(k, DEFAULTS[k]) for k in KNOBS}
+        settings.update({k: v for k, v in overrides.items() if v is not None})
+        got = _run(w, H, **settings)
         diff = (got.float() - want.float()).abs()
         exact = torch.equal(got, want)
         scale = want.float().abs().max().clamp_min(1e-8)

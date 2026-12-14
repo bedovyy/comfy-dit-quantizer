@@ -3,11 +3,15 @@
 NMSE = Tr(dW H dW^T) / Tr(W H W^T), computed per layer from the calibration
 bundle. This is the error GPTQ actually minimizes; weight-space SQNR is not.
 
-usage: python tests/compare_outputs.py ORIG HESS_DIR CKPT [CKPT...]
+usage: python tools/compare_weights.py ORIG BUNDLE CKPT [CKPT...]
+
+BUNDLE is one file from the calibration cache (`<model>-<key>.safetensors`),
+not the directory that holds it.
 """
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import torch
 from safetensors import safe_open
@@ -25,8 +29,12 @@ def nmse(W: torch.Tensor, Wq: torch.Tensor, H: torch.Tensor) -> float:
 
 
 def main(argv: list[str]) -> int:
-    orig_path, hess_dir, ckpts = argv[0], argv[1], argv[2:]
-    H = load_bundle(hess_dir)
+    orig_path, bundle_path, ckpts = argv[0], argv[1], argv[2:]
+    if Path(bundle_path).is_dir():
+        raise SystemExit(
+            f"{bundle_path}: that is a directory; pass one bundle file from it"
+        )
+    H = load_bundle(bundle_path)
     orig = safe_open(orig_path, framework="pt", device="cpu")
 
     for ckpt in ckpts:
