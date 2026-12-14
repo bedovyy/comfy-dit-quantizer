@@ -40,8 +40,8 @@ produce, and at int8 that costs more than the correction buys. Use
 case where global is both faster and slightly better — which is why the shipped
 `all-int8-convrot-ldlq.yaml` uses it.
 
-The tool does not warn about this on the console. The numbers are here and the
-mode is one line in the config.
+The tool does not warn about this at run time: the mode is one line in the
+config and the numbers are here.
 
 ## Options
 
@@ -60,7 +60,7 @@ Everything below lives under `calibration:` and every key is optional.
 | `save` | unset | Where the bundle is written. Unset means a temporary directory, deleted when the run ends. |
 | `max_gb` | `8` | RAM cap for the Hessians. Above it, calibration splits into passes. |
 | `groups` | automatic | Number of passes, overriding the automatic split. |
-| `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file and changes nothing measurable. |
+| `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |
 | `damp` | `0.01` | Damping added to the Hessian diagonal. Raised automatically if the Cholesky fails. |
 | `actorder` | `false` | Quantize columns in Hessian order rather than left to right. At int8 it costs about 0.4 dB on turbo and gains about 0.7 dB on base 1.0 — measure before turning it on. |
 | `block` | `128` | Columns per group for GPTQ error feedback. |
@@ -86,11 +86,9 @@ calibration:
 python quantize.py my.yaml model.safetensors out.safetensors
 ```
 
-That is the whole thing: one pass over the model, five minutes for a 1.2B model
-with the bundled 64 prompts at 1024 px, then the quantization. `mode`,
-`per_block`, `prompts`, `steps` and the rest all take their defaults. The
-measured split on anima-turbo-v1.2b was 315 s of calibration and 86 s of
-quantization.
+That is the whole thing: one pass over the model, then the quantization. On
+anima-turbo-v1.2b with the bundled 64 prompts at 1024 px the two halves took
+315 s and 86 s; at the default 512 px the calibration pass is quicker.
 
 ## A config that picks everything
 
