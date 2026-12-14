@@ -7,25 +7,49 @@ The input is the original ComfyUI checkpoint; the output is a single safetensors
 
 ```bash
 # In the ComfyUI venv
+python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
+
+# Validate the config only / smoke-test the format
+python quantize.py configs/all-int8-convrot-ldlq.yaml --validate-only
+python quantize.py configs/all-int8-convrot-ldlq.yaml --test
+```
+
+`configs/all-int8-convrot-ldlq.yaml` names no architecture. Its only rule is
+`match: [""]`, a catch-all, so the layers come from the structural rules below and the
+config only picks the format, the scale and the algorithm. On anima-turbo-v1.2b it
+quantizes 280 weights and copies the rest through.
+
+```bash
+# A preset that knows the model, for a tighter selection
 python quantize.py configs/anima-base.yaml model.safetensors out.safetensors
 
-# Whole model in one format, no config
+# One format over everything, no config file at all
 python quantize.py --policy int8_convrot model.safetensors out.safetensors
-
-# Validate config only / format smoke test
-python quantize.py configs/anima-turbo.yaml --validate-only
-python quantize.py configs/anima-turbo.yaml --test
 ```
 
-The config is YAML. For rules, the first match from the top wins.
+### Which layers are quantized
+
+Selection is structural, so the same config works on any architecture:
+
+- only 2D linear weights are quantized — embeddings, 3D tensors and anything else
+  are copied unchanged;
+- a name matching `adaln`, `modulation` or `norm` stays in its original dtype;
+- a rule that spells one of those words out overrides the denylist, and the build
+  warns on stderr when it does.
+
+The config is YAML and the first matching rule wins:
 
 ```yaml
-scope: ["model.diffusion_model.blocks."]
+scope: [""]
 default: keep
 rules:
-  - {match: ["adaln_modulation"], policy: keep}
+  - {match: [""], policy: int8_convrot}                     # everything the rules allow
   - {match: ["v_proj", ".mlp"], policy: float8_e4m3fn, scale: mse}
+  - {match: ["adaln_modulation"], policy: keep}
 ```
+
+`match: []` is a validation error (a rule that can never fire); `match: [""]` matches
+every layer. A rule placed above a narrower one silently shadows it.
 
 ### Supported formats
 
@@ -47,7 +71,7 @@ calibration:
   resolution: 512
   save: hessians/my-model
 rules:
-  - {match: ["q_proj", "k_proj", "v_proj"], policy: int8_convrot, algorithm: gptq}
+  - {match: ["q_proj", "k_proj", "v_proj"], policy: int8_convrot, algorithm: ldlq}
 ```
 
 If `calibration.comfyui_path` is set, `--sequential` is the default (calibrating block by block,
@@ -60,6 +84,8 @@ python quantize.py cfg.yaml model.safetensors out.safetensors --hessian-load hes
 
 The calibration bundle is format-independent, so one bundle can be reused across formats.
 The ComfyUI source is not modified (`sys.path` insertion + `comfy.sample.sample`).
+Model names in the config are resolved through ComfyUI's own `folder_paths`, so
+`extra_model_paths.yaml` is honoured and a bare file name is enough.
 
 ### WebUI
 
