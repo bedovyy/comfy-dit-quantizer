@@ -17,11 +17,23 @@ and the update gains `+ w · P[i, i:]` next to `− err · Hinv[i, i:]`.
 
 Two things this needs that GPTQ does not:
 
-* the full-precision input `X` of every layer, captured while the block is
-  untouched (`hooks.NativeCapture`);
+* the input to correct from, captured at the block's entry
+  (`hooks.NativeCapture`) -- not the full-precision input, see below;
 * a non-zero `Δ`, which means earlier layers must already be quantized. At
   block granularity Δ is exactly zero and GPTAQ collapses into GPTQ, so the
   block has to be quantized in dependency stages.
+
+The correction is applied twice per block: once inside the block, column by
+column, and once to the columns after it -- `+ cols @ P[i0:i1, i1:]` next to
+GPTQ's `- Err @ U[i0:i1, i1:]`. Only the second term is GPTQ; dropping the first
+stops the correction at every block edge.
+
+What `X` means here: this implementation measures `X~ - X` between the block's
+entry and each stage's input, so upstream quantization is already baked into
+both and the correction covers drift within the block. The paper measures it
+against the full-precision input, which would need every layer's activations
+kept for the whole model -- tens of GB at 280 layers. `hooks.NativeCapture`
+documents the trade.
 
 `alpha` is a safety factor: the derivation assumes the correction is applied
 exactly, and a too-large alpha makes the update diverge. On a synthetic problem
@@ -51,30 +63,41 @@ def correction(dXXT: torch.Tensor, Hinv: torch.Tensor, alpha: float) -> torch.Te
 
 
 def _loop(W, U, P, qtype, grid, block: int, carry: bool = False) -> torch.Tensor:
+    """GPTQ's block loop plus GPTAQ's correction; `P=None` is plain GPTQ."""
     k = W.shape[1]
     for i0 in range(0, k, block):
         i1 = min(i0 + block, k)
         W1 = W[:, i0:i1].clone()
         Err1 = torch.zeros_like(W1)
+        # The value each column had when the loop reached it -- the same operand
+        # the in-block update uses, and the one gptqmodel captures for its tail.
+        # `W1` no longer holds it once a column has been replaced by its grid
+        # point, and using those grid points instead changes the answer.
+        cols = torch.empty_like(W1) if P is not None else None
         U1 = U[i0:i1, i0:i1]
-        P1 = P[i0:i1, i0:i1]
+        P1 = None if P is None else P[i0:i1, i0:i1]
         for j in range(i1 - i0):
             col = W1[:, j]
+            if cols is not None:
+                cols[:, j] = col
             q = qtype.quantize_block(col, grid, i0 + j)
-            err = (col - q) / U1[j, j].clamp_min(1e-8)
-            Err1[:, j] = err
+            Err1[:, j] = (col - q) / U1[j, j].clamp_min(1e-8)
             if j + 1 < i1 - i0:
                 # GPTQ's feedback, then GPTAQ's push back toward the FP output.
-                step = err.unsqueeze(1) * U1[j, j + 1 :].unsqueeze(0)
-                step = step - col.unsqueeze(1) * P1[j, j + 1 :].unsqueeze(0)
+                step = Err1[:, j].unsqueeze(1) * U1[j, j + 1 :].unsqueeze(0)
+                if P1 is not None:
+                    step = step - col.unsqueeze(1) * P1[j, j + 1 :].unsqueeze(0)
                 W1[:, j + 1 :] -= step
             W1[:, j] = q
         W[:, i0:i1] = W1
-        # The block's error also belongs to every column after it. Without this
-        # term the loop is block-local and the compensation stops at the block
-        # edge; with it, GPTQ gains 1.3 dB at w4a8. See gptq._loop.
         if carry and i1 < k:
+            # Both halves of the in-block update belong to every column after the
+            # block: the error it propagates and the correction it applies. With
+            # only the first, P stops at every block edge -- and `carry` is on by
+            # default, so that was the default path.
             W[:, i1:] -= Err1 @ U[i0:i1, i1:]
+            if P is not None:
+                W[:, i1:] += cols @ P[i0:i1, i1:]
     return W
 
 
@@ -135,8 +158,8 @@ class GPTAQ(Algorithm):
         U, P, H, dXXT = state
         base = w.detach().float().clone()
         if not bool(P.abs().any()):
-            return _loop(base, U, P, qtype, grid, self.block, self.carry).to(w.dtype)
-        plain = _loop(base.clone(), U, torch.zeros_like(P), qtype, grid, self.block, self.carry)
+            return _loop(base, U, None, qtype, grid, self.block, self.carry).to(w.dtype)
+        plain = _loop(base.clone(), U, None, qtype, grid, self.block, self.carry)
         fixed = _loop(base.clone(), U, P, qtype, grid, self.block, self.carry)
         # Accept the correction only if it lowers the objective it came from.
         # The derivation assumes `Δ` is small and `H` is well conditioned; where

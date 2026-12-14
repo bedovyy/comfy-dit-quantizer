@@ -44,6 +44,13 @@ can afford 4-bit activations".
 | int8_convrot | 14.55 | 15.33 | **16.57** | 14.66 |
 | w4a8 | 7.65 | 7.18 | **8.77** | 6.87 |
 
+Both rows predate the gptaq block-tail fix and the 280-layer selection, and the
+`ldlq` column is a global-mode run. The current int8 comparison, all four arms
+sequential on the 280-layer selection, is in
+[04-ptq.md](04-ptq.md#gptaq-correct-and-still-behind-gptq): gptq 15.46, gptaq
+15.23, ldlq 14.88, rtn 14.67. The rankings below are what this table is for and
+they survive that re-measurement.
+
 Two things to carry into the plan:
 
 - **At 4 bits GPTQ and GPTAQ lose to plain rounding.** LDLQ still wins (+1.1 dB

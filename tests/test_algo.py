@@ -93,7 +93,7 @@ def test_ldlq_lands_where_gptq_lands():
     grid = 0.05
 
     a = gptq(w, H, qtype, grid, block=16)
-    algo_ldlq = LDLQ(block=16)
+    algo_ldlq = LDLQ()
     b = algo_ldlq.run(w, grid, qtype, algo_ldlq.prepare(w, H))
 
     assert float((a - b).abs().max()) <= grid * 1.001
@@ -117,10 +117,10 @@ def test_actorder_keeps_each_column_on_its_own_scale():
     scales = torch.linspace(0.01, 0.08, w.shape[1])
     qtype = _PerColumnGrid(scales)
 
-    plain = LDLQ(block=16)
+    plain = LDLQ()
     base = _objective(w, plain.run(w, scales, qtype, plain.prepare(w, H)), H)
 
-    ordered = LDLQ(block=16, actorder=True)
+    ordered = LDLQ(actorder=True)
     got = _objective(w, ordered.run(w, scales, qtype, ordered.prepare(w, H)), H)
 
     # A mis-indexed scale would put columns on a grid up to 8x too coarse.
@@ -186,3 +186,54 @@ def test_gptaq_lowers_the_error_against_the_original_output():
     algo = GPTAQ(block=16)
     got = asym(algo.run(w, grid, qtype, algo.prepare(w, H, {"dXXT": dXXT})))
     assert got < base, (got, base)
+
+
+def test_gptaq_carries_the_correction_past_the_block_edge():
+    """Where the block boundaries fall must not change the answer.
+
+    GPTQ's update is invariant to the block size, and GPTAQ's only stays that
+    way if the correction reaches the columns after each block too. The quantizer
+    here is the identity, so the loop is purely linear: a missing tail term is
+    the only way the two block sizes can disagree.
+    """
+
+    class _Passthrough:
+        def quantize_block(self, col, grid, index=None):
+            return col
+
+    w, _x, _xt, H, dXXT = _perturbed(n=16, k=32, tokens=512)
+    grid = 0.05
+    one = GPTAQ(block=32)
+    many = GPTAQ(block=8)
+    a = one.run(w, grid, _Passthrough(), one.prepare(w, H, {"dXXT": dXXT}))
+    b = many.run(w, grid, _Passthrough(), many.prepare(w, H, {"dXXT": dXXT}))
+    assert float((a - b).abs().max()) < 1e-4 * float(w.abs().max())
+
+    # And the correction has to be doing something, or the check above is empty.
+    none = one.prepare(w, H, {"dXXT": torch.zeros_like(H)})
+    assert float((a - one.run(w, grid, _Passthrough(), none)).abs().max()) > 1e-3
+
+
+def test_gptaq_tail_uses_the_value_the_loop_saw():
+    """The tail operand is the column before quantization, not its grid point.
+
+    The identity quantizer above cannot tell those apart -- it leaves the value
+    unchanged. This one adds a constant, so every column moves off its input and
+    nothing sits on a rounding boundary: block invariance must still hold, and
+    using the grid points for the tail would shift it by `bias * P` per column.
+    """
+    from ditquant.ptq.algo.gptaq import _loop
+
+    class _Biased:
+        bias = 0.1
+
+        def quantize_block(self, col, grid, index=None):
+            return col + self.bias
+
+    w, _x, _xt, H, dXXT = _perturbed(n=8, k=16, tokens=256)
+    grid = 0.05
+    algo = GPTAQ(block=4)
+    U, P, _h, _d = algo.prepare(w, H, {"dXXT": dXXT})
+    whole = _loop(w.clone().float(), U, P, _Biased(), grid, w.shape[1], True)
+    blocked = _loop(w.clone().float(), U, P, _Biased(), grid, 4, True)
+    assert float((whole - blocked).abs().max()) < 1e-4 * float(w.abs().max())

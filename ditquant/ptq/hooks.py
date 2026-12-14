@@ -107,13 +107,23 @@ def _fits_vram(need: int) -> bool:
 
 
 class NativeCapture:
-    """Record each layer's input while the block is still full precision.
+    """Record each layer's input before that block's own stages are quantized.
 
-    GPTAQ needs the pair (input the layer was trained to see, input it will
-    really see). The second one is what `HessianCollector` sees once earlier
+    GPTAQ needs the pair (input to correct from, input the layer will really
+    see). The second is what `HessianCollector` sees once the block's earlier
     stages are quantized; this captures the first, keyed by hook call so the two
-    passes pair up in order. Kept on the host in fp16 — a block's worth is a few
-    hundred MB, and it is only alive while that block is being quantized.
+    passes pair up in order.
+
+    It runs after the upstream blocks are quantized, so this is **not** the input
+    a full-precision model would have produced: the delta it yields covers drift
+    inside the block, not the error the block inherited. Keeping a whole model's
+    inputs to do better is not affordable -- 280 layers at 4k tokens and k=2048
+    is tens of GB -- so the limitation is written down rather than worked around.
+
+    Kept on the host in fp16: a block's worth is a few hundred MB and it is only
+    alive while that block is quantized. fp16 carries the delta's operand to
+    about 3 decimal digits, which is coarse next to a delta of a few percent, so
+    the correction it feeds is approximate by construction.
     """
 
     def __init__(self, shapes: dict[str, tuple[int, ...]]):
@@ -246,6 +256,18 @@ class HessianCollector:
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+
+    def take_delta(self) -> dict[str, torch.Tensor]:
+        """The `(X - X~)ᵀX~` cross product, on the host, released on read.
+
+        `finish()` drops the accumulators -- they only describe the pass that
+        filled them -- so a caller that needs the delta takes it first.
+        """
+        if not self.dXXT:
+            return {}
+        out = {n: t.cpu() for n, t in self.dXXT.items()}
+        self.dXXT = None
+        return out
 
     def finish(self) -> dict[str, torch.Tensor]:
         self.detach()

@@ -1,4 +1,4 @@
-"""LDLQ (QuIP, Malinovsky et al. 2023).
+"""LDLQ (QuIP, Chee et al. 2023).
 
 Follows the reference implementation in `Cornell-RelaxML/quip-sharp`
 (`lib/algo/quip.py:LDLQ`): the columns are quantized **last to first**, and each
@@ -59,8 +59,9 @@ class LDLQ(Algorithm):
     name = "ldlq"
     family = "gptq"
 
-    def __init__(self, *, block: int = 128, damp: float = 0.01, actorder: bool = False):
-        self.block = block
+    def __init__(self, *, damp: float = 0.01, actorder: bool = False):
+        # No `block`: the loop is one column at a time by construction, and
+        # accepting a block size it never reads only looked like an option.
         self.damp = damp
         self.actorder = actorder
 

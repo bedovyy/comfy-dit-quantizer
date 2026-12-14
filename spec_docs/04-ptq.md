@@ -353,7 +353,7 @@ Two things that did not go the way we expected:
 
 ## LDLQ
 
-QuIP (Malinovsky et al. 2023) proves GPTQ is one member of a family it calls
+QuIP (Chee et al. 2023) proves GPTQ is one member of a family it calls
 LDLQ, and its own implementation differs from GPTQ in three ways that all
 matter. Getting any of them wrong costs about 5 dB:
 
@@ -469,12 +469,14 @@ with the max and relative difference. A speed change that does not touch the
 math must come back `identical`; one that does has to be argued for on the
 32-prompt matrix instead.
 
-## GPTAQ: correct, and slower than not doing it
+## GPTAQ: correct, and still behind GPTQ
 
-GPTAQ was implemented as the paper describes and it does what it claims at the
-layer level. It does not help this model end to end.
+GPTAQ is implemented as the paper describes. Re-measured on the current code it
+beats RTN by 0.79 dB and trails GPTQ by 0.23 dB on this model: the correction
+does what it claims, and the symmetric target is still the better default at 8
+bits.
 
-Getting a working implementation took three corrections, each measured:
+Getting a working implementation took five corrections, each measured:
 
 1. **`P` uses a square root of `H⁻¹`, not `H⁻¹`.** `P = α · triu(ΔXXᵀ L) Lᵀ` with
    `L Lᵀ = H⁻¹`. Substituting the plain inverse (as the reference code appears to
@@ -484,32 +486,53 @@ Getting a working implementation took three corrections, each measured:
 2. **The block has to be quantized in dependency stages.** At block granularity
    the input to every layer is measured with the same weights, so `ΔX` is exactly
    zero and GPTAQ reduces to GPTQ — byte-identical checkpoints confirmed it.
-3. **The Hessian must come from the clean pass.** Measuring it per stage instead
-   produced near-singular matrices on blocks 13-15 and the column loop ran away:
-   sqnr -12 dB, min cosine 0.006. With `H` from the single full-precision pass
-   (which is also the paper's `H = XXᵀ`) the worst layer is back to 38.7 dB.
+3. **The Hessian must come from the block's entry, not from each stage.**
+   Measuring it per stage produced near-singular matrices on blocks 13-15 and the
+   column loop ran away: sqnr -12 dB, min cosine 0.006. With `H` from the pass
+   that runs before the block is touched the loop stays in range (worst layer
+   28.15 dB, mean 38.23). That is the paper's `H = XXᵀ`, where its `X` is the
+   quantized-side input; in this note's notation, `X̃X̃ᵀ`. An earlier version of
+   this paragraph called it "the unperturbed one", which is the opposite of what
+   the paper means.
 4. **A trust region is still needed.** Even with a clean `H`, the objective's
    minimiser sits outside the grid when the upstream shift is large, so the
    correction is capped at half a quantization step. Without the cap the same
    blocks diverged again.
+5. **The correction has to reach the columns after the block.** The in-block step
+   applies `- err·U + col·P` to the columns ahead of it, but at the block edge the
+   loop carried only `Err @ U`: the `P` half stopped at every boundary, and
+   `carry` — the default — was on. Adding `cols @ P[i0:i1, i1:]`, with each column
+   recorded as the loop saw it, took the 32-prompt mean from 14.66 to 15.23 dB.
+   The check is block-size invariance: a 4-column loop and a 16-column loop have
+   to agree, and they do to 1e-7.
 
-With all four, layer quality matches GPTQ (mean sqnr 40.60 dB, worst 38.72,
-min cosine 0.999933) and the end-to-end result is:
+| model | mean | median | wins vs rtn | layer mean sqnr | worst layer |
+|---|---|---|---|---|---|
+| gptq | **15.46** | 14.53 | 20/32 | 39.21 | 36.98 |
+| gptaq | 15.23 | **15.11** | 20/32 | 38.23 | 28.15 |
+| ldlq | 14.88 | 14.27 | 21/32 | 39.20 | 37.00 |
+| rtn | 14.67 | 13.90 | -- | 40.59 | 38.40 |
 
-| model | mean | median | wins vs rtn |
-|---|---|---|---|
-| ldlq | **16.57** | **16.66** | 24/32 |
-| gptq (sequential) | 15.33 | 14.40 | 19/32 |
-| gptaq | 14.66 | 13.95 | 17/32 |
-| rtn | 14.55 | 14.31 | -- |
+anima-turbo-v1.2b, the 280-layer catch-all `int8_convrot` selection, sequential
+mode for all four arms (gptaq has no other), one calibration prompt × 8 steps per
+block, 32 held-out prompts, final step; the layer columns are the build's own
+weight metrics. Raw table: `/ai/ditquant/ab4.json`. The `ldlq` arm reproduces the
+14.88 dB in [docs/calibration.md](../docs/calibration.md), which is the same
+selection and the same prompts.
 
-So the asymmetric target is 0.7 dB worse than the symmetric one here. Per prompt
-it is not uniformly worse (danbooru-13 27.81 vs 26.77, danbooru-01 23.60 vs
-23.13), but the losses are larger than the wins. The correction direction itself
-looks unhelpful at this bit width: with the trust region already capping the
-magnitude at half a step, a smaller α can only move the result back toward GPTQ.
-Untested: whether a small α lands slightly above GPTQ; a full α sweep is one
-build per value.
+GPTAQ has the best median of the four and not the best mean: GPTQ wins the tail.
+None of the three calibrated arms beats plain rounding on a third of the prompts.
 
-Cost: staged calibration is 7 forward passes per block instead of 1, so a gptaq
-build takes ~400 s against ~135 s.
+Two things in that table are worth reading twice:
+
+- **Weight error is not the objective, and the table shows it.** RTN has the
+  highest mean layer sqnr (40.59) and the worst output. GPTQ and LDLQ trade a
+  little weight accuracy for a better output; GPTAQ trades the most.
+- **GPTAQ still has one bad layer**: `blocks.1.mlp.layer2` at 28.15 dB against
+  36.98 for GPTQ's worst. The accept/reject guard compares the asymmetric
+  objective, not the weight error, so this is allowed by construction — but a
+  9 dB gap on a single layer is the obvious place to look for the remaining
+  0.23 dB. Untested: whether a smaller α lands above GPTQ; one build per value.
+
+Cost on the same selection: rtn 4 s, ldlq 101 s, gptq 119 s, gptaq 394 s. Staged
+calibration is 7 forward passes per block instead of 1.

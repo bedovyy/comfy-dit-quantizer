@@ -95,3 +95,22 @@ def test_both_devices_agree_and_finish_returns_the_host():
         assert got[device].device.type == "cpu"
 
     assert torch.allclose(got["cpu"], got["cuda"], rtol=1e-5, atol=1e-4)
+
+
+def test_the_delta_is_taken_before_finish_clears_it():
+    """`finish()` drops the accumulators, so the caller has to take them first.
+
+    Sequential gptaq used to read `collector.dXXT` after `finish()`, which is
+    None by then -- the whole correction was a TypeError away from working.
+    """
+    collector = hooks.HessianCollector({"lin": (4, 4)}, device="cpu",
+                                       native={"lin": [torch.zeros(2, 4)]})
+    collector.dXXT["lin"] += 2.0
+    collector.tokens["lin"] = 2
+
+    delta = collector.take_delta()
+    assert float(delta["lin"].sum()) == 2.0 * 16
+    assert collector.dXXT is None
+
+    collector.finish()
+    assert collector.take_delta() == {}

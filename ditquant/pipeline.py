@@ -211,6 +211,47 @@ def _stage_index(layer: str) -> int:
     return 0
 
 
+def _delta_algorithms(cfg: Config) -> set[str]:
+    """Algorithms a quantizing rule can reach that need a per-stage delta."""
+    from .ptq import algo as algos
+
+    names = {cfg.algorithm} if cfg.default not in ("keep", "error") else set()
+    for rule in cfg.rules:
+        if rule.policy and rule.policy not in ("keep", "error"):
+            names.add(rule.algorithm or cfg.algorithm)
+    out = set()
+    for name in names:
+        if name == "rtn":
+            continue
+        try:
+            if "delta" in algos.get(name).needs:
+                out.add(name)
+        except KeyError:
+            continue  # an unknown name is reported where it is used
+    return out
+
+
+def validate_plan(cfg: Config, mode: str | None = None) -> None:
+    """Reject what the pipeline cannot honor before any work starts.
+
+    gptaq corrects against the input the partially quantized model produces, so
+    its delta exists only block by block. A global run has no delta at all: it
+    used to fail deep inside `prepare()` after the calibration had already been
+    paid for, and before that it silently behaved as gptq.
+    """
+    cal = calibration_settings(cfg)
+    mode = mode or str(cal["mode"])
+    delta = _delta_algorithms(cfg)
+    if delta and mode != "sequential":
+        raise ConfigError(
+            f"calibration.mode={mode} cannot run {', '.join(sorted(delta))}: the "
+            "correction is fitted against the input the partially quantized model "
+            "produces, which exists only block by block. Set calibration.mode: "
+            "sequential, and drop calibration.hessian_dir -- sequential measures "
+            "its own Hessians and cannot reuse a bundle."
+        )
+
+
 def _split_stages(group: list) -> list[list]:
     buckets: dict[int, list] = {}
     for item in group:
@@ -396,12 +437,17 @@ def _run_sequential(
                     )
                     continue
 
-                # gptaq needs both the clean input and the input it will really
-                # see. The clean pass also supplies the Hessian: measuring it per
-                # stage instead produced near-singular Hessians on some blocks
-                # and the column loop ran away (block 13: 5.6 dB). The paper's
-                # own H is XX^T, the unperturbed one, so this is also the closer
-                # reading.
+                # gptaq needs the pair (input to correct from, input the block
+                # will really see). One pass supplies both: H from this block's
+                # entry, which is the quantized-side input GPTAQ's objective is
+                # written on, and the reference the delta is measured against.
+                # Measuring H per stage instead gave near-singular matrices on
+                # some blocks and the loop ran away (block 13: 5.6 dB).
+                #
+                # The reference is this block's entry, not the full-precision
+                # input: upstream blocks are already quantized here. The delta
+                # therefore covers drift within the block only, which is the
+                # documented limitation of this implementation.
                 cap = NativeCapture(shapes)
                 hess = HessianCollector(shapes, max_bytes=max_bytes)
                 cap.attach(model)
@@ -421,12 +467,13 @@ def _run_sequential(
                     )
                     delta.attach(model)
                     sample_block(gi)
+                    dXXT = delta.take_delta()
                     delta.finish()
                     _quantize_stage(
                         stage,
                         s,
                         H,
-                        {"dXXT": delta.dXXT},
+                        {"dXXT": dXXT},
                         cfg,
                         device,
                         quiet,
@@ -481,6 +528,16 @@ def run(
     mode = mode or str(cal["mode"])
     per_block = int(per_block or cal["per_block"])
     hessian_dir = hessian_dir or cal.get("hessian_dir")
+
+    validate_plan(cfg, mode)
+    if mode == "sequential" and bool(cal.get("actorder")) and _delta_algorithms(cfg):
+        # The correction is defined on the columns as they are; a permutation
+        # would need P permuted with them, and GPTAQ does not take the option.
+        log(
+            "  note: calibration.actorder does not apply to gptaq; its "
+            "correction has no column permutation",
+            quiet,
+        )
 
     if mode == "sequential":
         if calibrate_only:

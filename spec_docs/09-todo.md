@@ -62,9 +62,11 @@ rather than at the repo root so the decisions and the work left are read togethe
       sweep. With the accept-if-better gate the risk is bounded, but the value is
       untuned on real layers.
 - [ ] **Fixtures for gptaq.** `tools/quant_fixtures.py` pins gptq and ldlq (the
-      format and the knobs come from a config, per layer), but gptaq needs the
-      delta cross-product from full-precision activations, which a fixture of
-      (w, H) cannot carry; both tools refuse it rather than measure a stand-in.
+      format and the knobs come from a config, per layer), but gptaq needs a
+      delta cross-product that a fixture of (w, H) cannot carry; both tools
+      refuse it rather than measure a stand-in. A fixture could carry `dXXT`
+      alongside `H` -- it is one more k x k matrix -- if gptaq regressions start
+      mattering enough to pay for it.
 - [ ] **Base (non-turbo) keep-list.** `configs/anima-base.yaml` still carries the
       older hand-written list. The adaln-only preset was measured on Turbo only;
       applying it to base without measuring would be a guess.

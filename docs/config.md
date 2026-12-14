@@ -117,7 +117,7 @@ run costs, and what the measurements say; this is the schema.
 
 | key | default | meaning |
 |---|---|---|
-| `mode` | `global` | `global` collects the Hessians in one pass over the clean model; `sequential` collects them block by block, on the blocks already quantized. |
+| `mode` | `global` | `global` collects the Hessians in one pass over the clean model; `sequential` collects them block by block, on the blocks already quantized. `gptaq` requires `sequential`. |
 | `per_block` | `1` | Prompts per block in sequential mode. |
 | `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type. |
 | `vae.path` | from the checkpoint | VAE, needed only when the comparison tools render images. |

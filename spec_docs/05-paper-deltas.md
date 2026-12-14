@@ -23,7 +23,7 @@ blocked columns, `Hinv = cholesky_inverse(cholesky(H + λI))`, then per column
 sequences per block. More prompts measured worse here (1 → 4 → 8 prompts per
 block gave 15.33 → 14.52 → 13.76), so the default is 1.
 
-## LDLQ — Malinovsky et al., arXiv:2307.13304
+## LDLQ — Chee et al., arXiv:2307.13304
 
 The paper's Algorithm 3, `Ŵ_k = Q(W_k + (W − Ŵ) Ǔ_k)`, walks the columns last to
 first and feeds the error of the columns already done through the block-LDL
@@ -49,9 +49,9 @@ linear in the error and lands in the column loop as one more matrix,
 | 1 | `ΔXXᵀ = (X̃ − X)Xᵀ` | `(X − X̃)ᵀX̃` | measured on a synthetic problem with realistic input noise: `0.983×` the GPTQ objective against `1.043×` for the paper's operand. The reference code uses this one too |
 | 2 | `L = Inverse_Cholesky(H + λI)`, meaning a square root of `H⁻¹` | same | using the plain inverse instead puts `P` on 1/act² and the correction becomes inert — bit-identical output to GPTQ |
 | 3 | `α` unspecified | `1.0` | sweep on synthetic: 0.25 → 1.7% better than GPTQ, 1.0 → best, 4.0 → diverges |
-| 4 | no bound on the correction | capped at half a quantization step | the derivation assumes an unbounded grid. On blocks 13-15 the minimiser sits outside the grid and the loop ran away (sqnr −12 dB); with the cap, worst layer 38.7 dB |
+| 4 | no bound on the correction | capped at half a quantization step | the derivation assumes an unbounded grid. On blocks 13-15 the minimiser sits outside the grid and the loop ran away (sqnr −12 dB); with the cap the loop stays in range (worst layer 28.15 dB) |
 | 5 | layer-by-layer propagation assumed | 6 dependency stages per block (qkv, out, qkv, out, mlp1, mlp2) | at block granularity `ΔX` is exactly 0 and GPTAQ reduces to GPTQ, byte-identical checkpoints |
-| 6 | `H` from the clean input | same | measuring `H` per stage produced near-singular matrices on the same blocks |
+| 6 | `H` from the input the block sees | same, taken at the block's entry | per-stage `H` produced near-singular matrices on the same blocks; the entry pass is the quantized-side input the objective is written on |
 
 ## The caveat that explains the end-to-end results
 

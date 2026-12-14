@@ -1,7 +1,8 @@
 """Sequential calibration: block grouping and layer resolution."""
 import torch
 
-from ditquant.pipeline import _block_key
+from ditquant.config import Config, ConfigError
+from ditquant.pipeline import _block_key, validate_plan
 from ditquant.ptq.hooks import ModuleIndex, linear_like, resolve_modules
 
 
@@ -142,3 +143,42 @@ def test_linear_like_accepts_a_module_that_only_looks_like_a_linear():
             self.weight = torch.nn.Parameter(torch.zeros(4, 4))
 
     assert linear_like(Wrapped())
+
+
+def test_global_gptaq_is_refused_before_the_calibration_runs():
+    """gptaq has no delta in global mode; that must be an error, not a gptq run."""
+    cfg = Config(default="int8_convrot", algorithm="gptaq", calibration={"mode": "global"})
+    try:
+        validate_plan(cfg)
+    except ConfigError as exc:
+        assert "sequential" in str(exc)
+    else:
+        raise AssertionError("global gptaq was accepted")
+
+    # Sequential is the mode it works in, and gptq is fine either way.
+    validate_plan(Config(default="int8_convrot", algorithm="gptaq",
+                         calibration={"mode": "sequential"}))
+    validate_plan(Config(default="int8_convrot", algorithm="gptq",
+                         calibration={"mode": "global"}))
+
+
+def test_a_rule_that_names_gptaq_counts_even_when_the_default_does_not():
+    from ditquant.config import Rule
+
+    cfg = Config(
+        default="keep",
+        algorithm="gptq",
+        rules=(Rule(match=("mlp",), policy="int8_convrot", algorithm="gptaq"),),
+        calibration={"mode": "global"},
+    )
+    try:
+        validate_plan(cfg)
+    except ConfigError as exc:
+        assert "gptaq" in str(exc)
+    else:
+        raise AssertionError("gptaq on a rule was accepted in global mode")
+
+    # A rule that keeps its layers cannot reach the algorithm at all.
+    validate_plan(Config(default="keep", algorithm="gptq",
+                         rules=(Rule(match=("mlp",), policy="keep", algorithm="gptaq"),),
+                         calibration={"mode": "global"}))

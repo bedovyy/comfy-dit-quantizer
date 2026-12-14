@@ -61,6 +61,18 @@ the one case where global is both faster and better — which is why the shipped
 The tool does not warn about this at run time: the mode is one line in the
 config and the numbers are here.
 
+**`gptaq` runs only in `sequential`.** Its correction is fitted against the input
+the partially quantized model produces, which exists block by block; a global
+run has no delta at all, so it is refused rather than quietly becoming `gptq`.
+Sequential measures its own Hessians, so `calibration.hessian_dir` does not
+apply. Two limits worth knowing before reading a number: the delta is measured
+between the block's entry and each stage's input, so it covers drift *inside*
+the block, not the error the block inherited from quantized upstream layers —
+narrower than the paper, which measures against full-precision inputs, because
+keeping those for 280 layers would take tens of GB. And the reference is kept in
+fp16, so the delta carries about three significant digits. `calibration.actorder`
+does not apply to `gptaq`: the correction has no column permutation.
+
 ## Options
 
 Everything below lives under `calibration:` and every key is optional.

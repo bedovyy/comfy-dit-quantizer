@@ -286,6 +286,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.validate_only:
+        from .pipeline import validate_plan
+
+        try:
+            validate_plan(cfg)
+        except ConfigError as exc:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}))
+            return 2
         print(json.dumps({"ok": True, "config": cfg.as_dict()}))
         return 0
 
