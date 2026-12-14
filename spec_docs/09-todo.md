@@ -21,6 +21,14 @@ rather than at the repo root so the decisions and the work left are read togethe
 - [x] Keep-list automation: ranking layers by their own output error loses 3 dB
       to a hand-written list at equal bytes; keeping `adaln_modulation` alone
       beats it by 0.88 dB (`14`)
+- [x] Hessian accumulators stay on the GPU when they fit: 24.4s → 1.2s per
+      calibration forward on Anima (254 layers), same arithmetic, fp32 rounding
+- [x] Attention backend recorded in provenance. Measured on Anima: `sage` is
+      1.12x and `ck_int8` 1.11x on an 8-step sample, `flash` is 1.01x (SDPA
+      already dispatches a flash-class kernel). Calibration gains nothing —
+      it was the PCIe copy, not the kernel. Both quantized backends move the
+      Hessians by ~4e-3 and the final latent by 3e-2, so the backend has to be
+      pinned and recorded, not chosen per run
 
 ## Dropped
 

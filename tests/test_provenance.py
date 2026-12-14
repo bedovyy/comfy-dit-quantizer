@@ -1,5 +1,7 @@
 """The provenance block says what built a file without saying where it lived."""
 import json
+import sys
+import types
 
 from ditquant import config as cfgmod
 from ditquant import provenance
@@ -54,3 +56,22 @@ def test_every_metadata_value_is_a_string(tmp_path):
     """safetensors requires string values in __metadata__."""
     meta = provenance.build(_cfg(tmp_path), None)
     assert all(isinstance(k, str) and isinstance(v, str) for k, v in meta.items())
+
+
+def test_the_attention_backend_is_recorded_when_comfyui_is_loaded(tmp_path, monkeypatch):
+    """A different backend moves the Hessians, so a build has to say which ran."""
+    def attention_sage(*args, **kwargs):
+        return None
+
+    fake = types.SimpleNamespace(optimized_attention=attention_sage)
+    monkeypatch.setitem(sys.modules, "comfy.ldm.modules.attention", fake)
+
+    payload = json.loads(provenance.build(_cfg(tmp_path), None)["ditquant"])
+    assert payload["settings"]["attention"] == "sage"
+
+
+def test_a_build_that_never_loaded_comfyui_records_no_attention(tmp_path, monkeypatch):
+    monkeypatch.delitem(sys.modules, "comfy.ldm.modules.attention", raising=False)
+
+    payload = json.loads(provenance.build(_cfg(tmp_path), None)["ditquant"])
+    assert payload["settings"]["attention"] is None

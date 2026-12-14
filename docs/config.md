@@ -75,7 +75,7 @@ file and the machine has one ComfyUI.
 | `steps` | 8 | Sampling steps during calibration. |
 | `resolution` | 512 | Calibration resolution in pixels. |
 | `folders` | ComfyUI's own | Folder overrides for resolving model names. |
-| `max_gb` | 8 | RAM cap for the Hessians; above it calibration splits into passes. |
+| `max_gb` | 8 | RAM cap for the Hessians; above it calibration splits into passes. Only applies when the accumulators cannot stay on the GPU. |
 | `groups` | auto | Number of passes, overriding the automatic split. |
 | `save` | unset | Where `--calibrate-only` writes the bundle. |
 | `damp` | 0.01 | Damping added to the Hessian diagonal. Raised automatically if the Cholesky fails. |
@@ -91,9 +91,15 @@ file and the machine has one ComfyUI.
 
 Every written checkpoint carries a `ditquant` entry in `__metadata__`: version,
 UTC timestamp, source file name (never a path), the scale and algorithm, the
-rules, and the calibration inputs (prompt file name, CLIP type, steps,
-resolution, samples per linear). It is enough to reproduce a build without
-recording where the machine kept its files.
+attention backend ComfyUI ran, the rules, and the calibration inputs (prompt
+file name, CLIP type, steps, resolution, samples per linear). It is enough to
+reproduce a build without recording where the machine kept its files.
+
+`attention` is worth watching when two builds of one config disagree. ComfyUI
+picks its kernel when it imports, and the choice is not numerically neutral:
+on Anima, `ck_int8` moves the Hessians of the layers behind attention by about
+4e-3 and the final latent by 3e-2. `null` means the build never loaded ComfyUI,
+so no attention ran.
 
 ## A complete example
 

@@ -50,7 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         metavar="[CONFIG] SRC... DST",
         help="config first, then one or more checkpoints to merge and the file "
-             "to write; --policy replaces the config",
+             "to write; --policy replaces the config, --calibrate-only stops "
+             "after SRC",
     )
     p.add_argument(
         "--policy",
@@ -198,12 +199,21 @@ def _load(args):
         cfg = cfgmod.load(paths[0])
         paths = paths[1:]
     cfg = _overrides(cfg, args)
+    comfyui = (cfg.calibration or {}).get("comfyui_path")
+    folders = (cfg.calibration or {}).get("folders")
+    if args.calibrate_only:
+        # Nothing is written to a DST here, so demanding one only forced users
+        # to invent a placeholder name.
+        if len(paths) != 1:
+            raise ConfigError(
+                "--calibrate-only takes exactly one SRC checkpoint and writes no DST"
+            )
+        src = pathsmod.resolve_model(paths[0], comfyui, "diffusion", folders)
+        return cfg, [str(src)], None
     if len(paths) < 2:
         if args.test or args.validate_only:
             return cfg, [], None
         raise ConfigError("need at least one SRC and one DST")
-    comfyui = (cfg.calibration or {}).get("comfyui_path")
-    folders = (cfg.calibration or {}).get("folders")
     # Only sources are looked up: the destination does not exist yet.
     srcs = [str(pathsmod.resolve_model(p, comfyui, "diffusion", folders))
             for p in paths[:-1]]

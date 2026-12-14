@@ -14,10 +14,38 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import time
 from pathlib import Path
 
 from . import __version__
+
+_ATTENTION = {
+    "attention_pytorch": "pytorch",
+    "attention_flash": "flash",
+    "attention_sage": "sage",
+    "attention_comfy_kitchen_int8": "ck_int8",
+    "attention_xformers": "xformers",
+    "attention_sub_quad": "sub_quad",
+    "attention_split": "split",
+    "attention_basic": "basic",
+}
+
+
+def attention() -> str | None:
+    """The attention ComfyUI settled on, if it is loaded at all.
+
+    `comfy.ldm.modules.attention` picks its kernel when it is imported, so this
+    reads that decision rather than making one. It is worth recording: on Anima
+    the choice moves the Hessians of the layers behind attention by ~4e-3 and
+    the final latent by ~3e-2, so two builds of one config disagree unless they
+    ran the same backend. A build that never imported ComfyUI records nothing.
+    """
+    module = sys.modules.get("comfy.ldm.modules.attention")
+    name = getattr(getattr(module, "optimized_attention", None), "__name__", None)
+    if not name:
+        return None
+    return _ATTENTION.get(name, name)
 
 
 def _hash12(path: str | Path | None) -> str | None:
@@ -59,6 +87,7 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None) -> dict
                     "scale": cfg.scale,
                     "algorithm": cfg.algorithm,
                     "actorder": bool(cal.get("actorder")),
+                    "attention": attention(),
                     "rules": [
                         {"match": list(r.match), "policy": r.policy} for r in cfg.rules
                     ],

@@ -1,4 +1,6 @@
 """A config carries the model's best settings; the command line may add to them."""
+import pytest
+
 from ditquant import cli
 
 
@@ -50,3 +52,42 @@ def test_quantization_flags_override_the_preset(tmp_path):
     cfg = _load(tmp_path, "--scale", "percentile", "--algorithm", "rtn")
     assert cfg.scale == "percentile"
     assert cfg.algorithm == "rtn"
+
+
+def _paths(tmp_path, *paths):
+    cfg = tmp_path / "preset.yaml"
+    cfg.write_text(
+        "scale: amax\n"
+        "algorithm: gptq\n"
+        "calibration:\n"
+        "  steps: 8\n"
+        "  resolution: 1024\n"
+        "rules:\n"
+        "  - {match: ['q_proj'], policy: int8_convrot}\n",
+        encoding="utf-8",
+    )
+    src = tmp_path / "base.safetensors"
+    src.write_bytes(b"")
+    args = cli.build_parser().parse_args([str(cfg), str(src), *paths])
+    return cli._load(args)
+
+
+def test_calibrate_only_needs_no_destination(tmp_path):
+    """It writes no checkpoint, so a DST name was only ever a placeholder."""
+    _, srcs, dst = _paths(tmp_path, "--calibrate-only")
+    assert dst is None
+    assert srcs == [str(tmp_path / "base.safetensors")]
+
+
+def test_calibrate_only_refuses_a_second_path(tmp_path):
+    from ditquant.config import ConfigError
+
+    with pytest.raises(ConfigError, match="exactly one SRC"):
+        _paths(tmp_path, "out.safetensors", "--calibrate-only")
+
+
+def test_a_normal_build_still_needs_a_destination(tmp_path):
+    from ditquant.config import ConfigError
+
+    with pytest.raises(ConfigError, match="SRC and one DST"):
+        _paths(tmp_path)

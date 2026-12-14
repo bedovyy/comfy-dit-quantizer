@@ -35,10 +35,10 @@ at a time, and records the second moment of each linear layer's input.
 |---|---|
 | `--sequential` | quantize block by block, calibrating each against a model that already holds the earlier quantized blocks. On by default when the config sets `calibration.comfyui_path`. |
 | `--per-block N` | prompts per block under `--sequential`. Default 2. |
-| `--calibrate-only` | collect the Hessians, write nothing. Produces a bundle for `--hessian-load`. |
+| `--calibrate-only` | collect the Hessians, write nothing. Takes `CONFIG SRC` and no DST. Produces a bundle for `--hessian-load`. |
 | `--hessian-load DIR` | reuse a bundle instead of measuring again. |
 | `--hessian-dtype {fp32,fp16}` | bundle storage. `fp16` halves the file; it is the default. |
-| `-g, --calibration-groups N` | split calibration into N passes. Default is automatic when the Hessians do not fit in RAM. |
+| `-g, --calibration-groups N` | split calibration into N passes. Default is automatic when the Hessians fit in neither VRAM nor RAM. |
 | `--prompts FILE` | calibration prompts: a text file, one per line. Blank lines and `#` comments are skipped. |
 | `--calib-steps N` | sampling steps used during calibration. |
 | `--calib-resolution N` | calibration resolution in pixels. |

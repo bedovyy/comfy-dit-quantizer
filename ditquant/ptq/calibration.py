@@ -130,6 +130,8 @@ def calibrate(
         negative = inputs.encode(clip, "") if clip else None
         for i, group in enumerate(passes):
             collector = HessianCollector(group, max_bytes=max_bytes)
+            if i == 0:
+                log(f"  hessians on {collector.device.type}")
             collector.attach(model)
             for n, prompt in enumerate(prompts):
                 latent = inputs.empty_latent(model, resolution)

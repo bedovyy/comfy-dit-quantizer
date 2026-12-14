@@ -11,12 +11,18 @@ Phase 0  calibrate()
   for prompt in prompts:
       latent = empty_latent(model, resolution)
       sample(model, positive, negative, latent, steps, seed)   # comfy.sample.sample
-  H = collector.finish()                  # CPU fp32
+  H = collector.finish()                  # keep the accumulation device as-is → copy to CPU fp32
   unload_all_models() + soft_empty_cache()
 
 Phase 1  quantize()
   H is read layer by layer from the disk bundle onto the GPU
 ```
+
+The accumulator **lives on the GPU when it fits in half of the available VRAM**, otherwise it
+stays on the host as before (`hooks._fits_vram`). Kept on the host, every layer ships k×k blocks
+over PCIe and waits for those copies — on the 254 layers of Anima that was 24.4 s per forward.
+With the same accumulator on the GPU it takes 1.2 s — the arithmetic is identical (fp32 add order
+unchanged) and results match at fp32 rounding level. `max_gb` applies only when it stays on the host.
 
 ComfyUI code is not modified. `comfy.sample.sample(..., cfg=1.0)` runs in a single pass,
 calling `apply_model`, and its input is captured by the hook.
