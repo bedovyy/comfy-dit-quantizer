@@ -23,6 +23,13 @@ rather than at the repo root so the decisions and the work left are read togethe
       beats it by 0.88 dB (`14`)
 - [x] Hessian accumulators stay on the GPU when they fit: 24.4s → 1.2s per
       calibration forward on Anima (254 layers), same arithmetic, fp32 rounding
+- [x] Selection needs no architecture table: a layer counts as a block member
+      when an integer segment has structure after it, and the denylist covers
+      rope, embedders, gate/router logits, timestep MLPs, output heads,
+      `adaln`/`modulation` and norms. ComfyOrg's `quant_int8_convrot.py` landed
+      on the same two rules. `_ROOT_ALIASES` is gone -- names resolve by suffix
+      plus weight shape against the loaded model, which is what Anima's
+      `llm_adapter.blocks.N` twin names needed
 - [x] Attention backend recorded in provenance. Measured on Anima: `sage` is
       1.12x and `ck_int8` 1.11x on an 8-step sample, `flash` is 1.01x (SDPA
       already dispatches a flash-class kernel). Calibration gains nothing —

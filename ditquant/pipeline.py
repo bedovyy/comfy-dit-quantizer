@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -9,12 +10,13 @@ from typing import Any
 
 import torch
 
-from .checkpoint import Writer
 from . import provenance
+from .checkpoint import Writer
 from .config import Config, ConfigError
 from .metrics import compare, measure, storage_bits, summary
 from .policy import Plan
 from .quant_type import QuantContext, QuantType
+from .selection import block_of, quantizable, rejected
 from .source import Source
 
 QUANT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -123,18 +125,30 @@ def _count_weights(srcs, requantize: bool) -> int:
 
 
 def _block_key(layer: str) -> str:
-    """Sort key that keeps transformer blocks in numeric order, tail last.
+    """Sort key that keeps transformer blocks in numeric order, tail last."""
+    return block_of(layer) or "~" + layer
 
-    Any segment ending in `blocks` counts, not just the literal `blocks`: Flux
-    names its two families `double_blocks` and `single_blocks`, and missing them
-    turns every linear into its own group, which means one calibration pass per
-    linear instead of one per block.
+
+def _warn_named_denied(layer: str, shape: tuple[int, ...], quiet: bool) -> None:
+    """Say so when a rule names a layer the structural rules would have kept.
+
+    The user asked for this layer, so it is quantized -- but naming a layer is
+    not evidence that quantizing it is safe. A broad rule (`match: ["blocks."]`)
+    catches the modulation branches by accident, and those amplify error across
+    every activation in a block.
     """
-    parts = layer.split(".")
-    for i, part in enumerate(parts):
-        if part.endswith("blocks") and i + 1 < len(parts) and parts[i + 1].isdigit():
-            return f"{'.'.join(parts[:i])}.{part}.{int(parts[i + 1]):04d}"
-    return "~" + layer
+    why = rejected(layer, shape)
+    if not why or quiet:
+        return
+    print(f"warning: {layer} is quantized because a rule names it", file=sys.stderr, flush=True)
+    print(f"         {why}: quality may suffer", file=sys.stderr, flush=True)
+
+
+def _gate(qtype, ctx, layer: str, w, named: tuple[str, ...]) -> str | None:
+    """Why this layer keeps its precision, or None to go ahead."""
+    if w.dtype not in QUANT_DTYPES:
+        return f"dtype={w.dtype}"
+    return quantizable(qtype, ctx, layer, tuple(w.shape), named)
 
 
 def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
@@ -207,7 +221,7 @@ def _split_stages(group: list) -> list[list]:
 def _quantize_stage(stage, s, H, extra, cfg, device, quiet, writer, resolved, rows, metrics_mode, model):
     from .ptq.hooks import resolve_modules
 
-    modules = resolve_modules(model, [layer for (layer, _, _, _, _) in stage])
+    modules = resolve_modules(model, {layer: shape for (layer, _, _, _, shape) in stage})
     for layer, key, qtype, ctx, _k in stage:
         w = s.get(key).to(device, non_blocking=True)
         # `extra` mirrors `H`: one entry per layer, selected here.
@@ -229,6 +243,30 @@ def _quantize_stage(stage, s, H, extra, cfg, device, quiet, writer, resolved, ro
         module = modules[layer]
         module.weight.data.copy_(qt.dequantize().to(module.weight.dtype))
         del w, qt
+
+
+def _drop_nonlinear(groups, model, source, writer, cfg, quiet) -> dict[str, list]:
+    """Move layers the model does not run as a linear back to plain precision."""
+    from .ptq.hooks import ModuleIndex, linear_like
+
+    index = ModuleIndex(model)
+    out: dict[str, list] = {}
+    for name, items in groups.items():
+        kept = []
+        for item in items:
+            layer, key, _, _, shape = item
+            try:
+                module = index.resolve(layer, shape)
+            except KeyError as exc:
+                raise ConfigError(str(exc)) from exc
+            if linear_like(module):
+                kept.append(item)
+            else:
+                log(f"  keep {layer}: not a linear module", quiet)
+                writer.add_plain(key, _downcast(source.get(key), cfg))
+        if kept:
+            out[name] = kept
+    return out
 
 
 def _run_sequential(
@@ -270,7 +308,7 @@ def _run_sequential(
     rows: list = []
     resolved: dict[str, dict] = {}
     groups: dict[str, list] = {}
-    skipped = 0
+    kept: dict[str, int] = {}
 
     with Source(src) as s:
         for key in s.weights():
@@ -278,19 +316,24 @@ def _run_sequential(
                 writer.add_plain(key, _downcast(s.get(key), cfg))
                 continue
             layer = key[: -len(".weight")]
-            qtype, ctx = plan.resolve(layer)
+            qtype, ctx, named = plan.resolve(layer)
             w = s.dequantize(layer) if layer in s.conf else s.get(key)
-            if qtype is None or w.ndim != 2 or w.dtype not in QUANT_DTYPES:
-                if qtype is not None and skipped == 0:
-                    log(f"  skip {layer}: shape={tuple(w.shape)} dtype={w.dtype}", quiet)
-                skipped += 1 if qtype is not None else 0
+            why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
+            if qtype is None or why:
+                if why:
+                    kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
                 writer.add_plain(key, _downcast(w, cfg))
                 continue
+            if named:
+                _warn_named_denied(layer, tuple(w.shape), quiet)
             groups.setdefault(_block_key(layer), []).append(
-                (layer, key, qtype, ctx, int(w.shape[1]))
+                (layer, key, qtype, ctx, tuple(w.shape))
             )
             del w
 
+        if kept:
+            detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))
+            log(f"  keep bf16: {detail}", quiet)
         order = sorted(groups)
         total = sum(len(g) for g in groups.values())
         log(
@@ -302,6 +345,12 @@ def _run_sequential(
         started = time.time()
         with ComfyEnv(comfyui, cal.get("folders")) as env:
             model = env.load_diffusion_model(src)
+            # Only the calibration path has a live model, so only here can a
+            # layer be checked for being a GEMM at all: a 2-D weight inside a
+            # block can still be an embedding or a table, and quantizing one
+            # makes ComfyUI's strict load fail rather than degrade.
+            groups = _drop_nonlinear(groups, model, s, writer, cfg, quiet)
+            order = sorted(groups)
             clip = None
             if cal.get("clip"):
                 clip = env.load_clip(
@@ -321,7 +370,7 @@ def _run_sequential(
 
             for gi, name in enumerate(order):
                 group = groups[name]
-                shapes = {layer: k for (layer, _, _, _, k) in group}
+                shapes = {layer: shape for (layer, _, _, _, shape) in group}
                 needs_delta = any(
                     ctx.algorithm != "rtn" and "delta" in algos.get(ctx.algorithm).needs
                     for (_, _, _, ctx, _) in group
@@ -364,7 +413,7 @@ def _run_sequential(
                 stages_list = _split_stages(group)
                 for stage in stages_list:
                     delta = HessianCollector(
-                        {layer: k for (layer, _, _, _, k) in stage},
+                        {layer: shape for (layer, _, _, _, shape) in stage},
                         max_bytes=max_bytes,
                         native=native,
                         delta_only=True,
@@ -462,9 +511,8 @@ def run(
     if needs_hessian(cfg):
         from .ptq.hessian import load_bundle
 
-        if hessian_dir:
-            hess = load_bundle(hessian_dir)
-            log(f"hessians: {len(hess)} layers from {hessian_dir}", quiet)
+        # Calibration writes a bundle; it must not try to read one first, or a
+        # fresh --hessian-load DIR fails before the run that would fill it.
         if calibrate_only:
             from .ptq.calibration import calibrate
 
@@ -472,6 +520,9 @@ def run(
                 cfg, srcs[0], hessian_dir, quiet=quiet, dtype=hessian_dtype, groups=groups
             )
             return 0
+        if hessian_dir:
+            hess = load_bundle(hessian_dir)
+            log(f"hessians: {len(hess)} layers from {hessian_dir}", quiet)
         if not hess:
             raise ConfigError(
                 "algorithm=gptq needs calibration: run with --calibrate-only first, "
@@ -488,7 +539,7 @@ def run(
     rows = []
     resolved: dict[str, dict] = {}
     done = 0
-    skipped = 0
+    kept: dict[str, int] = {}
     started = time.time()
 
     for src in srcs:
@@ -499,18 +550,17 @@ def run(
                     writer.add_plain(key, _downcast(s.get(key), cfg))
                     continue
                 layer = key[: -len(".weight")]
-                qtype, ctx = plan.resolve(layer)
+                qtype, ctx, named = plan.resolve(layer)
                 w = s.dequantize(layer) if layer in s.conf else s.get(key)
-                if qtype is None:
-                    writer.add_plain(key, _downcast(w, cfg))
-                    continue
-                if w.ndim != 2 or w.dtype not in QUANT_DTYPES:
-                    if skipped == 0:
-                        log(f"  skip {layer}: shape={tuple(w.shape)} dtype={w.dtype}", quiet)
-                    skipped += 1
+                why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
+                if qtype is None or why:
+                    if why:
+                        kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
                     writer.add_plain(key, _downcast(w, cfg))
                     continue
 
+                if named:
+                    _warn_named_denied(layer, tuple(w.shape), quiet)
                 w = w.to(device, non_blocking=True)
                 qt = _quantize(w, qtype, ctx, layer, hess, cfg, device, quiet)
                 writer.add_quantized(layer, qt, qtype)
@@ -530,6 +580,10 @@ def run(
                 del w, qt
                 if device.type == "cuda" and done % 64 == 0:
                     torch.cuda.empty_cache()
+
+    if kept:
+        detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))
+        log(f"  keep bf16: {detail}", quiet)
 
     return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
                    srcs[0], metrics_json)

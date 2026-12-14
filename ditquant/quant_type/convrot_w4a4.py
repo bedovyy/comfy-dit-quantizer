@@ -31,6 +31,9 @@ class ConvRotW4A4(QuantType):
             raise UnsupportedError(f"convrot_w4a4: in_features {k} must be divisible by {ROT}")
         return convrot_matrix(k, ROT)
 
+    def supports_shape(self, n, k, ctx):
+        return k % ROT == 0
+
     def freeze(self, w, ctx):
         """Per-row scales of the rotated weight, which is all the grid needs."""
         a = self.rotation(w.shape[1], ctx)

@@ -60,6 +60,54 @@ sensitive layers first — that is what every preset does with `adaln_modulation
 Patterns match the layer name without the `.weight` suffix, as it appears in the
 checkpoint, e.g. `model.diffusion_model.blocks.5.self_attn.q_proj`.
 
+### What a rule cannot make quantizable
+
+Two limits hold regardless of the config, because they are properties of the
+kernels rather than taste:
+
+- the weight must be 2-D;
+- `in_features` must divide the format's block (256 for `int8_convrot`,
+  `convrot_w4a4` and the `w4a8` family, 32 for `mxfp8`; `nvfp4` pads instead).
+
+Everything else is a default that a rule can override:
+
+| default rule | keeps |
+|---|---|
+| not inside a numbered block | output heads, patch embedders, top-level adapters |
+| `denylist` | rope and position tables, embedders, gate/router logits, timestep MLPs, `adaln`/`modulation` branches, norms |
+
+"A rule can override" means a rule that *names* the layer. `match: [""]` is how a
+preset says "everything", the same intent as `default:`, so it does not count as
+naming — the two tables above still apply to it. Writing the catch-all as a rule
+rather than as `default` therefore changes nothing.
+
+The denylist is stricter than the other defaults, because it is what makes a
+broad pattern safe: a rule may quantize a denied layer only when its pattern
+contains the word that fired.
+
+| rule | `blocks.0.adaln_modulation_self_attn.1` |
+|---|---|
+| `match: ["blocks."]` | kept — `adaln` is not in the pattern |
+| `match: ["self_attn"]` | kept |
+| `match: ["adaln_modulation"]` | quantized, with the warning below |
+| `match: ["modulation"]` | quantized, with the warning below |
+
+So `match: ["blocks."]` means "every GEMM in the blocks", which is what the
+person writing it meant. To quantize the modulation branches as well, name them.
+The other defaults (`not-in-indexed-block`, `small-N`) are not that strict: a
+pattern that matches the layer is enough, because it could only have matched by
+naming something the layer actually is.
+
+When a rule does quantize a layer the defaults would keep, the console says so:
+
+```
+warning: blocks.0.adaln_modulation_self_attn.1 is quantized because a rule names it
+         denylist: quality may suffer
+```
+
+Only a layer you asked for by name reaches this point, so the warnings are one
+per decision rather than one per layer a broad pattern happened to sweep up.
+
 ## Calibration
 
 Only read when some rule asks for a calibrated algorithm (`gptq`, `ldlq`,

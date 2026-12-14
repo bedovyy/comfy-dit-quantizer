@@ -9,7 +9,7 @@ def plan(**raw) -> Plan:
 
 
 def name(p: Plan, layer: str) -> str | None:
-    qt, _ = p.resolve(layer)
+    qt, _, _ = p.resolve(layer)
     return None if qt is None else qt.name
 
 
@@ -46,13 +46,25 @@ class ResolveTest(unittest.TestCase):
         with self.assertRaises(ConfigError):
             plan(default="error").resolve("blocks.1.mlp")
 
+    def test_a_catch_all_rule_is_not_a_deliberate_choice(self):
+        """`match: [""]` means "everything", which is what `default` means too."""
+        p = plan(rules=[{"match": [""], "policy": "nvfp4"}])
+        qt, _, named = p.resolve("blocks.0.adaln_modulation.1")
+        self.assertEqual(qt.name, "nvfp4")
+        self.assertEqual(named, ())
+
+    def test_a_named_rule_is_a_deliberate_choice(self):
+        p = plan(rules=[{"match": ["q_proj"], "policy": "nvfp4"}])
+        _, _, named = p.resolve("blocks.0.self_attn.q_proj")
+        self.assertEqual(named, ("q_proj",))
+
     def test_rule_overrides_global(self):
         p = plan(
             scale="amax",
             algorithm="rtn",
             rules=[{"match": [""], "policy": "int8_rowwise", "scale": "mse", "algorithm": "gptq"}],
         )
-        _, ctx = p.resolve("blocks.1.mlp")
+        _, ctx, _ = p.resolve("blocks.1.mlp")
         self.assertEqual((ctx.scale, ctx.algorithm), ("mse", "gptq"))
 
 

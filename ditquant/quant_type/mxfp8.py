@@ -42,6 +42,9 @@ class MXFP8(QuantType):
         amax = w.reshape(w.shape[0], k // BLOCK, BLOCK).abs().amax(-1)
         return _exponents(amax)
 
+    def supports_shape(self, n, k, ctx):
+        return k % BLOCK == 0
+
     def grid_step(self, grid):
         # The grid is exponents, so the step is the scale they decode to.
         if not torch.is_tensor(grid):

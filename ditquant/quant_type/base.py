@@ -53,6 +53,15 @@ class QuantType:
                 f"(supported: {sorted(self.algorithms)})"
             )
 
+    def supports_shape(self, n: int, k: int, ctx: QuantContext) -> bool:
+        """Whether this format's kernel can take an (n, k) weight at all.
+
+        The physical half of the selection rules: a rotation needs k to be a
+        whole number of blocks, and no configuration can make that untrue.
+        Formats that pad instead of rejecting override nothing.
+        """
+        return True
+
     # -- runtime -----------------------------------------------------------
     def make_scale(self, w: torch.Tensor, ctx: QuantContext) -> torch.Tensor:
         raise NotImplementedError

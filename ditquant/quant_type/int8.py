@@ -106,6 +106,9 @@ class Int8Convrot(_INT8):
             raise UnsupportedError(f"int8_convrot: in_features {k} not divisible by {gs}")
         return convrot_matrix(k, gs)
 
+    def supports_shape(self, n, k, ctx):
+        return k % self._gs(ctx) == 0
+
     def comfy_conf(self, qt):
         gs = getattr(getattr(qt, "_params", None), "convrot_groupsize", 256)
         return {"format": self.comfy_format, "convrot": True, "convrot_groupsize": int(gs)}

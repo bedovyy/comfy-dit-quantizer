@@ -3,48 +3,87 @@ from __future__ import annotations
 
 import torch
 
-# Checkpoint roots that ComfyUI renames on load. `anima-base-v1.0` ships its
-# tensors under `net.` while the loaded model exposes `diffusion_model.`;
-# `flux-2-klein-base-4b` ships them under no root at all. Both end up under
-# `diffusion_model.`, and the suffix match below can only strip, never add, so
-# the missing prefix has to be an explicit alias.
-_ROOT_ALIASES = (("net.", "diffusion_model."), ("", "diffusion_model."))
 
+def linear_like(module) -> bool:
+    """Whether ComfyUI would run this module through a quantized linear.
 
-def resolve_modules(model, names) -> dict[str, object]:
-    """Layer name -> module, matching the longest suffix ComfyUI kept.
-
-    The checkpoint prefixes layers with `model.diffusion_model.` and the live
-    model drops some of that, so a name is matched from the left until it fits.
-    Checkpoints in the wild also come with a bare `net.` root (`anima-base-v1.0`
-    does), which ComfyUI loads under `diffusion_model.`; that rename is not a
-    suffix, so it needs an explicit alias.
+    `isinstance(module, torch.nn.Linear)` is not enough. ComfyUI's quantized
+    linear is `class Linear(torch.nn.Module, MixedPrecisionOp)`, so a model
+    loaded from an already-quantized checkpoint would fail that test, and a
+    custom block may hold a Linear-shaped module that does not subclass it
+    either. Embeddings are the case that actually matters: they carry a 2-D
+    weight but are a lookup, not a GEMM, and ComfyUI never quantizes them.
     """
-    modules = dict(model.model.named_modules())
-    out: dict[str, object] = {}
-    missing = []
-    for name in names:
-        candidates = [name]
-        for old, new in _ROOT_ALIASES:
-            if name.startswith(old):
-                candidates.append(new + name[len(old) :])
-        hit = None
-        for cand in candidates:
-            parts = cand.split(".")
+    if isinstance(module, torch.nn.Embedding):
+        return False
+    return isinstance(module, torch.nn.Linear) or (
+        hasattr(module, "in_features")
+        and hasattr(module, "out_features")
+        and getattr(module, "weight", None) is not None
+    )
+
+
+class ModuleIndex:
+    """Checkpoint layer name -> live module, matched by suffix and shape.
+
+    ComfyUI renames the root when it loads a checkpoint: `net.` and a bare name
+    both end up under `diffusion_model.`. Hardcoding those renames is a table
+    that has to grow with every architecture, so instead the name is shortened
+    from the left until what remains is a suffix of a live module name.
+
+    Two live modules can share a suffix -- Anima has `blocks.0.cross_attn.q_proj`
+    under both `diffusion_model.` and `diffusion_model.llm_adapter.` -- so the
+    weight shape decides, and the shallower module breaks any remaining tie
+    (the checkpoint's root maps to the model's root, so the trunk is shorter).
+    A tie that survives both is an error: guessing here would silently collect
+    a Hessian from the wrong layer.
+    """
+
+    def __init__(self, model):
+        self._modules: dict[str, object] = {}
+        self._shape: dict[str, tuple[int, ...] | None] = {}
+        self._suffix: dict[str, list[str]] = {}
+        for name, module in model.model.named_modules():
+            if not name:
+                continue
+            weight = getattr(module, "weight", None)
+            self._modules[name] = module
+            self._shape[name] = (
+                tuple(weight.shape) if weight is not None and weight.ndim == 2 else None
+            )
+            parts = name.split(".")
             for i in range(len(parts)):
-                suffix = ".".join(parts[i:])
-                if suffix in modules:
-                    hit = suffix
-                    break
-            if hit:
-                break
-        if hit:
-            out[name] = modules[hit]
-        else:
-            missing.append(name)
-    if missing:
-        raise KeyError(f"layers not found in the model: {missing[:5]}")
-    return out
+                self._suffix.setdefault(".".join(parts[i:]), []).append(name)
+
+    def resolve(self, layer: str, shape: tuple[int, ...]):
+        parts = layer.split(".")
+        for i in range(len(parts)):
+            hits = self._suffix.get(".".join(parts[i:]))
+            if not hits:
+                continue
+            want = tuple(shape)
+            exact = [n for n in hits if self._shape[n] == want]
+            if not exact:
+                # A module with no 2-D weight cannot be checked; accept it only
+                # when the name alone is unambiguous.
+                if len(hits) == 1 and self._shape[hits[0]] is None:
+                    return self._modules[hits[0]]
+                known = next((self._shape[n] for n in hits if self._shape[n] is not None), None)
+                raise KeyError(
+                    f"layer {layer!r}: the model has {hits[0]!r} with weight "
+                    f"{known}, not {want}"
+                )
+            exact.sort(key=lambda n: n.count("."))
+            if len(exact) > 1 and exact[0].count(".") == exact[1].count("."):
+                raise KeyError(f"layer {layer!r} matches several modules: {exact[:4]}")
+            return self._modules[exact[0]]
+        raise KeyError(f"layer {layer!r} is not a module in the loaded model")
+
+
+def resolve_modules(model, shapes: dict[str, tuple[int, ...]]) -> dict[str, object]:
+    """Layer name -> module, for the layers that are about to be calibrated."""
+    index = ModuleIndex(model)
+    return {layer: index.resolve(layer, shape) for layer, shape in shapes.items()}
 
 
 def _flatten(x: torch.Tensor) -> torch.Tensor:
@@ -77,13 +116,14 @@ class NativeCapture:
     hundred MB, and it is only alive while that block is being quantized.
     """
 
-    def __init__(self, shapes: dict[str, int]):
-        self.k = dict(shapes)
+    def __init__(self, shapes: dict[str, tuple[int, ...]]):
+        self.shapes = dict(shapes)
+        self.k = {n: s[-1] for n, s in shapes.items()}
         self.out: dict[str, list[torch.Tensor]] = {n: [] for n in self.k}
         self._handles = []
 
     def attach(self, model) -> None:
-        for name, module in resolve_modules(model, self.k).items():
+        for name, module in resolve_modules(model, self.shapes).items():
             self._handles.append(module.register_forward_pre_hook(self._hook(name)))
 
     def _hook(self, name: str):
@@ -124,14 +164,14 @@ class HessianCollector:
 
     def __init__(
         self,
-        shapes: dict[str, int],
+        shapes: dict[str, tuple[int, ...]],
         max_bytes: int = 8 << 30,
         chunk: int = 2048,
         native: dict[str, list[torch.Tensor]] | None = None,
         delta_only: bool = False,
         device: str | None = None,
     ):
-        total = sum(k * k * 4 for k in shapes.values())
+        total = sum(s[-1] * s[-1] * 4 for s in shapes.values())
         # dXXT is a second k x k accumulator for every layer that needs one.
         factor = 2 if native else 1
         need = total * factor
@@ -143,7 +183,8 @@ class HessianCollector:
                 f"hessians need {need / 2**30:.1f} GiB > limit {max_bytes / 2**30:.1f} GiB; "
                 "narrow the calibrated rules or raise calibration.max_gb"
             )
-        self.k = dict(shapes)
+        self.shapes = dict(shapes)
+        self.k = {n: s[-1] for n, s in shapes.items()}
         self.delta_only = delta_only
         self.H = {
             n: torch.zeros(k, k, dtype=torch.float32, device=self.device)
@@ -164,7 +205,7 @@ class HessianCollector:
         self._handles = []
 
     def attach(self, model) -> None:
-        resolved = resolve_modules(model, self.k)
+        resolved = resolve_modules(model, self.shapes)
         for name, module in resolved.items():
             self._handles.append(module.register_forward_pre_hook(self._hook(name)))
 

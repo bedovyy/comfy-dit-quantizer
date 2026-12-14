@@ -41,7 +41,7 @@ def test_the_host_path_still_computes_x_transpose_x():
     torch.manual_seed(0)
     x = torch.randn(16, 8)
     model = _Model()
-    collector = hooks.HessianCollector({"lin": 8}, device="cpu")
+    collector = hooks.HessianCollector({"lin": (8, 8)}, device="cpu")
     collector.attach(model)
     model.model(x)
 
@@ -54,7 +54,7 @@ def test_the_host_path_still_computes_x_transpose_x():
 def test_an_input_of_the_wrong_width_is_not_recorded():
     holder = torch.nn.Module()
     holder.lin = _Pass()
-    collector = hooks.HessianCollector({"lin": 8}, device="cpu")
+    collector = hooks.HessianCollector({"lin": (8, 8)}, device="cpu")
     collector.attach(_Model(module=holder))
     holder.lin(torch.randn(4, 3))
 
@@ -65,18 +65,18 @@ def test_an_input_of_the_wrong_width_is_not_recorded():
 def test_a_tight_host_budget_is_enforced_only_on_the_host(monkeypatch):
     monkeypatch.setattr(hooks, "_fits_vram", lambda need: False)
     with pytest.raises(RuntimeError, match="hessian"):
-        hooks.HessianCollector({"lin": 64}, max_bytes=1024)
+        hooks.HessianCollector({"lin": (64, 64)}, max_bytes=1024)
 
 
 def test_without_cuda_the_accumulators_stay_on_the_host():
-    collector = hooks.HessianCollector({"lin": 8})
+    collector = hooks.HessianCollector({"lin": (8, 8)})
     assert collector.device.type == ("cuda" if torch.cuda.is_available() else "cpu")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_the_gpu_path_ignores_the_host_budget(monkeypatch):
     monkeypatch.setattr(hooks, "_fits_vram", lambda need: True)
-    collector = hooks.HessianCollector({"lin": 8}, max_bytes=1024)
+    collector = hooks.HessianCollector({"lin": (8, 8)}, max_bytes=1024)
     assert collector.device.type == "cuda"
     assert collector.H["lin"].device.type == "cuda"
 
@@ -88,7 +88,7 @@ def test_both_devices_agree_and_finish_returns_the_host():
     got = {}
     for device in ("cpu", "cuda"):
         model = _Model(16).to(device)
-        collector = hooks.HessianCollector({"lin": 16}, device=device)
+        collector = hooks.HessianCollector({"lin": (16, 16)}, device=device)
         collector.attach(model)
         model.model(x.to(device))
         got[device] = collector.finish()["lin"]

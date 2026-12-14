@@ -66,6 +66,9 @@ class _W4A8(QuantType):
             raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {ROT}")
         return convrot_matrix(k, ROT)
 
+    def supports_shape(self, n, k, ctx):
+        return k % ROT == 0
+
     def freeze(self, w, ctx):
         """Scales and codebook from the untouched weight.
 

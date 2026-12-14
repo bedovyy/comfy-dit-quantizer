@@ -2,7 +2,7 @@
 import torch
 
 from ditquant.pipeline import _block_key
-from ditquant.ptq.hooks import resolve_modules
+from ditquant.ptq.hooks import ModuleIndex, linear_like, resolve_modules
 
 
 def test_block_key_orders_blocks_numerically():
@@ -38,17 +38,17 @@ class _Tiny(torch.nn.Module):
         self.model = torch.nn.Module()
         self.model.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
         self.model.final_layer = torch.nn.Module()
-        self.model.final_layer.linear = torch.nn.Linear(4, 4)
+        self.model.final_layer.linear = torch.nn.Linear(4, 8)
 
 
 def test_resolve_modules_matches_the_suffix_comfyui_kept():
     model = _Tiny()
     found = resolve_modules(
         model,
-        [
-            "model.diffusion_model.blocks.0",
-            "model.diffusion_model.final_layer.linear",
-        ],
+        {
+            "model.diffusion_model.blocks.0": (4, 4),
+            "model.diffusion_model.final_layer.linear": (8, 4),
+        },
     )
     assert found["model.diffusion_model.blocks.0"] is model.model.blocks[0]
     assert found["model.diffusion_model.final_layer.linear"] is model.model.final_layer.linear
@@ -60,7 +60,7 @@ def test_resolve_modules_maps_a_bare_net_root():
     model.model = torch.nn.Module()
     model.model.diffusion_model = torch.nn.Module()
     model.model.diffusion_model.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
-    found = resolve_modules(model, ["net.blocks.0"])
+    found = resolve_modules(model, {"net.blocks.0": (4, 4)})
     assert found["net.blocks.0"] is model.model.diffusion_model.blocks[0]
 
 
@@ -70,14 +70,75 @@ def test_resolve_modules_maps_a_bare_root() -> None:
     model.model = torch.nn.Module()
     model.model.diffusion_model = torch.nn.Module()
     model.model.diffusion_model.double_blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
-    found = resolve_modules(model, ["double_blocks.0"])
+    found = resolve_modules(model, {"double_blocks.0": (4, 4)})
     assert found["double_blocks.0"] is model.model.diffusion_model.double_blocks[0]
 
 
 def test_resolve_modules_reports_a_missing_layer():
     try:
-        resolve_modules(_Tiny(), ["model.diffusion_model.blocks.9"])
+        resolve_modules(_Tiny(), {"model.diffusion_model.blocks.9": (4, 4)})
     except KeyError as exc:
         assert "blocks.9" in str(exc)
     else:
         raise AssertionError("expected a KeyError")
+
+
+def test_resolve_modules_uses_the_shape_to_pick_between_adapters():
+    """Anima has `blocks.0.cross_attn.q_proj` in the trunk and in llm_adapter."""
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.diffusion_model = torch.nn.Module()
+    model.model.diffusion_model.blocks = torch.nn.ModuleList([torch.nn.Linear(16, 8)])
+    model.model.diffusion_model.llm_adapter = torch.nn.Module()
+    model.model.diffusion_model.llm_adapter.blocks = torch.nn.ModuleList(
+        [torch.nn.Linear(16, 16)]
+    )
+    found = resolve_modules(model, {"net.blocks.0": (8, 16)})
+    assert found["net.blocks.0"] is model.model.diffusion_model.blocks[0]
+
+
+def test_resolve_modules_refuses_a_shape_the_model_does_not_have():
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.blocks = torch.nn.ModuleList([torch.nn.Linear(16, 8)])
+    try:
+        resolve_modules(model, {"net.blocks.0": (16, 16)})
+    except KeyError as exc:
+        assert "not (16, 16)" in str(exc)
+    else:
+        raise AssertionError("expected a KeyError")
+
+
+def test_resolve_modules_refuses_to_guess_between_equals():
+    """Same suffix, same shape, same depth: there is no honest answer."""
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    for side in ("a", "b"):
+        branch = torch.nn.Module()
+        branch.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+        setattr(model.model, side, branch)
+    index = ModuleIndex(model)
+    try:
+        index.resolve("blocks.0", (4, 4))
+    except KeyError as exc:
+        assert "several modules" in str(exc)
+    else:
+        raise AssertionError("expected a KeyError")
+
+
+def test_linear_like_keeps_embeddings_out():
+    assert linear_like(torch.nn.Linear(4, 4))
+    assert not linear_like(torch.nn.Embedding(4, 4))
+
+
+def test_linear_like_accepts_a_module_that_only_looks_like_a_linear():
+    """ComfyUI's quantized linear is not an nn.Linear subclass."""
+
+    class Wrapped(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.in_features = 4
+            self.out_features = 4
+            self.weight = torch.nn.Parameter(torch.zeros(4, 4))
+
+    assert linear_like(Wrapped())

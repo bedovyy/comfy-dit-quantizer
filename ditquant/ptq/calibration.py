@@ -16,6 +16,7 @@ import torch
 
 from ..config import Config, ConfigError
 from ..policy import Plan
+from ..selection import quantizable
 from ..source import Source
 from . import inputs
 from .comfy_env import ComfyEnv
@@ -23,9 +24,9 @@ from .hessian import fingerprint, save_bundle
 from .hooks import HessianCollector
 
 
-def _estimate_bytes(shapes: dict[str, int]) -> int:
+def _estimate_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
     """fp16 lower triangle is about K^2 bytes per layer."""
-    return sum(k * k for k in shapes.values())
+    return sum(shape[-1] * shape[-1] for shape in shapes.values())
 
 
 def _available_bytes() -> int:
@@ -39,18 +40,18 @@ def _available_bytes() -> int:
     return 0
 
 
-def _split(shapes: dict[str, int], n: int) -> list[dict[str, int]]:
+def _split(shapes: dict[str, tuple[int, ...]], n: int) -> list[dict[str, tuple[int, ...]]]:
     """Balance layers across n passes by K^2, largest first."""
-    groups: list[dict[str, int]] = [dict() for _ in range(n)]
+    groups: list[dict[str, tuple[int, ...]]] = [dict() for _ in range(n)]
     weight = [0] * n
-    for name in sorted(shapes, key=lambda s: -shapes[s]):
+    for name in sorted(shapes, key=lambda s: -shapes[s][-1]):
         i = weight.index(min(weight))
         groups[i][name] = shapes[name]
-        weight[i] += shapes[name] ** 2
+        weight[i] += shapes[name][-1] ** 2
     return [g for g in groups if g]
 
 
-def _passes(shapes, src, requested, log) -> list[dict[str, int]]:
+def _passes(shapes, src, requested, log) -> list[dict[str, tuple[int, ...]]]:
     """One pass when the Hessians fit in RAM, otherwise as many as needed.
 
     Accumulators are dense and live in RAM, so this is the one place where a
@@ -74,20 +75,20 @@ def _passes(shapes, src, requested, log) -> list[dict[str, int]]:
     return groups
 
 
-def _targets(cfg: Config, src: str) -> dict[str, int]:
+def _targets(cfg: Config, src: str) -> dict[str, tuple[int, ...]]:
     plan = Plan(cfg)
-    out: dict[str, int] = {}
+    out: dict[str, tuple[int, ...]] = {}
     with Source(src) as s:
         for key in s.weights():
             if not key.endswith(".weight"):
                 continue
             layer = key[: -len(".weight")]
-            qtype, ctx = plan.resolve(layer)
+            qtype, ctx, named = plan.resolve(layer)
             if qtype is None or ctx.algorithm != "gptq":
                 continue
-            shape = s.shape(key)
-            if len(shape) == 2:
-                out[layer] = int(shape[1])
+            shape = tuple(s.shape(key))
+            if quantizable(qtype, ctx, layer, shape, named) is None:
+                out[layer] = shape
     return out
 
 

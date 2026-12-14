@@ -25,6 +25,11 @@ source or the destination.
 `--policy` builds a one-rule config in memory. Command-line `--scale` and
 `--algorithm` override the config's values in both modes.
 
+`--policy` and `default:` mean the same thing — a format for the layers no rule
+names — so the structural defaults still apply: output heads, embedders,
+timestep MLPs, norms and the `adaln`/`modulation` branches stay in their original
+precision. See [config.md](config.md#what-a-rule-cannot-make-quantizable).
+
 ## Calibration
 
 Only formats that accept `gptq` need this; see the `algorithms` column in
