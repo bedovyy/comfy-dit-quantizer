@@ -1,10 +1,10 @@
 {
   "clip": {
-    "path": "/ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors",
+    "path": "qwen_3_06b_base.safetensors",
     "type": "qwen_image"
   },
   "vae": {
-    "path": "/ai/data/sd/models/VAE/qwen_image_vae.safetensors"
+    "path": "qwen_image_vae.safetensors"
   },
   "samples": [
     {

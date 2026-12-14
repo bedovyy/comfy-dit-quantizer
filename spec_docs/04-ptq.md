@@ -229,7 +229,7 @@ sets, RTN and GPTQ:
     $P tools/compare_latents.py $M \
         /ai/ditquant/anima-int8convrot-rtn.safetensors \
         /ai/ditquant/anima-int8convrot-gptq.safetensors \
-        --input samples/anima-basic.json --comfyui ~/Servers/ComfyUI -q
+        --input webui/samples/anima-basic.json --comfyui ~/Servers/ComfyUI -q
 
 Both sample sets at 1024, which is the size the current models are trained for:
 

@@ -46,7 +46,7 @@ $P quantize.py --policy nvfp4 $O/a-fp8.safetensors $O/a-nvfp4.safetensors --requ
 $P tools/compare_weights.py $M $O/hessians/<name> $O/a-rtn.safetensors $O/a-gptq.safetensors
 
 # 8. T2 comparison (latent space + images)
-$P tools/compare_latents.py $M $O/a-gptq.safetensors --input samples/anima-basic.json \
+$P tools/compare_latents.py $M $O/a-gptq.safetensors --input webui/samples/anima-basic.json \
     --comfyui ~/Servers/ComfyUI --json $O/t2/results.json --images $O/t2/images
 ```
 
@@ -55,7 +55,7 @@ $P tools/compare_latents.py $M $O/a-gptq.safetensors --input samples/anima-basic
 Sample the original and the quantized model with the same prompt, seed, and steps,
 **comparing the latents at every step**. The first model is the reference.
 
-Sample input is taken from a file (`samples/anima-basic.json`):
+Sample input is taken from a file (`webui/samples/anima-basic.json`):
 
 ```json
 {

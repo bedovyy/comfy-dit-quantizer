@@ -195,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
                 "python": sys.executable,
                 "gpu": CFG.gpu,
                 "results_dir": str(CFG.results_dir),
-                "samples": iter_matching(CFG.repo_root / "samples", ("*.json",)),
+                "samples": iter_matching(CFG.repo_root / "webui" / "samples", ("*.json",)),
                 "configs": self._config_names(),
             })
         if url.path == "/api/files":

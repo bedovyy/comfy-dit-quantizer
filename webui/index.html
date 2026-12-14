@@ -181,7 +181,7 @@ pre.cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
       <select id="t2Ref"></select>
       <label>Candidate models (multi-select)</label>
       <select id="t2Cands" multiple></select>
-      <label>Sample spec (samples/)</label>
+      <label>Sample spec (webui/samples/)</label>
       <select id="t2Samples"></select>
       <label>Run name (optional)</label>
       <input id="t2RunName" placeholder="(auto: t2-YYYYmmdd-HHMMSS)" spellcheck="false">
@@ -478,7 +478,7 @@ els.t2Run.addEventListener("click", async () => {
   if (!cands.length) { log("select at least one candidate model", "err"); return; }
   if (!els.t2Samples.value) { log("select a sample spec", "err"); return; }
   const payload = {models: [els.t2Ref.value, ...cands],
-    input: "samples/" + els.t2Samples.value, images: els.t2Images.checked};
+    input: "webui/samples/" + els.t2Samples.value, images: els.t2Images.checked};
   const runName = els.t2RunName.value.trim();
   if (runName) payload.run = runName;
   setRunning(true);

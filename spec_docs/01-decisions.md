@@ -65,7 +65,7 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 37 | pinv fallback is forbidden on Cholesky failure — retry with damping raised 10x at a time, and error if it still fails |
 | 38 | Calibration group splitting is automatic (`ΣK²` vs available RAM), forced with `-g N`. Results are bit-identical |
 | 39 | T2 results are viewed in the WebUI; no separate HTML report, the tools emit only JSON + PNG |
-| 40 | T2 sample inputs are `samples/*.json` (clip/vae/samples); metrics cover the latent space only |
+| 40 | T2 sample inputs are `webui/samples/*.json` (clip/vae/samples); metrics cover the latent space only |
 | 41 | **mixed precision automation dropped.** Sensitivity depends on the model structure, so a universal automatic choice is not viable. Layer error rankings are unrelated to end-to-end results (`13`, `14`), and per-class sensitivity tables must be re-measured for every structure. Provided only via per-model presets (`configs/*.yaml`) |
 
 ## v2 TODO

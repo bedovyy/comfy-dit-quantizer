@@ -25,8 +25,25 @@ class ComfyEnv:
         comfy.options.args_parsing = False
         import folder_paths  # noqa: F401  (registers model folders)
 
+        self._load_extra_paths()
         self._cm = __import__("comfy.model_management", fromlist=["x"])
         return self
+
+    def _load_extra_paths(self) -> None:
+        """Read extra_model_paths.yaml the way ComfyUI's main.py does.
+
+        ComfyUI loads it from its own CLI startup, which we never run, so a box
+        that keeps its models outside the checkout -- `base_path: /ai/data/sd`
+        with `vae: models/VAE` -- would resolve nothing by name even though a
+        real ComfyUI session would. Failures are left to raise: a broken file
+        should look broken here too, not quietly resolve nothing.
+        """
+        config = self.path / "extra_model_paths.yaml"
+        if not config.is_file():
+            return
+        from utils.extra_config import load_extra_path_config
+
+        load_extra_path_config(str(config))
 
     def __exit__(self, *exc):
         self.unload()
