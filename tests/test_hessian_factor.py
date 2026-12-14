@@ -116,3 +116,4 @@ def test_act_order_lowers_the_objective_on_a_correlated_hessian():
     ao = GPTQ(block=W.shape[1], actorder=True)
     got = ao.run(W, grid, q, ao.prepare(W, H))
     assert _objective(W, got, H) < _objective(W, plain, H)
+

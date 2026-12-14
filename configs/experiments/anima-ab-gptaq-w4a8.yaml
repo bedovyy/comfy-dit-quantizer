@@ -1,0 +1,16 @@
+# A/B arm: the catch-all w4a8 preset, block by block, gptaq.
+# Same file as anima-ab-gptaq-sequential.yaml except `policy`.
+scale: amax
+algorithm: gptaq
+scope: [""]
+rules:
+  - {match: [""], policy: "w4a8"}
+calibration:
+  mode: sequential
+  per_block: 1
+  clip:
+    path: qwen_3_06b_base.safetensors
+    type: qwen_image
+  steps: 8
+  resolution: 1024
+  max_gb: 16

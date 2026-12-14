@@ -51,7 +51,8 @@ linear in the error and lands in the column loop as one more matrix,
 | 3 | `α` unspecified | `1.0` | sweep on synthetic: 0.25 → 1.7% better than GPTQ, 1.0 → best, 4.0 → diverges |
 | 4 | no bound on the correction | capped at half a quantization step | the derivation assumes an unbounded grid. On blocks 13-15 the minimiser sits outside the grid and the loop ran away (sqnr −12 dB); with the cap the loop stays in range (worst layer 28.15 dB) |
 | 5 | layer-by-layer propagation assumed | 6 dependency stages per block (qkv, out, qkv, out, mlp1, mlp2) | at block granularity `ΔX` is exactly 0 and GPTAQ reduces to GPTQ, byte-identical checkpoints |
-| 6 | `H` from the input the block sees | same, taken at the block's entry | per-stage `H` produced near-singular matrices on the same blocks; the entry pass is the quantized-side input the objective is written on |
+| 6 | dead-column neutralisation (gptqmodel rewrites the diagonal and zeroes the weight column) | not needed | a column of `X` that is zero in every sample zeroes that row of `H`, so the row of the triangular factor above the diagonal is zero too and `err * U[j, :]` is zero whatever `err` is. Measured: 591 dead columns in `blocks.3.mlp.layer2`, and neutralising the diagonal changed 0 of 280 layers -- in both modes. gptqmodel needs it because its loop indexes the dense inverse |
+| 7 | `H` from the input the block sees | same, taken at the block's entry | per-stage `H` produced near-singular matrices on the same blocks; the entry pass is the quantized-side input the objective is written on |
 
 ## The caveat that explains the end-to-end results
 

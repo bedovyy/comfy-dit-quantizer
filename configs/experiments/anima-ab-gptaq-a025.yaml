@@ -1,0 +1,17 @@
+# A/B arm: GPTAQ with alpha 0.25 instead of 1.0.
+# Same file as anima-ab-gptaq-sequential.yaml except `alpha`.
+scale: amax
+algorithm: gptaq
+scope: [""]
+rules:
+  - {match: [""], policy: "int8_convrot"}
+calibration:
+  mode: sequential
+  alpha: 0.25
+  per_block: 1
+  clip:
+    path: qwen_3_06b_base.safetensors
+    type: qwen_image
+  steps: 8
+  resolution: 1024
+  max_gb: 16

@@ -64,6 +64,12 @@ def hessian_pair(H: torch.Tensor, damp: float, tries: int = 5):
 
 
 def _damped_cholesky(H: torch.Tensor, damp: float, tries: int) -> torch.Tensor:
+    # No dead-column handling here, deliberately: a column of X that is zero in
+    # every sample zeroes that row of H, so the row of the triangular factor
+    # above the diagonal is zero as well and the loop's `err * U[j, :]` is zero
+    # whatever err is. Measured on 591 dead columns: neutralising the diagonal
+    # moved 0 of 280 layers. gptqmodel zeroes those weights because its loop
+    # indexes the dense inverse, where a zero row still couples.
     k = H.shape[0]
     eye = torch.eye(k, dtype=H.dtype, device=H.device)
     base = float(torch.diagonal(H).mean())

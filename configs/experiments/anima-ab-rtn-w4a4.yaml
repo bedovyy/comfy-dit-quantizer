@@ -1,0 +1,7 @@
+# A/B arm: the catch-all convrot_w4a4 preset, block by block, rtn.
+# Same file as anima-ab-rtn-sequential.yaml except `policy`.
+scale: amax
+algorithm: rtn
+scope: [""]
+rules:
+  - {match: [""], policy: "convrot_w4a4"}

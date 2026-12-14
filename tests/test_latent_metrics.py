@@ -43,3 +43,26 @@ class MetricsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_pixel_metrics_are_ordered_and_bounded():
+    """The pixel block has to rank a closer image above a further one.
+
+    Only the weight-free metrics are checked here: lpips and dists download
+    pretrained weights on first use, which a test run should not depend on.
+    """
+    from tools.compare_latents import build_pixel_metrics, pixel_metrics
+
+    keys = ("px_psnr", "px_ssim", "px_ms_ssim", "px_cos")
+    fns = build_pixel_metrics(keys, "cpu")
+    torch.manual_seed(0)
+    a = torch.rand(1, 3, 256, 256)
+    near = (a + 0.01 * torch.randn_like(a)).clamp(0, 1)
+    far = (a + 0.1 * torch.randn_like(a)).clamp(0, 1)
+
+    close = pixel_metrics(a, near, fns)
+    away = pixel_metrics(a, far, fns)
+    assert set(close) == set(keys)
+    for k in ("px_psnr", "px_ssim", "px_ms_ssim", "px_cos"):
+        assert close[k] > away[k], k
+    assert 0.0 < away["px_ssim"] < close["px_ssim"] <= 1.0

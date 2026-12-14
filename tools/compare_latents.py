@@ -4,7 +4,9 @@
 The first model on the command line is the reference. Every later model runs
 the same prompt, seed, step count and resolution; the latents are compared
 step by step and, with --images, decoded through the VAE so the numbers can be
-checked by eye.
+checked by eye. --pixels adds the pixel-domain metrics (psnr, ssim, ms-ssim,
+lpips, dists) on the decoded frames, and --latents caches the sampled tensors so
+a second pass with different metrics does not resample.
 
 Input file (JSON):
 
@@ -39,6 +41,13 @@ from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
 from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 
 METRICS = ("mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outlier_pct")
+
+# Pixel-space metrics, computed only with --pixels: the latent numbers above are
+# the ranking metric (they separate arms by tenths of a dB, which pixel PSNR
+# compresses away), these are the ones that answer "does it look worse".
+# lpips and dists need pretrained weights on first use, so they can be dropped
+# when the box has no network -- see perceptual_available().
+PIXEL_METRICS = ("px_psnr", "px_ssim", "px_ms_ssim", "px_lpips", "px_dists", "px_cos")
 
 
 def checkpoint_metadata(path: str | Path) -> dict:
@@ -209,6 +218,122 @@ def save_png(vae, latent: torch.Tensor, path: Path, device) -> None:
     Image.fromarray(array).save(path)
 
 
+def decode_pixels(vae, latent: torch.Tensor, device) -> torch.Tensor:
+    """VAE-decode one latent to [1, 3, H, W] in [0, 1].
+
+    ComfyUI's VAE decodes to channels-last, which is what save_png hands to PIL;
+    the metrics below want channels-first, and a silent [1, 1024, 1024, 3] reads
+    as 1024 channels of three pixels.
+    """
+    pixels = vae.decode(latent.to(device))
+    if pixels.ndim == 5:  # [B, T, H, W, C]: the first frame, as save_png keeps
+        pixels = pixels[:, 0]
+    if pixels.ndim == 3:  # [H, W, C]
+        pixels = pixels[None]
+    if pixels.shape[-1] in (3, 4) and pixels.shape[1] not in (3, 4):
+        pixels = pixels[..., :3].permute(0, 3, 1, 2)
+    return pixels.clamp(0, 1).float()
+
+
+def perceptual_available() -> tuple[bool, str]:
+    """Whether lpips/dists can run here -- both fetch weights on first use."""
+    try:
+        from torchmetrics.functional.image import (
+            deep_image_structure_and_texture_similarity as dists,
+            learned_perceptual_image_patch_similarity as lpips,
+        )
+
+        probe = torch.zeros(1, 3, 128, 128)
+        with torch.no_grad():
+            lpips(probe, probe, net_type="alex", normalize=True)
+            dists(probe, probe)
+        return True, ""
+    except Exception as exc:  # noqa: BLE001 - anything here means "not usable"
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def build_pixel_metrics(keys, device) -> dict:
+    """One metric object per key, on *device*.
+
+    Built once per run: the functional wrappers construct a fresh AlexNet/VGG on
+    the CPU for every call, which made the first version take longer than the
+    sampling it was measuring.
+    """
+    from torchmetrics.image import (
+        DeepImageStructureAndTextureSimilarity as Dists,
+        LearnedPerceptualImagePatchSimilarity as Lpips,
+        MultiScaleStructuralSimilarityIndexMeasure as MsSsim,
+        PeakSignalNoiseRatio as Psnr,
+        StructuralSimilarityIndexMeasure as Ssim,
+    )
+
+    fns: dict = {}
+    if "px_psnr" in keys:
+        fns["px_psnr"] = Psnr(data_range=1.0).to(device)
+    if "px_ssim" in keys:
+        fns["px_ssim"] = Ssim(data_range=1.0).to(device)
+    if "px_ms_ssim" in keys:
+        fns["px_ms_ssim"] = MsSsim(data_range=1.0).to(device)
+    if "px_lpips" in keys:
+        fns["px_lpips"] = Lpips(net_type="alex", normalize=True).to(device)
+    if "px_dists" in keys:
+        fns["px_dists"] = Dists().to(device)
+    for fn in fns.values():
+        fn.eval()
+        # `.to(device)` on the metric does not reach the network it holds (a
+        # plain attribute, not a submodule) and DISTS keeps its running score
+        # the same way, so both have to be moved by hand or the first call
+        # raises "found at least two devices".
+        net = getattr(fn, "net", None)
+        if isinstance(net, torch.nn.Module):
+            net.to(device)
+        score = getattr(fn, "score", None)
+        if isinstance(score, torch.Tensor):
+            fn.score = score.to(device)
+    return fns
+
+
+def pixel_metrics(a: torch.Tensor, b: torch.Tensor, fns: dict) -> dict:
+    """Pixel error of *b* against *a*, both [1, 3, H, W] in [0, 1]."""
+    out: dict[str, float] = {}
+    for key, fn in fns.items():
+        fn.update(b, a)
+        out[key] = float(fn.compute())
+        fn.reset()
+    if "px_cos" in PIXEL_METRICS:
+        fa, fb = a.double().flatten(), b.double().flatten()
+        out["px_cos"] = float(torch.dot(fa, fb) / (fa.norm() * fb.norm() + 1e-30))
+    return out
+
+
+def aggregate_pixels(rows: list[dict], names: list[str], keys: list[str]) -> list[dict]:
+    out = []
+    for name in names[1:]:
+        mine = [r for r in rows if r["model"] == name]
+        if not mine:
+            continue
+        row: dict[str, float | str] = {"model": name}
+        for k in keys:
+            values = [float(r[k]) for r in mine]
+            row[k] = sum(values) / len(values)
+        out.append(row)
+    return out
+
+
+def print_pixel_table(summary: list[dict], keys: list[str], ref: str) -> None:
+    if not summary or not keys:
+        return
+    head = f"{'model':<24}" + "".join(f"{k[3:]:>11}" for k in keys)
+    print(f"\nvs {ref}")
+    print(head)
+    print("-" * len(head))
+    for row in summary:
+        cells = "".join(
+            f"{row[k]:>11.2f}" if k == "px_psnr" else f"{row[k]:>11.4f}" for k in keys
+        )
+        print(f"{row['model']:<24}{cells}")
+
+
 def print_table(summary: list[dict], ref: str) -> None:
     if not summary:
         return
@@ -232,11 +357,22 @@ def main(argv=None) -> int:
     ap.add_argument("--json", metavar="FILE", help="also write the result table to this file")
     ap.add_argument("--force", action="store_true", help="overwrite an existing result file")
     ap.add_argument("--images", metavar="DIR", help="decode latents to PNG here (needs 'vae')")
+    ap.add_argument(
+        "--pixels",
+        choices=("none", "final", "all"),
+        default="none",
+        help="also compare decoded pixels (needs 'vae'): psnr, ssim, ms-ssim, lpips, dists",
+    )
     add_sampling_overrides(ap)
     ap.add_argument(
         "--calib-prompts",
         metavar="FILE",
         help="warn when an eval prompt also appears in this calibration set",
+    )
+    ap.add_argument(
+        "--latents",
+        metavar="FILE",
+        help="cache the sampled latents here; reuse them when the file exists",
     )
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)
@@ -261,15 +397,23 @@ def main(argv=None) -> int:
     inherited_clip, inherited_vae = inherited_model_facts(models)
     clip_spec = spec.get("clip") or inherited_clip
     vae_spec = spec.get("vae") or inherited_vae
-    if args.images and not vae_spec.get("path"):
+    if (args.images or args.pixels != "none") and not vae_spec.get("path"):
+        flag = "--images" if args.images else "--pixels"
         raise SystemExit(
-            "--images needs a VAE: name one in the input file, or point at a "
+            f"{flag} needs a VAE: name one in the input file, or point at a "
             "checkpoint whose metadata records it"
         )
 
     log = (lambda *a: None) if args.quiet else print
     total = len(models) * len(samples)
     captured: dict[tuple[str, str], dict[int, torch.Tensor]] = {}
+    if args.latents and Path(args.latents).is_file():
+        # Sampling is the expensive half; a second pass over the same latents
+        # with different metrics should not repeat it.
+        captured.update(torch.load(args.latents, map_location="cpu", weights_only=False))
+    pixel_rows: list[dict] = []
+    pixel_summary: list[dict] = []
+    pixel_keys: list[str] = []
     done = 0
 
     with ComfyEnv(args.comfyui) as env:
@@ -280,9 +424,13 @@ def main(argv=None) -> int:
             )
             log(f"[clip] {clip_spec['path']} ({clip_spec.get('type')})")
         for name, path in models:
+            missing = [s for s in samples if (name, s["name"]) not in captured]
+            if not missing:
+                log(f"[{name}] cached")
+                continue
             log(f"[{name}] {path}")
             model = env.load_diffusion_model(path)
-            for s in samples:
+            for s in missing:
                 t0 = time.time()
                 captured[(name, s["name"])] = run_sample(model, clip, s)
                 done += 1
@@ -292,6 +440,10 @@ def main(argv=None) -> int:
                 }), flush=True)
             del model
             env.unload()
+
+        if args.latents:
+            Path(args.latents).parent.mkdir(parents=True, exist_ok=True)
+            torch.save(captured, args.latents)
 
         ref = names[0]
         rows = []
@@ -332,18 +484,61 @@ def main(argv=None) -> int:
         summary = aggregate(final_rows)
         trajectory = aggregate(rows)
 
+        vae = None
+        # Decode where the weights are. `env.device()` answers for ComfyUI's
+        # model management, which can report cpu while everything it loaded sits
+        # on the GPU -- decoding through that path quietly ran the whole pixel
+        # pass on the CPU, eight times slower.
+        pixel_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        if args.pixels != "none" or args.images:
+            vae = env.load_vae(vae_spec["path"])
+
+        if args.pixels != "none":
+            pixel_keys = list(PIXEL_METRICS)
+            ok, why = perceptual_available()
+            if not ok:
+                pixel_keys = [k for k in pixel_keys if k not in ("px_lpips", "px_dists")]
+                print(f"note: skipping lpips and dists: {why}", file=sys.stderr)
+            # Built on the first decoded pair's device, not env.device(): the
+            # VAE decides where its output lands, and a metric on another device
+            # fails on the first call with "found at least two devices".
+            fns = None
+            for s in samples:
+                ref_steps = captured[(ref, s["name"])]
+                for name in names[1:]:
+                    mine = captured[(name, s["name"])]
+                    steps = sorted(set(ref_steps) & set(mine))
+                    if args.pixels == "final":
+                        steps = steps[-1:]  # the step that decides the image
+                    for step in steps:
+                        a = decode_pixels(vae, ref_steps[step], pixel_device)
+                        b = decode_pixels(vae, mine[step], pixel_device)
+                        if torch.equal(a, b):
+                            continue
+                        if fns is None:
+                            fns = build_pixel_metrics(pixel_keys, a.device)
+                        with torch.no_grad():
+                            row = pixel_metrics(a, b, fns)
+                        pixel_rows.append(
+                            {"model": name, "sample": s["name"], "step": step, **row}
+                        )
+                        del a, b
+                        print("PIXELS " + json.dumps({
+                            "done": len(pixel_rows), "sample": s["name"], "model": name,
+                        }), flush=True)
+            pixel_summary = aggregate_pixels(pixel_rows, names, pixel_keys)
 
         images: dict[str, dict[str, list[str]]] = {}
         if args.images:
             out = Path(args.images)
             out.mkdir(parents=True, exist_ok=True)
-            vae = env.load_vae(vae_spec["path"])
             for (name, sname), steps in captured.items():
                 files = images.setdefault(name, {}).setdefault(sname, [])
                 for step in sorted(steps):
                     fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
-                    save_png(vae, steps[step], out / fn, env.device())
+                    save_png(vae, steps[step], out / fn, pixel_device)
                     files.append(fn)
+        if vae is not None:
             del vae
             env.unload()
 
@@ -360,6 +555,11 @@ def main(argv=None) -> int:
         "summary": summary,
         "trajectory_summary": trajectory,
     }
+    if pixel_summary:
+        result["pixels"] = args.pixels
+        result["pixel_metrics"] = pixel_keys
+        result["pixel_rows"] = pixel_rows
+        result["pixel_summary"] = pixel_summary
     if images:
         result["images"] = images
         result["images_dir"] = str(args.images)
@@ -370,6 +570,9 @@ def main(argv=None) -> int:
 
     print_table(summary, f"{ref} (final step {last})")
     print_table(trajectory, f"{ref} (trajectory mean over every step)")
+    if pixel_summary:
+        label = "final step" if args.pixels == "final" else "mean over every step"
+        print_pixel_table(pixel_summary, pixel_keys, f"{ref} (pixels, {label})")
     if len(samples) < 32:
         print(
             f"\nwarning: {len(samples)} samples. The per-prompt spread of paired SNR is "
