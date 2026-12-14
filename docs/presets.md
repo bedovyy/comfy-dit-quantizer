@@ -56,8 +56,8 @@ and `te_gemma-4-nvfp4` writes `container: metadata`, the older layout.
 Presets that calibrate name their `mode` explicitly, because the right one
 depends on the algorithm rather than on taste: the two Anima presets pin
 `sequential` (GPTQ measured 15.33 dB there against 12.79 dB for a global pass),
-and the LDLQ preset pins `global` (16.71 dB against 16.57, in a tenth of the
-time). [calibration.md](calibration.md) has the table.
+and the LDLQ preset pins `global` (16.7 dB against 16.6, in a tenth of the
+time). [calibration.md](calibration.md) has the table and its caveats.
 
 ## Writing your own
 

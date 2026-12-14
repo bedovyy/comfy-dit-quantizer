@@ -87,11 +87,11 @@ calibration:
   mode: global            # default; one pass over the clean model
 ```
 
-`mode: global` takes about five minutes for a 1.2B model and measured 16.71 dB
+`mode: global` takes about five minutes for a 1.2B model and measured 16.7 dB
 on v1.2b; `mode: sequential` quantizes block by block on top of the already
-quantized prefix, takes about 26 minutes, and measured 16.57 dB. RTN on the same
-model is 14.55 dB and takes six seconds, which is why the quick start above does
-not calibrate.
+quantized prefix, takes about 26 minutes, and measured 16.6 dB on a different
+calibration prompt set. RTN on the same model is 14.55 dB and takes six seconds,
+which is why the quick start above does not calibrate.
 
 The one rule worth knowing before you pick: `gptq` with `mode: global` measured
 **worse than RTN** (12.79 dB) — use sequential for it. LDLQ is the opposite and

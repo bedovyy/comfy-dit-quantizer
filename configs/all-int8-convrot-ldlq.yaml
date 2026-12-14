@@ -11,7 +11,7 @@
 # enough. LDLQ is a GPTQ variant, so a Hessian is needed. `mode: global` takes
 # one pass over the clean model -- about five minutes for a 1.2B model on a
 # 5090 with the bundled prompts, against roughly 26 for `mode: sequential` --
-# and measured within 0.15 dB of it (docs/calibration.md).
+# and measured in the same range as sequential (docs/calibration.md).
 #
 # `clip` is the only genuinely per-model line: point it at the text encoder the
 # model was trained with. Everything else is structural.

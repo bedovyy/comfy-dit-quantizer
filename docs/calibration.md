@@ -31,9 +31,11 @@ read the same variable.
 
 Measured on anima-turbo-v1.2b, 32 held-out prompts, against the unquantized
 model. Both LDLQ rows use the same 254-layer selection (`anima-base.yaml` with
-`-a ldlq`), so the only difference between them is the mode; the catch-all
-preset selects 280 layers and has not been measured end to end. Details and the
-per-prompt spread are in
+`-a ldlq`) and the same evaluation prompts, but not the same calibration
+prompts: the global row's Hessians came from a 16-prompt danbooru bundle, the
+sequential row's from the 64-prompt `anima-calib.txt`. Read the two as the same
+ballpark rather than a controlled A/B. The catch-all preset selects 280 layers
+and has not been measured end to end. Details and the per-prompt spread are in
 [spec_docs/04-ptq.md](../spec_docs/04-ptq.md#what-sequential-buys-on-32-danbooru-prompts).
 
 **`gptq` and `mode: global` are a poor pair.** 12.79 dB is below plain RTN
