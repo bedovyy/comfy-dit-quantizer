@@ -30,7 +30,10 @@ read the same variable.
 | `sequential` | one pass per block, on a model that already holds the earlier quantized blocks | ~26 min | ldlq 16.57 dB, gptq 15.33 dB |
 
 Measured on anima-turbo-v1.2b, 32 held-out prompts, against the unquantized
-model. Details and the per-prompt spread are in
+model. Both LDLQ rows use the same 254-layer selection (`anima-base.yaml` with
+`-a ldlq`), so the only difference between them is the mode; the catch-all
+preset selects 280 layers and has not been measured end to end. Details and the
+per-prompt spread are in
 [spec_docs/04-ptq.md](../spec_docs/04-ptq.md#what-sequential-buys-on-32-danbooru-prompts).
 
 **`gptq` and `mode: global` are a poor pair.** 12.79 dB is below plain RTN
