@@ -111,21 +111,24 @@ per decision rather than one per layer a broad pattern happened to sweep up.
 ## Calibration
 
 Only read when some rule asks for a calibrated algorithm (`gptq`, `ldlq`,
-`gptaq`). Everything here is optional if the config file sits next to a prompt
-file and the machine has one ComfyUI.
+`gptaq`). The ComfyUI checkout is not part of it — it comes from `$COMFYUI_PATH`
+or `--comfyui`. [calibration.md](calibration.md) explains the two modes, what a
+run costs, and what the measurements say; this is the schema.
 
 | key | default | meaning |
 |---|---|---|
-| `comfyui_path` | unset | ComfyUI checkout to import the model classes from. Required for calibration; its presence is also what turns `--sequential` on by default. |
+| `mode` | `global` | `global` collects the Hessians in one pass over the clean model; `sequential` collects them block by block, on the blocks already quantized. |
+| `per_block` | `1` | Prompts per block in sequential mode. |
 | `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type. |
 | `vae.path` | from the checkpoint | VAE, needed only when the comparison tools render images. |
 | `prompts` | bundled set | Text file, one prompt per line. A relative path is resolved next to the config first. |
 | `steps` | 8 | Sampling steps during calibration. |
 | `resolution` | 512 | Calibration resolution in pixels. |
 | `folders` | ComfyUI's own | Folder overrides for resolving model names. |
+| `save` | unset | Where the bundle is written. Unset means a temporary directory, removed when the run ends. |
 | `max_gb` | 8 | RAM cap for the Hessians; above it calibration splits into passes. Only applies when the accumulators cannot stay on the GPU. |
 | `groups` | auto | Number of passes, overriding the automatic split. |
-| `save` | unset | Where `--calibrate-only` writes the bundle. |
+| `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |
 | `damp` | 0.01 | Damping added to the Hessian diagonal. Raised automatically if the Cholesky fails. |
 | `actorder` | `false` | Quantize columns in Hessian order rather than left to right. |
 | `block` | 128 | Columns per group for GPTQ error feedback. |
@@ -171,7 +174,7 @@ rules:
     policy: int8_rowwise
 
 calibration:
-  comfyui_path: ~/ComfyUI
+  mode: global
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image

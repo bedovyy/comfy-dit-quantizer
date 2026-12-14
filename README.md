@@ -7,19 +7,23 @@ The input is the original ComfyUI checkpoint; the output is a single safetensors
 
 ```bash
 # In the ComfyUI venv
-python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
+python quantize.py configs/all-int8-convrot.yaml model.safetensors out.safetensors
 
 # Validate the config only / smoke-test the format
-python quantize.py configs/all-int8-convrot-ldlq.yaml --validate-only
-python quantize.py configs/all-int8-convrot-ldlq.yaml --test
+python quantize.py configs/all-int8-convrot.yaml --validate-only
+python quantize.py configs/all-int8-convrot.yaml --test
 ```
 
-`configs/all-int8-convrot-ldlq.yaml` names no architecture. Its only rule is
+`configs/all-int8-convrot.yaml` names no architecture. Its only rule is
 `match: [""]`, a catch-all, so the layers come from the structural rules below and the
-config only picks the format, the scale and the algorithm. On anima-turbo-v1.2b it
-quantizes 280 weights and copies the rest through.
+config only picks the format. It runs at round-to-nearest: no ComfyUI, no prompts, no
+Hessian, six seconds for a 1.2B model. On anima-turbo-v1.2b it quantizes 280 weights
+and copies the rest through.
 
 ```bash
+# The same selection with LDLQ, which needs a calibration pass (~4 min for 1.2B)
+python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
+
 # A preset that knows the model, for a tighter selection
 python quantize.py configs/anima-base.yaml model.safetensors out.safetensors
 
@@ -61,31 +65,50 @@ raises a validation error with the reason). Per-format scales, algorithms, and C
 in `docs/formats.md`. Adding a format takes a single file, `ditquant/quant_type/<name>.py`
 (auto-registered).
 
-### GPTQ (Hessian calibration)
+### Hessian calibration
 
-```yaml
-calibration:
-  comfyui_path: /opt/ComfyUI
-  clip: {path: t5xxl_fp16.safetensors, type: flux}
-  steps: 8
-  resolution: 512
-  save: hessians/my-model
-rules:
-  - {match: ["q_proj", "k_proj", "v_proj"], policy: int8_convrot, algorithm: ldlq}
-```
-
-If `calibration.comfyui_path` is set, `--sequential` is the default (calibrating block by block,
-on top of the already-quantized earlier blocks). To run it in splits:
+`gptq`, `ldlq` and `gptaq` fit each layer against the second moment of its real
+input instead of the weights alone. That needs a ComfyUI checkout, a text encoder
+and a calibration pass:
 
 ```bash
-python quantize.py cfg.yaml model.safetensors --calibrate-only
+export COMFYUI_PATH=/opt/ComfyUI        # Windows: set COMFYUI_PATH=C:\ComfyUI
+
+python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
+```
+
+The calibration block in a config is small — the text encoder and, if you want
+to change them, the mode and the prompts:
+
+```yaml
+algorithm: ldlq
+calibration:
+  clip: {path: qwen_3_06b_base.safetensors, type: qwen_image}
+  mode: global            # default; one pass over the clean model
+```
+
+`mode: global` takes about five minutes for a 1.2B model and measured 16.71 dB
+on v1.2b; `mode: sequential` quantizes block by block on top of the already
+quantized prefix, takes about 26 minutes, and measured 16.57 dB. RTN on the same
+model is 14.55 dB and takes six seconds, which is why the quick start above does
+not calibrate.
+
+The one rule worth knowing before you pick: `gptq` with `mode: global` measured
+**worse than RTN** (12.79 dB) — use sequential for it. LDLQ is the opposite and
+prefers global. [docs/calibration.md](docs/calibration.md) has the numbers, the
+option table and the cost of a bundle.
+
+A calibration bundle is format-independent, so a sweep should measure once:
+
+```bash
+python quantize.py cfg.yaml model.safetensors --calibrate-only --hessian-load hessians/my-model
 python quantize.py cfg.yaml model.safetensors out.safetensors --hessian-load hessians/my-model
 ```
 
-The calibration bundle is format-independent, so one bundle can be reused across formats.
 The ComfyUI source is not modified (`sys.path` insertion + `comfy.sample.sample`).
-Model names in the config are resolved through ComfyUI's own `folder_paths`, so
-`extra_model_paths.yaml` is honoured and a bare file name is enough.
+Model names in the config are resolved through ComfyUI's folders, including
+`extra_model_paths.yaml`, so a bare file name is enough; `--dump-paths` prints
+what resolves to what.
 
 ### WebUI
 
@@ -100,7 +123,8 @@ Only calls the CLI as a subprocess. Form → validation → run-log streaming.
 | file | contents |
 |---|---|
 | `docs/cli.md` | all options, exit codes, examples |
-| `docs/config.md` | config schema, rule matching order, calibration block |
+| `docs/config.md` | config schema, rule matching order, calibration keys |
+| `docs/calibration.md` | the two calibration modes, what they cost, what they measure |
 | `docs/formats.md` | the 15 formats with their scale & algorithm |
 | `docs/presets.md` | presets in `configs/` |
 | `spec_docs/01-decisions.md` | confirmed decisions + v2 TODO |

@@ -26,10 +26,14 @@ python quantize.py --policy int8_convrot --scale amax \
     model.safetensors model-int8.safetensors
 
 # a preset, calibrated on real activations
-python quantize.py configs/anima-base.yaml model.safetensors out.safetensors
+export COMFYUI_PATH=/opt/ComfyUI
+python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
 
 # check a config without loading a checkpoint
-python quantize.py configs/anima-base.yaml --validate-only
+python quantize.py configs/all-int8-convrot-ldlq.yaml --validate-only
+
+# which models ComfyUI resolves, with absolute paths
+python quantize.py --dump-paths
 ```
 
 `--help` and `--version` work on an interpreter without torch: they are what you
@@ -40,7 +44,8 @@ read before installing anything.
 | file | contents |
 |---|---|
 | [cli.md](cli.md) | every option, exit codes, examples |
-| [config.md](config.md) | the YAML schema, rule matching, calibration block |
+| [config.md](config.md) | the YAML schema, rule matching, calibration keys |
+| [calibration.md](calibration.md) | the two modes, their cost, and what they measure |
 | [formats.md](formats.md) | the twelve policies, the three reserved names, and what ComfyUI loads |
 | [presets.md](presets.md) | the configs that ship, and how to pick one |
 | `spec_docs/` | why it is built this way, with the measurements behind each choice |

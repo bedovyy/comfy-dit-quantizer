@@ -14,7 +14,7 @@ preset can be re-run with a different scale or algorithm without editing it.
 
 | preset | what it does |
 |---|---|
-| `anima-base.yaml` | Anima base: int8 with the measured calibration settings. |
+| `anima-base.yaml` | Anima base: int8 with the measured calibration settings, GPTQ block by block. |
 | `anima-turbo.yaml` | Anima Turbo: `int8_convrot` + LDLQ, `adaln_modulation` kept in bf16. 1.62x over bf16 at a final-step SNR of 16.72 dB on v1.2b, 8 steps, cfg 1.0. |
 | `flux2-klein-base.yaml` | Flux 2 Klein 4B: int8. |
 | `flux-2-klein-9b-nvfp4.yaml` | Flux 2 Klein 9B: NVFP4 with the first block's attention kept, FP8 elsewhere. |
@@ -46,10 +46,18 @@ and `te_gemma-4-nvfp4` writes `container: metadata`, the older layout.
 
 | preset | what it does |
 |---|---|
+| `all-int8-convrot.yaml` | Everything int8 with the rotation, RTN. No ComfyUI, no prompts, no Hessian: the fast one, and the one the README starts from. |
+| `all-int8-convrot-ldlq.yaml` | The same selection, quantized with LDLQ after one global calibration pass. About four minutes for a 1.2B model. |
 | `all-fp8.yaml` | Everything FP8. The one to reach for when a model is unknown. |
 | `all-mxfp8.yaml` | Everything MXFP8. |
 | `all-nvfp4.yaml` | Everything NVFP4. |
 | `all-merge.yaml` | Nothing quantized: copies and merges the sources. Use it to join shards or to rewrite a checkpoint in another container. |
+
+Presets that calibrate name their `mode` explicitly, because the right one
+depends on the algorithm rather than on taste: the two Anima presets pin
+`sequential` (GPTQ measured 15.33 dB there against 12.79 dB for a global pass),
+and the LDLQ preset pins `global` (16.71 dB against 16.57, in a tenth of the
+time). [calibration.md](calibration.md) has the table.
 
 ## Writing your own
 

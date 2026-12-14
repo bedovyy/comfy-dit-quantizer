@@ -32,29 +32,32 @@ precision. See [config.md](config.md#what-a-rule-cannot-make-quantizable).
 
 ## Calibration
 
-Only formats that accept `gptq` need this; see the `algorithms` column in
-[formats.md](formats.md). Calibration runs the model on real prompts, one block
-at a time, and records the second moment of each linear layer's input.
+Only formats that accept a calibrated algorithm need this; see the `algorithms`
+column in [formats.md](formats.md). [calibration.md](calibration.md) covers the
+two modes, their cost, and which one suits which algorithm. Calibration runs the
+model on real prompts and records the second moment of each linear layer's input.
 
 | option | meaning |
 |---|---|
-| `--sequential` | quantize block by block, calibrating each against a model that already holds the earlier quantized blocks. On by default when the config sets `calibration.comfyui_path`. |
-| `--per-block N` | prompts per block under `--sequential`. Default 2. |
+| `--mode {sequential,global}` | Overrides `calibration.mode`. `global` is one pass over the clean model; `sequential` is block by block, on the blocks already quantized. Default: the config's value, `global` when it sets none. |
+| `--per-block N` | Prompts per block in sequential mode. Overrides `calibration.per_block`, default 1. |
 | `--calibrate-only` | collect the Hessians, write nothing. Takes `CONFIG SRC` and no DST. Produces a bundle for `--hessian-load`. |
 | `--hessian-load DIR` | reuse a bundle instead of measuring again. |
-| `--hessian-dtype {fp32,fp16}` | bundle storage. `fp16` halves the file; it is the default. |
 | `-g, --calibration-groups N` | split calibration into N passes. Default is automatic when the Hessians fit in neither VRAM nor RAM. |
 | `--prompts FILE` | calibration prompts: a text file, one per line. Blank lines and `#` comments are skipped. |
 | `--calib-steps N` | sampling steps used during calibration. |
 | `--calib-resolution N` | calibration resolution in pixels. |
-| `--clip FILE`, `--clip-type TYPE` | text encoder path and ComfyUI CLIP type. |
-| `--comfyui DIR` | ComfyUI checkout to import the model from. |
+| `--comfyui DIR` | ComfyUI checkout for this run. Sets `COMFYUI_PATH`, which the calibration, the tools and the WebUI all read. |
 | `--actorder / --no-actorder` | Hessian-ordered columns. Overrides `calibration.actorder`. |
 
-`--sequential` and `--calibrate-only` are mutually exclusive: sequential
-calibrates as it goes, so there is nothing left to hand back. `--sequential`
-with `--hessian-load` is refused for the same reason. Sequential quantizes the
-first source only.
+The text encoder, the VAE, the prompt file and every other calibration value are
+config keys, not flags: they describe the model, so they belong in the file that
+names the model.
+
+`--mode sequential` and `--calibrate-only` are mutually exclusive: sequential
+calibrates as it goes, so there is nothing left to hand back. `--mode
+sequential` with `--hessian-load` is refused for the same reason. Sequential
+quantizes the first source only.
 
 ## Output
 
@@ -72,6 +75,7 @@ first source only.
 | option | meaning |
 |---|---|
 | `--validate-only` | parse and check the config, print the resolved JSON, quantize nothing. It still imports the model stack, so unlike `--help` it needs torch. |
+| `--dump-paths` | print every model ComfyUI resolves as JSON, with absolute paths, and exit. `extra_model_paths.yaml` is included, which is how you find the name to put in a config. |
 | `-t, --test` | quantize a synthetic tensor with every policy in the config, to check the code path on a new machine. |
 | `--version` | print the version. Also works without torch. |
 
@@ -90,13 +94,20 @@ first source only.
 # int8 with a rotation, everything else left alone
 python quantize.py --policy int8_convrot model.safetensors out.safetensors
 
-# GPTQ on a preset: calibration is implied by calibration.comfyui_path
-python quantize.py configs/anima-base.yaml model.safetensors out.safetensors
+# LDLQ on a preset: one global calibration pass, then the quantization
+python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
+
+# the same, block by block, with two prompts per block
+python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors \
+    --mode sequential --per-block 2
 
 # separate the two halves of a calibration, to reuse it across builds
 python quantize.py configs/anima-base.yaml model.safetensors --calibrate-only
 python quantize.py configs/anima-base.yaml model.safetensors out.safetensors \
     --hessian-load hessians/
+
+# which models ComfyUI can see, with their absolute paths
+python quantize.py --dump-paths
 
 # fail a batch job on a quality floor
 python quantize.py configs/anima-turbo.yaml model.safetensors out.safetensors \

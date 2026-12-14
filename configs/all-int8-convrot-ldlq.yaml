@@ -8,15 +8,20 @@
 #
 # `int8_convrot` is rowwise scales plus the Hadamard rotation ComfyUI applies
 # before the int8 GEMM; the rotation is what makes one scale per output row
-# enough. LDLQ is a GPTQ variant, so calibration is implied and the block below
-# has to be filled in -- `clip` is the only genuinely per-model line.
+# enough. LDLQ is a GPTQ variant, so a Hessian is needed. `mode: global` takes
+# one pass over the clean model -- about five minutes for a 1.2B model on a
+# 5090 with the bundled prompts, against roughly 26 for `mode: sequential` --
+# and measured within 0.15 dB of it (docs/calibration.md).
+#
+# `clip` is the only genuinely per-model line: point it at the text encoder the
+# model was trained with. Everything else is structural.
 scale: amax
 algorithm: ldlq
 scope: [""]
 rules:
   - {match: [""], policy: "int8_convrot"}
 calibration:
-  comfyui_path: /path/to/ComfyUI
+  mode: global
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image

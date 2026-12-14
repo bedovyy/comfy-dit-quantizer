@@ -104,3 +104,37 @@ class ComfyEnv:
     def unload(self) -> None:
         self._cm.unload_all_models()
         self._cm.soft_empty_cache()
+
+
+def model_index(comfyui: str | Path, folders: dict | None = None) -> dict:
+    """Every model ComfyUI itself would resolve, with the path it resolves to.
+
+    A WebUI needs both halves: the name to show and the absolute path to hand
+    back to the CLI. Reading `extra_model_paths.yaml` is ComfyUI's job, so it is
+    done here by importing the checkout rather than by re-parsing the file.
+    """
+    with ComfyEnv(comfyui, folders) as env:
+        import folder_paths
+
+        kinds = paths.folder_map(folders)
+        models: dict[str, list[dict]] = {}
+        roots: set[str] = set()
+        for kind, names in kinds.items():
+            seen: dict[str, str] = {}
+            for folder in names:
+                try:
+                    listed = folder_paths.get_filename_list(folder)
+                except KeyError:  # folder not registered in this ComfyUI build
+                    continue
+                for entry in listed:
+                    full = folder_paths.get_full_path(folder, entry)
+                    if full:
+                        seen.setdefault(entry, str(Path(full).resolve()))
+                for root in folder_paths.folder_names_and_paths.get(folder, ([], set()))[0]:
+                    roots.add(str(Path(root).resolve()))
+            models[kind] = [{"name": n, "path": p} for n, p in sorted(seen.items())]
+        return {
+            "comfyui": str(env.path),
+            "roots": sorted(roots),
+            "models": models,
+        }

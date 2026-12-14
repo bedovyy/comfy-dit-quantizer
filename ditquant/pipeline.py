@@ -10,9 +10,9 @@ from typing import Any
 
 import torch
 
-from . import provenance
+from . import paths, provenance
 from .checkpoint import Writer
-from .config import Config, ConfigError
+from .config import Config, ConfigError, calibration_settings
 from .metrics import compare, measure, storage_bits, summary
 from .policy import Plan
 from .quant_type import QuantContext, QuantType
@@ -293,10 +293,11 @@ def _run_sequential(
     from .ptq.comfy_env import ComfyEnv
     from .ptq.hooks import HessianCollector
 
-    cal = cfg.calibration or {}
-    comfyui = cal.get("comfyui_path")
-    if not comfyui:
-        raise ConfigError("calibration.comfyui_path is required for sequential calibration")
+    cal = calibration_settings(cfg)
+    try:
+        comfyui = paths.comfyui_root()
+    except FileNotFoundError as exc:
+        raise ConfigError(str(exc)) from exc
     prompts = inputs.prompts(cal.get("prompts"))
     steps = int(cal.get("steps", 8))
     resolution = int(cal.get("resolution", 512))
@@ -464,8 +465,8 @@ def run(
     hessian_dtype: str | None = None,
     groups: int | None = None,
     calibrate_only: bool = False,
-    sequential: bool = False,
-    per_block: int = 2,
+    mode: str | None = None,
+    per_block: int | None = None,
     metrics_mode: str = "summary",
     fail_under: tuple[str, float] | None = None,
     dump: str | None = None,
@@ -476,24 +477,19 @@ def run(
     plan = Plan(cfg)
     hess: Any = {}
 
-    # GPTQ needs Hessians, and the only Hessians that describe what a block will
-    # really see come from the model that already holds the earlier blocks. So
-    # sequential is what you get unless you hand over a bundle on purpose.
-    if (
-        not sequential
-        and not calibrate_only
-        and not hessian_dir
-        and needs_hessian(cfg)
-        and (cfg.calibration or {}).get("comfyui_path")
-    ):
-        sequential = True
-        log("calibrating block by block (pass --hessian-load to reuse a bundle)", quiet)
+    cal = calibration_settings(cfg)
+    mode = mode or str(cal["mode"])
+    per_block = int(per_block or cal["per_block"])
 
-    if sequential:
+    if mode == "sequential":
         if calibrate_only:
-            raise ConfigError("--sequential calibrates as it goes; drop --calibrate-only")
+            raise ConfigError(
+                "calibration.mode=sequential calibrates as it goes; drop --calibrate-only"
+            )
         if hessian_dir:
-            raise ConfigError("--sequential builds its own Hessians; drop --hessian-load")
+            raise ConfigError(
+                "calibration.mode=sequential builds its own Hessians; drop --hessian-load"
+            )
         return _run_sequential(
             cfg,
             srcs[0],
@@ -523,6 +519,25 @@ def run(
         if hessian_dir:
             hess = load_bundle(hessian_dir)
             log(f"hessians: {len(hess)} layers from {hessian_dir}", quiet)
+        else:
+            # Global mode: one pass over the clean model, then quantize against
+            # it. The bundle is the only large temporary, so it lands where the
+            # config says, and nowhere at all when the config says nothing.
+            import shutil
+            import tempfile
+
+            from .ptq.calibration import calibrate
+
+            target = cal.get("save")
+            tmp = None if target else tempfile.mkdtemp(prefix="ditquant-hessians-")
+            target = str(target or tmp)
+            log(f"calibrating globally -> {target} (pass --hessian-load to reuse it)", quiet)
+            try:
+                calibrate(cfg, srcs[0], target, quiet=quiet, dtype=hessian_dtype, groups=groups)
+                hess = load_bundle(target)
+            finally:
+                if tmp:
+                    shutil.rmtree(tmp, ignore_errors=True)
         if not hess:
             raise ConfigError(
                 "algorithm=gptq needs calibration: run with --calibrate-only first, "

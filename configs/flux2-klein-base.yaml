@@ -5,11 +5,11 @@
 #
 #   ditquant configs/flux2-klein-base.yaml flux-2-klein-base-4b.safetensors out.safetensors
 #   ditquant configs/flux2-klein-base.yaml flux-2-klein-base-4b.safetensors out.safetensors \
-#       --calib-steps 8 --clip-type flux2
+#       --calib-steps 8 --prompts my-prompts.txt
 #
 # Model files are named, not pathed. A bare name is looked up the way ComfyUI
 # looks it up -- `models/diffusion_models`, `models/text_encoders`, `models/vae`
-# under `comfyui_path` (or `$COMFYUI_PATH`) -- so this file works on any box that
+# under $COMFYUI_PATH -- so this file works on any box that
 # has the files. An absolute path still wins if you write one.
 #
 # Where to get them: the Comfy-Org repositories on Hugging Face publish
@@ -30,7 +30,9 @@ rules:
   - {match: ["double_blocks", "single_blocks"], policy: "int8_convrot"}
 algorithm: gptq
 calibration:
-  comfyui_path: /path/to/ComfyUI
+  # Block-by-block, the mode GPTQ was measured in (15.33 dB against 12.79 for a
+  # single global pass).
+  mode: sequential
   clip:
     path: qwen_3_4b.safetensors
     type: flux2

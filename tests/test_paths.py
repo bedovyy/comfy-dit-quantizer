@@ -85,3 +85,39 @@ def test_one_override_leaves_the_other_kinds_alone():
 def test_an_unknown_folder_kind_is_rejected():
     with pytest.raises(KeyError, match="unknown folder kind"):
         folder_map({"weights": ["w"]})
+
+
+def test_extra_model_paths_are_searched(tmp_path):
+    """ComfyUI's own extra_model_paths.yaml adds folders; so do we."""
+    base = tmp_path / "shared"
+    extra = tmp_path / "elsewhere" / "unet"
+    extra.mkdir(parents=True)
+    f = extra / "model.safetensors"
+    f.write_bytes(b"")
+    (tmp_path / "extra_model_paths.yaml").write_text(
+        "ai:\n"
+        f"  base_path: {base}\n"
+        "  diffusion_models: |\n"
+        "    diffusion_models\n"
+        f"    {extra}\n"
+    )
+    assert resolve_model("model.safetensors", tmp_path, "diffusion") == f
+
+
+def test_extra_model_paths_relative_entries_follow_base_path(tmp_path):
+    base = tmp_path / "shared"
+    (base / "text_encoders").mkdir(parents=True)
+    f = base / "text_encoders" / "clip.safetensors"
+    f.write_bytes(b"")
+    (tmp_path / "extra_model_paths.yaml").write_text(
+        f"shared:\n  base_path: {base}\n  text_encoders: text_encoders\n"
+    )
+    assert resolve_model("clip.safetensors", tmp_path, "clip") == f
+
+
+def test_a_broken_extra_model_paths_file_is_ignored(tmp_path):
+    (tmp_path / "extra_model_paths.yaml").write_text("this: [is not: valid\n")
+    (tmp_path / "models" / "vae").mkdir(parents=True)
+    f = tmp_path / "models" / "vae" / "v.safetensors"
+    f.write_bytes(b"")
+    assert resolve_model("v.safetensors", tmp_path, "vae") == f

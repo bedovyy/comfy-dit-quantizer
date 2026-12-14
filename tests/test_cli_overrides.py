@@ -41,9 +41,11 @@ def test_flags_override_the_preset(tmp_path):
 
 
 def test_flags_extend_the_preset_without_erasing_it(tmp_path):
-    cfg = _load(tmp_path, "--prompts", "calib-nl.txt", "--clip", "qwen_3_4b.safetensors")
+    cfg = _load(tmp_path, "--prompts", "calib-nl.txt", "--mode", "sequential",
+                 "--per-block", "4")
     assert cfg.calibration["prompts"] == "calib-nl.txt"
-    assert cfg.calibration["clip"]["path"] == "qwen_3_4b.safetensors"
+    assert cfg.calibration["mode"] == "sequential"
+    assert cfg.calibration["per_block"] == 4
     assert cfg.calibration["clip"]["type"] == "qwen_image"  # untouched
     assert cfg.calibration["steps"] == 8  # untouched
 

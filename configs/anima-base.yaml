@@ -9,9 +9,9 @@
 #
 # Model files are named, not pathed. A bare name is looked up the way ComfyUI
 # looks it up -- `models/diffusion_models`, `models/text_encoders`, `models/vae`
-# under `comfyui_path` (or `$COMFYUI_PATH`). An absolute path still wins if you
-# write one, and `calibration.folders` renames the folders themselves for a box
-# that files models elsewhere.
+# under $COMFYUI_PATH. An absolute path still wins if you write one, and
+# `calibration.folders` renames the folders themselves for a box that files
+# models elsewhere.
 scale: amax
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
@@ -21,7 +21,9 @@ rules:
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
 algorithm: gptq
 calibration:
-  comfyui_path: /path/to/ComfyUI
+  # Block-by-block: GPTQ measured 15.33 dB this way against 12.79 dB for a
+  # single global pass, so the preset keeps the mode it was measured in.
+  mode: sequential
   # Rename any of these if your install files models differently. The values
   # below are ComfyUI's own defaults, so most configs can omit this block.
   # folders:

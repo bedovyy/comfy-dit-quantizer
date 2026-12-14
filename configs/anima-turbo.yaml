@@ -15,7 +15,10 @@ rules:
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
 algorithm: ldlq
 calibration:
-  comfyui_path: /home/bedovyy/Servers/ComfyUI
+  # Block-by-block, which is how the 16.72 dB below was measured. `mode: global`
+  # is one pass over the clean model: about 5 minutes instead of 26, and within
+  # 0.15 dB on v1.2b (docs/calibration.md).
+  mode: sequential
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image

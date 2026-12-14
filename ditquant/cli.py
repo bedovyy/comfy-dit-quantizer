@@ -10,8 +10,10 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import sys
 import textwrap
+from pathlib import Path
 
 from . import __version__
 from .catalog import ALGORITHMS, DTYPES, POLICIES, SCALES
@@ -47,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "paths",
-        nargs="+",
+        nargs="*",
         metavar="[CONFIG] SRC... DST",
         help="config first, then one or more checkpoints to merge and the file "
              "to write; --policy replaces the config, --calibrate-only stops "
@@ -69,16 +71,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--calibrate-only", action="store_true",
                    help="collect Hessians and exit; nothing is written")
     p.add_argument(
-        "--sequential",
-        action="store_true",
-        help="quantize block by block, calibrating each on the blocks already quantized",
+        "--mode",
+        choices=["sequential", "global"],
+        help="how the Hessians are measured: one pass over the clean model, or "
+             "block by block on the blocks already quantized (calibration.mode)",
     )
     p.add_argument(
         "--per-block",
         type=int,
-        default=2,
         metavar="N",
-        help="prompts per block for --sequential (default 2); the file length is free",
+        help="prompts per block in sequential mode (calibration.per_block, default 1)",
     )
     p.add_argument("--hessian-load", metavar="DIR",
                    help="reuse a calibration bundle instead of measuring again")
@@ -94,17 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="calibration sampling steps")
     p.add_argument("--calib-resolution", type=int, metavar="N",
                    help="calibration resolution in px")
-    p.add_argument("--clip", metavar="FILE",
-                   help="text encoder (overrides calibration.clip.path)")
-    p.add_argument("--clip-type", metavar="TYPE",
-                   help="ComfyUI CLIP type, e.g. qwen_image or flux2")
     p.add_argument("--comfyui", metavar="DIR",
-                   help="ComfyUI checkout (overrides calibration.comfyui_path)")
-    p.add_argument(
-        "--hessian-dtype",
-        choices=["fp32", "fp16"],
-        help="bundle storage for --calibrate-only; fp16 halves the file (default)",
-    )
+                   help="ComfyUI checkout for this run (default: $COMFYUI_PATH)")
     p.add_argument(
         "-g",
         "--calibration-groups",
@@ -124,6 +117,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--validate-only", action="store_true",
                    help="parse and check the config, print JSON, quantize nothing")
+    p.add_argument(
+        "--dump-paths",
+        action="store_true",
+        help="print the models ComfyUI resolves (extra_model_paths.yaml included) "
+             "as JSON, with absolute paths, and exit",
+    )
     p.add_argument("--verify", action="store_true",
                    help="re-read the output and check it before reporting success")
     p.add_argument("-q", "--quiet", action="store_true", help="only errors and progress")
@@ -145,17 +144,12 @@ def _calibration_overrides(cfg, args):
         cal["resolution"] = args.calib_resolution
     if args.prompts:
         cal["prompts"] = args.prompts
-    if args.comfyui:
-        cal["comfyui_path"] = args.comfyui
+    if args.mode:
+        cal["mode"] = args.mode
+    if args.per_block is not None:
+        cal["per_block"] = args.per_block
     if args.actorder is not None:
         cal["actorder"] = args.actorder
-    if args.clip or args.clip_type:
-        clip = dict(cal.get("clip") or {})
-        if args.clip:
-            clip["path"] = args.clip
-        if args.clip_type:
-            clip["type"] = args.clip_type
-        cal["clip"] = clip
     return cal if cal != before else None
 
 
@@ -196,10 +190,14 @@ def _load(args):
             args.policy, args.scale or "amax", args.algorithm or "rtn"
         )
     else:
+        if not paths:
+            raise ConfigError(
+                "need a CONFIG (or --policy), one or more SRC and one DST"
+            )
         cfg = cfgmod.load(paths[0])
         paths = paths[1:]
     cfg = _overrides(cfg, args)
-    comfyui = (cfg.calibration or {}).get("comfyui_path")
+    comfyui = os.environ.get("COMFYUI_PATH")
     folders = (cfg.calibration or {}).get("folders")
     if args.calibrate_only:
         # Nothing is written to a DST here, so demanding one only forced users
@@ -234,6 +232,24 @@ def main(argv: list[str] | None = None) -> int:
     from .config import ConfigError
     from .quant_type import UnsupportedError
 
+    # One ComfyUI for the whole process: the tools, the calibration and the
+    # WebUI all read this, so a run cannot calibrate against one checkout and
+    # compare against another.
+    if args.comfyui:
+        os.environ["COMFYUI_PATH"] = str(Path(args.comfyui).expanduser())
+
+    if args.dump_paths:
+        from . import paths as pathsmod
+
+        try:
+            from .ptq.comfy_env import model_index
+
+            print(json.dumps(model_index(pathsmod.comfyui_root()), indent=2))
+        except Exception as exc:  # ComfyUI import errors are the common case
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
     metrics_mode = "layer" if args.verbose else args.metrics
     try:
         cfg, srcs, dst = _load(args)
@@ -262,10 +278,9 @@ def main(argv: list[str] | None = None) -> int:
             dst,
             requantize=args.requantize,
             hessian_dir=args.hessian_load,
-            hessian_dtype=args.hessian_dtype,
             groups=args.calibration_groups,
             calibrate_only=args.calibrate_only,
-            sequential=args.sequential,
+            mode=args.mode,
             per_block=args.per_block,
             metrics_mode=metrics_mode,
             fail_under=fail_under,

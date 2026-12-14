@@ -14,7 +14,8 @@ from pathlib import Path
 
 import torch
 
-from ..config import Config, ConfigError
+from .. import paths
+from ..config import Config, ConfigError, calibration_settings
 from ..policy import Plan
 from ..selection import quantizable
 from ..source import Source
@@ -84,7 +85,7 @@ def _targets(cfg: Config, src: str) -> dict[str, tuple[int, ...]]:
                 continue
             layer = key[: -len(".weight")]
             qtype, ctx, named = plan.resolve(layer)
-            if qtype is None or ctx.algorithm != "gptq":
+            if qtype is None or ctx is None or ctx.algorithm == "rtn":
                 continue
             shape = tuple(s.shape(key))
             if quantizable(qtype, ctx, layer, shape, named) is None:
@@ -100,10 +101,11 @@ def calibrate(
     dtype: str | None = None,
     groups: int | None = None,
 ) -> None:
-    cal = cfg.calibration or {}
-    comfyui = cal.get("comfyui_path")
-    if not comfyui:
-        raise ConfigError("calibration.comfyui_path is required for algorithm=gptq")
+    cal = calibration_settings(cfg)
+    try:
+        comfyui = paths.comfyui_root()
+    except FileNotFoundError as exc:
+        raise ConfigError(str(exc)) from exc
     out_dir = out_dir or cal.get("save")
     if not out_dir:
         raise ConfigError("calibration.save (or --hessian-load DIR) is required")
@@ -157,5 +159,5 @@ def calibrate(
         "damp": float(cal.get("damp", 0.01)),
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-    save_bundle(out_dir, H, meta, dtype=dtype or cal.get("dtype", "fp16"))
+    save_bundle(out_dir, H, meta, dtype=dtype or cal.get("hessian_dtype", "fp16"))
     log(f"hessians: {len(meta['layers'])} layers -> {out_dir} in {time.time() - started:.1f}s")

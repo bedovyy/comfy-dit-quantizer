@@ -89,6 +89,47 @@ def resolve_under(root: Path, rel: str) -> Path | None:
     return resolved
 
 
+_INDEX: dict | None = None
+
+
+def comfyui_index() -> dict | None:
+    """Ask the CLI which models ComfyUI resolves, once per server.
+
+    Only ComfyUI knows what extra_model_paths.yaml adds, so the dropdowns ask it
+    instead of re-implementing the lookup. An empty dict caches a failed ask, so
+    a broken checkout costs one subprocess, not one per request.
+    """
+    global _INDEX
+    if _INDEX is None:
+        _INDEX = {}
+        if CFG.comfyui:
+            argv = [sys.executable, str(CFG.repo_root / "quantize.py"),
+                    "--dump-paths", "--comfyui", str(CFG.comfyui)]
+            try:
+                done = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+                if done.returncode == 0:
+                    _INDEX = json.loads(done.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+    return _INDEX or None
+
+
+def model_roots() -> list[Path]:
+    """Every directory a model may live in: --models-dir plus ComfyUI's own."""
+    roots = [CFG.models_dir]
+    for root in (comfyui_index() or {}).get("roots", []):
+        roots.append(Path(root))
+    return roots
+
+
+def resolve_model_path(value: str) -> Path | None:
+    for root in model_roots():
+        found = resolve_under(root, value)
+        if found is not None:
+            return found
+    return None
+
+
 def resolve_config(rel: str) -> Path | None:
     """Config files live under <repo_root>/configs. Bare names are joined to
     the configs dir; nested paths must still resolve inside it."""
@@ -226,19 +267,27 @@ class Handler(BaseHTTPRequestHandler):
         return iter_matching(CFG.repo_root / "configs", tuple("*" + e for e in CONFIG_EXTS))
 
     def _api_files(self, kind: str) -> None:
-        if kind == "models":
-            items = []
-            for sub in MODEL_DIRS:
-                items += [f"{sub}/{r}" for r in iter_matching(CFG.models_dir / sub, ("*.safetensors",))]
-            return self._json(sorted(items))
-        if kind == "clip":
-            items = []
-            for sub in CLIP_DIRS:
-                items += [f"{sub}/{r}" for r in iter_matching(CFG.models_dir / sub, ("*.safetensors",))]
-            return self._json(sorted(items))
+        if kind in ("models", "clip"):
+            return self._json(self._model_items("diffusion" if kind == "models" else "clip"))
         if kind == "config":
             return self._json(self._config_names())
         return self._json({"error": "kind must be models|clip|config"}, 400)
+
+    def _model_items(self, kind: str) -> list[dict]:
+        """Names to show, absolute paths to hand back to the CLI."""
+        index = comfyui_index()
+        listed = (index or {}).get("models", {}).get(kind) or []
+        if listed:
+            return listed
+        dirs = MODEL_DIRS if kind == "diffusion" else CLIP_DIRS
+        items = []
+        for sub in dirs:
+            for name in iter_matching(CFG.models_dir / sub, ("*.safetensors",)):
+                items.append({
+                    "name": name,
+                    "path": str((CFG.models_dir / sub / name).resolve()),
+                })
+        return sorted(items, key=lambda i: i["name"])
 
     def _api_config_get(self, name: str) -> None:
         path = resolve_config(name)
@@ -387,7 +436,7 @@ class Handler(BaseHTTPRequestHandler):
             srcs_raw = [srcs_raw]
         srcs: list[str] = []
         for s in srcs_raw:
-            p = resolve_under(CFG.models_dir, str(s))
+            p = resolve_model_path(str(s))
             if p is None or not p.is_file():
                 return None, {"error": f"invalid src path: {s}"}
             srcs.append(str(p))
@@ -396,8 +445,10 @@ class Handler(BaseHTTPRequestHandler):
         dst = resolve_under(CFG.models_dir, str(payload.get("dst") or ""))
         if dst is None:
             return None, {"error": "invalid dst path (must stay under models_dir)"}
-        argv = [sys.executable, str(CFG.repo_root / "quantize.py"), str(config),
-                *srcs, str(dst)] + build_flag_args(payload.get("flags") or {})
+        argv = [sys.executable, str(CFG.repo_root / "quantize.py")]
+        if CFG.comfyui:
+            argv += ["--comfyui", str(CFG.comfyui)]
+        argv += [str(config), *srcs, str(dst)] + build_flag_args(payload.get("flags") or {})
         return argv, None
 
     def _api_run(self) -> None:
@@ -418,7 +469,7 @@ class Handler(BaseHTTPRequestHandler):
             return None, {"error": "models must name the reference and at least one candidate"}
         paths: list[str] = []
         for m in models:
-            p = resolve_under(CFG.models_dir, str(m))
+            p = resolve_model_path(str(m))
             if p is None or not p.is_file():
                 return None, {"error": f"invalid model path: {m}"}
             paths.append(str(p))

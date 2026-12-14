@@ -20,6 +20,27 @@ class ParseTest(unittest.TestCase):
             parse({"bogus": 1}, "t")
         self.assertIn("bogus", str(cm.exception))
 
+    def test_unknown_calibration_key(self):
+        # A typo in this block used to be read as "unset" and ignored.
+        with self.assertRaises(ConfigError) as cm:
+            parse({"calibration": {"per-block": 2}}, "t")
+        self.assertIn("per-block", str(cm.exception))
+
+    def test_calibration_mode_defaults_to_global(self):
+        from ditquant.config import calibration_settings
+
+        cfg = parse({"calibration": {"steps": 4}}, "t")
+        self.assertEqual(calibration_settings(cfg)["mode"], "global")
+        self.assertEqual(calibration_settings(cfg)["per_block"], 1)
+
+    def test_calibration_mode_is_checked(self):
+        with self.assertRaises(ConfigError):
+            parse({"calibration": {"mode": "blocks"}}, "t")
+
+    def test_calibration_per_block_must_be_positive(self):
+        with self.assertRaises(ConfigError):
+            parse({"calibration": {"per_block": 0}}, "t")
+
     def test_unknown_policy(self):
         with self.assertRaises(ConfigError) as cm:
             parse({"rules": [{"match": ["a"], "policy": "nvfp5"}]}, "t")

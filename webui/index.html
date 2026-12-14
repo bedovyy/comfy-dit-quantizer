@@ -270,7 +270,14 @@ function fillSelect(sel, items, followText) {
   sel.innerHTML = "";
   for (const it of items) {
     const o = document.createElement("option");
-    o.value = o.textContent = it;
+    if (it && typeof it === "object") {
+      // models carry the path to hand back; the name is what fits in the box
+      o.value = it.path;
+      o.textContent = it.name;
+      o.title = it.path;
+    } else {
+      o.value = o.textContent = it;
+    }
     sel.appendChild(o);
   }
   if (followText && items.length) followText.value = "";

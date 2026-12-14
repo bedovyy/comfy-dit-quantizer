@@ -99,7 +99,7 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None) -> dict
                     "vae": _file((cal.get("vae") or {}).get("path")),
                     "steps": cal.get("steps"),
                     "resolution": cal.get("resolution"),
-                    "samples_per_linear": cal.get("samples_per_linear"),
+                    "mode": cal.get("mode"),
                 },
                 **({"extra": extra} if extra else {}),
             },

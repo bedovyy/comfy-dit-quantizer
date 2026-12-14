@@ -20,7 +20,7 @@ def _cfg(tmp_path, **cal):
 def test_settings_and_calibration_are_recorded(tmp_path):
     src = tmp_path / "anima-base-v1.0.safetensors"
     src.write_bytes(b"weights")
-    meta = provenance.build(_cfg(tmp_path, samples_per_linear=832), src)
+    meta = provenance.build(_cfg(tmp_path), src)
     payload = json.loads(meta["ditquant"])
 
     assert meta["format"] == "pt"
@@ -28,7 +28,6 @@ def test_settings_and_calibration_are_recorded(tmp_path):
     assert payload["settings"]["scale"] == "amax"
     assert payload["settings"]["actorder"] is True
     assert payload["calibration"]["steps"] == 4
-    assert payload["calibration"]["samples_per_linear"] == 832
 
 
 def test_the_source_is_named_and_hashed_but_not_located(tmp_path):

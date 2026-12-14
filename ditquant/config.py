@@ -32,6 +32,48 @@ TOP_KEYS = {
 RULE_KEYS = {"match", "policy", "regex", "scale", "algorithm", "options"}
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
 
+# The calibration block is a mapping of its own, so a typo there would otherwise
+# be read as "unset" and silently ignored -- the one place a config could lie
+# without an error.
+CALIBRATION_KEYS = {
+    "mode",
+    "per_block",
+    "steps",
+    "resolution",
+    "prompts",
+    "clip",
+    "clip_type",
+    "vae",
+    "folders",
+    "max_gb",
+    "groups",
+    "save",
+    "damp",
+    "actorder",
+    "block",
+    "carry",
+    "alpha",
+    "refit_channel",
+    "trust",
+    "hessian_dtype",
+}
+CALIBRATION_MODES = ("sequential", "global")
+CALIBRATION_DEFAULTS = {
+    "mode": "global",
+    "per_block": 1,
+    "steps": 8,
+    "resolution": 512,
+    "max_gb": 8,
+    "damp": 0.01,
+    "actorder": False,
+    "block": 128,
+    "carry": True,
+    "alpha": 1.0,
+    "refit_channel": False,
+    "trust": True,
+    "hessian_dtype": "fp16",
+}
+
 # Embedding tables are not Linear: ComfyUI keeps them out of the quantized path,
 # and packed formats (nvfp4/w4a8) change their shape. Patterns match layer names
 # (no ".weight" suffix).
@@ -127,6 +169,34 @@ def _check_policy(name: str, where: str) -> None:
         raise ConfigError(f"{where}: unknown policy {name!r} (known: {type_names()})")
 
 
+def _check_calibration(cal) -> None:
+    if cal is None:
+        return
+    if not isinstance(cal, dict):
+        raise ConfigError("calibration: expected a mapping")
+    _unknown("calibration", cal, CALIBRATION_KEYS)
+    mode = cal.get("mode", CALIBRATION_DEFAULTS["mode"])
+    if mode not in CALIBRATION_MODES:
+        raise ConfigError(
+            f"calibration.mode: {mode!r} not in {list(CALIBRATION_MODES)}"
+        )
+    per_block = cal.get("per_block", CALIBRATION_DEFAULTS["per_block"])
+    if not isinstance(per_block, int) or isinstance(per_block, bool) or per_block < 1:
+        raise ConfigError("calibration.per_block: expected an integer >= 1")
+    dtype = cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"])
+    if dtype not in ("fp16", "fp32"):
+        raise ConfigError(f"calibration.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']")
+    if "clip" in cal and not isinstance(cal["clip"], dict):
+        raise ConfigError("calibration.clip: expected a mapping with path/type")
+
+
+def calibration_settings(cfg: Config) -> dict:
+    """The calibration block with every documented default filled in."""
+    cal = dict(CALIBRATION_DEFAULTS)
+    cal.update(cfg.calibration or {})
+    return cal
+
+
 def _parse_rule(raw: dict, idx: int, base: Config) -> Rule:
     where = f"rules[{idx}]"
     if not isinstance(raw, dict):
@@ -166,6 +236,7 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
     if not isinstance(raw, dict):
         raise ConfigError("config root must be a mapping")
     _unknown("config", raw, TOP_KEYS)
+    _check_calibration(raw.get("calibration"))
 
     container = raw.get("container", "comfy_quant")
     if container not in CONTAINERS:

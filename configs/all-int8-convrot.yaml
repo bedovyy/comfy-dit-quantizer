@@ -1,0 +1,19 @@
+# Preset: any model, int8 with a rotation and rowwise scales, no calibration.
+#
+# `match: [""]` is the catch-all -- the same thing as `default:` -- so nothing
+# here names an architecture. What counts as a quantizable layer comes from the
+# structural rules (docs/config.md): a per-token GEMM inside a numbered block,
+# never rope/position tables, embedders, gate or router logits, timestep MLPs,
+# output heads, norms, or the adaln/modulation branches.
+#
+# `int8_convrot` is rowwise scales plus the Hadamard rotation ComfyUI applies
+# before the int8 GEMM; the rotation is what makes one scale per output row
+# enough. RTN needs no ComfyUI checkout, no prompts and no Hessian, so this is
+# the fast preset: about six seconds for a 1.2B model.
+#
+# For the last 2 dB, add `algorithm: ldlq` and a `calibration:` block -- see
+# configs/all-int8-convrot-ldlq.yaml and docs/calibration.md.
+scale: amax
+scope: [""]
+rules:
+  - {match: [""], policy: "int8_convrot"}
