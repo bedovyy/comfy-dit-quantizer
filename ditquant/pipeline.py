@@ -540,8 +540,9 @@ def run(
                     shutil.rmtree(tmp, ignore_errors=True)
         if not hess:
             raise ConfigError(
-                "algorithm=gptq needs calibration: run with --calibrate-only first, "
-                "or pass --hessian-load DIR"
+                "a calibrated algorithm (gptq, ldlq, gptaq) is in use but no "
+                "Hessian was produced: check the calibration block, or pass "
+                "--hessian-load DIR"
             )
     elif calibrate_only:
         raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")
