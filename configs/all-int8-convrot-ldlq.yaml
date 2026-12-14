@@ -1,0 +1,25 @@
+# Preset: any model, int8 with a rotation and rowwise scales, LDLQ.
+#
+# `match: [""]` is the catch-all -- the same thing as `default:` -- so nothing
+# here names an architecture. What counts as a quantizable layer comes from the
+# structural rules (docs/config.md): a per-token GEMM inside a numbered block,
+# never rope/position tables, embedders, gate or router logits, timestep MLPs,
+# output heads, norms, or the adaln/modulation branches.
+#
+# `int8_convrot` is rowwise scales plus the Hadamard rotation ComfyUI applies
+# before the int8 GEMM; the rotation is what makes one scale per output row
+# enough. LDLQ is a GPTQ variant, so calibration is implied and the block below
+# has to be filled in -- `clip` is the only genuinely per-model line.
+scale: amax
+algorithm: ldlq
+scope: [""]
+rules:
+  - {match: [""], policy: "int8_convrot"}
+calibration:
+  comfyui_path: /path/to/ComfyUI
+  clip:
+    path: qwen_3_06b_base.safetensors
+    type: qwen_image
+  steps: 8
+  resolution: 1024
+  max_gb: 16
