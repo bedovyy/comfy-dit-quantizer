@@ -14,7 +14,8 @@ are two ways to learn it without writing code per architecture:
    `anima-turbo` -> `anima.yaml`, `z_image_turbo_bf16` -> `z_image.yaml`.
    An explicit file wins over the probe.
 2. The execution order of the block's linear layers, recorded during the
-   Hessian pass (`StageProbe`).  A layer whose input is the same tensor object
+   block-entry native/probe pass (`StageProbe`) -- GPTAQ's pass; GPTQ and LDLQ
+   do not use stages.  A layer whose input is the same tensor object
    as an earlier layer's input does not depend on it and joins its stage;
    every other layer opens a new stage.  Call order is always a valid
    topological order, so this never under-separates -- it can only
@@ -123,8 +124,8 @@ def split_stages(
 
 class StageProbe:
     """Record the order in which a block's linear layers run, and the tensor
-    each one received.  Attach before the Hessian pass and finish() after it:
-    no extra forward is needed.
+    each one received.  Attach before the block-entry native pass (GPTAQ's
+    probe pass) and finish() after it: no extra forward is needed.
 
     The input tensors are kept alive until finish() so `id()` cannot be
     reused by a later allocation during the same pass.

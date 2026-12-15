@@ -33,6 +33,15 @@ def test_block_key_sorts_tail_last():
     assert sorted(keys, key=_block_key)[0].endswith("blocks.3.mlp.0")
 
 
+def test_per_block_none_means_every_prompt_in_the_file():
+    from ditquant.pipeline import resolve_per_block
+
+    prompts = ["p%d" % i for i in range(30)]
+    assert resolve_per_block(None, prompts) == 30
+    assert resolve_per_block(1, prompts) == 1
+    assert resolve_per_block(4, prompts) == 4
+
+
 class _Tiny(torch.nn.Module):
     def __init__(self):
         super().__init__()

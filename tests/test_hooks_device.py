@@ -114,3 +114,26 @@ def test_the_delta_is_taken_before_finish_clears_it():
 
     collector.finish()
     assert collector.take_delta() == {}
+
+
+def test_one_pass_accumulates_h_and_delta_on_the_same_input():
+    """GPTAQ's H is X_q^T X_q from the same pass that yields the delta.
+
+    The collector is given the reference input captured in an earlier pass;
+    a single forward then has to fill both H and dXXT on the input the layer
+    really sees.
+    """
+    torch.manual_seed(0)
+    x = torch.randn(16, 8)
+    ref = x + 0.1 * torch.randn(16, 8)
+    model = _Model(8)
+    collector = hooks.HessianCollector(
+        {"lin": (8, 8)}, device="cpu", native={"lin": [ref]}, delta_only=False
+    )
+    collector.attach(model)
+    model.model(x)
+
+    delta = collector.take_delta()["lin"]
+    H = collector.finish()["lin"]
+    assert torch.allclose(H, x.T @ x)
+    assert torch.allclose(delta, (ref - x).T @ x)

@@ -130,6 +130,34 @@ def _block_key(layer: str) -> str:
     return block_of(layer) or "~" + layer
 
 
+def resolve_per_block(per_block: int | None, prompts: list) -> int:
+    """Prompts per block for a sequential run; None means all prompts in the file."""
+    return len(prompts) if per_block is None else max(1, int(per_block))
+
+
+def _stage_hessian(stage, model, native, sample, max_bytes: int, device=None):
+    """GPTAQ's per-stage pair, measured in one pass on the quantized-side input.
+
+    H = X_q^T X_q and dXXT = (X_ref - X_q)^T X_q, from the same pass and the
+    same input X_q (paper Alg. 2, eqs. 9-11). Returns (H, dXXT) on the host;
+    the delta is taken before finish() clears it.
+    """
+    from .ptq.hooks import HessianCollector
+
+    collector = HessianCollector(
+        {layer: shape for (layer, _, _, _, shape) in stage},
+        max_bytes=max_bytes,
+        native=native,
+        delta_only=False,
+        device=device,
+    )
+    collector.attach(model)
+    sample()
+    dXXT = collector.take_delta()
+    H = collector.finish()
+    return H, dXXT
+
+
 def _warn_named_denied(layer: str, shape: tuple[int, ...], quiet: bool) -> None:
     """Say so when a rule names a layer the structural rules would have kept.
 
@@ -153,13 +181,13 @@ def _gate(qtype, ctx, layer: str, w, named: tuple[str, ...]) -> str | None:
 
 
 def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-            src=None, metrics_json=None) -> int:
+            src=None, metrics_json=None, cal_override=None) -> int:
     if verify:
         problems = writer.verify()
         if problems:
             raise ConfigError("output check failed:\n  " + "\n  ".join(problems[:10]))
 
-    writer.save(dst, provenance.build(cfg, src))
+    writer.save(dst, provenance.build(cfg, src, calibration=cal_override))
     log(f"wrote {dst} in {time.time() - started:.1f}s ({len(writer.tensors)} tensors)", quiet)
 
     if dump:
@@ -288,7 +316,7 @@ def _run_sequential(
     dst: str,
     plan: Plan,
     *,
-    per_block: int,
+    per_block: int | None,
     metrics_mode: str,
     fail_under,
     dump: str | None,
@@ -317,7 +345,10 @@ def _run_sequential(
     steps = int(cal.get("steps", 8))
     resolution = int(cal.get("resolution", 512))
     max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
-    per_block = max(1, int(per_block))
+    auto = per_block is None
+    per_block = resolve_per_block(per_block, prompts)
+    if auto:
+        log(f"per_block: {per_block} (auto: all prompts in the file)", quiet)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     arch, arch_file = load_arch(Path(src).stem)
     if arch_file:
@@ -415,27 +446,23 @@ def _run_sequential(
                     )
                     continue
 
-                # gptaq needs the pair (input to correct from, input the block
-                # will really see). One pass supplies both: H from this block's
-                # entry, which is the quantized-side input GPTAQ's objective is
-                # written on, and the reference the delta is measured against.
-                # Measuring H per stage instead gave near-singular matrices on
-                # some blocks and the loop ran away (block 13: 5.6 dB).
+                # gptaq measures the pair (input to correct from, input the
+                # layer will really see) per dependency stage. The block-entry
+                # pass captures only the native inputs and the execution order;
+                # each stage then accumulates H = X_q^T X_q and
+                # dXXT = (X_ref - X_q)^T X_q in one pass, on the same
+                # quantized-side input X_q (paper Alg. 2, eqs. 9-11).
                 #
                 # The reference is this block's entry, not the full-precision
                 # input: upstream blocks are already quantized here. The delta
                 # therefore covers drift within the block only, which is the
                 # documented limitation of this implementation.
                 cap = NativeCapture(shapes)
-                hess = HessianCollector(shapes, max_bytes=max_bytes)
                 probe = StageProbe(shapes)
                 cap.attach(model)
-                hess.attach(model)
                 probe.attach(model)
                 sample_block(gi)
                 native = cap.finish()
-                H = hess.finish()
-                hess.detach()
                 order, inputs_seen = probe.finish()
 
                 stages_list, stage_source = split_stages(
@@ -449,16 +476,9 @@ def _run_sequential(
                     )
                 any_delta = False
                 for stage in stages_list:
-                    delta = HessianCollector(
-                        {layer: shape for (layer, _, _, _, shape) in stage},
-                        max_bytes=max_bytes,
-                        native=native,
-                        delta_only=True,
+                    H, dXXT = _stage_hessian(
+                        stage, model, native, lambda: sample_block(gi), max_bytes
                     )
-                    delta.attach(model)
-                    sample_block(gi)
-                    dXXT = delta.take_delta()
-                    delta.finish()
                     if not any_delta and any(bool(v.abs().any()) for v in dXXT.values()):
                         any_delta = True
                     _quantize_stage(
@@ -475,7 +495,7 @@ def _run_sequential(
                         metrics_mode,
                         model,
                     )
-                    del delta
+                    del H, dXXT
                     if device.type == "cuda":
                         torch.cuda.empty_cache()
                 if len(stages_list) > 1 and not any_delta:
@@ -485,7 +505,7 @@ def _run_sequential(
                         quiet,
                     )
                 native = None
-                del native, H
+                del native
                 log(
                     f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers in "
                     f"{len(stages_list)} stage(s) via {stage_source}, "
@@ -501,7 +521,7 @@ def _run_sequential(
     if line:
         log(line, quiet)
     return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-                   src, metrics_json)
+                   src, metrics_json, cal_override={"per_block": per_block})
 
 
 def run(
@@ -528,7 +548,7 @@ def run(
 
     cal = calibration_settings(cfg)
     mode = mode or str(cal["mode"])
-    per_block = int(per_block or cal["per_block"])
+    per_block = per_block if per_block is not None else cal["per_block"]
     hessian_dir = hessian_dir or cal.get("hessian_dir")
 
     validate_plan(cfg, mode)

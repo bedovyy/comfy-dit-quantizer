@@ -74,3 +74,15 @@ def test_a_build_that_never_loaded_comfyui_records_no_attention(tmp_path, monkey
 
     payload = json.loads(provenance.build(_cfg(tmp_path), None)["ditquant"])
     assert payload["settings"]["attention"] is None
+
+
+def test_a_resolved_per_block_is_recorded_instead_of_null(tmp_path):
+    """per_block: null means all prompts; the checkpoint records the number used."""
+    src = tmp_path / "anima.safetensors"
+    src.write_bytes(b"weights")
+    cfg = _cfg(tmp_path)
+    assert json.loads(provenance.build(cfg, src)["ditquant"])["calibration"]["per_block"] is None
+    payload = json.loads(
+        provenance.build(cfg, src, calibration={"per_block": 30})["ditquant"]
+    )
+    assert payload["calibration"]["per_block"] == 30

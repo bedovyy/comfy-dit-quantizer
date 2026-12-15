@@ -72,11 +72,19 @@ def _file(path: str | Path | None) -> dict | None:
     return record
 
 
-def build(cfg, src: str | Path | None = None, extra: dict | None = None) -> dict:
-    """Metadata for a freshly quantized checkpoint."""
+def build(cfg, src: str | Path | None = None, extra: dict | None = None,
+          calibration: dict | None = None) -> dict:
+    """Metadata for a freshly quantized checkpoint.
+
+    `calibration` overrides the config's calibration block in the record: a
+    resolved runtime value (per_block: null -> the prompt count actually used)
+    is what a rerun needs, not the "auto" that was written.
+    """
     from .config import calibration_settings
 
     cal = dict(calibration_settings(cfg))
+    if calibration:
+        cal.update(calibration)
     clip = dict(cal.get("clip") or {})
     record = {
         "format": "pt",

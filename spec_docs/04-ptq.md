@@ -286,7 +286,7 @@ actually used. Sequential propagation closes that gap: walk the blocks in model
 order, and for each one collect the Hessian on a model that already holds the
 earlier blocks' quantized weights, quantize it, install the result, move on.
 
-    $P -m ditquant.cli configs/experiments/anima-int8convrot.yaml $M $DST --sequential --per-block 1
+    $P -m ditquant.cli spec_docs/benchmarks/configs/anima-int8convrot.yaml $M $DST --sequential --per-block 1
 
 `--per-block N` runs N prompts through the sampler per block, rotating the
 window through the prompt file so the blocks do not all see the same caption.
@@ -400,7 +400,8 @@ not. Sequential calibration, 32 held-out prompts, final-step SNR:
 Monotone in the wrong direction. Averaging the Hessian over more captions makes
 the correction fit a wider distribution than any single prompt actually has.
 The 1-vs-4 gap is inside the prompt-to-prompt spread, but 8 is clearly worse.
-Keep `--per-block 1`.
+For this w4a4/turbo setting, keep `--per-block 1` (the current default is all
+prompts in the file — see the next section).
 
 ### That was w4a4 on turbo. At int8 on base 1.0 it reverses.
 
@@ -422,11 +423,13 @@ but it points opposite to the turbo result, and the honest reading is that the
 optimum depends on bit width and model. Do not port `per_block` between them
 without measuring.
 
-One part is not ambiguous: **lengthening the prompt file is free.** The sample
-count is `blocks x per_block x steps`; the file only decides which prompts get
-drawn, because the pipeline walks it with `(gi * per_block) % len(prompts)`. A
-longer file buys diversity at no extra calibration cost, so the shipped default
-is 64 prompts.
+One part is unambiguous **when `per_block` is set explicitly**: the prompt
+file's length is then free. The sample count is `blocks x per_block x steps`;
+the file only decides which prompts get drawn, because the pipeline walks it
+with `(gi * per_block) % len(prompts)`. A longer file buys diversity at no
+extra calibration cost, so the shipped default is 64 prompts. With `per_block`
+omitted (the current default, all prompts in the file) the file length *is*
+`per_block`, so it does set the calibration cost.
 
 Also note `mean_sqnr` moved the wrong way across this sweep (39.19 -> 38.88 dB
 while end-to-end went 38.53 -> 39.32). Calibration size cannot be picked by
@@ -469,12 +472,26 @@ with the max and relative difference. A speed change that does not touch the
 math must come back `identical`; one that does has to be argued for on the
 32-prompt matrix instead.
 
-## GPTAQ: correct, and still behind GPTQ
+## GPTAQ: H and stage propagation fixed, numbers pre-fix
 
-GPTAQ is implemented as the paper describes. Re-measured on the current code it
-beats RTN by 0.79 dB and trails GPTQ by 0.23 dB on this model: the correction
-does what it claims, and the symmetric target is still the better default at 8
-bits.
+> **Pre-stage-H-fix numbers.** The benchmark table, alpha sweep and layer trace
+> below were measured with the earlier block-entry `H` described in item 3. That
+> is not the paper's `H`: the current code measures `H` per dependency stage on
+> the quantized-side input (`H = X_qᵀX_q`, `dXXT = (X_ref − X_q)ᵀX_q`, one pass
+> per stage). Those GPTAQ numbers are not directly comparable with the current
+> implementation, and the alpha optimum and quality ranking have to be
+> re-measured after the fix. The separate GPU check below uses the corrected
+> per-stage `H` and is not an end-to-end eval. The GPTQ and LDLQ rows are not
+> affected by this change.
+
+The `H` and the stage propagation now follow the paper: each dependency stage
+measures `H = X_qᵀX_q` and `dXXT = (X_ref − X_q)ᵀX_q` in one pass on the same
+quantized-side input, and is quantized with that pair. `X_ref` is still the
+block-entry input, not the full-precision model's, so the delta covers
+within-block drift only — the limitation described under "What the correction
+is not doing" below. The pre-fix numbers showed the correction beating RTN by
+0.79 dB and trailing GPTQ by 0.23 dB on this model; that ordering is exactly
+what the re-measurement has to confirm.
 
 Getting a working implementation took five corrections, each measured:
 
@@ -486,14 +503,17 @@ Getting a working implementation took five corrections, each measured:
 2. **The block has to be quantized in dependency stages.** At block granularity
    the input to every layer is measured with the same weights, so `ΔX` is exactly
    zero and GPTAQ reduces to GPTQ — byte-identical checkpoints confirmed it.
-3. **The Hessian must come from the block's entry, not from each stage.**
-   Measuring it per stage produced near-singular matrices on blocks 13-15 and the
-   column loop ran away: sqnr -12 dB, min cosine 0.006. With `H` from the pass
-   that runs before the block is touched the loop stays in range (worst layer
-   28.15 dB, mean 38.23). That is the paper's `H = XXᵀ`, where its `X` is the
-   quantized-side input; in this note's notation, `X̃X̃ᵀ`. An earlier version of
-   this paragraph called it "the unperturbed one", which is the opposite of what
-   the paper means.
+3. **`H` must be the quantized-side stage input, not the block's entry.** The
+   objective needs `H = X_qᵀX_q` from the same quantized-side input `X_q` that
+   `dXXT = (X_ref − X_q)ᵀX_q` uses, so each dependency stage measures both in
+   one pass and quantizes with its own pair. The first working version reused
+   one `H` from the block-entry pass for every stage, because per-stage `H`
+   had produced near-singular matrices on blocks 13-15 and the column loop ran
+   away (sqnr -12 dB, min cosine 0.006). That was a stabilized deviation, not
+   the paper's `H`; the trust region and damping stay. The GPU check below did
+   not reproduce the near-singularity on z_image or Anima blocks 13-15; other
+   models and settings remain unverified. The block-entry pass now only captures
+   the native inputs and the stage order.
 4. **A trust region is still needed.** Even with a clean `H`, the objective's
    minimiser sits outside the grid when the upstream shift is large, so the
    correction is capped at half a quantization step. Without the cap the same
@@ -505,6 +525,17 @@ Getting a working implementation took five corrections, each measured:
    recorded as the loop saw it, took the 32-prompt mean from 14.66 to 15.23 dB.
    The check is block-size invariance: a 4-column loop and a 16-column loop have
    to agree, and they do to 1e-7.
+
+**GPU check with the corrected `H` (2026-12-16; not an eval number).** Two
+smokes ran with the per-stage `H`: z_image_turbo, gptaq α=1.0, `per_block: 1`,
+8 steps, 1024 px, all 180 layers — completed in 851 s, guard accepted 150/150,
+trust cap hit 150/180, `mean_sqnr` 37.04 dB, min cos 0.999635, no divergence;
+Anima turbo v1.2b blocks 13–15 (the blocks that went near-singular with a
+per-stage `H` before), 30 layers — 6 stages each via `anima.yaml`, guard
+accepted 15, skipped 15, `mean_sqnr` 38.05 dB, min cos 0.999826, per-block
+worst-layer SQNR 34.91–35.57 dB. The earlier failure mode (sqnr −12 dB, min
+cosine 0.006) did not reproduce. Neither smoke is an end-to-end measurement:
+the table below is still pre-fix and has to be re-measured.
 
 | model | mode | mean | median | layer mean sqnr | worst layer |
 |---|---|---|---|---|---|
@@ -534,7 +565,11 @@ The global arms win, but the comparison is not a clean mode effect: global
 calibrates `H` on 64 prompts once, sequential on 1 prompt per block, so the
 0.71 dB mixes the source of `H` (full-precision model vs the block's quantized
 entry) with the sample count. Matching `per_block: 64` would separate them and
-has not been run. GPTAQ has no global path -- the plan validator refuses it --
+has not been run for this model (the current default, `per_block` omitted, does
+use every prompt in the file; the sequential presets pin `per_block: 1` to
+reproduce these runs, and `benchmarks.md` has matched prompt-pool comparisons on
+z_image and flux2 — same prompt pool, but the per-block sample count still
+differs). GPTAQ has no global path -- the plan validator refuses it --
 so its row is sequential by necessity, not by choice. The `ldlq` sequential arm
 reproduces the 14.88 dB in [docs/calibration.md](../docs/calibration.md), which
 is the same selection and the same prompts.
@@ -562,8 +597,9 @@ Two things in that table are worth reading twice:
 default to 0.25, and that is an empirical setting rather than a solution of the
 objective. The normal equations give `E* = W C H⁻¹`, so 1.0 is the exact
 correction and the default here. Same arm, same settings, only `alpha` differs
-(`mode: sequential`, `per_block: 1`, 1 prompt, 8 steps, 1024 px, `amax`,
-`int8_convrot` 280 layers, damp 0.01, block 128, carry/trust on, eval
+(pre-stage-H-fix: these numbers used the block-entry `H` and need re-measuring
+after the fix; `mode: sequential`, `per_block: 1`, 1 prompt, 8 steps, 1024 px,
+`amax`, `int8_convrot` 280 layers, damp 0.01, block 128, carry/trust on, eval
 `anima-eval32` 32 prompts × 8 steps):
 
 | alpha | mean | px_psnr | ssim | ms-ssim | lpips | dists |
@@ -599,8 +635,8 @@ least reliable.
 Per-block mean layer sqnr, gptaq minus gptq, over the 280-layer selection: the
 first half of the blocks gains -1.05 dB, the second half -0.90 dB. If the
 correction were absorbing what earlier blocks got wrong, later blocks would gain
-more; they do not, because `Δ` is captured at each block's entry and therefore
-holds only the drift inside that block. A faithful full-precision reference needs
+more; they do not, because `Δ` is measured against the block-entry reference
+and therefore holds only the drift inside that block. A faithful full-precision reference needs
 a second unquantized copy fed the same latents -- 2.4 GB of weights plus one
 forward per block, roughly 15% more build time -- and until that exists gptaq
 should be read as "corrects the drift inside the block", which at α=0.5 it does

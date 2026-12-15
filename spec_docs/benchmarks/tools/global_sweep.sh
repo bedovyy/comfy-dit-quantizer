@@ -12,7 +12,7 @@ run_one() {
   tag=$1; model=$2; prompts=$3; evalspec=$4; latents=$5
   echo "START $tag $(date +%T)"
   env -u COMFYUI_PATH $P quantize.py --comfyui $C \
-    configs/experiments/${tag}.yaml $M/${model} $B/out-global/${tag}.safetensors \
+    spec_docs/benchmarks/configs/${tag}.yaml $M/${model} $B/out-global/${tag}.safetensors \
     --prompts $B/prompts/${prompts} \
     --metrics-json $B/json-global/${tag}.json \
     > $B/logs-global/${tag}.log 2>&1

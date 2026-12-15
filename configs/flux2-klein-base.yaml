@@ -30,9 +30,12 @@ rules:
   - {match: ["double_blocks", "single_blocks"], policy: "int8_convrot"}
 algorithm: gptq
 calibration:
-  # Block-by-block, the mode GPTQ was measured in (15.33 dB against 12.79 for a
-  # single global pass).
+  # Block-by-block, the mode this preset was set up with; see
+  # spec_docs/benchmarks.md for the flux2 numbers.
   mode: sequential
+  # Preserves the previous implicit default; omit to use all prompts in the
+  # file (which costs that many times more). See spec_docs/benchmarks.md.
+  per_block: 1
   clip:
     path: qwen_3_4b.safetensors
     type: flux2
@@ -40,10 +43,12 @@ calibration:
   # in the sample spec. Quantization itself never touches it.
   vae:
     path: flux2-vae.safetensors
-  # 64 prompts ship with the package, so this key is optional. The file length is
-  # free: samples per linear is blocks x per_block x steps, and the file only
-  # decides which prompts get drawn, so a longer file buys diversity at no extra
-  # cost. Flux 2 reads natural language only, so the bundled set is the right one.
+  # 64 prompts ship with the package, so this key is optional. With per_block
+  # set, the file length is free: samples per linear is blocks x per_block x
+  # steps, and the file only decides which prompts get drawn, so a longer file
+  # buys diversity at no extra cost. Without per_block the whole file is used
+  # per block, so its length sets the calibration cost. Flux 2 reads natural
+  # language only, so the bundled set is the right one.
   # prompts: my-prompts.txt
   # Klein's native schedule is 4 steps at cfg 1: the sampler runs single-pass, so
   # calibration costs a fraction of what a longer schedule would.

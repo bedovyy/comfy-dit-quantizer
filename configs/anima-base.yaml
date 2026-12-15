@@ -21,9 +21,13 @@ rules:
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
 algorithm: gptq
 calibration:
-  # Block-by-block: GPTQ measured 15.33 dB this way against 12.79 dB for a
-  # single global pass, so the preset keeps the mode it was measured in.
+  # Block-by-block, the mode this preset was measured in. (The 280-layer
+  # catch-all numbers now put global ahead for gptq, 16.17 vs 15.46 dB; this
+  # preset is kept as measured and is due a re-check. See docs/calibration.md.)
   mode: sequential
+  # Measured practical trade-off; omit to use all prompts in the file (which
+  # costs that many times more). See spec_docs/benchmarks.md.
+  per_block: 1
   # Rename any of these if your install files models differently. The values
   # below are ComfyUI's own defaults, so most configs can omit this block.
   # folders:

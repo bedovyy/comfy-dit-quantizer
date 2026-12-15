@@ -57,11 +57,25 @@ Presets that calibrate name their `mode` explicitly, because the right one
 depends on the algorithm rather than on taste. The current 280-layer numbers
 ([spec_docs/04-ptq.md](../spec_docs/04-ptq.md)) put global ahead for both
 calibrated presets: gptq 16.17 dB global against 15.46 sequential, ldlq 15.89
-against 14.88 — with the caveat that global calibrates on 64 prompts and
-sequential on 1 per block, so the mode effect is not isolated. The older numbers
-that pinned `sequential` (15.33 against 12.79) came from a 254-layer, 16-prompt
-run and no longer apply; the two Anima presets still pin `sequential` and are
-due a re-check. [calibration.md](calibration.md) has the table and its caveats.
+against 14.88 — with the caveat that global calibrates on 64 prompts and the
+sequential arm on 1 per block (`per_block: 1`), so the mode effect is not
+isolated. The older numbers that pinned `sequential` (15.33 against 12.79) came
+from a 254-layer, 16-prompt run and no longer apply; the two Anima presets still
+pin `sequential` and are due a re-check. [calibration.md](calibration.md) has
+the table and its caveats.
+
+The sequential presets also pin `per_block: 1` explicitly: `per_block` omitted
+now means every prompt in the file, and 1 preserves the previous implicit
+default the presets were using. That is not a claim that 1 is best, and
+it is not always the measured setting — anima-turbo's 16.72 dB headline was
+measured with `--per-block 2`
+([spec_docs/14-keep-list.md](../spec_docs/14-keep-list.md)), so reproducing
+that exact number needs `per_block: 2`; switching the preset to 2 is a separate
+decision. `per_block: 1` is a practical trade-off — the results disagree by
+model and bit width
+([spec_docs/04-ptq.md](../spec_docs/04-ptq.md#prompts-per-block-more-is-worse),
+[spec_docs/10-calibration-sensitivity.md](../spec_docs/10-calibration-sensitivity.md),
+[spec_docs/benchmarks.md](../spec_docs/benchmarks.md)).
 
 ## Writing your own
 
@@ -77,5 +91,5 @@ Two rules that keep a config honest:
   thing a per-layer error ranking will throw away
   (`spec_docs/14-keep-list.md`).
 
-`configs/experiments/` keeps the configs that produced the numbers in
+`spec_docs/benchmarks/configs/` keeps the configs that produced the numbers in
 `spec_docs/`. They are records, not recommendations.

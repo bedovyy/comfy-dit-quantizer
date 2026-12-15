@@ -20,8 +20,13 @@ blocked columns, `Hinv = cholesky_inverse(cholesky(H + λI))`, then per column
 | 5 | one pass per block | sequential propagation by default | the reference implementation (`llama.py`) re-runs the layer per group and replaces weights in place, so later groups see the quantized prefix. Measured: 32-prompt mean 15.33 vs 14.46 for one-shot |
 
 `--per-block` (prompts per calibration group) is ours; the reference uses 128
-sequences per block. More prompts measured worse here (1 → 4 → 8 prompts per
-block gave 15.33 → 14.52 → 13.76), so the default is 1.
+sequences per block. More prompts measured worse here at w4a4 (1 → 4 → 8 prompts
+per block gave 15.33 → 14.52 → 13.76), but at int8 on base 1.0 it went the
+other way (+0.8 dB at 4), so `per_block` is a per-model knob. The default is
+every prompt in the resolved prompt file (`null` = auto); the sequential
+presets pin `per_block: 1` explicitly to preserve the previous implicit default.
+Measured settings vary by preset and model — anima-turbo's 16.72 dB headline
+used `per_block: 2` (see `14-keep-list.md`).
 
 ## LDLQ — Chee et al., arXiv:2307.13304
 
@@ -52,7 +57,7 @@ linear in the error and lands in the column loop as one more matrix,
 | 4 | no bound on the correction | capped at half a quantization step | the derivation assumes an unbounded grid. On blocks 13-15 the minimiser sits outside the grid and the loop ran away (sqnr −12 dB); with the cap the loop stays in range (worst layer 28.15 dB) |
 | 5 | layer-by-layer propagation assumed | 6 dependency stages per block (qkv, out, qkv, out, mlp1, mlp2) | at block granularity `ΔX` is exactly 0 and GPTAQ reduces to GPTQ, byte-identical checkpoints |
 | 6 | dead-column neutralisation (gptqmodel rewrites the diagonal and zeroes the weight column) | not needed | a column of `X` that is zero in every sample zeroes that row of `H`, so the row of the triangular factor above the diagonal is zero too and `err * U[j, :]` is zero whatever `err` is. Measured: 591 dead columns in `blocks.3.mlp.layer2`, and neutralising the diagonal changed 0 of 280 layers -- in both modes. gptqmodel needs it because its loop indexes the dense inverse |
-| 7 | `H` from the input the block sees | same, taken at the block's entry | per-stage `H` produced near-singular matrices on the same blocks; the entry pass is the quantized-side input the objective is written on |
+| 7 | `H = X_qᵀX_q` from the quantized-side stage input, with `dXXT = (X_ref − X_q)ᵀX_q` in the same pass | same: per dependency stage, `H` and `dXXT` accumulated together on the quantized-side input | the objective needs both on the same `X_q`. An earlier build reused one `H` from the block-entry pass for every stage — a stabilized deviation, not the paper's `H` (it was there because per-stage `H` had gone near-singular; the GPU check in `04-ptq.md` did not reproduce that failure on z_image or Anima blocks 13-15, but end-to-end quality still needs re-measurement). `X_ref` is still the block-entry input, not the full-precision model's, so the delta covers within-block drift only |
 
 ## The caveat that explains the end-to-end results
 

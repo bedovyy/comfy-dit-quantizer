@@ -27,7 +27,7 @@ for set in default-64 calib-photo-64 calib-illustration-64; do
       if [ -f "$out" ]; then echo "SKIP $tag"; continue; fi
       echo "START $tag $(date +%T)"
       env -u COMFYUI_PATH $P quantize.py --comfyui $C \
-        configs/experiments/${cfgp}-${a}.yaml $M $out \
+        spec_docs/benchmarks/configs/${cfgp}-${a}.yaml $M $out \
         --prompts $B/prompts/${set}.txt \
         --metrics-json $B/json/${tag}.json \
         --dump-resolved-config $B/json/${tag}-resolved.json \

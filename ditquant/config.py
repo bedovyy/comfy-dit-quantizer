@@ -61,7 +61,7 @@ CALIBRATION_KEYS = {
 CALIBRATION_MODES = ("sequential", "global")
 CALIBRATION_DEFAULTS = {
     "mode": "global",
-    "per_block": 1,
+    "per_block": None,
     "steps": 8,
     "resolution": 512,
     "max_gb": 8,
@@ -183,8 +183,13 @@ def _check_calibration(cal) -> None:
             f"calibration.mode: {mode!r} not in {list(CALIBRATION_MODES)}"
         )
     per_block = cal.get("per_block", CALIBRATION_DEFAULTS["per_block"])
-    if not isinstance(per_block, int) or isinstance(per_block, bool) or per_block < 1:
-        raise ConfigError("calibration.per_block: expected an integer >= 1")
+    if per_block is not None and (
+        not isinstance(per_block, int) or isinstance(per_block, bool) or per_block < 1
+    ):
+        raise ConfigError(
+            "calibration.per_block: expected an integer >= 1, or null for all "
+            "prompts in the file (auto)"
+        )
     dtype = cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"])
     if dtype not in ("fp16", "fp32"):
         raise ConfigError(f"calibration.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']")

@@ -118,7 +118,7 @@ run costs, and what the measurements say; this is the schema.
 | key | default | meaning |
 |---|---|---|
 | `mode` | `global` | `global` collects the Hessians in one pass over the clean model; `sequential` collects them block by block, on the blocks already quantized. `gptaq` requires `sequential`. |
-| `per_block` | `1` | Prompts per block in sequential mode. |
+| `per_block` | all prompts in the resolved file (`null` = auto) | Prompts per block in sequential mode. Omitted or `null` means every prompt in the resolved prompt file (N), so calibration costs about N times the `per_block: 1` arm. The sample count is `blocks x per_block x steps`. |
 | `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type. |
 | `vae.path` | from the checkpoint | VAE, needed only when the comparison tools render images. |
 | `prompts` | bundled set | Text file, one prompt per line. A relative path is resolved next to the config first. |
@@ -145,7 +145,9 @@ UTC timestamp, source file name (never a path), the scale and algorithm, the
 attention backend ComfyUI ran, the rules, and the calibration inputs (prompt
 file name, CLIP type, steps, resolution, mode, per_block, damp, block, carry,
 trust, alpha). It is enough to reproduce a build without recording where the
-machine kept its files.
+machine kept its files. `per_block` in that record is the integer actually
+used: with `per_block` omitted (`null`, auto) the sequential run writes the
+resolved prompt count N, not `null`.
 
 `attention` is worth watching when two builds of one config disagree. ComfyUI
 picks its kernel when it imports, and the choice is not numerically neutral:

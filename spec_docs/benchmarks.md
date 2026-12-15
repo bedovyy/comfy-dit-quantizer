@@ -3,13 +3,21 @@
 Every number here is meant to be reproducible: the commit that produced it, the
 prompt files (with hashes), the eval spec, the config, the command line, the
 raw metric JSON and the per-block stage log are in this repository
-(`benchmarks/data/`, `benchmarks/results/`). The model checkpoints and ComfyUI
-are not — they live on the test machine.
+(`benchmarks/data/`, `benchmarks/results/`, `benchmarks/configs/`). The model
+checkpoints and ComfyUI are not — they live on the test machine.
 
 These numbers measure fidelity to the FP model's own output (latent SNR and
 pixel PSNR/SSIM/LPIPS against the unquantized model on the same 16 samples),
 not aesthetic quality or text alignment. 16 samples, one run per arm: no
 confidence intervals, no repeat runs, no paired test.
+
+> **GPTAQ rows are pre-stage-H-fix.** The GPTAQ numbers below (both α sweeps)
+> were produced by the earlier implementation that reused one block-entry `H`
+> for every stage. The current code measures `H = X_qᵀX_q` per dependency stage
+> on the quantized-side input, together with `dXXT` in the same pass. Those
+> numbers are not directly comparable with the current implementation: the α
+> optimum and the quality ranking have to be re-measured after the fix. The
+> GPTQ and LDLQ rows (including the global comparison) are not affected.
 
 ## Data
 
@@ -57,14 +65,14 @@ the file it came from.
 
 ### z_image_turbo, int8_convrot, GPTAQ sequential, α sweep (2026-12-15)
 
-Configs `configs/experiments/z-image-gptaq-a*.yaml` (commit `76dde57`), built
+Configs `benchmarks/configs/z-image-gptaq-a*.yaml` (commit `76dde57`), built
 with the code at `eab2705` (model `z_image_turbo_bf16.safetensors` sha256_16
 `8ce44ec6b396ccc3`).
 Calibration: sequential, per_block 1, damp 0.01, block 128, carry, trust on,
 8 steps, 1024 px, clip qwen_3_4b (lumina2). The prompt file has 64 prompts, but
 per_block 1 means each block's Hessian is built from one prompt per pass — a
 one-prompt H, not a 64-prompt H — and the α=0 arm is sequential GPTQ with that
-block-entry H, not global GPTQ.
+block-entry H (the pre-fix GPTAQ H — see the note at the top), not global GPTQ.
 Stages: 5 per block, all `via order` (the probe; no architecture yaml matched)
 — see `benchmarks/results/stages-z-image-default-64-a1.txt`.
 Evaluation: 16 samples (8 tag + 8 natural-language) from the 32×2 native spec,
@@ -86,7 +94,7 @@ Guard: 180 layers in scope, 30 skipped (stage 0 has no delta), 150 evaluated;
 
 ### flux-2-klein-4b, int8_convrot, GPTAQ sequential, α sweep (2026-12-15, at 1024 px)
 
-Configs `configs/experiments/flux2-klein-gptaq-a*.yaml` (commit `76dde57`),
+Configs `benchmarks/configs/flux2-klein-gptaq-a*.yaml` (commit `76dde57`),
 built with the code at `b7a1290` (model `flux-2-klein-4b.safetensors`
 sha256_16 `ec3d4e733a771f61`).
 Calibration: sequential, per_block 1, damp 0.01, block 128, carry, trust on,
@@ -133,7 +141,7 @@ Calibration prompts are the prefixes the sequential arms actually drew with
 per_block 1 (`calib-default-30.txt` / `calib-default-25.txt`), so the prompt
 pool matches; the Hessian source is still different (global: one pass over all
 layers; sequential: block-entry H after the earlier blocks are quantized).
-Configs `configs/experiments/*-gptq-global.yaml`, `groups:
+Configs `benchmarks/configs/*-gptq-global.yaml`, `groups:
 4` / `3` because the Hessians (18.3 GB / 16.2 GB) do not fit one GPU pass next
 to the model and clip. Raw JSONs:
 `benchmarks/results/*-gptq-global-{eval,build}.json`.

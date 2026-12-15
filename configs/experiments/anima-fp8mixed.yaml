@@ -1,5 +1,0 @@
-scope: ["net.blocks.", "diffusion_model.blocks."]
-default: "nvfp4"
-rules:
-  - {match: ["blocks.0.", "blocks.1.", "adaln_modulation", "v_proj"], policy: "keep"}
-  - {match: ["q_proj", "k_proj", "output_proj", ".mlp"], policy: "float8_e4m3fn"}

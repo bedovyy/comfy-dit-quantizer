@@ -31,15 +31,21 @@ class ParseTest(unittest.TestCase):
 
         cfg = parse({"calibration": {"steps": 4}}, "t")
         self.assertEqual(calibration_settings(cfg)["mode"], "global")
-        self.assertEqual(calibration_settings(cfg)["per_block"], 1)
+        # None means "auto": all prompts in the resolved prompt file.
+        self.assertIsNone(calibration_settings(cfg)["per_block"])
 
     def test_calibration_mode_is_checked(self):
         with self.assertRaises(ConfigError):
             parse({"calibration": {"mode": "blocks"}}, "t")
 
     def test_calibration_per_block_must_be_positive(self):
-        with self.assertRaises(ConfigError):
-            parse({"calibration": {"per_block": 0}}, "t")
+        for bad in (0, -1, True, 1.5, "2"):
+            with self.assertRaises(ConfigError):
+                parse({"calibration": {"per_block": bad}}, "t")
+        # null is "auto": all prompts in the resolved prompt file.
+        cfg = parse({"calibration": {"per_block": None}}, "t")
+        self.assertIsNone(cfg.calibration["per_block"])
+        self.assertEqual(parse({"calibration": {"per_block": 3}}, "t").calibration["per_block"], 3)
 
     def test_rtn_frozen_is_a_calibration_key(self):
         # pipeline.py reads it and both docs list it; it was missing from the

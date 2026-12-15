@@ -153,3 +153,39 @@ def test_shipped_anima_yaml_places_every_anima_layer():
     assert len(got) == 6
     assert [i[0].split(".")[-1] for i in got[0]] == ["q_proj", "k_proj", "v_proj"]
     assert [i[0].split(".")[-1] for i in got[5]] == ["layer2"]
+
+
+def test_a_stage_measures_h_and_delta_on_the_same_quantized_input():
+    """GPTAQ's stage pair comes from one pass on the quantized-side input.
+
+    The reference is the block-entry capture; once an earlier stage has been
+    quantized (here: the q/k weights are changed) the input `out` sees differs
+    from it, and H and dXXT must both be measured on the new input.
+    """
+    from ditquant.pipeline import _stage_hessian
+    from ditquant.ptq.hooks import NativeCapture
+
+    torch.manual_seed(0)
+    block = _Block(8)
+    model = _Model(_Net(block))
+    x = torch.randn(4, 8)
+    names = ("q", "k", "out", "w1", "w2")
+    shapes = {f"blocks.0.{n}": (8, 8) for n in names}
+    group = _group(names)
+
+    cap = NativeCapture(shapes)
+    cap.attach(model)
+    block(x)
+    native = cap.finish()
+
+    with torch.no_grad():
+        block.q.weight.mul_(0.5)
+        block.k.weight.mul_(0.5)
+        out_in = (block.q(x) + block.k(x)).reshape(-1, 8)
+    ref = native["blocks.0.out"][0]
+
+    stage = [item for item in group if item[0] == "blocks.0.out"]
+    H, dXXT = _stage_hessian(stage, model, native, lambda: block(x), 1 << 30, device="cpu")
+
+    assert torch.allclose(H["blocks.0.out"], out_in.T @ out_in, atol=1e-4)
+    assert torch.allclose(dXXT["blocks.0.out"], (ref - out_in).T @ out_in, atol=1e-4)

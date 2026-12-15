@@ -87,17 +87,18 @@ calibration:
   mode: global            # default; one pass over the clean model
 ```
 
-`mode: global` takes about five minutes for a 1.2B model and measured 16.7 dB
-on v1.2b; `mode: sequential` quantizes block by block on top of the already
-quantized prefix, takes about 26 minutes, and measured 16.6 dB on a different
-calibration prompt set. RTN on the same model is 14.55 dB and takes six seconds,
-which is why the quick start above does not calibrate.
+`mode: global` takes about five minutes for a 1.2B model and measured 16.17 dB
+with `gptq` (15.89 dB with `ldlq`) on v1.2b; `mode: sequential` quantizes block
+by block on top of the already quantized prefix, takes about 26 minutes at
+`per_block: 1`, and measured 15.46 dB with `gptq` (14.88 dB with `ldlq`). RTN on
+the same model is 14.96 dB and takes six seconds, which is why the quick start
+above does not calibrate.
 
-The one rule worth knowing before you pick: `gptq` with `mode: global` measured
-**worse than RTN** (12.79 dB) — use sequential for it. LDLQ is the opposite:
-global is faster than sequential and about 1 dB better than RTN, while
-sequential LDLQ measures the same as RTN. [docs/calibration.md](docs/calibration.md) has the numbers, the
-option table and the cost of a bundle.
+On this model `mode: global` is the better mode for both `gptq` and `ldlq`
+(16.17 vs 15.46 dB, 15.89 vs 14.88 dB); sequential LDLQ measures about the same
+as RTN. `gptaq` runs only in sequential — a global pass has no delta.
+[docs/calibration.md](docs/calibration.md) has the numbers, the option table and
+the cost of a bundle.
 
 A calibration bundle is format-independent, so a sweep should measure once.
 `--hessian-dir` is a cache: a run reuses the bundle its settings name and
@@ -138,7 +139,7 @@ Only calls the CLI as a subprocess. Form → validation → run-log streaming.
 | `spec_docs/10`~`14` | calibration sensitivity, 3-way comparison, keep-list, speed gate |
 
 `spec_docs/` holds why things were built this way and the measurements that justify them.
-The configs used for the measurements are in `configs/experiments/`.
+The configs used for the measurements are in `spec_docs/benchmarks/configs/`.
 
 ### Tools
 

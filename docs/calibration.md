@@ -28,7 +28,7 @@ read the same variable.
 |---|---|---|---|
 | `rtn` | no calibration: per-row scales, no second moments | 6 s | 14.96 dB |
 | `global` (default) | one pass over the clean model, all layers at once | 5.3 min calibrate + 1.4 min quantize | 15.89 dB |
-| `sequential` | one pass per block, on a model that already holds the earlier quantized blocks | ~26 min | 14.88 dB |
+| `sequential` | one pass per block, on a model that already holds the earlier quantized blocks | ~26 min at `per_block: 1` (×N with all N prompts, the default) | 14.88 dB |
 
 Measured on anima-turbo-v1.2b, the 280-layer catch-all selection, 64 calibration
 prompts at 1024 px, against the unquantized model on 32 held-out prompts: same
@@ -40,10 +40,16 @@ over. Details and the per-prompt spread are in
 
 **Mode comparison needs matched prompts and noise.** Both modes draw a prompt
 with `seed` equal to its position in the block's sample (`n`). Sequential walks
-the list with `(block * per_block) % len(prompts)`, so only `per_block: 64`
-(the whole list) reproduces global's exact `(prompt, seed)` pairs; with the
-default `per_block: 1` each block sees one prompt with seed 0, and a
-global-vs-sequential gap then mixes the source of `H` with that difference.
+the list with `(block * per_block) % len(prompts)`. With `per_block` omitted
+(its default: every prompt in the file, N) `start` is always 0, so every block
+sees the same `(prompt, seed)` pairs as global and the modes are compared on
+the same calibration pairs. With an explicit `per_block: 1` each block sees one
+prompt with seed 0, and a global-vs-sequential gap then mixes the source of `H`
+with that difference. The measured numbers above used the explicit
+`per_block: 1` arm; `spec_docs/benchmarks.md` has matched prompt-pool
+comparisons on z_image and flux2 — same prompt pool, but the per-block sample
+count still differs (30/25 prompts per layer for global, 1 per block for
+sequential).
 
 What the three numbers actually say, since the means hide it:
 
@@ -61,9 +67,11 @@ What the three numbers actually say, since the means hide it:
 gptq measures 16.17 dB against 15.46 sequential — the best int8 arm measured so
 far ([spec_docs/04-ptq.md](../spec_docs/04-ptq.md)). An earlier 12.79 dB figure
 in this file came from a 16-prompt, 254-layer run before the current fixes and is
-not comparable; it is still quoted there only as a warning. The comparison also
-mixes prompt count (64 global, 1 per block sequential), so the mode effect on
-its own has not been isolated.
+not comparable; it is still quoted there only as a warning. The sequential arm
+was measured with an explicit `per_block: 1` (the old implicit default), so it
+saw one prompt per block while global saw all 64; with the current default
+(`per_block` omitted = all prompts) the two modes use the same `(prompt, seed)`
+pairs and the prompt-count difference is gone.
 
 ## What each algorithm can run in
 
@@ -75,8 +83,11 @@ its own has not been isolated.
 | `gptaq` | refused by `validate_plan`: a global pass has no delta | yes | no — sequential builds its own per block |
 
 - `--calibrate-only` needs `calibration.hessian_dir` (or `--hessian-dir`) and
-  `mode: global`; the bundle is keyed by the config identity (selection, policy,
-  prompts, steps, resolution), so changing any of them writes a new file.
+  `mode: global`; the bundle key covers the inputs that change the matrices —
+  the source checkpoint, the layer selection and shapes, the text encoder,
+  steps, resolution and the prompts — so changing any of them writes a new
+  file. The policy (format) and the algorithm are not in the key: one bundle
+  serves every format and algorithm for that model.
 - `sequential` refuses both `--calibrate-only` and `calibration.hessian_dir`.
 - `gptaq` ignores `calibration.actorder` — the correction has no column
   permutation.
@@ -85,21 +96,24 @@ its own has not been isolated.
 the partially quantized model produces, which exists block by block; a global
 run has no delta at all, so it is refused rather than quietly becoming `gptq`.
 Sequential measures its own Hessians, so `calibration.hessian_dir` does not
-apply. Two limits worth knowing before reading a number: the delta is measured
-between the block's entry and each stage's input, so it covers drift *inside*
-the block, not the error the block inherited from quantized upstream layers —
-narrower than the paper, which measures against full-precision inputs, because
-keeping those for 280 layers would take tens of GB. And the reference is kept in
-fp16, so the delta carries about three significant digits. `calibration.actorder`
-does not apply to `gptaq`: the correction has no column permutation.
+apply. Each dependency stage measures its own pair in one pass on the same
+quantized-side input `X_q`: `H = X_qᵀX_q` and `dXXT = (X_ref − X_q)ᵀX_q`
+(paper Alg. 2, eqs. 9–11); `H` and `dXXT` are never taken from different
+inputs. `X_ref` is the block's entry input, not the full-precision model's
+input, so the delta covers drift *inside* the block and not the error the block
+inherited from quantized upstream layers — narrower than the paper, which
+measures against full-precision inputs, because keeping those for 280 layers
+would take tens of GB. The reference is kept in fp32, so the delta carries full
+single-precision digits. `calibration.actorder` does not apply to `gptaq`: the
+correction has no column permutation.
 
 **Stages are inferred, not hardcoded.** A block is quantized stage by stage so
 each stage's delta is non-zero; a block quantized in one shot has a zero delta
 and `gptaq` returns plain GPTQ. The stage order comes from
 `ditquant/architectures/<family>.yaml` when a file exists for the source
 (`anima.yaml` pins the six Anima stages), otherwise from the execution order of
-the block's linear layers recorded during the Hessian pass (layers sharing an
-input tensor share a stage). A one-stage block, or a block whose delta stays
+the block's linear layers recorded during the native/probe pass (layers sharing
+an input tensor share a stage). A one-stage block, or a block whose delta stays
 zero, logs a warning. Details: [spec_docs/15-stage-inference.md](../spec_docs/15-stage-inference.md).
 
 ## Options
@@ -109,14 +123,14 @@ Everything below lives under `calibration:` and every key is optional.
 | key | default | meaning |
 |---|---|---|
 | `mode` | `global` | `global` or `sequential`; see above. |
-| `per_block` | `1` | Prompts per block in sequential mode. The sample count is `blocks x per_block x steps`, so this multiplies the calibration time. |
+| `per_block` | all prompts in the resolved file (`null` = auto) | Prompts per block in sequential mode. The sample count is `blocks x per_block x steps`. Omitted or `null` uses every prompt in the file (N), so calibration costs about N times the `per_block: 1` arm. `per_block: 1` is a measured practical trade-off — results disagree by model and bit width ([spec_docs/04-ptq.md](../spec_docs/04-ptq.md#prompts-per-block-more-is-worse), [spec_docs/10-calibration-sensitivity.md](../spec_docs/10-calibration-sensitivity.md), [spec_docs/benchmarks.md](../spec_docs/benchmarks.md)). |
 | `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type, e.g. `qwen_image` or `flux2`. |
 | `vae.path` | from the checkpoint | VAE, needed only by the comparison tools that render images. |
 | `prompts` | bundled 64 | Text file, one prompt per line. Blank lines and `#` comments are skipped. A relative path is resolved next to the config first. |
 | `steps` | `8` | Sampling steps during calibration. |
 | `resolution` | `512` | Calibration resolution in pixels. |
 | `folders` | ComfyUI's own | Folder overrides, e.g. `{diffusion: [unet]}`. |
-| `hessian_dir` | unset | Directory of bundles: reuse the one this run's settings name, measure it when it is missing. Unset means a temporary file, deleted when the run ends. |
+| `hessian_dir` | unset | Directory of bundles (`mode: global` only; sequential refuses it): reuse the one this run's settings name, measure it when it is missing. Unset means a temporary file, deleted when the run ends. |
 | `max_gb` | `8` | RAM cap for the Hessians. Above it, calibration splits into passes. |
 | `groups` | automatic | Number of passes, overriding the automatic split. |
 | `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |
@@ -165,10 +179,13 @@ calibration:
   prompts: prompts/anima-calib.txt
   steps: 8
   resolution: 1024
-  hessian_dir: hessians/
   max_gb: 16
   actorder: true
 ```
+
+`hessian_dir` is not in that block on purpose: `mode: sequential` refuses it,
+because each block's Hessian describes the already-quantized prefix of that run
+(see "The bundle cache" below — bundles are for `mode: global`).
 
 Anything here can be overridden for one run without editing the file:
 
@@ -214,7 +231,7 @@ already-quantized prefix, so its Hessians describe that run and nothing else.
 
 | | |
 |---|---|
-| time | ~5 min global, ~26 min sequential for a 1.2B model on a 5090 with the bundled 64 prompts at 1024 px. Scales with `prompts x steps x resolution`. |
+| time | ~5 min global, ~26 min sequential at `per_block: 1` for a 1.2B model on a 5090 with the bundled 64 prompts at 1024 px; sequential with `per_block` omitted (all 64 prompts per block) is about 64x that. Global scales with `prompts x steps x resolution`, sequential with `blocks x per_block x steps x resolution`. |
 | disk | the bundle is one matrix per layer, `in_features² x 2` bytes at `hessian_dtype: fp16`. An int8 build of a 1.2B model is 3.1 GB; `fp32` doubles it. Each distinct set of calibration settings keeps its own file. |
 | RAM | `max_gb` (8 by default) caps the accumulators; above it the run splits into `groups` passes and re-runs the sampler for each. |
 
@@ -249,12 +266,25 @@ quantizes fewer layers than the bundle holds is using a valid subset.
 
 ## Prompts
 
-The bundled set is 64 natural-language captions, and the sample count is
-`blocks x per_block x steps` — the file only decides which prompts get drawn. A
-longer file therefore buys diversity at no extra cost, which is why 64 ship.
+The bundled set is 64 natural-language captions. What the file's length costs
+depends on `per_block`:
 
-Raising `per_block` is the opposite: it averages the Hessian over more prompts
-than any single one actually has, and at w4a4 it measured worse at every step
-(1 > 4 > 8 prompts per block). At int8 on base 1.0 it went the other way, +0.8 dB
-at `per_block: 4`. The two results disagree, so the default stays at 1 and the
-only honest advice is to measure on your own model before raising it.
+- With an explicit `per_block`, the file length is free: the sample count is
+  `blocks x per_block x steps` and the file only decides which prompts get
+  drawn, so a longer file buys diversity at no extra cost (which is why 64
+  ship).
+- With `per_block` omitted (the default, all prompts in the file), the file
+  length *is* `per_block`: every block sees the whole file, so calibration
+  costs about N times the `per_block: 1` arm — and GPTAQ runs that pass once
+  per stage, so it costs more still. A 64-prompt file is 64x the one-prompt
+  arm.
+
+Raising `per_block` averages the Hessian over more prompts than any single one
+actually has, and at w4a4 it measured worse at every step (1 > 4 > 8 prompts
+per block). At int8 on base 1.0 it went the other way, +0.8 dB at
+`per_block: 4`. The results disagree by model and bit width, so `per_block: 1`
+is kept as an explicit practical trade-off in the sequential presets
+([spec_docs/04-ptq.md](../spec_docs/04-ptq.md#prompts-per-block-more-is-worse),
+[spec_docs/10-calibration-sensitivity.md](../spec_docs/10-calibration-sensitivity.md),
+[spec_docs/benchmarks.md](../spec_docs/benchmarks.md)); the default is every
+prompt in the file.

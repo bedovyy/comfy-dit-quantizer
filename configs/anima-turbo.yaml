@@ -15,17 +15,23 @@ rules:
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
 algorithm: ldlq
 calibration:
-  # Block-by-block, which is how the 16.72 dB below was measured. `mode: global`
-  # is one pass over the clean model: about 5 minutes instead of 26, and within
-  # 0.15 dB on v1.2b (docs/calibration.md).
+  # Block-by-block, which is how the 16.72 dB below was measured (with
+  # --per-block 2; this preset pins 1 to keep the previous implicit default).
+  # `mode: global` is one pass over the clean model: about 5 minutes instead of
+  # 26 at per_block 1, and measured 15.89 vs 14.88 dB for ldlq on the 280-layer
+  # selection (docs/calibration.md).
   mode: sequential
+  # Preserves the previous implicit default; omit to use all prompts in the
+  # file (which costs that many times more). See spec_docs/benchmarks.md.
+  per_block: 1
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image
   vae:
     path: qwen_image_vae.safetensors
-  # Optional: the 64 bundled natural-language prompts are the default, and file
-  # length costs nothing (only per_block and steps do).
+  # Optional: the 64 bundled natural-language prompts are the default. With
+  # per_block set, file length costs nothing (only per_block and steps do);
+  # without it, every prompt in the file is used per block.
   # prompts: my-prompts.txt
   steps: 8
   resolution: 1024

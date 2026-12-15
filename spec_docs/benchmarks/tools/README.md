@@ -8,7 +8,7 @@ They are kept as documentation evidence, not as user-facing tools: paths are
 absolute to that machine, they assume the repo checkout at `~/Projects/cdq-htest`
 and the benchmark directory at `/ai/ditquant/bench`.
 
-- `build_sweep.sh` — z_image + flux2 GPTAQ α sweep builds (configs in `configs/experiments/`)
+- `build_sweep.sh` — z_image + flux2 GPTAQ α sweep builds (configs in `spec_docs/benchmarks/configs/`)
 - `eval_zimage.sh` — z_image latent + pixel eval over the 12 arms
 - `eval_flux2.sh` — flux2 latent-only eval (first run, 2048 px, superseded)
 - `flux2_sweep1024.sh`, `eval_flux2_1024.sh` — the flux2 re-run at 1024 px

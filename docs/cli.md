@@ -40,7 +40,7 @@ model on real prompts and records the second moment of each linear layer's input
 | option | meaning |
 |---|---|
 | `--mode {sequential,global}` | Overrides `calibration.mode`. `global` is one pass over the clean model; `sequential` is block by block, on the blocks already quantized. Default: the config's value, `global` when it sets none. |
-| `--per-block N` | Prompts per block in sequential mode. Overrides `calibration.per_block`, default 1. |
+| `--per-block N` | Prompts per block in sequential mode. Overrides `calibration.per_block`; default: all prompts in the resolved prompt file (auto). |
 | `--calibrate-only` | collect the Hessians, write nothing but the bundle. Takes `CONFIG SRC` and no DST, and needs `--hessian-dir`. |
 | `--hessian-dtype {fp16,fp32}` | bundle storage. Overrides `calibration.hessian_dtype`; `fp32` doubles the file. |
 | `--hessian-dir DIR` | directory of bundles: reuse the one this run's calibration settings name, measure it when it is missing. Overrides `calibration.hessian_dir`. |

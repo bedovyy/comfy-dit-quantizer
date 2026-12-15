@@ -84,7 +84,7 @@ Stop. The proposal traded quality for speed; there is no speed to trade. Pure
 int8_convrot is both the fastest and the most accurate option measured, and
 int8 already delivers 1.53× over bf16 — the actual speed story of this project.
 
-`configs/anima-base10-mixed-{quarter,half}.yaml` are kept as the record of the
+`spec_docs/benchmarks/configs/anima-base10-mixed-{quarter,half}.yaml` are kept as the record of the
 experiment. They are not presets and should not be offered to users.
 
 ## What would reopen this

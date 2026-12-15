@@ -26,9 +26,11 @@ flux2 runs could not have shown an alpha effect.
    `z_image_turbo_bf16` -> `z_image.yaml`, `flux2-klein-4b` -> `flux2.yaml`.
    Each stage is a list of regular expressions matched against the full layer
    name. A file that leaves a layer unplaced is ignored for that block.
-2. **The execution-order probe** (`StageProbe`) — attached next to the Hessian
-   and native-input hooks during the block-entry pass, so it costs no extra
-   forward. It records the order in which the block's linear layers run and the
+2. **The execution-order probe** (`StageProbe`) — used only by the GPTAQ path,
+   where it is attached next to `NativeCapture` during the block-entry
+   native/probe pass, so it costs no extra forward. GPTQ and LDLQ run a single
+   `HessianCollector` pass and never build stages. It records the order in
+   which the block's linear layers run and the
    `id()` of the input tensor each one received (the tensors are kept alive
    until the pass ends so the id cannot be reused). A layer whose input is the
    same tensor as an earlier layer's input does not depend on it and joins its

@@ -10,13 +10,25 @@ because that is what the kernel at inference time will do with them.
 
 ## Install
 
-Python 3.12, torch with CUDA, `safetensors`, `pyyaml`, and a ComfyUI checkout
-(the model classes and the text encoder are loaded from it).
+Run it with ComfyUI's own Python environment: the quantizer writes
+`comfy_kitchen` layouts, and `comfy_kitchen` ships inside ComfyUI's venv rather
+than from an index, so a fresh venv with only `pip install -e .` has no
+formats. The other dependencies are Python 3.12, torch with CUDA, `safetensors`
+and `pyyaml`.
 
 ```bash
-python -m venv .venv && . .venv/bin/activate
+# with ComfyUI's interpreter active
 pip install -e .
 ```
+
+`--help` and `--version` work on an interpreter without torch; a build needs
+`comfy_kitchen`. What else it needs depends on the algorithm:
+
+- **RTN** (a config with no `algorithm`, or `--policy`): no ComfyUI checkout and
+  no text encoder — only the source checkpoint.
+- **Calibration** (`gptq`, `ldlq`, `gptaq`): a ComfyUI checkout (`COMFYUI_PATH`
+  or `--comfyui`), a text encoder and a CLIP type in the config; see
+  [calibration.md](calibration.md).
 
 ## Run
 
@@ -49,7 +61,7 @@ read before installing anything.
 | [formats.md](formats.md) | the twelve policies, the three reserved names, and what ComfyUI loads |
 | [presets.md](presets.md) | the configs that ship, and how to pick one |
 | `spec_docs/` | why it is built this way, with the measurements behind each choice |
-| `configs/experiments/` | the configs that produced those measurements |
+| `spec_docs/benchmarks/configs/` | the configs that produced those measurements |
 
 ## Tests
 

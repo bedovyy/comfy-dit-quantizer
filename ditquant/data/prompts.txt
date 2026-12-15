@@ -4,10 +4,12 @@
 #
 # 64 prompts in eight categories. The count matters more than it looks: the
 # pipeline draws `per_block` prompts per block and walks this list with
-# `(block * per_block) % len(prompts)`, so a longer list is more distinct
-# activations at no extra cost. Measured on Anima base 1.0 at int8: holding the
-# sample count fixed, going from 20 to 64 distinct prompts was worth +0.46 dB
-# end to end, and 4x the samples was worth +0.78 dB.
+# `(block * per_block) % len(prompts)`. With an explicit `per_block`, a longer
+# list is more distinct activations at no extra cost; with `per_block` omitted
+# (the default) every prompt in the file is used per block, so the list length
+# sets the cost. Measured on Anima base 1.0 at int8 with per_block set: holding
+# the sample count fixed, going from 20 to 64 distinct prompts was worth
+# +0.46 dB end to end, and 4x the samples was worth +0.78 dB.
 #
 # The categories exist because a character-portrait set alone leaves whole
 # regimes uncalibrated: legible text, material response, cast shadows and
