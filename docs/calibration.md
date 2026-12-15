@@ -38,6 +38,13 @@ in a different order (global 16.71, sequential 16.57, rtn 14.55) and do not carr
 over. Details and the per-prompt spread are in
 [spec_docs/04-ptq.md](../spec_docs/04-ptq.md#what-sequential-buys-on-32-danbooru-prompts).
 
+**Mode comparison needs matched prompts and noise.** Both modes draw a prompt
+with `seed` equal to its position in the block's sample (`n`). Sequential walks
+the list with `(block * per_block) % len(prompts)`, so only `per_block: 64`
+(the whole list) reproduces global's exact `(prompt, seed)` pairs; with the
+default `per_block: 1` each block sees one prompt with seed 0, and a
+global-vs-sequential gap then mixes the source of `H` with that difference.
+
 What the three numbers actually say, since the means hide it:
 
 - **Global LDLQ over RTN: +0.93 dB**, median +0.75. But it wins on only 16 of 32

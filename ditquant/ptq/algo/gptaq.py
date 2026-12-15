@@ -53,6 +53,32 @@ import torch
 
 from .base import Algorithm, hessian_pair
 
+# Per-build counters for the two decisions that sit between alpha and the
+# output: the objective guard (accept fixed vs plain) and the trust-region cap.
+# Read by the pipeline at the end of a sequential build; without them an alpha
+# sweep cannot tell an alpha effect from a guard or cap effect.
+STATS = {"skipped": 0, "accepted": 0, "rejected": 0, "capped": 0, "candidates": 0}
+
+
+def reset_stats() -> None:
+    for k in STATS:
+        STATS[k] = 0
+
+
+def stats_line() -> str | None:
+    tried = STATS["accepted"] + STATS["rejected"]
+    if not tried and not STATS["skipped"]:
+        return None
+    total = tried + STATS["skipped"]
+    acc = 100.0 * STATS["accepted"] / tried if tried else 0.0
+    cap = 100.0 * STATS["capped"] / STATS["candidates"] if STATS["candidates"] else 0.0
+    return (
+        f"gptaq guard: layers={total} accepted={STATS['accepted']} "
+        f"rejected={STATS['rejected']} ({acc:.0f}% accepted), "
+        f"skipped={STATS['skipped']} (no delta), "
+        f"trust_capped={STATS['capped']}/{STATS['candidates']} ({cap:.0f}%)"
+    )
+
 
 def _sqrt_of_inverse(Hinv: torch.Tensor) -> torch.Tensor:
     """L with Hinv = L Lᵀ, so that ΔXXᵀ L Lᵀ = ΔXXᵀ Hinv is dimensionless."""
@@ -151,9 +177,11 @@ class GPTAQ(Algorithm):
         """
         if step is None or not self.trust:
             return P
+        STATS["candidates"] += 1
         push = float(w.float().abs().max()) * float(P.abs().max())
         limit = 0.5 * step
         if push > limit > 0:
+            STATS["capped"] += 1
             return P * (limit / push)
         return P
 
@@ -161,6 +189,7 @@ class GPTAQ(Algorithm):
         U, P, H, dXXT = state
         base = w.detach().float().clone()
         if not bool(P.abs().any()):
+            STATS["skipped"] += 1
             return _loop(base, U, None, qtype, grid, self.block, self.carry).to(w.dtype)
         plain = _loop(base.clone(), U, None, qtype, grid, self.block, self.carry)
         fixed = _loop(base.clone(), U, P, qtype, grid, self.block, self.carry)
@@ -182,7 +211,9 @@ class GPTAQ(Algorithm):
                 flush=True,
             )
         if accept:
+            STATS["accepted"] += 1
             return fixed.to(w.dtype)
+        STATS["rejected"] += 1
         return plain.to(w.dtype)
 
 

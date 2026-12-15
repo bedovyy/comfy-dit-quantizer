@@ -74,7 +74,9 @@ def _file(path: str | Path | None) -> dict | None:
 
 def build(cfg, src: str | Path | None = None, extra: dict | None = None) -> dict:
     """Metadata for a freshly quantized checkpoint."""
-    cal = dict(cfg.calibration or {})
+    from .config import calibration_settings
+
+    cal = dict(calibration_settings(cfg))
     clip = dict(cal.get("clip") or {})
     record = {
         "format": "pt",
@@ -100,6 +102,12 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None) -> dict
                     "steps": cal.get("steps"),
                     "resolution": cal.get("resolution"),
                     "mode": cal.get("mode"),
+                    "per_block": cal.get("per_block"),
+                    "damp": cal.get("damp"),
+                    "block": cal.get("block"),
+                    "carry": cal.get("carry"),
+                    "trust": cal.get("trust"),
+                    "alpha": cal.get("alpha"),
                 },
                 **({"extra": extra} if extra else {}),
             },

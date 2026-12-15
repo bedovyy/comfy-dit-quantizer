@@ -143,8 +143,9 @@ run costs, and what the measurements say; this is the schema.
 Every written checkpoint carries a `ditquant` entry in `__metadata__`: version,
 UTC timestamp, source file name (never a path), the scale and algorithm, the
 attention backend ComfyUI ran, the rules, and the calibration inputs (prompt
-file name, CLIP type, steps, resolution, samples per linear). It is enough to
-reproduce a build without recording where the machine kept its files.
+file name, CLIP type, steps, resolution, mode, per_block, damp, block, carry,
+trust, alpha). It is enough to reproduce a build without recording where the
+machine kept its files.
 
 `attention` is worth watching when two builds of one config disagree. ComfyUI
 picks its kernel when it imports, and the choice is not numerically neutral:

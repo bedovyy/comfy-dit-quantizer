@@ -306,6 +306,7 @@ def _run_sequential(
     from .ptq.comfy_env import ComfyEnv
     from .ptq.hooks import HessianCollector
     from .ptq.stages import StageProbe, load_arch, split_stages
+    from .ptq.algo import gptaq as gptaq_mod
 
     cal = calibration_settings(cfg)
     try:
@@ -321,6 +322,7 @@ def _run_sequential(
     arch, arch_file = load_arch(Path(src).stem)
     if arch_file:
         log(f"architectures: {arch_file}", quiet)
+    gptaq_mod.reset_stats()
 
     writer = Writer(cfg.container, cfg.replace_names)
     rows: list = []
@@ -384,7 +386,7 @@ def _run_sequential(
                     prompt = prompts[(start + n) % len(prompts)]
                     latent = inputs.empty_latent(model, resolution)
                     positive = inputs.encode(clip, prompt) if clip else None
-                    inputs.sample(model, positive, negative, latent, steps, seed=gi * 7 + n)
+                    inputs.sample(model, positive, negative, latent, steps, seed=n)
 
             for gi, name in enumerate(order):
                 group = groups[name]
@@ -495,6 +497,9 @@ def _run_sequential(
             # `del` here makes pyflakes treat the closure's use as undefined.
             model = None
 
+    line = gptaq_mod.stats_line()
+    if line:
+        log(line, quiet)
     return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
                    src, metrics_json)
 
