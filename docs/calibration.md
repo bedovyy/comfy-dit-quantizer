@@ -86,6 +86,15 @@ keeping those for 280 layers would take tens of GB. And the reference is kept in
 fp16, so the delta carries about three significant digits. `calibration.actorder`
 does not apply to `gptaq`: the correction has no column permutation.
 
+**Stages are inferred, not hardcoded.** A block is quantized stage by stage so
+each stage's delta is non-zero; a block quantized in one shot has a zero delta
+and `gptaq` returns plain GPTQ. The stage order comes from
+`ditquant/architectures/<family>.yaml` when a file exists for the source
+(`anima.yaml` pins the six Anima stages), otherwise from the execution order of
+the block's linear layers recorded during the Hessian pass (layers sharing an
+input tensor share a stage). A one-stage block, or a block whose delta stays
+zero, logs a warning. Details: [spec_docs/15-stage-inference.md](../spec_docs/15-stage-inference.md).
+
 ## Options
 
 Everything below lives under `calibration:` and every key is optional.
