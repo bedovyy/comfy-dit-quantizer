@@ -50,16 +50,29 @@ What the three numbers actually say, since the means hide it:
   better on the layers (mean SQNR 39.20 vs 39.09 dB) and worse on the samples.
   Judge a mode by what it renders.
 
-**`gptq` and `mode: global` are a poor pair.** 12.79 dB is below RTN (14.55 dB,
-both on the older 254-layer selection): the correction is fitted on inputs the
-quantized model will never produce, and at int8 that costs more than the
-correction buys. That was measured on the 254-layer selection, not the 280-layer
-one above, and has not been re-run since. LDLQ does not have the problem — it is
-the one case where global is both faster and better — which is why the shipped
-`all-int8-convrot-ldlq.yaml` uses it.
+**`gptq` and `mode: global`.** On the 280-layer selection with 64 prompts, global
+gptq measures 16.17 dB against 15.46 sequential — the best int8 arm measured so
+far ([spec_docs/04-ptq.md](../spec_docs/04-ptq.md)). An earlier 12.79 dB figure
+in this file came from a 16-prompt, 254-layer run before the current fixes and is
+not comparable; it is still quoted there only as a warning. The comparison also
+mixes prompt count (64 global, 1 per block sequential), so the mode effect on
+its own has not been isolated.
 
-The tool does not warn about this at run time: the mode is one line in the
-config and the numbers are here.
+## What each algorithm can run in
+
+| algorithm | `mode: global` | `mode: sequential` | Hessian bundle (`hessian_dir`, `--calibrate-only`) |
+|---|---|---|---|
+| `rtn` | n/a — no calibration | n/a — no calibration | no |
+| `gptq` | yes | yes | global only |
+| `ldlq` | yes | yes | global only |
+| `gptaq` | refused by `validate_plan`: a global pass has no delta | yes | no — sequential builds its own per block |
+
+- `--calibrate-only` needs `calibration.hessian_dir` (or `--hessian-dir`) and
+  `mode: global`; the bundle is keyed by the config identity (selection, policy,
+  prompts, steps, resolution), so changing any of them writes a new file.
+- `sequential` refuses both `--calibrate-only` and `calibration.hessian_dir`.
+- `gptaq` ignores `calibration.actorder` — the correction has no column
+  permutation.
 
 **`gptaq` runs only in `sequential`.** Its correction is fitted against the input
 the partially quantized model produces, which exists block by block; a global
@@ -95,7 +108,7 @@ Everything below lives under `calibration:` and every key is optional.
 | `actorder` | `false` | Quantize columns in Hessian order rather than left to right. At int8 it costs about 0.4 dB on turbo and gains about 0.7 dB on base 1.0 — measure before turning it on. |
 | `block` | `128` | Columns per group for GPTQ error feedback. |
 | `carry` | `true` | Carry the rounding error into the next group. |
-| `alpha` | `1.0` | GPTAQ correction strength. |
+| `alpha` | `1.0` | GPTAQ correction strength; 1.0 is the exact solution of the proxy objective, the paper defines no default and the reference implementation ships 0.25. Ignored by other algorithms. |
 | `refit_channel` | `false` | Re-fit the per-channel scale after quantizing. |
 | `trust` | `true` | Use the trust-region path when solving with the Hessian. |
 | `rtn_frozen` | `false` | Keep the round-to-nearest solution instead of letting the algorithm move it. |

@@ -54,10 +54,14 @@ and `te_gemma-4-nvfp4` writes `container: metadata`, the older layout.
 | `all-merge.yaml` | Nothing quantized: copies and merges the sources. Use it to join shards or to rewrite a checkpoint in another container. |
 
 Presets that calibrate name their `mode` explicitly, because the right one
-depends on the algorithm rather than on taste: the two Anima presets pin
-`sequential` (GPTQ measured 15.33 dB there against 12.79 dB for a global pass),
-and the LDLQ preset pins `global` (16.7 dB against 16.6, in a tenth of the
-time). [calibration.md](calibration.md) has the table and its caveats.
+depends on the algorithm rather than on taste. The current 280-layer numbers
+([spec_docs/04-ptq.md](../spec_docs/04-ptq.md)) put global ahead for both
+calibrated presets: gptq 16.17 dB global against 15.46 sequential, ldlq 15.89
+against 14.88 — with the caveat that global calibrates on 64 prompts and
+sequential on 1 per block, so the mode effect is not isolated. The older numbers
+that pinned `sequential` (15.33 against 12.79) came from a 254-layer, 16-prompt
+run and no longer apply; the two Anima presets still pin `sequential` and are
+due a re-check. [calibration.md](calibration.md) has the table and its caveats.
 
 ## Writing your own
 
