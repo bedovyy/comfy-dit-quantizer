@@ -190,28 +190,6 @@ def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_u
     return code
 
 
-_STAGE = (
-    (".mlp.layer2", 5),
-    (".mlp.layer1", 4),
-)
-
-
-def _stage_index(layer: str) -> int:
-    """Dependency stage inside a block: qkv, out, qkv, out, mlp1, mlp2.
-
-    gptaq only sees a non-zero input delta once earlier layers of the block are
-    already quantized, so a block quantized in one shot reduces it to gptq.
-    """
-    for suffix, idx in _STAGE:
-        if suffix in layer:
-            return idx
-    if ".cross_attn." in layer:
-        return 3 if layer.endswith("output_proj") else 2
-    if ".self_attn." in layer:
-        return 1 if layer.endswith("output_proj") else 0
-    return 0
-
-
 def _delta_algorithms(cfg: Config) -> set[str]:
     """Algorithms a quantizing rule can reach that need a per-stage delta."""
     from .ptq import algo as algos
@@ -251,13 +229,6 @@ def validate_plan(cfg: Config, mode: str | None = None) -> None:
             "sequential, and drop calibration.hessian_dir -- sequential measures "
             "its own Hessians and cannot reuse a bundle."
         )
-
-
-def _split_stages(group: list) -> list[list]:
-    buckets: dict[int, list] = {}
-    for item in group:
-        buckets.setdefault(_stage_index(item[0]), []).append(item)
-    return [buckets[i] for i in sorted(buckets)]
 
 
 def _quantize_stage(stage, s, H, extra, cfg, device, quiet, writer, resolved, rows, metrics_mode, model):
@@ -334,6 +305,7 @@ def _run_sequential(
     from .ptq import inputs
     from .ptq.comfy_env import ComfyEnv
     from .ptq.hooks import HessianCollector
+    from .ptq.stages import StageProbe, load_arch, split_stages
 
     cal = calibration_settings(cfg)
     try:
@@ -346,6 +318,9 @@ def _run_sequential(
     max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
     per_block = max(1, int(per_block))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    arch, arch_file = load_arch(Path(src).stem)
+    if arch_file:
+        log(f"architectures: {arch_file}", quiet)
 
     writer = Writer(cfg.container, cfg.replace_names)
     rows: list = []
@@ -451,14 +426,26 @@ def _run_sequential(
                 # documented limitation of this implementation.
                 cap = NativeCapture(shapes)
                 hess = HessianCollector(shapes, max_bytes=max_bytes)
+                probe = StageProbe(shapes)
                 cap.attach(model)
                 hess.attach(model)
+                probe.attach(model)
                 sample_block(gi)
                 native = cap.finish()
                 H = hess.finish()
                 hess.detach()
+                order, inputs_seen = probe.finish()
 
-                stages_list = _split_stages(group)
+                stages_list, stage_source = split_stages(
+                    group, arch=arch, order=order, inputs=inputs_seen
+                )
+                if len(stages_list) < 2:
+                    log(
+                        f"  WARNING: {name}: gptaq sees one stage for {len(group)} layers "
+                        f"({stage_source}); the delta is zero and gptaq equals gptq here",
+                        quiet,
+                    )
+                any_delta = False
                 for stage in stages_list:
                     delta = HessianCollector(
                         {layer: shape for (layer, _, _, _, shape) in stage},
@@ -470,6 +457,8 @@ def _run_sequential(
                     sample_block(gi)
                     dXXT = delta.take_delta()
                     delta.finish()
+                    if not any_delta and any(bool(v.abs().any()) for v in dXXT.values()):
+                        any_delta = True
                     _quantize_stage(
                         stage,
                         s,
@@ -487,11 +476,18 @@ def _run_sequential(
                     del delta
                     if device.type == "cuda":
                         torch.cuda.empty_cache()
+                if len(stages_list) > 1 and not any_delta:
+                    log(
+                        f"  WARNING: {name}: gptaq delta is zero at every stage "
+                        f"({stage_source}); the correction does nothing for this block",
+                        quiet,
+                    )
                 native = None
                 del native, H
                 log(
                     f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers in "
-                    f"{len(stages_list)} stage(s), {time.time() - started:.0f}s elapsed",
+                    f"{len(stages_list)} stage(s) via {stage_source}, "
+                    f"{time.time() - started:.0f}s elapsed",
                     quiet,
                 )
             env.unload()
