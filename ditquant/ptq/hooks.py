@@ -120,10 +120,11 @@ class NativeCapture:
     inputs to do better is not affordable -- 280 layers at 4k tokens and k=2048
     is tens of GB -- so the limitation is written down rather than worked around.
 
-    Kept on the host in fp16: a block's worth is a few hundred MB and it is only
-    alive while that block is quantized. fp16 carries the delta's operand to
-    about 3 decimal digits, which is coarse next to a delta of a few percent, so
-    the correction it feeds is approximate by construction.
+    Kept on the host in fp32: a block's worth is a few hundred MB and it is only
+    alive while that block is quantized. It used to be fp16, which overflows to
+    inf on large activations (z_image's gated MLP input at 10240 dim reaches
+    past 65504) and turns the delta into NaN -- the guard then rejects every
+    layer that sees it.
     """
 
     def __init__(self, shapes: dict[str, tuple[int, ...]]):
@@ -143,7 +144,7 @@ class NativeCapture:
             x = args[0]
             if not isinstance(x, torch.Tensor) or x.shape[-1] != want:
                 return
-            self.out[name].append(_flatten(x.detach()).to("cpu", torch.float16))
+            self.out[name].append(_flatten(x.detach()).to("cpu", torch.float32))
 
         return hook
 
