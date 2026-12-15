@@ -7,11 +7,18 @@ from ..sample_input import load_prompts
 
 
 def empty_latent(model, size: int | tuple[int, int], batch: int = 1) -> torch.Tensor:
+    """Empty latent at the model's native spatial scale.
+
+    ComfyUI's EmptyLatentImage node builds [1, 4, h // 8, w // 8] and passes
+    its downscale ratio to fix_empty_latent_channels, which rescales the tensor
+    when the model's latent format is not 8x. flux2 is 16x: without the ratio a
+    1024 request silently becomes a 128x128 latent, i.e. 2048 px.
+    """
     import comfy.sample
 
     w, h = (size, size) if isinstance(size, int) else size
     x = torch.zeros([batch, 4, h // 8, w // 8])
-    return comfy.sample.fix_empty_latent_channels(model, x)
+    return comfy.sample.fix_empty_latent_channels(model, x, 8)
 
 
 def sample(

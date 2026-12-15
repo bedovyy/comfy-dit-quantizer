@@ -25,6 +25,7 @@ PROGRESS lines are single-line JSON so the WebUI can follow along.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import re
@@ -208,10 +209,31 @@ def safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "x"
 
 
+def _decode(vae, latent: torch.Tensor, device) -> torch.Tensor:
+    """VAE-decode one latent, falling back to tiled decode on OOM.
+
+    The fused decoder allocates its whole upsample buffer at once: ~30 GB for
+    flux2's 512-channel decoder at 1024 px, which OOMs on a 32 GB card even
+    with nothing else loaded. ComfyUI's own tiled retry inside VAE.decode()
+    fails there because the failed attempt's tensors are still alive inside the
+    exception; let the frame go first, then decode in tiles.
+    """
+    lat = latent.to(device)
+    try:
+        pixels = vae.decode(lat)
+    except torch.OutOfMemoryError:
+        pixels = None
+    if pixels is None:
+        gc.collect()
+        torch.cuda.empty_cache()
+        pixels = vae.decode_tiled(lat, tile_x=64, tile_y=64, overlap=16)
+    return pixels
+
+
 def save_png(vae, latent: torch.Tensor, path: Path, device) -> None:
     from PIL import Image
 
-    pixels = vae.decode(latent.to(device))
+    pixels = _decode(vae, latent, device)
     array = (pixels.clamp(0, 1).cpu() * 255.0).round().to(torch.uint8).numpy()
     while array.ndim > 3:  # video latents decode to [B, T, H, W, C]; keep the first frame
         array = array[0]
@@ -225,7 +247,7 @@ def decode_pixels(vae, latent: torch.Tensor, device) -> torch.Tensor:
     the metrics below want channels-first, and a silent [1, 1024, 1024, 3] reads
     as 1024 channels of three pixels.
     """
-    pixels = vae.decode(latent.to(device))
+    pixels = _decode(vae, latent, device)
     if pixels.ndim == 5:  # [B, T, H, W, C]: the first frame, as save_png keeps
         pixels = pixels[:, 0]
     if pixels.ndim == 3:  # [H, W, C]
@@ -491,6 +513,10 @@ def main(argv=None) -> int:
         # pass on the CPU, eight times slower.
         pixel_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
         if args.pixels != "none" or args.images:
+            # Free what the sampler left behind (clip included) before the VAE
+            # goes on the card: the untiled decoder is a 30 GB customer at
+            # 1024 px on flux2.
+            env.unload()
             vae = env.load_vae(vae_spec["path"])
 
         if args.pixels != "none":
