@@ -99,6 +99,7 @@ def _quantize(
         alpha=float(cfg.calibration.get("alpha", 1.0)),
         trust=bool(cfg.calibration.get("trust", True)),
     )
+    algorithm.layer = layer
     if extra and "dXXT" in extra:
         # The trust region bounds the correction against the grid it lands on.
         extra = {**extra, "grid_step": qtype.grid_step(grid)}

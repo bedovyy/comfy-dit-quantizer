@@ -83,6 +83,8 @@ def _damped_cholesky(H: torch.Tensor, damp: float, tries: int) -> torch.Tensor:
 
 class Algorithm:
     name: str = ""
+    #: Set by the pipeline before `run`, for trace output only.
+    layer: str = ""
     #: Capability the format must have. Algorithms that drive the same
     #: `quantize_block` interface share one family, so a format declares the
     #: family once instead of every algorithm by name.

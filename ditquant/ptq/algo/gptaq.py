@@ -46,6 +46,8 @@ nothing to do with this term.
 """
 from __future__ import annotations
 
+import os
+
 import torch
 
 from .base import Algorithm, hessian_pair
@@ -165,7 +167,20 @@ class GPTAQ(Algorithm):
         # The derivation assumes `Δ` is small and `H` is well conditioned; where
         # that fails the correction is not an improvement but a different error,
         # and the only honest test is the objective itself.
-        if objective(w, fixed, H, dXXT) < objective(w, plain, H, dXXT):
+        plain_obj = objective(w, plain, H, dXXT)
+        fixed_obj = objective(w, fixed, H, dXXT)
+        # Only the comparison is meaningful: `objective` drops the constant
+        # `‖WΔ‖²`, which every candidate shares, so the absolute value can be
+        # negative and is not a sign of a broken estimate.
+        accept = fixed_obj < plain_obj
+        trace = os.environ.get("DITQUANT_TRACE", "")
+        if trace and trace in self.layer:
+            print(
+                f"TRACE {self.layer} plain={plain_obj:.6e} fixed={fixed_obj:.6e} "
+                f"delta={fixed_obj - plain_obj:.6e} accept={accept}",
+                flush=True,
+            )
+        if accept:
             return fixed.to(w.dtype)
         return plain.to(w.dtype)
 

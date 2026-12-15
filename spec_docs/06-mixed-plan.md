@@ -39,25 +39,34 @@ can afford 4-bit activations".
 
 32-prompt final-step SNR against bf16:
 
-| format | rtn | gptq | ldlq | gptaq |
+| format, mode | rtn | gptq | ldlq | gptaq |
 |---|---|---|---|---|
-| int8_convrot | 14.55 | 15.33 | **16.57** | 14.66 |
-| w4a8 | 7.65 | 7.18 | **8.77** | 6.87 |
+| int8_convrot, global | -- | **16.17** | 15.89 | not implemented (the plan validator refuses it) |
+| int8_convrot, sequential | 14.96 | 15.46 | 14.88 | 15.23 at α=1.0, **15.44** at α=0.5 |
+| w4a8, sequential | 7.72 | **8.77** | 8.70 | 7.96 |
+| w4a4, sequential | 5.76 | 6.33 | **6.49** | 5.82 |
 
-Both rows predate the gptaq block-tail fix and the 280-layer selection, and the
-`ldlq` column is a global-mode run. The current int8 comparison, all four arms
-sequential on the 280-layer selection, is in
-[04-ptq.md](04-ptq.md#gptaq-correct-and-still-behind-gptq): gptq 15.46, gptaq
-15.23, ldlq 14.88, rtn 14.67. The rankings below are what this table is for and
-they survive that re-measurement.
+Every row is the same measurement: 32-prompt final-step SNR against bf16,
+`anima-eval32.json`, 8 steps, 1024 px, `amax` scale, damp 0.01, block 128,
+carry/trust on, eval seeds fixed. The int8 rows use the 280-layer catch-all
+selection; global calibrates `H` on 64 prompts, sequential on 1 per block. The
+weight column of the 4-bit rows (`mean_sqnr` from the build) is a different
+quantity from the output SNR and is not comparable across formats.
+
+The rankings below are what this table is for, and they survive the
+re-measurement: at 4 bits plain rounding is the worst arm, at 8 bits it is only
+beaten at the tail.
 
 Two things to carry into the plan:
 
-- **At 4 bits GPTQ and GPTAQ lose to plain rounding.** LDLQ still wins (+1.1 dB
-  over RTN). So "use the strongest algorithm" is wrong; the algorithm is part of
-  the search space and has to be chosen per format.
+- **At 4 bits the algorithm still matters, and the winner changes with the
+  format.** w4a8: gptq 8.77, ldlq 8.70, gptaq 7.96, rtn 7.72. w4a4: ldlq 6.49,
+  gptq 6.33, gptaq 5.82, rtn 5.76. "Use the strongest algorithm" is wrong; the
+  algorithm is part of the search space and has to be chosen per format. The
+  earlier claim that GPTQ and GPTAQ lose to plain rounding at 4 bits was from
+  the old run and no longer holds.
 - **w4a8 is not a useful format for this model** at 1024px/8 steps: 8.77 dB
-  against int8's 16.57. If a mixed configuration is going to work, the low-bit
+  against int8's 15.46. If a mixed configuration is going to work, the low-bit
   candidate has to be 4-bit activations to earn its keep, which makes w4a4 and
   nvfp4 the interesting ones and w4a8 a dead end.
 

@@ -163,6 +163,23 @@ def test_gptaq_refuses_to_run_without_the_cross_product():
         raise AssertionError("gptaq accepted a missing dXXT")
 
 
+def test_gptaq_objective_is_shifted_by_the_constant_it_drops():
+    """`objective` returns the error minus `‖WΔ‖²`, so it can go negative.
+
+    The constant is the same for every candidate, which is why the guard only
+    compares values. At `blocks.1.mlp.layer2` the measured pair was
+    `plain=6.8`, `fixed=-4471` -- a large negative number, not a broken estimate.
+    """
+    from ditquant.ptq.algo.gptaq import objective
+
+    w = torch.rand(8, 8, generator=torch.Generator().manual_seed(0)) * 0.3
+    H = torch.eye(8)
+    dXXT = torch.full((8, 8), 50.0)
+    wq = w + 0.05
+    assert objective(w, wq, H, dXXT) < 0.0
+    assert objective(w, w, H, dXXT) == 0.0  # no error, no objective
+
+
 def test_gptaq_with_a_zero_cross_product_is_gptq():
     """No input error means no correction, so the two loops must agree exactly."""
     w, _x, _xt, H, _d = _perturbed()

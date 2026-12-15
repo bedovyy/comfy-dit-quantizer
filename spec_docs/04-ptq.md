@@ -506,19 +506,38 @@ Getting a working implementation took five corrections, each measured:
    The check is block-size invariance: a 4-column loop and a 16-column loop have
    to agree, and they do to 1e-7.
 
-| model | mean | median | wins vs rtn | layer mean sqnr | worst layer |
+| model | mode | mean | median | layer mean sqnr | worst layer |
 |---|---|---|---|---|---|
-| gptq | **15.46** | 14.53 | 20/32 | 39.21 | 36.98 |
-| gptaq | 15.23 | **15.11** | 20/32 | 38.23 | 28.15 |
-| ldlq | 14.88 | 14.27 | 21/32 | 39.20 | 37.00 |
-| rtn | 14.67 | 13.90 | -- | 40.59 | 38.40 |
+| gptq | global | **16.17** | **15.68** | 39.08 | 36.80 |
+| ldlq | global | 15.89 | 15.07 | 39.09 | 37.00 |
+| gptq | sequential | 15.46 | 14.53 | 39.21 | 36.98 |
+| gptaq | sequential | 15.23 | 15.11 | 38.23 | 28.15 |
+| ldlq | sequential | 14.88 | 14.27 | 39.20 | 37.00 |
+| rtn | -- | 14.67 | 13.90 | 40.59 | 38.40 |
 
-anima-turbo-v1.2b, the 280-layer catch-all `int8_convrot` selection, sequential
-mode for all four arms (gptaq has no other), one calibration prompt × 8 steps per
-block, 32 held-out prompts, final step; the layer columns are the build's own
-weight metrics. Raw table: `/ai/ditquant/ab4.json`. The `ldlq` arm reproduces the
-14.88 dB in [docs/calibration.md](../docs/calibration.md), which is the same
-selection and the same prompts.
+Every row above was produced with these settings; quote them with the numbers:
+
+| knob | sequential arms | global arms |
+|---|---|---|
+| model | anima-turbo-v1.2b (sha256_16 `15e47432107d9786`) | same |
+| selection | catch-all `int8_convrot`, 280 layers | same |
+| scale | `amax` | `amax` |
+| mode | `sequential`, `per_block: 1` | `global` |
+| calibration | 1 prompt per block, sampled by the pipeline | 64 prompts, bundle `15e47432107d9786-97ed1f3e0523` |
+| steps / resolution | 8 / 1024 | 8 / 1024 |
+| damp / block / carry / trust / alpha | 0.01 / 128 / on / on / 1.0 | 0.01 / 128 / on / on / 1.0 |
+| clip | `qwen_3_06b_base.safetensors` (`qwen_image`) | same |
+| eval | `anima-eval32.json`, 32 prompts, 8 steps, 1024 px, final step | same |
+| raw tables | `ab4.json`, `ab6.json` | `ab10.json`, `ab7.json` |
+
+The global arms win: 64 prompts estimate `H` once and land 0.71 dB above the
+per-block single-prompt estimates. GPTAQ has no global path -- the plan validator
+refuses it -- so its row is sequential by necessity, not by choice. The `ldlq`
+sequential arm reproduces the 14.88 dB in [docs/calibration.md](../docs/calibration.md),
+which is the same selection and the same prompts.
+
+A row further up quotes a 16-prompt global GPTQ at 12.79 dB. That run predates
+the fixes below and is not comparable with the 16.17 here; do not cite it.
 
 GPTAQ has the best median of the four and not the best mean: GPTQ wins the tail.
 None of the three calibrated arms beats plain rounding on a third of the prompts.
@@ -532,7 +551,50 @@ Two things in that table are worth reading twice:
   36.98 for GPTQ's worst. The accept/reject guard compares the asymmetric
   objective, not the weight error, so this is allowed by construction — but a
   9 dB gap on a single layer is the obvious place to look for the remaining
-  0.23 dB. Untested: whether a smaller α lands above GPTQ; one build per value.
+  0.23 dB.
+
+`alpha` was worth sweeping: 1.0 is not the optimum. Same arm, same settings, only
+`alpha` differs (`mode: sequential`, `per_block: 1`, 1 prompt, 8 steps, 1024 px,
+`amax`, `int8_convrot` 280 layers, damp 0.01, block 128, carry/trust on, eval
+`anima-eval32` 32 prompts × 8 steps):
+
+| alpha | mean | px_psnr | ssim | ms-ssim | lpips | dists |
+|---|---|---|---|---|---|---|
+| 0.25 | 14.86 | 20.70 | 0.8740 | 0.8903 | 0.1050 | 0.0461 |
+| 0.50 | **15.44** | **21.47** | **0.8788** | **0.8970** | **0.1027** | **0.0431** |
+| 1.00 | 15.23 | 21.10 | 0.8712 | 0.8852 | 0.1110 | 0.0446 |
+
+0.5 lands 0.21 dB above 1.0 and wins every pixel metric; 0.25 is worse than
+1.0, the same direction the paper's own sweep reports. At 0.5 the arm ties
+sequential GPTQ (15.46) on the latent number and beats it on lpips. Raw table:
+`/ai/ditquant/ab8.json`.
+
+### Where the correction is too strong: `blocks.1.mlp.layer2`
+
+`DITQUANT_TRACE=blocks.1.mlp.layer2` on a full gptaq build prints the guard's two
+numbers for that layer:
+
+    TRACE model.diffusion_model.blocks.1.mlp.layer2 plain=6.798250e+00 fixed=-4.471322e+03 delta=-4.478120e+03 accept=True
+
+The corrected candidate wins by 4.5e3 on the proxy. `objective` is the error minus
+`‖WΔ‖²`, a constant both candidates share, so the negative value is not a broken
+estimate -- but it does mean the cross term dominates, and the guard accepts a
+weight that moved from 0.00050 to 0.00158 in error (rel_max 0.0087 → 0.0861). The
+proxy says yes; the weights and the end-to-end number say no. α=0.5 is the
+measured mitigation: the correction is too strong exactly where the proxy is
+least reliable.
+
+### What the correction is not doing: absorbing upstream error
+
+Per-block mean layer sqnr, gptaq minus gptq, over the 280-layer selection: the
+first half of the blocks gains -1.05 dB, the second half -0.90 dB. If the
+correction were absorbing what earlier blocks got wrong, later blocks would gain
+more; they do not, because `Δ` is captured at each block's entry and therefore
+holds only the drift inside that block. A faithful full-precision reference needs
+a second unquantized copy fed the same latents -- 2.4 GB of weights plus one
+forward per block, roughly 15% more build time -- and until that exists gptaq
+should be read as "corrects the drift inside the block", which at α=0.5 it does
+well enough to tie GPTQ.
 
 Cost on the same selection: rtn 4 s, ldlq 101 s, gptq 119 s, gptaq 394 s. Staged
 calibration is 7 forward passes per block instead of 1.
