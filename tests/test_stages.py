@@ -68,7 +68,7 @@ def _short(stages_list):
 def test_probe_groups_layers_that_share_an_input():
     block = _Block()
     order, inputs = _probe(block, ["q", "k", "out", "w1", "w2"])
-    assert order == ["q", "k", "out", "w1", "w2"]
+    assert order == ["blocks.0.q", "blocks.0.k", "blocks.0.out", "blocks.0.w1", "blocks.0.w2"]
     got, source = st.split_stages(_group(), order=order, inputs=inputs)
     assert source == "order"
     assert _short(got) == [["q", "k"], ["out"], ["w1"], ["w2"]]
