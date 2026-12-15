@@ -1,0 +1,90 @@
+# Illustration / artistic / design calibration prompts for DiT text-to-image models.
+# One prompt per line. Blank lines and lines starting with '#' are ignored.
+#
+# 64 prompts mirroring the eight-category structure of the default set,
+# oriented entirely at illustration, art and design subject matter: stylized
+# and anime-style characters, character-plus-crowd scenes, creature/fantasy
+# subjects, lettering and poster typography, pattern and media texture,
+# compositional/spatial design, and a spread of distinct artistic idioms
+# (ink, watercolour, oil, ukiyo-e, pixel art, vector, and related styles).
+# Intended for benchmark runs where the prompt distribution skews artistic.
+
+# Single character: face and hand detail in an illustrated idiom.
+Anime-style portrait of a silver-haired alchemist sketching in a leather journal, charcoal pencil held loose, graphite smeared across the heel of her palm, a loupe pushed up on its chain.
+Ink illustration of a young diver pulling her mask off, water beading on the nose bridge, two red pressure lines pressed around her eyes, one eyebrow raised.
+Watercolour portrait of a shy clockmaker presenting a pocket watch on an open palm, tweezers pinched between two fingers, a magnifier strap crossing one cheek.
+Cel-shaded illustration of a courier girl wrestling a wind-blown map open, the paper buckling between her finger and thumb, glove cuffs hooked on her handlebar bag.
+Painted portrait of an ageing duelist peeling off a glove finger by finger, scarred knuckles, a signet ring too large for the hand, expression deliberately blank.
+Digital illustration of a botanist biting a berry between her teeth, eyes narrowed in judgment, fingertips stained violet as she lifts them to the light.
+Pencil drawing of a boy blowing a paper trumpet, cheeks puffed, a tongue tip visible at the corner of his mouth, faint construction lines left in the margins.
+Oil painting of an old harbour pilot holding a compass flat in his palm, the hand roped with weathered tendons, one finger taped, gaze dropped to the needle.
+
+# Character with background crowd: foreground action plus relationship to the crowd.
+Anime schoolgirl perched on a rooftop fence reading a posted letter, her classmates reduced to tiny startled chibi figures scuttling across the courtyard below, sky a single flat cyan.
+Linocut of a town crier ringing a hand bell at a market cross, villagers turned toward him in stylized overlapping waves, their faces reduced to wedges and dots.
+Poster illustration of a masked avenger crouched on a gargoyle, the city crowd far below rendered as upturned silhouettes, every line of sight drawn thin and red to his perch.
+Manga-panel illustration of a chef plating at a festival stall, spectators packed behind him in converging speed lines, steam spirals drifting over three overlapping heads.
+Gouache scene of a puppeteer under a single lantern, a ring of children crouched shoulder to shoulder in front of him, adults standing at the rim on tiptoe.
+Vector illustration of a bandleader mid-jump at the microphone, the audience behind her flattened to layered silhouettes of raised arms and tilted glasses.
+Storybook illustration of a witch handing candy from her doorway, a queue of costumed children and tall parents receding down a lamplit lane in graded colour.
+Ink-and-wash street scene of a storyteller on an overturned bucket, his audience painted only as backs of heads and shoulders in three values of grey.
+
+# Multiple characters: distinguishing features and separate actions.
+Two anime mechanics arguing over a carburettor: one in grease-printed overalls holding the part overhead, the other brandishing a socket wrench, a drawn spark jumping between them.
+Three illustrated witches around a cauldron: the tall one stirring counter-clockwise, the stout one dropping in a boot, the youngest sneezing a puff of green smoke.
+Comic-panel standoff of a detective and a pickpocket across an interrogation table, each man's index finger extended and meeting above the lamp in the exact center.
+Watercolour of a grandmother teaching two grandchildren to knit, one strand of yarn running between all three pairs of hands, the boy's scarf a ladder of dropped stitches.
+Pixel-art campfire scene of a four-person adventuring party: a knight polishing his helmet, a rogue counting coins, a mage asleep upright on her staff, a bard tuning silently.
+Ukiyo-e style print of two samurai exchanging a sword on a bridge, forms flat and bold-outlined, cherry petals falling as identical stamped dots across both halves.
+Gouache illustration of three children rope-tugging a stubborn goat: rope fraying at the knot, the goat's hooves planted wide, the tallest child leaning clean off the ground.
+A flat character sheet showing the same robot in three poses — waving, crouched mid-repair, and saluting — with its joint circles drawn in matching positions across all three.
+
+# Creatures, fantasy landscapes, objects: detail-oriented language throughout.
+Ink illustration of a fox spirit crossing a moonlit paddy, nine tails fanned behind it, each tipped with a differently coloured cold flame that lights the water below.
+Watercolour of a floating island bearing a single cottage, its bare roots dangling above the cloud layer, laundry lines strung from root tips to a mooring post.
+A dragon coiled not on gold but on clocks, perched atop a landslide of pocket watches and mantel clocks, one slit eye fixed on a ticking carriage clock.
+Fantasy map illustration of an archipelago, sea serpents sketched in the margins, an ornate compass rose bottom-right, depth soundments in tiny hand-drawn numerals.
+Painted still life of a brass astrolabe on green cloth, engraved graduations catching candlelight, the flame doubled in the polished limb ring.
+Storybook watercolour of a hedgehog hauling a leaf twice its size through leaf litter, its spines skewering the stem, one determined eye above the leaf's edge.
+Matte-painting style illustration of a canyon city carved downward, terraces of lit windows spiraling into the rock face, rope bridges spanning the chasm at four heights.
+Pen-and-ink drawing of a whale skeleton suspended inside a library, readers seated in the rib-shadow gaps like a congregation in a vaulted nave.
+
+# Text and lettering: legible type, hand-lettering and poster layouts.
+Jazz-night poster with a hand-lettered title whose strokes end as a single brush flourish, a trumpet bell at the base sending sound out as concentric rings that frame the date.
+Swiss-grid graphic poster reading keep left in tight lowercase, the entire text block shoved hard against the left margin, the right column left deliberately blank.
+Vintage travel poster with ALPINE MAIL arched across the top, a red railcar bursting from a snow shed, the lettering drawn as crisp cut-paper capitals.
+Woodcut lettering of the word harvest spelled out with farm objects: a gate for the H, crossed scythes for the A, a ladder for the E, a rake for the last stroke.
+Logo illustration for a bakery, the name set in capitals rounded like proving dough, a rolling pin crossing the word, a deliberate flour smudge over the final letter.
+Typographic poster of the word echo repeated nine times in a receding vertical column, each copy smaller and paler, the last one nearly lost in the paper tone.
+Hand-lettered album cover, the band name drawn as inflated chrome balloon letters with hot highlights, a plain handwritten tracklist set small beneath it.
+Sign-painter's board showing a shop name in shadowed serif capitals, gold-leaf sheen on the downstrokes, the double pinstripe border still wet-looking at one corner.
+
+# Patterns, textures and media: surface and mark-making at close range.
+Seamless Japanese wave pattern, each crest drawn as a repeating claw of foam, shading stepped through five graded blues with a single pale keyline.
+Textile pattern of interlocking foxes in autumn colours, their tails joining into one continuous braid that runs unbroken across the repeat boundary.
+Digital illustration of cracked desert mud rendered as a mosaic of irregular polygons, each cell filled with a slightly different ochre, the fissures kept hairline-dark.
+Crosshatched pen drawing of pine bark, hatch density graded from solid black in the fissures down to bare paper on the lit ridges, no outline used anywhere.
+Mosaic illustration of a peacock assembled entirely from broken tile shapes, thick grey grout lines kept visible between every feather-eye and scale.
+Watercolour study of the same stone wall in seven weather conditions across one sheet: rain bleeding the pigment, bright sun cracking the dried wash into granulation.
+Pixel-art seamless tile of a mossy dungeon floor, sixteen-colour palette, dithered gradients stepping between the moss patches, one loose flagstone as the pattern break.
+Oil study of a knitted sweater seen close, every stitch a thick comma of impasto, the colourwork snowflake pattern distorting where one thread has pulled.
+
+# Composition and spatial design: where elements sit relative to each other.
+Isometric cutaway illustration of a dollhouse with its fourth wall removed: a cat asleep on a bed directly below the floor where a tiny chef stirs a pot.
+Flat-design poster arranging a teapot, a cup and a sugar bowl into a strict triangle, all three shadows cut as parallel parallelogram slabs of one grey.
+Manga spread where rain streaks fall at one identical angle across both pages, two figures drawn at opposite outer corners facing each other across the gutter.
+Chinese ink landscape of a pagoda hidden three-quarters by stacked bands of mist, the mountain above hinted in three wet brushstrokes, the river left as bare paper.
+Cubist still life of a guitar seen front and side simultaneously, two sound holes on intersecting planes, a newspaper ribbon winding between the facets.
+Layered-paper silhouette illustration of a canyon at dusk, foreground rims cut in successively paler card blacks, the far rim reduced to one thin lit notch.
+Art-nouveau poster in which a woman's hair flows outward to become the border ornament, each coil terminating in a lily that frames a corner of the type block.
+Layered cut-paper forest in eight bands of green from foreground to distance, a stag visible only through the gap where two bands part at the composition's third.
+
+# Style range: the same kind of subject rendered in clearly different idioms.
+Ukiyo-e woodblock print of a footbridge in rain, flat colour fields, woodgrain texture left showing in the sky, a carved keyline outlining every figure and reed.
+Bauhaus poster of a city skyline built only from circles, triangles and quarter-arcs, primary red, yellow and blue on cream stock, type set in the lower left.
+Sixteen-bit pixel-art street corner in the rain, neon signs buzzing in four dithered colours, a single puddle mirroring the sign in chunky offset pixels.
+Psychedelic concert poster with the band name melting at its baseline, letters swelling into waves, a trumpet bell blooming outward into concentric roses.
+Flat-vector illustration of an airport apron at noon, every shape hard-edged, aircraft shadows cast as one uniform direction, no gradient used anywhere on the tarmac.
+Childlike crayon drawing of a family picnic, the sun in the corner given a grin, grass a scribbled band across the bottom, the whole family oversized at the blanket.
+Pointillist painting of a harbour, the hull built entirely of separate dots of blue and grey, the water a pointillist mirror, the dots resolving only from a distance.
+Stained-glass design of a lighthouse, lead lines segmenting the beam into one long yellow shard, the sea graded through squares of blue glass with visible ripples.

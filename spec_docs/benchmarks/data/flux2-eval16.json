@@ -1,0 +1,176 @@
+{
+  "clip": {
+    "path": "/ai/data/sd/models/text_encoders/qwen_3_4b.safetensors",
+    "type": "flux2"
+  },
+  "vae": {
+    "path": "/ai/data/sd/models/VAE/flux2-vae.safetensors"
+  },
+  "steps": 4,
+  "cfg": 1.0,
+  "sampler": "euler",
+  "width": 1024,
+  "height": 1024,
+  "samples": [
+    {
+      "name": "tag-00",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, blue eyes, bare shoulders, breasts, cleavage, large breasts, animal ears, short hair, blonde hair, thighhighs, leotard, detached sleeves, tail, rabbit ears, fake animal ears, garter straps, playboy bunny",
+      "seed": 3000,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "tag-01",
+      "prompt": "masterpiece, best quality, score_7, safe, ribbon, solo, blush, hat, open mouth, short hair, wings, monochrome, greyscale, short sleeves, side ponytail, hand on hip, hand on own chest, ascot, laevatein (touhou)",
+      "seed": 3001,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "tag-02",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, boots, brown footwear, simple background, sitting, white background, black hair, headband, smile, looking at viewer, school uniform, long sleeves, pants, uniform, male focus, full body, weapon, box, belt, black eyes, armband, hand on own face, ..., sword, twitter username, katana, black pants, black jacket, head rest, sheath, gakuran, sheathed, red headband, sitting on box",
+      "seed": 3002,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "tag-03",
+      "prompt": "masterpiece, best quality, score_7, safe, brown hair, blue eyes, jacket, black hair, short hair, blonde hair, red hair, uniform, belt, sketch, emblem, paradis military uniform, training corps (emblem)",
+      "seed": 3003,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "tag-04",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, blue eyes, boots, scarf, breasts, shorts, short hair, looking at viewer, white hair, solo focus, hair ornament, hairclip, standing, midriff, navel, weapon, belt, cross-laced footwear, black footwear, knee boots, dark-skinned female, dark skin, cyborg, mechanical arms, single mechanical arm, claws, covered mouth, black shorts, short shorts, thigh strap, blurry, claw (weapon)",
+      "seed": 3004,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "tag-05",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, black legwear, pantyhose, skirt, black hair, headband, japanese clothes, short hair, gloves, looking at viewer, purple hair, navel, purple eyes, full body, torn clothes, transparent background, weapon, holding, holding weapon, bow, armor, torn legwear, hair bow, polearm, spear, holding polearm, naginata",
+      "seed": 3005,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "tag-06",
+      "prompt": "masterpiece, best quality, score_7, safe, brown hair, long hair, blue eyes, boots, jacket, height difference, headband, open mouth, smile, blonde hair, gloves, hetero, hair ornament, hairclip, bandana, ponytail, fingerless gloves, coat, couple, hug, v, bomber jacket",
+      "seed": 3006,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "tag-07",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, solo, skirt, black hair, looking at viewer, hairband, copyright name, purple eyes, weapon, black hairband, magical girl, shield, buckler",
+      "seed": 3007,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "nl-00",
+      "prompt": "A blonde-haired anime girl with blue eyes stands against a backdrop of a 'NO SMOKING' sign. She wears a blue and red leotard with gold buttons, thigh-high stockings, and garter straps. Her outfit is accessorized with large animal ears, and she has a tail. The girl's expression is calm and composed.",
+      "seed": 3000,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "nl-01",
+      "prompt": "A young anime girl with short hair, adorned in a hat and a blouse, exudes a sense of surprise with her open mouth and wide eyes. Her wings, slightly visible, add a touch of fantasy to her appearance. The image is rendered in monochrome, with a focus on the character's expressive face and detailed clothing.",
+      "seed": 3001,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "nl-02",
+      "prompt": "A young male anime character with black hair, wearing a black uniform adorned with gold buttons and a red headband, is seated thoughtfully on a wooden box. He dons brown boots and a black jacket, and his weapon, a katana, rests beside him. His gaze is directed towards the viewer, and he sports a slight smile. The background is minimalistic, emphasizing the character.",
+      "seed": 3002,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "nl-03",
+      "prompt": "The image showcases three animated characters against a vibrant backdrop of pink and purple hues. The character on the left is a young woman with brown hair and blue eyes, wearing a jacket and looking contemplative. The central character is a young man with red hair, blue eyes, and a determined expression, donning a uniform with an emblem. He is extending his arm outward. The character on the right is a blonde-haired boy, also in a uniform, looking to the side with a focused gaze.",
+      "seed": 3003,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "nl-04",
+      "prompt": "The image showcases an anime-style female character with striking blue eyes. She has short, white hair and is adorned in a black outfit that includes a scarf, shorts, and knee boots. Her most distinctive feature is her mechanical arms, which are intricately designed with claw-like appendages. The character stands confidently, with one arm extended, and her gaze directed towards the viewer. The background is blurry, emphasizing the character's presence, and there's a sense of action or tension in the atmosphere.",
+      "seed": 3004,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "nl-05",
+      "prompt": "The image showcases an anime-style female character with short black hair, wearing a purple headband and a black and gold outfit. She holds a spear with a red flower at its tip, and her attire is adorned with intricate designs and patterns. The character has purple eyes and is gazing directly at the viewer. Her outfit includes a black skirt, black pantyhose, and black thigh-high boots. She also wears a black armor piece on her shoulder and has torn legwear. The background is transparent, emphasizing the character.",
+      "seed": 3005,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "nl-06",
+      "prompt": "A young woman with brown hair and blue eyes, wearing a blue dress and brown boots, excitedly hugs a tall man with blonde hair, wearing a brown jacket and green pants. The man sports a red headband and fingerless gloves. They are set against a backdrop of colorful squares.",
+      "seed": 3006,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "nl-07",
+      "prompt": "The image showcases an anime-style female character with long, flowing black hair. She has purple eyes and is wearing a black hairband. She is dressed in a white and black outfit, which includes a skirt and a shield-like buckler. The character appears to be looking directly at the viewer, exuding a sense of confidence. The background is filled with a bokeh effect of white and black circles, giving a magical or ethereal ambiance. The image also contains a copyright name, 'Homura Homura', suggesting it might be related to the character from the anime series 'Homura Homura: Magical Girl Homura'.",
+      "seed": 3007,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "width": 1024,
+      "height": 1024
+    }
+  ]
+}

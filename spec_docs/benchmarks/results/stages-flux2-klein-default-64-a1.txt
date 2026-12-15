@@ -1,0 +1,27 @@
+sequential: 80 layers in 25 groups, 1 prompt(s) x 4 step(s) at 1024px each
+  [1/8] double_blocks.0000: 8 layers in 8 stage(s) via order, 28s elapsed
+  [2/8] double_blocks.0001: 8 layers in 8 stage(s) via order, 51s elapsed
+  [3/8] double_blocks.0002: 8 layers in 8 stage(s) via order, 74s elapsed
+  [4/8] double_blocks.0003: 8 layers in 8 stage(s) via order, 97s elapsed
+  [5/8] double_blocks.0004: 8 layers in 8 stage(s) via order, 120s elapsed
+  [6/2] single_blocks.0000: 2 layers in 2 stage(s) via order, 135s elapsed
+  [7/2] single_blocks.0001: 2 layers in 2 stage(s) via order, 150s elapsed
+  [8/2] single_blocks.0002: 2 layers in 2 stage(s) via order, 164s elapsed
+  [9/2] single_blocks.0003: 2 layers in 2 stage(s) via order, 179s elapsed
+  [10/2] single_blocks.0004: 2 layers in 2 stage(s) via order, 193s elapsed
+  [11/2] single_blocks.0005: 2 layers in 2 stage(s) via order, 208s elapsed
+  [12/2] single_blocks.0006: 2 layers in 2 stage(s) via order, 223s elapsed
+  [13/2] single_blocks.0007: 2 layers in 2 stage(s) via order, 237s elapsed
+  [14/2] single_blocks.0008: 2 layers in 2 stage(s) via order, 252s elapsed
+  [15/2] single_blocks.0009: 2 layers in 2 stage(s) via order, 266s elapsed
+  [16/2] single_blocks.0010: 2 layers in 2 stage(s) via order, 281s elapsed
+  [17/2] single_blocks.0011: 2 layers in 2 stage(s) via order, 295s elapsed
+  [18/2] single_blocks.0012: 2 layers in 2 stage(s) via order, 310s elapsed
+  [19/2] single_blocks.0013: 2 layers in 2 stage(s) via order, 324s elapsed
+  [20/2] single_blocks.0014: 2 layers in 2 stage(s) via order, 339s elapsed
+  [21/2] single_blocks.0015: 2 layers in 2 stage(s) via order, 353s elapsed
+  [22/2] single_blocks.0016: 2 layers in 2 stage(s) via order, 368s elapsed
+  [23/2] single_blocks.0017: 2 layers in 2 stage(s) via order, 383s elapsed
+  [24/2] single_blocks.0018: 2 layers in 2 stage(s) via order, 397s elapsed
+  [25/2] single_blocks.0019: 2 layers in 2 stage(s) via order, 412s elapsed
+gptaq guard: layers=80 accepted=54 rejected=0 (100% accepted), skipped=26 (no delta), trust_capped=51/80 (64%)

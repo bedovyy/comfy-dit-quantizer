@@ -1,0 +1,90 @@
+# Photographic / realistic calibration prompts for DiT text-to-image models.
+# One prompt per line. Blank lines and lines starting with '#' are ignored.
+#
+# 64 prompts mirroring the eight-category structure of the default set,
+# oriented entirely at photographic and realistic subject matter: people,
+# hands and faces, crowds, animals/landscapes/objects, legible text/signage,
+# materials and textures, reflections and shadows, and photographic idioms
+# (black-and-white, film grain, macro, long exposure, and related techniques).
+# Intended for photographic-leaning checkpoints and benchmark runs where the
+# calibration distribution should match a photo-heavy prompt distribution.
+
+# Single person: hands, fingers and face detail, close or medium shot.
+A weathered fisherman gutting cod on a slanted boat bench, rain dripping from the rim of his oilskin hat, thick fingers working a short knife against silver scales.
+A young ballerina tying the ribbons of her pointe shoes, ankles crossed and toes tucked under, satin scuffed at the tips, gym floor blurred behind her.
+An elderly carpenter sighting down a hand plane, one eye closed, sawdust caught in his white eyebrows, a deep callus visible at the base of his thumb.
+A surgeon lowering her mask between operations, strap marks across the bridge of her nose, hairline damp, eyes squeezed shut under bright theatre lights.
+A gap-toothed child grinning as she bites into a peach, juice running onto her wrist, the strings of a sun hat hanging loose past her chin.
+A blacksmith holding a newly quenched blade at arm's length and squinting along its edge, soot settled into the creases of his neck, tongs resting on the anvil's horn.
+A woman applying eyeliner in the reflection of a bus window, mouth slightly open, steadying herself with a gloved hand on the overhead rail.
+A gardener's dirt-margined hands pulling weeds from dry soil, fingernails trimmed short, kneeling on a foam pad with blurred rows of seedlings behind.
+
+# Person with background crowd: subject action plus relationship to the people behind.
+A marathon runner rounding the final curve of a city race, arms driving, face set in a grimace, while spectators behind barriers stretch out hands for high-fives.
+A street preacher standing on a wooden crate with one fist raised, mouth open mid-sermon, while commuters flow around the plinth in two opposing currents.
+A graduation speaker at an outdoor lectern adjusting the microphone, cap sliding sideways, while rows of gownless, mortarboarded classmates squint and fidget behind him in the sun.
+A fishmonger shouting prices over a bed of ice, one hand lifting a fish by the gill, while morning shoppers shoulder past each other in the market lane behind him.
+A soloist taking a bow mid-encore on a darkened stage, eyes closed, arms loose, while a galaxy of phone lights sways in the audience behind the footlights.
+A soot-streaked firefighter pulling off his helmet after a call, while a dense line of onlookers behind police tape leans forward past one another to watch.
+A politician stepping from a black sedan mid-wave, tie pulled askew, as a scrum of reporters shoves microphones and boom poles past each other toward his shoulder.
+A barefoot monk walking low-headed along a dusty road with his alms bowl, while villagers kneel at the roadside ahead of him with offerings of rice.
+
+# Multiple people: individual distinguishing features and separate actions.
+Two brothers hauling a crab line over a gunwale: one massive and red-faced in a canvas vest, the other sinewy and tattooed, holding a mouthful of spare nails.
+A family of four in a rowboat: the father rowing, the mother steering by tiller rope, and two children both leaning far over the bow rail to watch the fish.
+Two elderly women playing dominoes in a courtyard, one slapping a tile down with a cracked fingernail, the other squinting at the board through cataract-clouded eyes.
+Three furniture movers carrying a sofa down a narrow stairwell: the bottom man grunting crimson, the top man calling the turn, the third clearing a corner back-first.
+Two small children pressed against an aquarium tunnel: one fogging the glass with her breath, the other tugging her sleeve toward the passing shark.
+Three cyclists in a roadside repair pit: one holding a wheel true, one threading a chain, one blowing on a stopwatch, grease smudges matching across their jerseys.
+An elderly married couple dancing in a kitchen, her stockinged feet turned out on the linoleum, his arthritic hands positioned slightly wrong on her back.
+Two students hunched over a lab microscope, one adjusting the coarse focus, the other sketching the field of view in a notebook, both straining at the same eyepiece.
+
+# Animals, landscape, objects: detail-oriented language throughout.
+A great horned owl mid-hop across a snowfield, head swiveling, primary feathers fanned for balance, snow packed into the feathered toes.
+A coastal cliff at dusk, gulls wheeling in stacks above the ledges, surf exploding white at the rock's base, a single low sunbeam cutting across the sea haze.
+An abandoned teal Cadillac sinking grass-deep in a fallow field, chrome bumper still bright, the driver's seat spilling yellow foam through a torn cover.
+A chameleon picking its way across a garden hose, feet gripping in opposition, both eyes swiveling independently, curled tail anchored around a leaf.
+Terraced hillside tea gardens in autumn mist, drying racks dotting the rows, a narrow mule path switchbacking between dry-stone retaining walls.
+A farrier's anvil in close view, horn dented with old hammer strikes, a lump of glowing steel leaving an orange reflection on the hardened face.
+An elephant tearing a branch from an acacia, trunk tip curled like a hook, flies lifting off the broad ears, dry grassland bleached white under haze.
+A drift of jellyfish rising through open water, bells pulsing out of phase with one another, long frilled oral arms trailing, sunbeams fading to deep blue behind.
+
+# Text and signage: legible lettering, layouts and the surfaces that carry them.
+A roadside motel sign at dusk with one letter unlit, a hand-painted alligator and swimming pool beneath the vacancy panel, cracked asphalt and weeds below.
+A cardboard FOR RENT sign taped inside a shop window, marker pressed through the card, reflections of parked cars layering over the lettering on the glass.
+A hand-painted market price board for fruit, red and green marker figures, one price corrected by a smudged overpaint, cardboard corners curling in damp air.
+A vintage cinema marquee with two rows of changeable letters spelling a film title and starring billing, bare bulbs rimming the fascia in a glowing chain.
+A stencilled NO PARKING notice sprayed on a concrete bollard, paint bleeding into the stone's pores, a sticker with a peeling corner overlapping the exclamation point.
+A chalk-painted welcome board leaning against a cafe's flowerpot, cursive lettering above a drawn coffee cup, two lines of the day's menu beneath in smaller script.
+A station platform name board in green enamel with white capitals, a century of brake dust ground into the paint, one corner chipped down to black iron.
+A handwritten grocery list taped to a refrigerator door, hurried cursive items, one quantity underlined twice, the page folded and creased at the magnet.
+
+# Materials and textures: surface response at close range.
+Dark chocolate melting and stirred in a steel bowl, glossy ribbons folding over themselves, streaks of cocoa butter pulling at the edge of the sweep.
+A leather armchair worn pale and glossy on the arms, crosshatched creases at the corners, one seam split open to show pale horsehair stuffing.
+The edge of sea ice seen from directly above, turquoise meltwater ponds pooling on white, pressure ridges shattered into tilted, blue-edged plates.
+A woven chestnut-basket of wet mushrooms, water beading on dark caps, split straw fibres at the handle's binding, damp soil on the lowest stems.
+A snail crossing rough granite in close view, its foot rippled in transverse waves, slime trail gleaming, one tentacle mid-flick against the stone.
+A pile of wet autumn leaves on pavement, lower ones soaked flat and stained, upper leaves still veined and curled, crimson and ochre bleeding where they overlap.
+A section of old timber dock seen close up, iron spikes rusted into the grain, wave erosion scooping soft furrows along one plank's surface.
+A blowpipe lifting a gather of molten glass from a furnace, the orange blob sagging and thinning, furnace mouth mirrored on its glossy skin.
+
+# Spatial relations, reflections and shadows: where things sit relative to each other.
+A lone shopping cart pressed against a concrete wall in low sun, its wire-mesh shadow thrown as a slanted grid on the concrete beside the real wheels.
+A still canal mirroring the far row of houses perfectly, the reflection broken only by a moored punt, a red door's duplicate trembling faintly at the oars.
+A glass office tower reflecting an old church at its base, the steel-cloned steeple overlapping the real steeple exactly, pigeons crossing in front of both.
+Three ladders leaning against different walls of a courtyard, their long shadows meeting on the paving around a sleeping dog at the center.
+A car's wing mirror showing a traffic jam in miniature, the actual road behind the car empty, a blurred cyclist passing between mirror and reality.
+Two paper lanterns hung at different heights along a corridor, each throwing its own glowing ellipse on the floor, the ellipses overlapping in the middle.
+A spoon laid across the rim of a teacup with its bowl dipping into the tea, the submerged portion appearing bent at the waterline, steam rising behind it.
+A narrow alley at midday, sunlight reaching only the top third of the walls, a cat crossing exactly at the seam where shade turns to light.
+
+# Photographic styles: monochrome, grain, macro, long exposure and other idioms.
+High-contrast black-and-white portrait of a dockhand in the rain, skin rendered silver-grey, heavy film grain across the midtones, background fallen to clean black.
+Long-exposure photograph of a woodland waterfall, the water smoothed to gauze while wet rocks and maple leaves stay razor-sharp, a tripod's shadow crossing the lower frame.
+Macro photograph of a dragonfly's compound eye, every facet a distinct hexagonal mirror in iridescent blue-green, the wing roots dissolving into shallow-field blur.
+Infrared photograph of a poppy field beside a country road, foliage rendered pale silver-white, the blooms near-black, sky pressed to a deep even tone.
+Handheld 35mm film photograph of a late-night diner booth, tungsten warmth, one window streaked with rain, grain sitting heavy in the shadowed corners.
+Aerial drone photograph of a whitewashed hillside village at golden hour, flat-roof shadows stretching east, a single laundry line spanning three rooftops.
+Double-exposure print merging a wheat field with a woman's profile, wheat heads rising along the line of her jaw, tones soft with the film pushed two stops.
+Tilt-shift photograph of a night market, the focus band slicing across the middle stalls, front and rear rows compressing into miniature, bulbs blooming in the blur.

@@ -1,0 +1,19 @@
+# flux-2-klein-4b, int8_convrot, GPTAQ sequential, alpha 1.0.
+# Native settings: 4 steps, guidance 1.0, 1024 px.
+scale: amax
+scope: ["double_blocks.", "single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
+rules:
+  - {match: ["double_blocks", "single_blocks"], policy: "int8_convrot"}
+algorithm: gptaq
+calibration:
+  mode: sequential
+  alpha: 1.0
+  per_block: 1
+  clip:
+    path: qwen_3_4b.safetensors
+    type: flux2
+  vae:
+    path: flux2-vae.safetensors
+  steps: 4
+  resolution: 1024
+  max_gb: 16

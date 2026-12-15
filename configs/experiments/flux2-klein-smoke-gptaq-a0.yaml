@@ -1,0 +1,17 @@
+# Smoke test: one double block of FLUX.2 klein 4B with GPTAQ, alpha 0 (plain GPTQ).
+# Pair with flux2-klein-smoke-gptaq-a1.yaml.
+scale: amax
+scope: ["double_blocks.0.", "diffusion_model.double_blocks.0."]
+rules:
+  - {match: ["double_blocks"], policy: "int8_convrot"}
+algorithm: gptaq
+calibration:
+  mode: sequential
+  alpha: 0.0
+  per_block: 1
+  clip:
+    path: qwen_3_4b.safetensors
+    type: flux2
+  steps: 4
+  resolution: 1024
+  max_gb: 16

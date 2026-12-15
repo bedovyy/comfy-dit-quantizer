@@ -1,0 +1,267 @@
+{
+  "clip": {
+    "path": "/ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors",
+    "type": "qwen_image"
+  },
+  "vae": {
+    "path": "/ai/data/sd/models/VAE/qwen_image_vae.safetensors"
+  },
+  "samples": [
+    {
+      "name": "danbooru-00",
+      "prompt": "masterpiece, best quality, score_7, safe, brown hair, blue eyes, scarf, black hair, open mouth, smile, red eyes, red hair, lying, male focus, plaid, pink hair, outstretched arms, on back, facial mark, snow, plaid scarf, snowing",
+      "seed": 1000,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-01",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, ribbon, solo, blush, sitting, white background, sweatdrop, breasts, open mouth, smile, looking at viewer, thighhighs, dress, wavy hair, monochrome, greyscale, maid, alternate costume, hair ribbon, short sleeves, frills, shoes, cup, speech bubble, wrist cuffs, zettai ryouiki, apron, maid apron, maid headdress, puffy short sleeves, puffy sleeves, tray, wariza, spot color, spill",
+      "seed": 1001,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-02",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, blue eyes, bare shoulders, breasts, cleavage, large breasts, animal ears, short hair, blonde hair, thighhighs, leotard, detached sleeves, tail, rabbit ears, fake animal ears, garter straps, playboy bunny",
+      "seed": 1002,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-03",
+      "prompt": "masterpiece, best quality, score_7, safe, bangs, long hair, solo, black legwear, blue eyes, simple background, bare shoulders, smile, thighhighs, purple hair, wings, dress, detached sleeves, high heels, horns, multicolored hair, very long hair, pink hair, pointy ears, white legwear, black dress, grey background, virtual youtuber, asymmetrical legwear, mismatched legwear, black nails, single legging",
+      "seed": 1003,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-04",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, solo, blush, black hair, brown eyes, shorts, red eyes, food, twintails, bag, hairband, bracelet, backpack",
+      "seed": 1004,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-05",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, blue eyes, day, outdoors, green eyes, tree, male focus, upper body, weapon, horns, armor, sword, cape, forest, nature, helmet, sunlight, profile, blurry, from side, sheath, blurry background, fake horns, sheathed, shoulder armor, horned helmet, viking, yellow cape",
+      "seed": 1005,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-06",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, blue eyes, breasts, cleavage, large breasts, jewelry, green hair, red hair, hair ornament, medium breasts, flower, hair flower, earrings, purple eyes, back-to-back, cage, birdcage",
+      "seed": 1006,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-07",
+      "prompt": "masterpiece, best quality, score_7, safe, yellow eyes, hat, day, open mouth, sky, cloud, pants, baseball cap, sharp teeth, claws, dragon, arms behind head, pokemon (creature), legendary pokemon",
+      "seed": 1007,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-08",
+      "prompt": "masterpiece, best quality, score_7, safe, brown hair, pantyhose, sitting, sweatdrop, glasses, brown eyes, tongue, short hair, blonde hair, gloves, white hair, tongue out, one eye closed, sleeveless, vest, shoes, dark skin, hood, dark-skinned male, book, pillow, hoodie, bob cut, mary janes, sitting on person, reading, sitting on lap, sleeveless hoodie, bean bag chair",
+      "seed": 1008,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-09",
+      "prompt": "masterpiece, best quality, score_7, safe, brown hair, mask, solo, hat, breasts, cleavage, animal ears, brown eyes, jewelry, short hair, smile, blonde hair, gloves, dress, medium breasts, choker, flower, earrings, cat ears, one eye closed, tail, traditional media, rose, white gloves, bug, rabbit ears, ;), between breasts, fox ears, feathers, red flower, red rose, butterfly",
+      "seed": 1009,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-10",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, bare shoulders, glasses, japanese clothes, short hair, ahoge, hairband, detached sleeves, monochrome, comic, greyscale, headgear, cup, table, chair, ribbon-trimmed sleeves, ribbon trim, teacup, teapot, nontraditional miko",
+      "seed": 1010,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-11",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, solo, open mouth, blonde hair, gloves, green eyes, thighhighs, armpits, detached sleeves, oekaki, weapon, gun, red dress, red legwear",
+      "seed": 1011,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-12",
+      "prompt": "masterpiece, best quality, score_7, safe, bangs, long hair, blush, white background, looking at another, braid, closed eyes, open mouth, short hair, smile, green eyes, long sleeves, comic, one eye closed, younger, holding, bow, ^ ^, :d, sweater, motion lines, siblings, hair bow, ?, turtleneck, holding hands, aqua hair, yellow bow, twins, :o, sisters, musical note, eighth note, yellow sweater, side braids, borderless panels",
+      "seed": 1012,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-13",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, blush, simple background, white background, bare shoulders, animal ears, jewelry, necklace, short hair, smile, red eyes, looking at viewer, dress, pendant, arms behind back, tail, alternate costume, sleeveless, grey hair, sleeveless dress, black dress, animal, animal on head, on head, mouse ears, mouse, mouse tail",
+      "seed": 1013,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-14",
+      "prompt": "masterpiece, best quality, score_7, safe, brown hair, long hair, ribbon, blue eyes, blush, sitting, skirt, scarf, open mouth, headphones, blue hair, short hair, blonde hair, thighhighs, green hair, twintails, hair ornament, hairclip, detached sleeves, navel, one eye closed, hair ribbon, very long hair, pink hair, carrying, necktie, aqua hair, aqua eyes, headset, ^^^, shoulder carry, blue scarf, striped background",
+      "seed": 1014,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-15",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, solo, blue eyes, boots, sitting, skirt, headphones, thighhighs, looking back, very long hair, pink hair, zettai ryouiki, checkered, wariza, checkered floor",
+      "seed": 1015,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-16",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, blue eyes, simple background, barefoot, black hair, jewelry, blue hair, smile, looking at viewer, head wings, wings, dress, hair ornament, hairband, purple eyes, full body, short sleeves, very long hair, ponytail, shoes, hair tubes, hug, siblings, holding hands, black dress, grey background, puffy sleeves, sisters, white dress, egyptian",
+      "seed": 1016,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-17",
+      "prompt": "masterpiece, best quality, score_7, safe, blue eyes, hat, tongue, blonde hair, gloves, tears, shirt, male focus, pink hair, sweater, turtleneck, green shirt",
+      "seed": 1017,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-18",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, yellow eyes, standing, weapon, horns, belt, glowing, glowing eyes, armor, fence, no humans, claws, mecha, arm cannon, gatling gun, spikes",
+      "seed": 1018,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-19",
+      "prompt": "masterpiece, best quality, score_7, safe, hat, simple background, sitting, white background, short hair, smile, broom, witch hat, dress, hairband, monochrome, greyscale, full body, short sleeves, bow, shoes, apron, hair bow, table, chair, puffy short sleeves, puffy sleeves, v arms, doll, hair brush, hair brushing, hairdressing, comb, combing",
+      "seed": 1019,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-20",
+      "prompt": "masterpiece, best quality, score_7, safe, bangs, brown hair, long hair, solo, simple background, white background, bare shoulders, breasts, cleavage, large breasts, animal ears, brown eyes, eyebrows visible through hair, blonde hair, looking at viewer, food, choker, collar, upper body, holding, mouth hold, head tilt, collarbone, strap slip, tank top, candy, messy hair, pen, animal ear fluff, closed mouth, lollipop, bare arms, food in mouth, white tank top, black choker, holding pen, lion ears",
+      "seed": 1020,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-21",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, barefoot, black hair, closed eyes, day, open mouth, sky, short hair, smile, cloud, red hair, tears, dress, hairband, water, sundress, crying, holding hands, reflection, ripples",
+      "seed": 1021,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-22",
+      "prompt": "masterpiece, best quality, score_7, safe, brown hair, ribbon, blush, skirt, open mouth, brown eyes, short hair, smile, socks, school uniform, one eye closed, hair ribbon, plaid, plaid skirt, kneehighs, bow, side ponytail, shoes, sweater, white legwear, necktie, hand on hip, siblings, twins, sisters, yellow background, cardigan, sleeves rolled up, loafers, sneakers, sleeves pushed up, clothes around waist, sweater around waist",
+      "seed": 1022,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-23",
+      "prompt": "masterpiece, best quality, score_7, safe, brown hair, solo, boots, earmuffs, skirt, day, jewelry, necklace, short hair, gloves, green eyes, copyright name, flat chest, standing, midriff, navel, tail, weapon, belt, miniskirt, knee boots, coat, snow, strapless, bow (weapon), tube top",
+      "seed": 1023,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-24",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, ribbon, skirt, open mouth, japanese clothes, short hair, smile, thighhighs, twintails, monochrome, comic, greyscale, hair ribbon, pleated skirt, side ponytail, hakama, hakama skirt, ponytail, pointing, > <, hakama short skirt, muneate, tasuki, pointing at viewer, magatama, kariginu",
+      "seed": 1024,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-25",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, solo, simple background, white background, headband, blue hair, smile, ahoge, gloves, green eyes, looking at viewer, elbow gloves, purple hair, dress, cowboy shot, hairband, sleeveless, weapon, belt, armor, black gloves, fingerless gloves, sword, turtleneck, twitter username, white hairband, closed mouth, sheath, stretch, shoulder armor, white headband",
+      "seed": 1025,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-26",
+      "prompt": "masterpiece, best quality, score_7, safe, ribbon, solo, blue eyes, blush, pantyhose, sitting, bare shoulders, breasts, cleavage, eyebrows visible through hair, blue hair, short hair, smile, looking at viewer, small breasts, dress, hair ornament, medium breasts, alternate costume, yokozuwari, sleeveless, bow, hair over one eye, sleeveless dress, collarbone, white legwear, parted lips, hair bow, white bow, twitter username, white dress",
+      "seed": 1026,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-27",
+      "prompt": "masterpiece, best quality, score_7, safe, bangs, brown hair, solo, yellow eyes, black legwear, black skirt, skirt, remodel (kantai collection), scarf, two side up, brown eyes, short hair, smile, gloves, looking at viewer, thighhighs, moon, school uniform, elbow gloves, serafuku, hair ornament, pleated skirt, torpedo, white scarf, buttons, double-breasted, black gloves, fingerless gloves, night, full moon, black neckwear, single thighhigh, one knee, needle",
+      "seed": 1027,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-28",
+      "prompt": "masterpiece, best quality, score_7, safe, long hair, ribbon, solo, blue eyes, boots, simple background, skirt, white background, braid, heart, jewelry, thighhighs, choker, standing, earrings, midriff, navel, hair ribbon, high heels, full body, bow, very long hair, frills, pink hair, ponytail, wrist cuffs, zettai ryouiki, hair bow, brooch, pink skirt, magical girl, pink legwear, pink bow, pink choker, pink footwear",
+      "seed": 1028,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-29",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, blush, boots, white background, short hair, smile, gloves, looking at viewer, thighhighs, leotard, purple hair, standing, chain, purple eyes, full body, weapon, holding, holding weapon, polka dot, armor, black gloves, white legwear, hand on hip, hood, artist name, cape, covered navel, cloak, scythe, closed mouth, polka dot background, halftone background, black leotard, holding scythe",
+      "seed": 1029,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-30",
+      "prompt": "masterpiece, best quality, score_7, safe, solo, skirt, tongue, short hair, cloud, heterochromia, tongue out, :p, monochrome, umbrella, blue theme, karakasa obake, sketch, rain, scythe, geta",
+      "seed": 1030,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "name": "danbooru-31",
+      "prompt": "masterpiece, best quality, score_7, safe, bangs, blunt bangs, long hair, pantyhose, glasses, short hair, smile, monochrome, comic, greyscale, machinery, headgear, grin, old, old man",
+      "seed": 1031,
+      "steps": 8,
+      "width": 1024,
+      "height": 1024
+    }
+  ]
+}
