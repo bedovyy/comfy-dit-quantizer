@@ -39,14 +39,25 @@ flux2 runs could not have shown an alpha effect.
 `split_stages()` returns `(stages, source)` where source is `yaml`, `order` or
 `list`; the per-block log line reports it.
 
-### Why the probe is safe
+### Why the probe is usually safe
 
 Call order is always a valid topological order: a layer cannot consume a tensor
-produced by a layer that runs later. Merging by shared input tensor is safe for
-the same reason — two layers that receive the identical tensor object cannot
-depend on each other. So the probe never under-separates (never puts a
-dependent layer in an earlier stage); it can only over-separate, which costs
-one extra forward per stage but gives a smaller delta, not a wrong one.
+produced by a layer that runs later. Merging by shared input tensor is usually
+safe for the same reason — two layers that receive the identical tensor object
+cannot depend on each other. Two caveats keep this from being a theorem:
+
+- A layer that mutates its input in place (an in-place residual add) and a
+  later layer that receives the same tensor object get merged into one stage
+  even though they are dependent. z_image and flux2 have a norm/activation
+  before every linear, so this pattern is unlikely there, but it is not ruled
+  out for a new architecture.
+- The probe sees only the tensors it is given: a layer whose input was
+  produced outside the captured block (or never called) is placed by fallback
+  rules (last stage), not by observation.
+
+So the probe can under-separate in those cases. Pin new architectures with a
+yaml file (`ditquant/architectures/<family>.yaml`) rather than trusting the
+probe.
 
 Anima check: `q_proj`, `k_proj`, `v_proj` share the block input and land in
 one stage, `output_proj` in the next, and so on — the same six stages the old
@@ -57,14 +68,30 @@ probe alone gives the same grouping.
 
 Each stage costs one forward pass over the calibration prompts for that block,
 because the delta is measured on the model after the previous stages were
-quantized. Anima: 6 stages (unchanged). For z_image and flux2 the probe will
-decide at run time; the expected grouping from the config files is z_image 4
-stages (`attention.qkv`, `attention.out`, `feed_forward.w1`+`w3`,
-`feed_forward.w2`), flux2 double 8 stages (`img_attn.qkv`, `txt_attn.qkv`,
-`img_attn.proj`, `txt_attn.proj`, `img_mlp.0`, `txt_mlp.0`, `img_mlp.2`,
-`txt_mlp.2` — independent branches land in separate stages by call order) and
-flux2 single 2 stages (`linear1`, `linear2`). The per-block log line reports the
-stage count and its source, so a mismatch is visible on the first run.
+quantized. Anima: 6 stages (unchanged).
+
+The layer names below were read off the real `state_dict` of the ComfyUI
+modules (random-init instantiation with the detector-derived configs, since no
+checkpoint was loaded for this):
+
+| model | block | quantizable linears in execution order |
+|---|---|---|
+| z_image (`NextDiT`, `JointTransformerBlock`) | `layers.N` | `adaLN_modulation.0` (conditioning vector, 256-d), `attention.qkv`, `attention.out`, `feed_forward.w1`, `feed_forward.w3` (same input), `feed_forward.w2` |
+| z_image refiner blocks | `noise_refiner.N`, `context_refiner.N` | same minus `adaLN_modulation` (`context_refiner` has no modulation) |
+| flux2 double | `double_blocks.N` | `img_attn.qkv`, `txt_attn.qkv`, `img_attn.proj`, `img_mlp.0`, `img_mlp.2`, `txt_attn.proj`, `txt_mlp.0`, `txt_mlp.2` |
+| flux2 single | `single_blocks.N` | `linear1`, `linear2` |
+
+Two things worth knowing for flux2: its per-block modulation linears do not
+exist — `double_stream_modulation_img.lin`, `double_stream_modulation_txt.lin`
+and `single_stream_modulation.lin` sit at the model root (flux1's
+`double_blocks.N.img_mod.lin` layout does not apply), so they are outside any
+block group. And the MLP is `Linear, SiLU, Linear` so the paths are `.0` and
+`.2`, with `.0` twice as wide because the SiLU gate splits it.
+
+The per-block log line reports the stage count and its source, so a mismatch is
+visible on the first run. The probe should give z_image 4–5 stages (adaLN's
+conditioning input is its own tensor, so it lands in its own stage), flux2
+double 8 and single 2.
 
 Layers that receive a conditioning vector rather than the token stream (e.g.
 `adaLN_modulation`) get their own stage in call order; their input does not

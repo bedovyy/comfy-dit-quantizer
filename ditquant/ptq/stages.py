@@ -38,16 +38,19 @@ def load_arch(stem: str | None) -> tuple[dict | None, str | None]:
     """Find `ditquant/architectures/<family>.yaml` for a source name.
 
     The family is the longest prefix of the stem (split on `-`, `_`, `.`) that
-    names an existing file.
+    names an existing file, tried both `_`-joined and concatenated: the real
+    file `flux-2-klein-4b.safetensors` splits into ["flux", "2", "klein", "4b"]
+    and must still find `flux2.yaml`.
     """
     if not stem:
         return None, None
     parts = [p for p in re.split(r"[-_.]+", stem.lower()) if p]
     for n in range(len(parts), 0, -1):
-        path = _ARCH_DIR / ("_".join(parts[:n]) + ".yaml")
-        if path.exists():
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            return data, path.name
+        for name in dict.fromkeys(("_".join(parts[:n]), "".join(parts[:n]))):
+            path = _ARCH_DIR / (name + ".yaml")
+            if path.exists():
+                data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                return data, path.name
     return None, None
 
 

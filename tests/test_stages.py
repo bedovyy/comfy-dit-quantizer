@@ -126,6 +126,10 @@ def test_load_arch_matches_the_longest_existing_prefix(tmp_path, monkeypatch):
     assert name == "z_image.yaml" and arch is not None
     assert st.load_arch("flux2-klein-4b") == (None, None)
     assert st.load_arch(None) == (None, None)
+    # The real file name splits into ["flux", "2", ...] and must still find flux2.yaml.
+    (tmp_path / "flux2.yaml").write_text("stages:\n  - ['x']\n", encoding="utf-8")
+    arch, name = st.load_arch("flux-2-klein-4b")
+    assert name == "flux2.yaml" and arch is not None
 
 
 def test_shipped_anima_yaml_places_every_anima_layer():
