@@ -530,11 +530,14 @@ Every row above was produced with these settings; quote them with the numbers:
 | eval | `anima-eval32.json`, 32 prompts, 8 steps, 1024 px, final step | same |
 | raw tables | `ab4.json`, `ab6.json` | `ab10.json`, `ab7.json` |
 
-The global arms win: 64 prompts estimate `H` once and land 0.71 dB above the
-per-block single-prompt estimates. GPTAQ has no global path -- the plan validator
-refuses it -- so its row is sequential by necessity, not by choice. The `ldlq`
-sequential arm reproduces the 14.88 dB in [docs/calibration.md](../docs/calibration.md),
-which is the same selection and the same prompts.
+The global arms win, but the comparison is not a clean mode effect: global
+calibrates `H` on 64 prompts once, sequential on 1 prompt per block, so the
+0.71 dB mixes the source of `H` (full-precision model vs the block's quantized
+entry) with the sample count. Matching `per_block: 64` would separate them and
+has not been run. GPTAQ has no global path -- the plan validator refuses it --
+so its row is sequential by necessity, not by choice. The `ldlq` sequential arm
+reproduces the 14.88 dB in [docs/calibration.md](../docs/calibration.md), which
+is the same selection and the same prompts.
 
 A row further up quotes a 16-prompt global GPTQ at 12.79 dB. That run predates
 the fixes below and is not comparable with the 16.17 here; do not cite it.
@@ -553,9 +556,14 @@ Two things in that table are worth reading twice:
   9 dB gap on a single layer is the obvious place to look for the remaining
   0.23 dB.
 
-`alpha` was worth sweeping: 1.0 is not the optimum. Same arm, same settings, only
-`alpha` differs (`mode: sequential`, `per_block: 1`, 1 prompt, 8 steps, 1024 px,
-`amax`, `int8_convrot` 280 layers, damp 0.01, block 128, carry/trust on, eval
+`alpha` scales the correction. It is not a paper parameter: the paper has no
+`alpha` anywhere in its text, the reference implementation (GPTAQ repo,
+`fasterquant(..., alpha=0.25)`) and gptqmodel (`GPTAQConfig.alpha = 0.25`) both
+default to 0.25, and that is an empirical setting rather than a solution of the
+objective. The normal equations give `E* = W C H⁻¹`, so 1.0 is the exact
+correction and the default here. Same arm, same settings, only `alpha` differs
+(`mode: sequential`, `per_block: 1`, 1 prompt, 8 steps, 1024 px, `amax`,
+`int8_convrot` 280 layers, damp 0.01, block 128, carry/trust on, eval
 `anima-eval32` 32 prompts × 8 steps):
 
 | alpha | mean | px_psnr | ssim | ms-ssim | lpips | dists |
@@ -564,10 +572,12 @@ Two things in that table are worth reading twice:
 | 0.50 | **15.44** | **21.47** | **0.8788** | **0.8970** | **0.1027** | **0.0431** |
 | 1.00 | 15.23 | 21.10 | 0.8712 | 0.8852 | 0.1110 | 0.0446 |
 
-0.5 lands 0.21 dB above 1.0 and wins every pixel metric; 0.25 is worse than
-1.0, the same direction the paper's own sweep reports. At 0.5 the arm ties
-sequential GPTQ (15.46) on the latent number and beats it on lpips. Raw table:
-`/ai/ditquant/ab8.json`.
+0.5 lands 0.21 dB above 1.0 and wins every pixel metric; 0.25 is worse than 1.0.
+That ordering is a property of this model and format, not a general default: the
+paper reports no alpha sweep, and 0.25 is the reference implementation's default,
+not a published value. Treat 0.5 as an Anima int8 finding to re-check before
+using elsewhere. At 0.5 the arm ties sequential GPTQ (15.46) on the latent number
+and beats it on lpips. Raw table: `/ai/ditquant/ab8.json`.
 
 ### Where the correction is too strong: `blocks.1.mlp.layer2`
 

@@ -133,7 +133,7 @@ run costs, and what the measurements say; this is the schema.
 | `actorder` | `false` | Quantize columns in Hessian order rather than left to right. |
 | `block` | 128 | Columns per group for GPTQ error feedback. |
 | `carry` | `true` | Carry the rounding error into the next group. |
-| `alpha` | 1.0 | GPTAQ correction strength. |
+| `alpha` | 1.0 | GPTAQ correction strength; 1.0 is the exact solution of the proxy objective. The paper defines no default, the reference implementation ships 0.25. Ignored by other algorithms. |
 | `refit_channel` | `false` | Re-fit the per-channel scale after quantizing. |
 | `trust` | `true` | Use the trust-region path when solving with the Hessian. |
 | `rtn_frozen` | `false` | Keep the round-to-nearest solution instead of letting the algorithm move it. |

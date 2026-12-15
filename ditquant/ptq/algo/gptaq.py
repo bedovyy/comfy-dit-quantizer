@@ -35,14 +35,15 @@ against the full-precision input, which would need every layer's activations
 kept for the whole model -- tens of GB at 280 layers. `hooks.NativeCapture`
 documents the trade.
 
-`alpha` is a safety factor: the derivation assumes the correction is applied
-exactly, and a too-large alpha makes the update diverge. On a synthetic problem
-with the input noise scaled like real quantization error, 1.0 lowered the true
-objective to 0.986x of plain GPTQ while 0.25 made it *worse* (1.005x). End to end
-at w4a4, 1.0 beat 0.25 by +0.36 dB. The third-party aesthetic checkpoint in
-`/ai/ditquant/others` also ships `alpha 1.000`. Earlier this defaulted to 0.25,
-borrowed from gptqmodel's `alpha`, which is the AWQ smoothing exponent and has
-nothing to do with this term.
+`alpha` scales the correction. The paper does not define it; the reference
+implementation (GPTAQ repo, `fasterquant(..., alpha=0.25)`) and gptqmodel
+(`GPTAQConfig.alpha = 0.25`) both default to 0.25, an empirical choice rather
+than a solution of the objective. The normal equations give `E* = W C H⁻¹`, so
+1.0 is the exact correction and the default here. On a synthetic problem with
+the input noise scaled like real quantization error, 1.0 lowered the true
+objective to 0.986x of plain GPTQ while 0.25 made it *worse* (1.005x); end to
+end at w4a4, 1.0 beat 0.25 by +0.36 dB. On anima int8 the best value was 0.5,
+so treat it as a model-dependent knob: `calibration.alpha` overrides it.
 """
 from __future__ import annotations
 
