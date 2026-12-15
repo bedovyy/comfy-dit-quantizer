@@ -1,0 +1,17 @@
+== z-image-gptq-global
+calibration: 180 layers, source=/ai/data/sd/models/diffusion_models/z_image_turbo_bf16.safetensors
+calibration: 4 passes over 180 layers (requested)
+  pass 1/4: 49 layers
+  pass 2/4: 49 layers
+  pass 3/4: 41 layers
+  pass 4/4: 41 layers
+hessians: 180 layers -> /tmp/ditquant-h-ufio7ahh/bundle.safetensors in 3416.8s
+layers=180 mean_sqnr=39.11dB min_cos=0.999894 mean_bits=8.03
+== flux2-klein-gptq-global
+calibration: 80 layers, source=/ai/data/sd/models/diffusion_models/flux-2-klein-4b.safetensors
+calibration: 3 passes over 80 layers (requested)
+  pass 1/3: 25 layers
+  pass 2/3: 24 layers
+  pass 3/3: 31 layers
+hessians: 80 layers -> /tmp/ditquant-h-pe_mpswi/bundle.safetensors in 782.5s
+layers=80 mean_sqnr=38.83dB min_cos=0.999906 mean_bits=8.01

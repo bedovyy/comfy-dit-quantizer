@@ -11,6 +11,8 @@ Created: 2026-12-15. All hashes are sha256 of the file bytes as committed here.
 | `calib-illustration-64.txt` | 64 | `16a776ab6816d776405ee1767d1bbc3ad3445e848fe0de94abf3d5529b31127b` | New calibration set, same 8-category structure as the default, oriented to illustration/art/design subjects (stylized and anime-style characters, crowds, fantasy creatures/landscapes, poster typography and legible lettering, pattern/media texture, compositional spatial design, ink/watercolour/oil/ukiyo-e/pixel-art/vector style range); for artistic-distribution benchmark runs. |
 | `z-image-eval16.json` | n/a (JSON eval set: 16 samples, keys `clip`, `vae`, `samples`) | `59234025abbc9bc6f93b0c88c64cc27efc474bf4b03d1beba8b1ea1a4531b9ad` | Eval subset for z_image: 8 tag + 8 natural-language samples from the 32×2 native spec, steps 8, cfg 1.0, 1024 px, clip qwen_3_4b (lumina2), vae `ae.safetensors`. |
 | `flux2-eval16.json` | n/a (JSON eval set: 16 samples) | `0f27e4b69c16a9e21ee1d284ea216bd3478f9f62314e15ebe607a8fa3fd62ea2` | Eval subset for flux2-klein: 8 tag + 8 natural-language samples, steps 4, cfg 1.0, 1024 px, clip qwen_3_4b (flux2), vae `flux2-vae.safetensors`. |
+| `calib-default-30.txt` | 30 | `01e7c3ee18326a72a7e1fe112429fcf5312637865c8239ebaa4d112d690f62c7` | First 30 prompts of `default-64.txt` — the prompts the z_image sequential blocks 0–29 drew with per_block 1. Used only for the global GPTQ comparison. |
+| `calib-default-25.txt` | 25 | `f4db515991af71e1ec866781176c254e441bad7522ff59278a144531789a3fa2` | First 25 prompts of `default-64.txt` — the prompts the flux2 sequential groups 0–24 drew with per_block 1. Used only for the global GPTQ comparison. |
 
 ## Verification
 

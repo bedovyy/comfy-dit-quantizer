@@ -14,3 +14,4 @@ and the benchmark directory at `/ai/ditquant/bench`.
 - `flux2_sweep1024.sh`, `eval_flux2_1024.sh` — the flux2 re-run at 1024 px
 - `collect_eval.py`, `collect_eval1024.py` — summary tables from the eval JSONs
 - `flux2_pixels.py` — pixel metrics from cached latents with tiled VAE decode
+- `global_sweep.sh` — global GPTQ arms on the prompts the sequential arms drew (calib-default-30/25)

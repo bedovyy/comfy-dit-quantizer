@@ -57,8 +57,9 @@ the file it came from.
 
 ### z_image_turbo, int8_convrot, GPTAQ sequential, α sweep (2026-12-15)
 
-Build commit `aa8f22d` (configs `configs/experiments/z-image-gptaq-a*.yaml`,
-model `z_image_turbo_bf16.safetensors` sha256_16 `8ce44ec6b396ccc3`).
+Configs `configs/experiments/z-image-gptaq-a*.yaml` (commit `76dde57`), built
+with the code at `eab2705` (model `z_image_turbo_bf16.safetensors` sha256_16
+`8ce44ec6b396ccc3`).
 Calibration: sequential, per_block 1, damp 0.01, block 128, carry, trust on,
 8 steps, 1024 px, clip qwen_3_4b (lumina2). The prompt file has 64 prompts, but
 per_block 1 means each block's Hessian is built from one prompt per pass — a
@@ -85,8 +86,9 @@ Guard: 180 layers in scope, 30 skipped (stage 0 has no delta), 150 evaluated;
 
 ### flux-2-klein-4b, int8_convrot, GPTAQ sequential, α sweep (2026-12-15, at 1024 px)
 
-Build commit `b239cf4` (configs `configs/experiments/flux2-klein-gptaq-a*.yaml`,
-model `flux-2-klein-4b.safetensors` sha256_16 `ec3d4e733a771f61`).
+Configs `configs/experiments/flux2-klein-gptaq-a*.yaml` (commit `76dde57`),
+built with the code at `b7a1290` (model `flux-2-klein-4b.safetensors`
+sha256_16 `ec3d4e733a771f61`).
 Calibration: sequential, per_block 1, damp 0.01, block 128, carry, trust on,
 4 steps, 1024 px, clip qwen_3_4b (flux2), vae `flux2-vae.safetensors` (same
 one-prompt-per-block H and sequential-GPTQ α=0 baseline as z_image).
@@ -99,7 +101,7 @@ Raw metric JSON: `benchmarks/results/flux2-*.json`.
 An earlier run of this sweep was measured at 2048 px: `empty_latent` built
 `[1, 4, h // 8, w // 8]` and called `fix_empty_latent_channels` without the
 downscale ratio, so flux2's 16× latent format turned a 1024 request into a
-128×128 latent. Fixed in `b239cf4` (`fix_empty_latent_channels(model, x, 8)`);
+128×128 latent. Fixed in `b7a1290` (`fix_empty_latent_channels(model, x, 8)`);
 z_image and Anima use 8× formats and were unaffected. The 2048 px numbers are
 not comparable and were dropped.
 
@@ -120,6 +122,34 @@ SNR order: default-64's best SSIM/LPIPS is α=0.5, not α=0.25.
 Guard: 80 layers, 26 skipped, 54 evaluated; accepted 54/54 (100%), 0 rejected;
 trust cap hit on 25–52 of 80 layers (31–65%). Weight SQNR 38.38 dB (α=0) →
 36.55 dB (α=1.0).
+
+### Global vs sequential GPTQ (2026-12-16)
+
+GPTQ in `mode: global` (one Hessian pass over the whole selection, from the
+full-precision model) against the sequential GPTQ arm (`α=0`, block-entry H)
+on the same 16-sample eval at 1024 px, `--pixels final`.
+
+Calibration prompts are the prefixes the sequential arms actually drew with
+per_block 1 (`calib-default-30.txt` / `calib-default-25.txt`), so the prompt
+pool matches; the Hessian source is still different (global: one pass over all
+layers; sequential: block-entry H after the earlier blocks are quantized).
+Configs `configs/experiments/*-gptq-global.yaml`, `groups:
+4` / `3` because the Hessians (18.3 GB / 16.2 GB) do not fit one GPU pass next
+to the model and clip. Raw JSONs:
+`benchmarks/results/*-gptq-global-{eval,build}.json`.
+
+| model | sequential GPTQ (α=0) | global GPTQ |
+|---|---|---|
+| z_image (default-64) | **15.46 / 25.33** | 15.11 / 24.97 |
+| flux2-klein (default-64) | 12.95 / 25.13 | **13.68 / 26.26** |
+
+Each cell is latent SNR / pixel PSNR in dB (16 final latents). Weight SQNR:
+z_image 39.00 (sequential) vs 39.11 (global) dB; flux2 38.38 vs 38.83 dB.
+The direction is not the same for the two models: z_image keeps sequential
+ahead by 0.35 dB, flux2 global is ahead by 0.73 dB. One run each, 16 samples,
+no confidence interval. Calibration cost: z_image 3417 s (4 passes × 30
+prompts; the per-step Hessian accumulation dominates), flux2 783 s (3 passes ×
+25 prompts).
 
 ### What the sweep says
 
@@ -144,7 +174,9 @@ trust cap hit on 25–52 of 80 layers (31–65%). Weight SQNR 38.38 dB (α=0) �
    models at one resolution (1024 px), one block size (128), one damp (0.01),
    per_block 1 and 16 eval samples. It does not establish a default α, a
    general α optimum, or statistical significance; α stays at the paper-based
-   default (1.0) and is a per-model, per-calibration knob.
+   default (1.0) and is a per-model, per-calibration knob. The
+   global-vs-sequential table above adds one global GPTQ arm per model under
+   the same eval (one run each).
 
 Rows are reproducible with the archived runner scripts in
 `benchmarks/tools/` (`build_sweep.sh`, `eval_zimage.sh`, `eval_flux2.sh`,

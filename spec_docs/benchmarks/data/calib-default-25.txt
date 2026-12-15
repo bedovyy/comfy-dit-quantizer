@@ -1,0 +1,32 @@
+# First 25 prompts of default-64.txt: the prompts the flux2 sequential groups 0-24 drew
+# with per_block 1. Used only for the global-vs-sequential comparison.
+#
+# Default calibration prompts for DiT text-to-image models.
+# One prompt per line. Blank lines and lines starting with '#' are ignored.
+# Swap this file with --prompts FILE for a model-specific set.
+
+Close-up portrait of an elderly woman counting coins with wrinkled fingers, deep crow's feet around pale green eyes, silver hair loosely braided over one shoulder.
+Medium shot of a young cellist adjusting the tuning peg of her instrument, knuckles bent, chin resting on the wooden scroll, eyes focused downward.
+A barber carefully trimming a beard, his thumb and forefinger pinching a comb blade near the customer's jaw, freckled forearms and a shaved head in three-quarter view.
+Close view of a potter's hands shaping wet clay on a spinning wheel, slip coating her fingers, stray strands of dark hair falling across a laughing face.
+A mountaineer gripping a rope carabiner at eye level, cracked lips and frost on his eyelashes, sunburned nose, gloved fingers exposing a taped knuckle.
+A violinist's left hand stopping a string mid-phrase, callused fingertips and a pale crescent scar on the wrist, rosin dust on the black fingerboard behind.
+An elderly tailor threading a needle against a window, lips pressed thin, half-moon glasses pushed up, loose thread curling between thumb and forefinger.
+A young swimmer pulling goggles off after a race, water beading on flushed cheeks, hair plastered flat, shoulders wrapped in a thin towel.
+A conductor raising her baton on a podium, face taut with concentration, while a blurred choir behind her opens their mouths on the same breath.
+A street magician spreading playing cards across a folding table, leaning into the trick, as a semicircle of commuters crouches and leans past one another to watch.
+A bride tossing her bouquet backward over one shoulder, eyes shut and laughing, while a wall of guests jumps forward with outstretched arms behind her.
+A riot police officer standing alone with shield lowered, helmet visor fogged, facing a dense marching crowd that fills the avenue from curb to balcony.
+A barista sliding a latte toward the counter, wiping his hands on his apron, while a queue of customers spills along the tiled wall checking phones.
+A teacher writing on a whiteboard, arm raised, while two rows of students copy into notebooks, one leaning sideways to whisper to a neighbour.
+A chef plating a dish under a pass lamp, tweezers in hand, as line cooks behind him work in a haze of steam beneath a row of hanging pans.
+A busker singing into a microphone on a pedestrian street, case open at his feet, shoppers flowing past in both directions, one child stopped and staring.
+Two fishermen mending nets on a dock: one bald and sunburned in a yellow oilskin, the other a red-haired teenager with a cap and bitten nails.
+Three sisters at a breakfast table: a grandmother in reading glasses spreading butter, a teenage girl braiding her own hair, and a toddler in a dinosaur onesie banging a plastic spoon.
+A chess match between a gray-bearded veteran in a wool flat cap and a nervous law student tapping her watch face, spectators crowding between them.
+A hiking pair pausing on a ridge: a tall man in a green parka shielding the sun, and a stocky woman with a buzz cut and chest harness consulting a paper map.
+Two surgeons in an operating room: the tall one clamps a vessel, while her partner with a tattooed forearm holds a retractor, both masked beneath magnifying loupes.
+A tango couple mid-turn on a tiled floor: the man's hand flat on her back, her heel lifted and ankle flexed, both faces turned the same way.
+Two mechanics leaning into an open engine bay, one holding a work lamp, the other wiping grease from a wrench with a rag, their shadows crossing on the fender.
+Four musicians around a kitchen table playing cards, instruments propped against chairs behind them, one leaning back with a cigarette between two fingers.
+A red fox shaking rain from its coat mid-air, water droplets scattering, one hind paw lifted, against a backdrop of sodden oak leaves.
