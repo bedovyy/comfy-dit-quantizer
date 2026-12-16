@@ -70,24 +70,37 @@ rather than at the repo root so the decisions and the work left are read togethe
 - [ ] **Base (non-turbo) keep-list.** `configs/anima-base.yaml` still carries the
       older hand-written list. The adaln-only preset was measured on Turbo only;
       applying it to base without measuring would be a guess.
-- [ ] **Cumulative bundle with subset reuse.** H is a sum over samples, so a
-      calibration for prompts `old + new` only has to measure the new ones:
-      record the prompt hashes in the manifest, look for a bundle whose
-      settings match and whose prompt set is a subset of this run's, load its
-      H as the starting point and add the missing prompts. Per-prompt files are
-      not the way — one prompt's fp16 triangle is `ΣK²` bytes (2.6 GiB on Anima,
-      14 GiB on krea2), so 64 prompts is hundreds of GiB; merging per-prompt
-      fp16 is as accurate as the single fp16 bundle (4e-5 vs 2e-4 relative),
-      but one cumulative bundle keeps the disk cost at one file. Keep the
-      cumulative master in fp32 (`hessian_dtype: fp32`, twice the disk): an
-      fp16 master that is re-saved on every incremental add compounds its
-      rounding error, growing as the square root of the number of updates
-      (~1.7e-4 one-shot to ~8.7e-4 after 64 adds in a synthetic check). The
-      TF32 error of each measurement does not compound that way — it stays at
-      its one-shot level in the sum. Does not reduce VRAM — peak is the k×k
-      accumulators whatever the prompt count.
 
 ## Settled
+
+- **Cumulative bundle with subset reuse.** H is a sum over prompts, so a
+  calibration for prompts `old + new` only has to measure the new ones. A run
+  with a `hessian_dir` keeps one cumulative bundle per settings
+  (`<model>-<settings_key>[-x<extras>]-cum.safetensors`, the key without the
+  prompts) whose manifest records `prompt_hashes` (per-prompt 16-hex hashes;
+  `prompts` then hashes that list). Lookup: prompt-keyed bundle first
+  (unchanged), then the cumulative one when its hashes are a multiset subset of
+  the run's — sample only the missing prompts and rewrite the same file
+  (every prompt uses `calibration.seed`, default 39, so its H does not depend
+  on its position in the list); otherwise sum the existing same-settings bundles
+  whose `prompt_hashes` cover disjoint parts of the run's prompts (greedy,
+  largest first; a legacy prompt-keyed bundle counts only as a prefix found by
+  the old key formula), sample what is still missing, and write the cumulative
+  path — two bundles that cover the list measure nothing. A cumulative bundle
+  covering prompts the run does not ask for is
+  left alone (nothing can be subtracted back out of a sum) and the run writes
+  the sum of exact bundles to a prompt-keyed bundle; prompt-keyed bundles are
+  never rewritten.
+  Keep the cumulative master in fp32 (`hessian_dtype: fp32`, twice the disk): an
+  fp16 master re-rounded on every add compounds its error (sqrt of the number of
+  adds, ~1.7e-4 one-shot to ~8.7e-4 after 64 adds in a synthetic check); the
+  extension logs a note when it re-saves an fp16 master. TF32 error per
+  measurement does not compound in the sum. Measured on Anima base (1 step,
+  384 px, fp32): extending a 1-prompt legacy seed with one more prompt is
+  bit-identical to a full 2-prompt measurement (280/280 layers). Does not reduce
+  VRAM — peak is the k×k accumulators whatever the prompt count — and a merge
+  reads the bundle as dense fp32 on the host, so an extension costs the same
+  host RAM as a fresh measurement.
 
 - `awq_w4a16`, `svdquant_w4a4`, `mxfp4` stay unproducible. comfy_kitchen has the
   kernels for the first two (`TensorCoreAWQW4A16Layout`, `TensorCoreSVDQuantW4A4Layout`,

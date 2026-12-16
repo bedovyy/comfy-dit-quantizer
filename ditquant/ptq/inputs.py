@@ -86,4 +86,5 @@ def sampling(cal: dict) -> dict:
         "sampler": str(cal.get("sampler", D["sampler"])),
         "scheduler": str(cal.get("scheduler", D["scheduler"])),
         "negative": str(cal.get("negative", D["negative"]) or ""),
+        "seed": int(cal.get("seed", D["seed"])),
     }

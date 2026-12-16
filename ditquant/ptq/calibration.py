@@ -11,6 +11,7 @@ import hashlib
 import math
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -20,9 +21,9 @@ from ..config import Config, ConfigError, calibration_settings
 from ..policy import Plan
 from ..selection import quantizable, rejected
 from ..source import Source
-from . import inputs
+from . import cumulative, inputs
 from .comfy_env import ComfyEnv
-from .hessian import file_sha16, load_bundle, save_bundle
+from .hessian import file_sha16, load_bundle, read_manifest, save_bundle
 from .hooks import HessianCollector, gpu_budget, model_reserve
 
 
@@ -180,12 +181,33 @@ def _differs(a: dict, b: dict) -> bool:
     return False
 
 
+def _settings_parts(identity: dict) -> list[str]:
+    """Everything in the bundle key except the prompts."""
+    clip = identity.get("clip") or {}
+    return [
+        identity["source"]["sha256_16"],
+        identity["arch"],
+        clip.get("sha256_16") or clip.get("name") or "-",
+        clip.get("type") or "-",
+        str(identity["steps"]),
+        str(identity["resolution"]),
+        str(identity["cfg"]),
+        str(identity["seed"]),
+        identity["sampler"],
+        identity["scheduler"],
+        identity["negative"],
+    ]
+
+
+def _key(parts: list[str], prompts_hash: str) -> str:
+    return hashlib.sha256("|".join(parts + [prompts_hash]).encode()).hexdigest()[:12]
+
+
 def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]) -> dict:
     cal = calibration_settings(cfg)
     clip = _clip_identity(cfg, comfyui)
-    prompts_hash = hashlib.sha256(
-        "\n".join(inputs.prompts(cal.get("prompts"))).encode()
-    ).hexdigest()[:16]
+    prompts = inputs.prompts(cal.get("prompts"))
+    prompts_hash = cumulative.prompts_hash(prompts)
     source = {
         "name": Path(src).name,
         "bytes": Path(src).stat().st_size,
@@ -193,25 +215,17 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
     }
     arch = _arch(_base_targets(src))
     sampling = inputs.sampling(cal)
-    parts = "|".join([
-        source["sha256_16"],
-        arch,
-        (clip or {}).get("sha256_16") or (clip or {}).get("name") or "-",
-        (clip or {}).get("type") or "-",
-        str(sampling["steps"]),
-        str(sampling["resolution"]),
-        str(sampling["cfg"]),
-        sampling["sampler"],
-        sampling["scheduler"],
-        sampling["negative"],
-        prompts_hash,
-    ])
+    parts = _settings_parts({
+        "source": source, "arch": arch, "clip": clip, **sampling,
+    })
     return {
-        "key": hashlib.sha256(parts.encode()).hexdigest()[:12],
+        "key": _key(parts, prompts_hash),
+        "settings_key": hashlib.sha256("|".join(parts).encode()).hexdigest()[:12],
         "source": source,
         "clip": clip,
         **sampling,
         "prompts": prompts_hash,
+        "prompt_hashes": [cumulative.prompt_hash(p) for p in prompts],
         "arch": arch,
         "shapes": shapes,
     }
@@ -224,8 +238,8 @@ def bundle_identity(cfg: Config, src: str, comfyui=None) -> dict:
     checkpoint's bytes, the base layer set and shapes (`arch`, which also
     moves when the default rules in `selection` change), the text encoder
     (file and type), the sampling settings (`steps`, `resolution`, `cfg`,
-    `sampler`, `scheduler` and the `negative` prompt), and the prompts.
-    `damp`, `max_gb`
+    `seed`, `sampler`, `scheduler` and the `negative` prompt), and the
+    prompts. `damp`, `max_gb`
     and `groups` are not in it -- they change how the numbers are used or how
     memory is spent, not the numbers -- so tuning them reuses the bundle
     instead of re-measuring.  The rules, the policy and the algorithm are not
@@ -251,12 +265,16 @@ def overlay_identity(cfg: Config, src: str, comfyui=None, identity: dict | None 
     return ident
 
 
-def bundle_path(hessian_dir: str | Path, identity: dict) -> Path:
-    """<dir>/<model>-<key>.safetensors; an extras overlay adds `-x<hash>`."""
-    name = f"{identity['source']['sha256_16']}-{identity['key']}"
+def _exact_path(hessian_dir: str | Path, identity: dict, key: str) -> Path:
+    name = f"{identity['source']['sha256_16']}-{key}"
     if identity.get("extras"):
         name += f"-x{identity['extras']}"
     return Path(hessian_dir) / f"{name}.safetensors"
+
+
+def bundle_path(hessian_dir: str | Path, identity: dict) -> Path:
+    """<dir>/<model>-<key>.safetensors; an extras overlay adds `-x<hash>`."""
+    return _exact_path(hessian_dir, identity, identity["key"])
 
 
 def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
@@ -274,6 +292,8 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
     wrong: list[str] = []
     odd: list[str] = []
 
+    covered = cumulative.covered(meta)
+
     stored_source = (meta.get("source") or {}).get("sha256_16")
     want_source = identity["source"]["sha256_16"]
     if stored_source and stored_source != want_source:
@@ -287,10 +307,18 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         odd.append("the bundle records no architecture hash")
 
     if identity.get("extras"):
+        # A cumulative overlay names the prompt-free base settings it belongs
+        # to; an ordinary one names the exact base bundle it was measured for.
+        want_base = identity["settings_key"] if covered is not None else identity["key"]
         if meta.get("extras") != identity["extras"]:
             wrong.append("the extra-layer set differs")
-        elif meta.get("base_key") != identity["key"]:
+        elif meta.get("base_key") != want_base:
             wrong.append("the overlay was measured for another base bundle")
+
+    if covered is not None:
+        want_hashes = identity.get("prompt_hashes")
+        if want_hashes is not None and cumulative.missing_indices(covered, want_hashes) is None:
+            wrong.append("the bundle covers prompts this run does not ask for")
 
     stored_layers = meta.get("layers")
     if stored_layers is not None:
@@ -309,7 +337,11 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
             f"the config names {want_clip.get('name')!r}"
         )
 
-    for key in ("steps", "resolution", "cfg", "sampler", "scheduler", "negative", "prompts"):
+    for key in ("steps", "resolution", "cfg", "seed", "sampler", "scheduler", "negative", "prompts"):
+        if key == "prompts" and covered is not None:
+            # A cumulative bundle's `prompts` hashes its prompt_hashes list;
+            # the subset check above is what decides prompt coverage.
+            continue
         have, want = meta.get(key), identity.get(key)
         if have is not None and want is not None and have != want:
             odd.append(f"measured with {key}={have}, this run uses {want}")
@@ -325,18 +357,24 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         )
 
 
-def _measure(
+def _collect(
     cfg: Config,
     src: str,
     shapes: dict[str, tuple[int, ...]],
-    out_path: str | Path,
     identity: dict,
+    *,
     quiet: bool = False,
-    dtype: str | None = None,
     groups: int | None = None,
     extra: bool = False,
-) -> None:
-    """Run the sampler over `shapes` and write their Hessians to `out_path`."""
+    prompts: list[str] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict]:
+    """Run the sampler over `shapes` and return (H, manifest).
+
+    `prompts` defaults to the config's whole prompt list.  Every prompt uses
+    the configured `seed`, so its H does not depend on where it sits in the
+    list: a subset measured alone, appended or summed from another bundle is
+    the same H a full run over the list would give.
+    """
     cal = calibration_settings(cfg)
     try:
         comfyui = paths.comfyui_root()
@@ -348,12 +386,12 @@ def _measure(
 
     sampling = inputs.sampling(cal)
     max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
-    prompts = inputs.prompts(cal.get("prompts"))
-    started = time.time()
+    if prompts is None:
+        prompts = inputs.prompts(cal.get("prompts"))
     log(
         f"  sampling: cfg {sampling['cfg']}, {sampling['steps']} step(s), "
         f"{sampling['sampler']}/{sampling['scheduler']} at "
-        f"{sampling['resolution']}px, {len(prompts)} prompt(s)"
+        f"{sampling['resolution']}px, seed {sampling['seed']}, {len(prompts)} prompt(s)"
     )
 
     H: dict[str, torch.Tensor] = {}
@@ -410,7 +448,7 @@ def _measure(
                             negative,
                             latent,
                             sampling["steps"],
-                            seed=n,
+                            seed=sampling["seed"],
                             cfg=sampling["cfg"],
                             sampler=sampling["sampler"],
                             scheduler=sampling["scheduler"],
@@ -430,6 +468,21 @@ def _measure(
         env.unload()
         del model
 
+    return H, _manifest(cfg, identity, H, nonlinear, len(prompts), extra=extra)
+
+
+def _manifest(
+    cfg: Config,
+    identity: dict,
+    H: dict[str, torch.Tensor],
+    nonlinear,
+    n_prompts: int,
+    *,
+    extra: bool = False,
+) -> dict:
+    """The record a bundle carries for these matrices and settings."""
+    cal = calibration_settings(cfg)
+    sampling = inputs.sampling(cal)
     meta = {
         "version": __version__,
         "mode": "global",
@@ -439,10 +492,11 @@ def _measure(
         "clip": identity["clip"],
         "attention": provenance.attention(),
         "prompts": identity["prompts"],
-        "n_prompts": len(prompts),
+        "n_prompts": n_prompts,
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
         "cfg": sampling["cfg"],
+        "seed": sampling["seed"],
         "sampler": sampling["sampler"],
         "scheduler": sampling["scheduler"],
         "negative": sampling["negative"],
@@ -450,15 +504,245 @@ def _measure(
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     if nonlinear:
-        meta["nonlinear"] = nonlinear
+        meta["nonlinear"] = list(nonlinear)
     if extra:
         meta["base_key"] = identity["key"]
         meta["extras"] = identity["extras"]
-    save_bundle(out_path, H, meta, dtype=dtype or cal.get("hessian_dtype", "fp16"))
-    log(
-        f"hessians: {len(meta['layers'])} layers -> {out_path} "
-        f"in {time.time() - started:.1f}s"
-    )
+    return meta
+
+
+def _sum_bundles(paths: list[Path]) -> dict[str, torch.Tensor]:
+    """H of several bundles added together, one layer at a time (fp32).
+
+    Loading each bundle whole would hold two dense copies at once; summing
+    layer by layer keeps one full H plus one layer in RAM.
+    """
+    H: dict[str, torch.Tensor] = {}
+    for path in paths:
+        bundle = load_bundle(path)
+        for layer in bundle.keys():
+            h = bundle[layer]
+            if layer in H:
+                H[layer].add_(h)
+            else:
+                H[layer] = h
+    return H
+
+
+def _settings_key_from_meta(meta: dict) -> str | None:
+    """The prompt-free settings key a manifest implies, or None if incomplete."""
+    try:
+        parts = _settings_parts(meta)
+    except KeyError:
+        return None
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
+
+
+def _prefix_seed(
+    identity: dict, prompts: list[str], hessian_dir: str | Path
+) -> tuple[Path, int] | None:
+    """Longest existing exact bundle whose prompt list is a prefix of this run's.
+
+    Exact bundles are named by the prompt list's hash, so a prefix is found by
+    walking n down and hashing `prompts[:n]` -- no directory scan, no manifest
+    read beyond the hit. A bundle whose `prompts`/`n_prompts` disagree with the
+    name is ignored rather than trusted.
+    """
+    parts = _settings_parts(identity)
+    for n in range(len(prompts) - 1, 0, -1):
+        prefix_hash = cumulative.prompts_hash(prompts[:n])
+        key = _key(parts, prefix_hash)
+        path = _exact_path(hessian_dir, identity, key)
+        if not path.is_file():
+            continue
+        meta = read_manifest(path)
+        if meta.get("n_prompts") != n:
+            continue
+        hashes = cumulative.covered(meta)
+        if hashes is not None:
+            if hashes != [cumulative.prompt_hash(p) for p in prompts[:n]]:
+                continue
+        elif meta.get("prompts") != prefix_hash:
+            continue
+        if identity.get("extras") and meta.get("base_key") not in (None, key):
+            continue
+        return path, n
+    return None
+
+
+def _seed_candidates(
+    identity: dict, prompts: list[str], hessian_dir: str | Path
+) -> list[tuple[Path, list[str]]]:
+    """Existing bundles for these settings that record the prompts they cover.
+
+    New bundles carry `prompt_hashes`, so every same-checkpoint file in the
+    directory is read header-only (a 280-layer manifest is ~40 KB, ~0.2 ms)
+    and filtered by the settings key and extras. A legacy prompt-keyed bundle
+    has no per-prompt hashes; only a prefix of this run's list is recognised,
+    by the old key formula (`_prefix_seed`).
+    """
+    found: dict[Path, list[str]] = {}
+    seed = _prefix_seed(identity, prompts, hessian_dir)
+    if seed is not None:
+        path, n = seed
+        found[path] = [cumulative.prompt_hash(p) for p in prompts[:n]]
+    source = identity["source"]["sha256_16"]
+    extras = identity.get("extras")
+    pattern = f"{source}-*-x{extras}.safetensors" if extras else f"{source}-*.safetensors"
+    want = identity["settings_key"]
+    for path in sorted(Path(hessian_dir).glob(pattern)):
+        if path in found:
+            continue
+        meta = read_manifest(path)
+        hashes = cumulative.covered(meta)
+        if hashes is None or meta.get("extras") != extras:
+            continue
+        if _settings_key_from_meta(meta) != want:
+            continue
+        found[path] = hashes
+    return list(found.items())
+
+
+def _cover(
+    candidates: list[tuple[Path, list[str]]], run_hashes: list[str]
+) -> tuple[list[tuple[Path, list[int]]], list[int]]:
+    """Pick bundles that together cover as many of this run's prompts as possible.
+
+    Returns ([(path, indices)], missing indices). Greedy: take the candidate
+    covering the most still-uncovered prompts whose hashes are all still
+    available, consume them, repeat. Prompts are a multiset: a prompt repeated
+    twice needs two covered copies. A bundle covering a prompt the run does
+    not ask for can never be used -- nothing subtracts a prompt back out.
+    """
+    remaining = Counter(run_hashes)
+    uncovered = list(range(len(run_hashes)))
+    pool = []
+    for path, hashes in candidates:
+        need = Counter(hashes)
+        if all(need[h] <= remaining[h] for h in need):
+            pool.append((path, hashes, need))
+    picked: list[tuple[Path, list[int]]] = []
+    while pool:
+        best = None
+        for i, (path, hashes, need) in enumerate(pool):
+            if all(need[h] <= remaining[h] for h in need):
+                if best is None or len(hashes) > len(pool[best][1]):
+                    best = i
+        if best is None:
+            break
+        path, hashes, need = pool.pop(best)
+        available = list(uncovered)
+        idxs = []
+        for h in hashes:
+            j = next(k for k, u in enumerate(available) if run_hashes[u] == h)
+            idxs.append(available.pop(j))
+        picked.append((path, sorted(idxs)))
+        for h, c in need.items():
+            remaining[h] -= c
+        uncovered = available
+    return picked, sorted(uncovered)
+
+
+def prepare_bundle(
+    cfg: Config,
+    src: str,
+    identity: dict,
+    hessian_dir: str | Path,
+    *,
+    quiet: bool = False,
+    dtype: str | None = None,
+    groups: int | None = None,
+    extra: bool = False,
+) -> Path:
+    """Find or build the bundle for this run's prompts; returns its path.
+
+    Lookup order: the prompt-keyed exact bundle first (unchanged behaviour);
+    then the cumulative bundle (`<model>-<settings_key>[-x<extras>]-cum`),
+    which is extended in place with the prompts it does not cover yet. When a
+    cumulative bundle exists but covers prompts this run does not ask for, its
+    H carries terms the run cannot use, so the run measures an exact bundle as
+    before and leaves the cumulative file alone. Otherwise the run sums the
+    existing bundles whose `prompt_hashes` (or legacy prefix) cover part of
+    this run's prompts -- disjointly, greedy -- measures only what is still
+    missing (every prompt uses the configured seed, so the noise does not
+    depend on its place in the list), and writes the cumulative path.
+    """
+    cal = calibration_settings(cfg)
+    log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
+    prompts = inputs.prompts(cal.get("prompts"))
+    run_hashes = [cumulative.prompt_hash(p) for p in prompts]
+    out_dtype = dtype or cal.get("hessian_dtype", "fp16")
+    shapes = identity["shapes"]
+    exact = bundle_path(hessian_dir, identity)
+    cum = cumulative.cumulative_path(hessian_dir, identity)
+    started = time.time()
+
+    if exact.is_file():
+        return exact
+
+    base_H = None
+    missing = list(range(len(prompts)))
+    picked: list[tuple[Path, list[int]]] = []
+    target = cum
+    if cum.is_file():
+        meta = read_manifest(cum)
+        covered = cumulative.covered(meta)
+        gap = cumulative.missing_indices(covered, run_hashes) if covered is not None else None
+        if gap is not None:
+            verify_bundle(meta, identity, quiet=quiet)
+            if not gap:
+                return cum
+            if meta.get("dtype") == "fp16" and out_dtype == "fp16":
+                log(
+                    "  note: fp16 cumulative master: every add re-rounds it; "
+                    "set hessian_dtype: fp32 to keep the sum exact"
+                )
+            log(f"extending {cum.name} with {len(gap)} prompt(s) ({len(run_hashes)} total)")
+            base_H = _sum_bundles([cum])
+            missing = gap
+        else:
+            log(
+                f"  note: {cum.name} is not a usable subset of this run's prompts; "
+                "measuring an exact bundle instead"
+            )
+            target = exact
+    if base_H is None:
+        picked, missing = _cover(_seed_candidates(identity, prompts, hessian_dir), run_hashes)
+        label = "calibrating extras" if extra else "calibrating"
+        if picked:
+            base_H = _sum_bundles([path for path, _ in picked])
+            parts = [f"{len(idxs)} from {path.name}" for path, idxs in picked]
+            if missing:
+                parts.append(f"{len(missing)} new")
+            log(f"{label} -> {target} ({len(prompts)} prompts: {', '.join(parts)})")
+        else:
+            log(f"{label} -> {target}")
+        if missing:
+            log(f"calibration: {len(shapes)} layers, source={src}")
+    if missing:
+        new_H, meta = _collect(
+            cfg, src, shapes, identity, quiet=quiet, groups=groups, extra=extra,
+            prompts=[prompts[i] for i in missing],
+        )
+        H = cumulative.merge(base_H, new_H) if base_H is not None else new_H
+    else:
+        assert base_H is not None
+        H = base_H
+        nonlinear = sorted({
+            n for path, _ in picked
+            for n in (read_manifest(path).get("nonlinear") or [])
+        })
+        meta = _manifest(cfg, identity, H, nonlinear, len(run_hashes), extra=extra)
+    meta = dict(meta)
+    meta["prompts"] = cumulative.hashes_hash(run_hashes)
+    meta["prompt_hashes"] = run_hashes
+    meta["n_prompts"] = len(run_hashes)
+    if extra:
+        meta["base_key"] = identity["settings_key"] if target == cum else identity["key"]
+        meta["extras"] = identity["extras"]
+    save_bundle(target, H, meta, dtype=out_dtype)
+    log(f"hessians: {len(meta['layers'])} layers -> {target} in {time.time() - started:.1f}s")
+    return target
 
 
 def calibrate(
@@ -482,7 +766,10 @@ def calibrate(
         identity = bundle_identity(cfg, src)
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
     log(f"calibration: {len(shapes)} layers, source={src}")
-    _measure(cfg, src, shapes, out_path, identity, quiet=quiet, dtype=dtype, groups=groups)
+    started = time.time()
+    H, meta = _collect(cfg, src, shapes, identity, quiet=quiet, groups=groups)
+    save_bundle(out_path, H, meta, dtype=dtype or calibration_settings(cfg).get("hessian_dtype", "fp16"))
+    log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
     return identity
 
 
@@ -507,6 +794,8 @@ def calibrate_extras(
         identity = found
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
     log(f"calibration: {len(extras)} extra layers, source={src}")
-    _measure(cfg, src, extras, out_path, identity, quiet=quiet, dtype=dtype, groups=groups,
-             extra=True)
+    started = time.time()
+    H, meta = _collect(cfg, src, extras, identity, quiet=quiet, groups=groups, extra=True)
+    save_bundle(out_path, H, meta, dtype=dtype or calibration_settings(cfg).get("hessian_dtype", "fp16"))
+    log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
     return identity

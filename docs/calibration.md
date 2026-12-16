@@ -38,18 +38,19 @@ in a different order (global 16.71, sequential 16.57, rtn 14.55) and do not carr
 over. Details and the per-prompt spread are in
 [spec_docs/04-ptq.md](../spec_docs/04-ptq.md#what-sequential-buys-on-32-danbooru-prompts).
 
-**Mode comparison needs matched prompts and noise.** Both modes draw a prompt
-with `seed` equal to its position in the block's sample (`n`). Sequential walks
-the list with `(block * per_block) % len(prompts)`. With `per_block` omitted
-(its default: every prompt in the file, N) `start` is always 0, so every block
-sees the same `(prompt, seed)` pairs as global and the modes are compared on
-the same calibration pairs. With an explicit `per_block: 1` each block sees one
-prompt with seed 0, and a global-vs-sequential gap then mixes the source of `H`
-with that difference. The measured numbers above used the explicit
-`per_block: 1` arm; `spec_docs/benchmarks.md` has matched prompt-pool
-comparisons on z_image and flux2 — same prompt pool, but the per-block sample
-count still differs (30/25 prompts per layer for global, 1 per block for
-sequential).
+**Mode comparison needs matched prompts and noise.** Every calibration prompt
+uses the configured `calibration.seed` (default `39`), so a prompt's noise is
+the same wherever it sits in the list and in either mode. What the modes still
+differ in is how many prompts a block sees: sequential walks the list with
+`(block * per_block) % len(prompts)`, so with `per_block` omitted (its default:
+every prompt in the file, N) every block sees the same prompt list as global,
+while with an explicit `per_block: 1` each block sees one prompt and a
+global-vs-sequential gap then mixes the source of `H` with that prompt-count
+difference. The measured numbers above
+used the explicit `per_block: 1` arm; `spec_docs/benchmarks.md` has matched
+prompt-pool comparisons on z_image and flux2 — same prompt pool, but the
+per-block sample count still differs (30/25 prompts per layer for global, 1 per
+block for sequential).
 
 What the three numbers actually say, since the means hide it:
 
@@ -86,7 +87,7 @@ pairs and the prompt-count difference is gone.
   and `mode: global`; the bundle key covers the inputs that change the matrices
   — the source checkpoint, the base layer set and shapes (`arch`), the text
   encoder and its type, the sampling settings (`steps`, `resolution`, `cfg`,
-  `sampler`, `scheduler`, `negative`) and the prompts — so changing any of them
+  `seed`, `sampler`, `scheduler`, `negative`) and the prompts — so changing any of them
   writes a new file. The policy (format), the algorithm and the rules are
   not in the key: one base bundle serves every config for that model. The base
   bundle is only measured (or verified) when the config actually quantizes a
@@ -140,6 +141,7 @@ Everything below lives under `calibration:` and every key is optional.
 | `resolution` | `1024` | Calibration resolution in pixels. |
 | `sampler` | `euler` | ComfyUI sampler name; an unknown one fails when the sampler is built. |
 | `scheduler` | `simple` | ComfyUI scheduler name. |
+| `seed` | `39` | Noise seed for every calibration prompt (the same seed for each prompt of the list). Part of the bundle key. |
 | `folders` | ComfyUI's own | Folder overrides, e.g. `{diffusion: [unet]}`. |
 | `global.hessian_dir` | unset | Directory of bundles (`mode: global` only; sequential refuses it): reuse the base bundle this run's settings name and its overlay for layers the config names past the base set, measure what is missing. Unset means a temporary file, deleted when the run ends. |
 | `max_gb` | `8` | Host RAM cap for the accumulators when they do not fit the GPU; above it calibration refuses and points at `groups`. |
@@ -232,12 +234,49 @@ python quantize.py w4a8.yaml model.safetensors out-w4a8.safetensors \
 ```
 
 The second run reads the file the first one wrote, because nothing that changes
-the matrices changed. Change `steps`, `resolution`, `cfg`, `sampler`,
+the matrices changed. Change `steps`, `resolution`, `cfg`, `seed`, `sampler`,
 `scheduler`, `negative`, `prompts` or `clip` (its file or its `type`), or the
-source checkpoint, and the name changes with them:
+source checkpoint, and the prompt-keyed name changes with them:
 the run measures a new bundle beside the old one rather than reusing a stale
 one. `damp`, `max_gb` and `groups` are not in the name — they change how the
 numbers are used, not the numbers — so tuning them is free.
+
+Adding prompts to a set does not cost a full re-measurement. H is a sum over
+prompts, so a run also keeps a **cumulative** bundle beside the prompt-keyed
+one: `<model>-<settings_key>[-x<extras>]-cum.safetensors`, where `settings_key`
+is the file name's hash with the prompts left out. Its manifest records the
+per-prompt hashes it covers (`prompt_hashes`; `prompts` hashes that list
+instead of the prompt texts). The lookup order is:
+
+1. the prompt-keyed bundle, if it exists — unchanged behaviour;
+2. the cumulative bundle, when its `prompt_hashes` are a multiset subset of
+   this run's prompts: only the missing prompts are sampled (every prompt uses
+   the configured `seed`, so its H does not depend on its place in the list)
+   and the same file is rewritten; a run whose
+   prompts are all covered reuses it without measuring;
+3. otherwise the run sums the existing bundles whose `prompt_hashes` cover
+   disjoint parts of this run's prompts — greedy, largest first; a legacy
+   prompt-keyed bundle without `prompt_hashes` counts only when its prompt
+   list is a prefix of this run's — and samples only what is still missing.
+   A run whose prompts
+   two existing bundles cover completely measures nothing and just writes the
+   sum to the cumulative path;
+4. when a cumulative bundle exists but covers prompts this run does not ask
+   for, its H has terms the run cannot use (nothing can be subtracted back
+   out of a sum), so the cumulative file is left alone: the run sums whatever
+   exact bundles cover disjoint parts (as in 3) and writes the result to a
+   prompt-keyed bundle.
+
+The prompt-keyed bundles are never rewritten. Because every prompt is
+calibrated with the same configured seed, a subset measured alone, appended
+or summed from another bundle gives the same H a single run over the combined
+list would give (the prompt list only decides which prompts are in the sum).
+Keep a cumulative bundle in
+fp32 (`hessian_dtype: fp32`, twice the disk): an fp16 master is re-rounded on
+every extension and the error grows with the square root of the number of
+adds; an extension that re-saves an fp16 master says so. A merge reads the
+whole bundle as dense fp32 on the host, so an extension costs the same host
+RAM as a fresh measurement.
 
 The bundle holds the **base set**: every layer a config can ask for without
 naming a denylisted one (`selection.rejected`: 2-D, inside a block, N >= 8, not
@@ -278,7 +317,7 @@ already-quantized prefix, so its Hessians describe that run and nothing else.
 | | |
 |---|---|
 | time | ~5 min global, ~26 min sequential at `per_block: 1` for a 1.2B model on a 5090 with the bundled 64 prompts at 1024 px (measured at `cfg: 1.0`); sequential with `per_block` omitted (all 64 prompts per block) is about 64x that. Global scales with `prompts x steps x resolution`, sequential with `blocks x per_block x steps x resolution`; `cfg` above 1 roughly doubles the model evaluations per step, since the unconditional pass runs too. An overlay costs one more global pass for its extras. |
-| disk | the bundle is one matrix per layer, `in_features² x 2` bytes at `hessian_dtype: fp16`. An int8 build of a 1.2B model is 3.1 GB; `fp32` doubles it. Each distinct set of calibration settings keeps its own file. An overlay adds only its extras (Anima's 168 adaLN layers: ~0.36 GB). |
+| disk | the bundle is one matrix per layer, `in_features² x 2` bytes at `hessian_dtype: fp16`. An int8 build of a 1.2B model is 3.1 GB; `fp32` doubles it. Each distinct set of calibration settings keeps its own file — the prompt-keyed one and, once prompts are added to a set, one cumulative file (`-cum`) beside it, whatever the prompt count. An overlay adds only its extras (Anima's 168 adaLN layers: ~0.36 GB). |
 | RAM | `max_gb` (8 by default) caps the accumulators when they stay on the host; above it the run refuses and asks for `groups`. The automatic pass count comes from the GPU budget and host RAM; `groups` overrides it and re-runs the sampler for each pass. |
 | VRAM | In global calibration the accumulators live on the GPU when they fit `hooks.gpu_budget`: half the free VRAM, or free VRAM minus a 2 GiB reserve when ComfyUI's DynamicVRAM (comfy-aimdo) is available — `ComfyEnv` enables it the way ComfyUI's `main.py` does, so the weights are evictable and the accumulators can take their VRAM. Sequential mode keeps it off (it writes quantized weights into `module.weight` in place, which DynamicVRAM's read-only safetensors mmaps do not allow). The text encoder is unloaded after the prompts are encoded. |
 
@@ -288,7 +327,9 @@ when the run ends: fine for a one-off, wasteful for a sweep.
 ## What a bundle is
 
 One safetensors file named `<model hash>-<key>.safetensors` (an overlay adds
-`-x<extras hash>`): the lower triangles of the Hessians as tensors, and the
+`-x<extras hash>`; a cumulative bundle adds `-cum` and names the prompt-free
+`settings_key` instead of `key`): the lower triangles of the Hessians as
+tensors, and the
 record below as JSON in `__metadata__["ditquant"]` — the same place a quantized
 checkpoint keeps its own record. The key is a hash of the settings that change
 the matrices, so the file name is the cache lookup, and the record is what a
@@ -306,7 +347,8 @@ error.
 | `layers` | every layer the config quantizes must be present — **error**, naming the first one missing |
 | `nonlinear` | base layers the model runs as something other than a linear; they stay plain and are not expected to have a Hessian |
 | `clip` | name, size, hash and `type` of the text encoder — **error** if the config names another |
-| `steps`, `resolution`, `cfg`, `sampler`, `scheduler`, `negative`, `prompts` | **note** only: they are part of the key, so a mismatch means the file was renamed or edited |
+| `steps`, `resolution`, `cfg`, `seed`, `sampler`, `scheduler`, `negative`, `prompts` | **note** only: they are part of the key, so a mismatch means the file was renamed or edited |
+| `prompt_hashes` | cumulative bundles only: the per-prompt hashes the H sums over — checked as a multiset subset of the run's prompts (**error** if the bundle covers prompts the run does not ask for); `prompts` then hashes that list, not the prompt texts |
 | `damp`, `mode`, `attention`, `n_prompts`, `version`, `created`, `dtype`, `layout` | recorded, not compared |
 
 A base bundle holds more layers than most configs quantize; that is expected

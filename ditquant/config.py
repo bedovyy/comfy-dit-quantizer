@@ -46,6 +46,7 @@ CALIBRATION_KEYS = {
     "sampler",
     "scheduler",
     "negative",
+    "seed",
     "prompts",
     "clip",
     "vae",
@@ -85,6 +86,10 @@ CALIBRATION_DEFAULTS = {
     "sampler": "euler",
     "scheduler": "simple",
     "negative": "worst quality, blurry, jittery, artifacts, distorted",
+    # One seed for every prompt of the run.  Position in the prompt list does
+    # not change the noise, so a prompt measured alone, appended or summed
+    # from another bundle gets the same H as one run over the whole list.
+    "seed": 39,
     "max_gb": 8,
     "damp": 0.01,
     "actorder": False,
@@ -249,6 +254,9 @@ def _check_calibration(cal) -> None:
     negative = cal.get("negative", CALIBRATION_DEFAULTS["negative"])
     if not isinstance(negative, str):
         raise ConfigError(f"calibration.negative: expected a string, got {negative!r}")
+    seed = cal.get("seed", CALIBRATION_DEFAULTS["seed"])
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+        raise ConfigError(f"calibration.seed: expected an integer >= 0, got {seed!r}")
     dtype = cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"])
     if dtype not in ("fp16", "fp32"):
         raise ConfigError(f"calibration.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']")

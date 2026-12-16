@@ -458,7 +458,7 @@ def _run_sequential(
                         negative,
                         latent,
                         sampling["steps"],
-                        seed=n,
+                        seed=sampling["seed"],
                         cfg=sampling["cfg"],
                         sampler=sampling["sampler"],
                         scheduler=sampling["scheduler"],
@@ -652,6 +652,7 @@ def run(
             calibrate,
             calibrate_extras,
             overlay_identity,
+            prepare_bundle,
             split_targets,
             verify_bundle,
         )
@@ -687,10 +688,15 @@ def run(
             try:
                 base = None
                 if base_path is not None and identity is not None:
-                    # A miss is a measurement, not a problem: the key names the
-                    # inputs, so a bundle for other settings lives under
-                    # another name.
-                    if not base_path.is_file():
+                    if hessian_dir:
+                        # Reuse what the directory holds: the exact bundle,
+                        # or the cumulative one extended with the missing
+                        # prompts (calibration.prepare_bundle).
+                        base_path = prepare_bundle(
+                            cfg, srcs[0], identity, hessian_dir, quiet=quiet,
+                            dtype=hessian_dtype, groups=groups,
+                        )
+                    elif not base_path.is_file():
                         log(f"calibrating -> {base_path}", quiet)
                         calibrate(cfg, srcs[0], base_path, quiet=quiet, dtype=hessian_dtype,
                                   groups=groups, identity=identity)
@@ -698,7 +704,12 @@ def run(
                     verify_bundle(base.meta, identity, quiet=quiet)
                 overlay = None
                 if extra_path is not None and extra is not None:
-                    if not extra_path.is_file():
+                    if hessian_dir:
+                        extra_path = prepare_bundle(
+                            cfg, srcs[0], extra, hessian_dir, quiet=quiet,
+                            dtype=hessian_dtype, groups=groups, extra=True,
+                        )
+                    elif not extra_path.is_file():
                         log(f"calibrating extras -> {extra_path}", quiet)
                         calibrate_extras(cfg, srcs[0], extra_path, quiet=quiet,
                                          dtype=hessian_dtype, groups=groups, identity=extra)
