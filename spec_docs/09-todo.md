@@ -70,6 +70,22 @@ rather than at the repo root so the decisions and the work left are read togethe
 - [ ] **Base (non-turbo) keep-list.** `configs/anima-base.yaml` still carries the
       older hand-written list. The adaln-only preset was measured on Turbo only;
       applying it to base without measuring would be a guess.
+- [ ] **Cumulative bundle with subset reuse.** H is a sum over samples, so a
+      calibration for prompts `old + new` only has to measure the new ones:
+      record the prompt hashes in the manifest, look for a bundle whose
+      settings match and whose prompt set is a subset of this run's, load its
+      H as the starting point and add the missing prompts. Per-prompt files are
+      not the way — one prompt's fp16 triangle is `ΣK²` bytes (2.6 GiB on Anima,
+      14 GiB on krea2), so 64 prompts is hundreds of GiB; merging per-prompt
+      fp16 is as accurate as the single fp16 bundle (4e-5 vs 2e-4 relative),
+      but one cumulative bundle keeps the disk cost at one file. Keep the
+      cumulative master in fp32 (`hessian_dtype: fp32`, twice the disk): an
+      fp16 master that is re-saved on every incremental add compounds its
+      rounding error, growing as the square root of the number of updates
+      (~1.7e-4 one-shot to ~8.7e-4 after 64 adds in a synthetic check). The
+      TF32 error of each measurement does not compound that way — it stays at
+      its one-shot level in the sum. Does not reduce VRAM — peak is the k×k
+      accumulators whatever the prompt count.
 
 ## Settled
 

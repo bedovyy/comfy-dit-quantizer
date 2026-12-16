@@ -7,6 +7,7 @@ Phase 0  calibrate()
   ComfyEnv: sys.path insertion, comfy.options.args_parsing=False
   load_diffusion_model(src, model_options={"dtype": bf16})
   load_clip(path, CLIPType.<type>)
+  encode the negative and every prompt, then unload_clip()  # its VRAM is free for sampling
   HessianCollector.attach(model)          # forward_pre_hook
   for prompt in prompts:
       latent = empty_latent(model, resolution)
@@ -19,11 +20,24 @@ Phase 1  quantize()
   H is read layer by layer from the disk bundle onto the GPU
 ```
 
-The accumulator **lives on the GPU when it fits in half of the available VRAM**, otherwise it
+The accumulator **lives on the GPU when it fits `hooks.gpu_budget`**, otherwise it
 stays on the host as before (`hooks._fits_vram`). Kept on the host, every layer ships k×k blocks
 over PCIe and waits for those copies — on the 254 layers of Anima that was 24.4 s per forward.
 With the same accumulator on the GPU it takes 1.2 s — the arithmetic is identical (fp32 add order
 unchanged) and results match at fp32 rounding level. `max_gb` applies only when it stays on the host.
+
+`gpu_budget` is half the free VRAM, or free VRAM minus a 2 GiB reserve when ComfyUI's
+DynamicVRAM (comfy-aimdo) is on: `ComfyEnv` initializes it the way ComfyUI's `main.py` does
+(`aimdo.init`, `init_devices`, `CoreModelPatcher = ModelPatcherDynamic`, `aimdo_enabled`), so
+the weights are evictable VBAR pages and the accumulators can take their VRAM. Sequential mode
+passes `dynamic=False`: it installs quantized blocks by writing into `module.weight` in place,
+and under DynamicVRAM the weights are read-only safetensors mmaps until loaded into the VBAR
+(writing to one segfaults). The matmul is
+`H.addmm_(part.T, part)` over fp32 chunks of `chunk_bytes` rows (the product is k×k whatever
+the chunking), and on the GPU it runs in TF32 (`hooks._tf32`), whose 10-bit mantissa stays
+below the fp16 the bundle stores. The negative is encoded even at `cfg: 1.0`: the sampler
+never evaluates it there, but ComfyUI's guider walks both conds when the patcher is dynamic
+(`cond_has_hooks`), and None is not iterable.
 
 ComfyUI code is not modified. The sampler runs with the config's `calibration.cfg`,
 `sampler` and `scheduler` (`5.0`, `euler`, `simple` by default) and its
@@ -63,9 +77,11 @@ Older bundles without a `layout` key are read as full-matrix fp32.
 
 ### Group splitting
 
-The accumulation matrix stays resident in RAM as dense fp32, so a large bundle is the only point that requires RAM.
-At calibration start, `ΣK²` (fp16 lower-triangular ≈ K² bytes) is compared against
-`MemAvailable − model size − 2GiB` to decide the pass count, split evenly by K². The console prints the pass count and the rationale.
+The accumulation matrix stays resident as dense fp32, so a large bundle is the only point that requires memory.
+At calibration start the pass count is the larger of what the GPU budget (`hooks.gpu_budget`)
+needs for the fp32 accumulators (`ΣK² x 4`) and what `MemAvailable − model size − 2GiB`
+needs for the bundle (`ΣK²`, fp16 lower-triangular ≈ K² bytes); groups are split evenly by
+K². The console prints the pass count and the rationale.
 
 The results are **bit-for-bit identical** even when split. Measured (blocks.0-1, 32 layers): `-g 1` 22.6s,
 `-g 2` 21.2s, `h.safetensors` sha256 identical. Each pass only runs the sampling once more; only the hook set differs.
@@ -195,9 +211,9 @@ and the same layer policy. T2 = final latent vs the original.
 
 | stage | peak |
 |---|---|
-| Phase 0 | Managed by ComfyUI (bf16 model + H accumulation). Unloaded when done |
+| Phase 0 | Managed by ComfyUI (bf16 model + H accumulation). With DynamicVRAM (comfy-aimdo) the weights are evictable VBAR pages and the accumulators can take their VRAM; the text encoder is unloaded after the prompts are encoded. Unloaded when done |
 | Phase 1 | 1 layer (fp32-equivalent) + H (K²) + kernel workspace |
-| H cap | `calibration.max_gb` (default 8GB), abort if exceeded |
+| H cap | `calibration.max_gb` (default 8GB), abort if exceeded — host accumulators only |
 
 ## v2
 

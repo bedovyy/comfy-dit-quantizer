@@ -94,7 +94,68 @@ def test_both_devices_agree_and_finish_returns_the_host():
         got[device] = collector.finish()["lin"]
         assert got[device].device.type == "cpu"
 
-    assert torch.allclose(got["cpu"], got["cuda"], rtol=1e-5, atol=1e-4)
+    # TF32 (hooks._tf32) rounds the GPU products to 10-bit mantissas; the
+    # error is measured against the matrix scale because small entries cancel
+    # down from large products.
+    scale = float(got["cpu"].abs().max())
+    assert torch.allclose(got["cpu"], got["cuda"], rtol=5e-4, atol=5e-4 * scale)
+
+
+def test_small_chunks_give_the_same_hessian():
+    torch.manual_seed(0)
+    x = torch.randn(32, 8)
+    model = _Model()
+    # 4 bytes * 8 wide = 32 bytes a row; 64 bytes is two rows per chunk.
+    collector = hooks.HessianCollector({"lin": (8, 8)}, device="cpu", chunk_bytes=64)
+    collector.attach(model)
+    model.model(x)
+
+    H = collector.finish()
+    assert torch.allclose(H["lin"], x.T @ x, rtol=1e-5, atol=1e-4)
+    assert collector.tokens["lin"] == 32
+
+
+def test_the_delta_survives_chunking():
+    torch.manual_seed(0)
+    x = torch.randn(16, 8)
+    ref = x + 0.1 * torch.randn(16, 8)
+    model = _Model(8)
+    collector = hooks.HessianCollector(
+        {"lin": (8, 8)}, device="cpu", native={"lin": [ref]}, chunk_bytes=32
+    )
+    collector.attach(model)
+    model.model(x)
+
+    delta = collector.take_delta()["lin"]
+    H = collector.finish()["lin"]
+    assert torch.allclose(H, x.T @ x, rtol=1e-5, atol=1e-4)
+    assert torch.allclose(delta, (ref - x).T @ x, rtol=1e-5, atol=1e-4)
+
+
+def test_tf32_is_on_only_inside_the_matmul(monkeypatch):
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    with hooks._tf32(torch.device("cuda")):
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+    assert torch.backends.cuda.matmul.allow_tf32 is False
+    with hooks._tf32(torch.device("cpu")):
+        assert torch.backends.cuda.matmul.allow_tf32 is False
+
+
+def test_dynamic_vram_lets_the_accumulators_use_most_of_the_free_vram(monkeypatch):
+    monkeypatch.setattr(hooks, "_free_vram", lambda: 30 << 30)
+    monkeypatch.setattr(hooks, "_dynamic_vram", lambda: False)
+    assert hooks.gpu_budget() == 15 << 30
+    # Weights that will be loaded during sampling come out before the half.
+    assert hooks.gpu_budget(reserve=10 << 30) == 10 << 30
+    assert not hooks._fits_vram(20 << 30)
+
+    monkeypatch.setattr(hooks, "_dynamic_vram", lambda: True)
+    assert hooks.gpu_budget() == (30 << 30) - hooks.ACCUMULATOR_RESERVE
+    assert hooks._fits_vram(20 << 30)
+
+    monkeypatch.setattr(hooks, "_free_vram", lambda: None)
+    assert hooks.gpu_budget() is None
+    assert not hooks._fits_vram(1)
 
 
 def test_the_delta_is_taken_before_finish_clears_it():

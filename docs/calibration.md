@@ -142,8 +142,8 @@ Everything below lives under `calibration:` and every key is optional.
 | `scheduler` | `simple` | ComfyUI scheduler name. |
 | `folders` | ComfyUI's own | Folder overrides, e.g. `{diffusion: [unet]}`. |
 | `global.hessian_dir` | unset | Directory of bundles (`mode: global` only; sequential refuses it): reuse the base bundle this run's settings name and its overlay for layers the config names past the base set, measure what is missing. Unset means a temporary file, deleted when the run ends. |
-| `max_gb` | `8` | RAM cap for the Hessians. Above it, calibration splits into passes. |
-| `groups` | automatic | Number of passes, overriding the automatic split. |
+| `max_gb` | `8` | Host RAM cap for the accumulators when they do not fit the GPU; above it calibration refuses and points at `groups`. |
+| `groups` | automatic | Number of passes, overriding the automatic split (GPU budget and host RAM). |
 | `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |
 | `damp` | `0.01` | Damping added to the Hessian diagonal. Raised automatically if the Cholesky fails. |
 | `actorder` | `false` | Quantize columns in Hessian order rather than left to right. At int8 it costs about 0.4 dB on turbo and gains about 0.7 dB on base 1.0 — measure before turning it on. |
@@ -279,7 +279,8 @@ already-quantized prefix, so its Hessians describe that run and nothing else.
 |---|---|
 | time | ~5 min global, ~26 min sequential at `per_block: 1` for a 1.2B model on a 5090 with the bundled 64 prompts at 1024 px (measured at `cfg: 1.0`); sequential with `per_block` omitted (all 64 prompts per block) is about 64x that. Global scales with `prompts x steps x resolution`, sequential with `blocks x per_block x steps x resolution`; `cfg` above 1 roughly doubles the model evaluations per step, since the unconditional pass runs too. An overlay costs one more global pass for its extras. |
 | disk | the bundle is one matrix per layer, `in_features² x 2` bytes at `hessian_dtype: fp16`. An int8 build of a 1.2B model is 3.1 GB; `fp32` doubles it. Each distinct set of calibration settings keeps its own file. An overlay adds only its extras (Anima's 168 adaLN layers: ~0.36 GB). |
-| RAM | `max_gb` (8 by default) caps the accumulators; above it the run splits into `groups` passes and re-runs the sampler for each. |
+| RAM | `max_gb` (8 by default) caps the accumulators when they stay on the host; above it the run refuses and asks for `groups`. The automatic pass count comes from the GPU budget and host RAM; `groups` overrides it and re-runs the sampler for each pass. |
+| VRAM | In global calibration the accumulators live on the GPU when they fit `hooks.gpu_budget`: half the free VRAM, or free VRAM minus a 2 GiB reserve when ComfyUI's DynamicVRAM (comfy-aimdo) is available — `ComfyEnv` enables it the way ComfyUI's `main.py` does, so the weights are evictable and the accumulators can take their VRAM. Sequential mode keeps it off (it writes quantized weights into `module.weight` in place, which DynamicVRAM's read-only safetensors mmaps do not allow). The text encoder is unloaded after the prompts are encoded. |
 
 Without `hessian_dir` the bundle goes to a temporary directory and is deleted
 when the run ends: fine for a one-off, wasteful for a sweep.

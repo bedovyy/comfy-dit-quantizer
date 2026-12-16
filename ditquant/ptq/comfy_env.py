@@ -1,6 +1,7 @@
 """Import ComfyUI in-process without touching its CLI or its files."""
 from __future__ import annotations
 
+import importlib
 import sys
 from pathlib import Path
 
@@ -10,11 +11,12 @@ from .. import paths
 
 
 class ComfyEnv:
-    def __init__(self, path: str | Path, folders: dict | None = None):
+    def __init__(self, path: str | Path, folders: dict | None = None, dynamic: bool = True):
         self.path = Path(path).resolve()
         # Folder names come from the config so a box that files its models
         # elsewhere keeps working; the ComfyUI defaults apply otherwise.
         self.folders = paths.folder_map(folders)
+        self.dynamic = dynamic
         if not (self.path / "comfy" / "sd.py").is_file():
             raise FileNotFoundError(f"{self.path} does not look like a ComfyUI checkout")
 
@@ -23,11 +25,67 @@ class ComfyEnv:
         import comfy.options
 
         comfy.options.args_parsing = False
+        # comfy-aimdo is initialized before any comfy module is imported: its
+        # submodules (host_buffer, model_vbar, ...) capture `control.lib` at
+        # import time, and comfy.model_management imports them on load. This is
+        # the order ComfyUI's own main.py uses.
+        aimdo_ready = self._aimdo_init() if self.dynamic else False
         import folder_paths  # noqa: F401  (registers model folders)
 
         self._load_extra_paths()
         self._cm = __import__("comfy.model_management", fromlist=["x"])
+        self._dynamic = self._enable_dynamic_vram() if aimdo_ready else False
         return self
+
+    @staticmethod
+    def _aimdo_init() -> bool:
+        try:
+            import comfy_aimdo.control as aimdo
+        except ImportError:
+            return False
+        try:
+            if not aimdo.init():
+                return False
+            if not torch.cuda.is_available():
+                return False
+        except Exception:
+            return False
+        # A comfy module imported before this point would have captured a
+        # None `lib`; reload those aimdo submodules now that lib is set.
+        for name in ("host_buffer", "model_vbar", "vram_buffer", "model_mmap", "storage"):
+            mod = sys.modules.get(f"comfy_aimdo.{name}")
+            if mod is not None and getattr(mod, "lib", None) is None:
+                importlib.reload(mod)
+        return True
+
+    def _enable_dynamic_vram(self) -> bool:
+        """Let comfy-aimdo manage the weights, as ComfyUI's main.py does.
+
+        ComfyUI is imported as a library here and its server entry point never
+        runs, so without this every weight is a plain tensor that pins its
+        VRAM for the whole run. With DynamicVRAM the weights are VBAR pages
+        that fault in per layer and can be evicted under pressure, so a
+        Hessian accumulator can take that VRAM instead of falling back to the
+        host. Returns whether the dynamic path is in use.
+        """
+        import comfy.memory_management as mm
+
+        if mm.aimdo_enabled:
+            return True
+        import comfy_aimdo.control as aimdo
+
+        try:
+            if not aimdo.devctxs:
+                devices = [(d.index, 0) for d in self._cm.get_all_torch_devices()]
+                if not aimdo.init_devices(devices):
+                    return False
+        except Exception:
+            return False
+        import comfy.model_patcher as mp
+
+        mp.CoreModelPatcher = mp.ModelPatcherDynamic
+        mm.aimdo_enabled = True
+        return True
 
     def _load_extra_paths(self) -> None:
         """Read extra_model_paths.yaml the way ComfyUI's main.py does.
@@ -104,6 +162,15 @@ class ComfyEnv:
     def unload(self) -> None:
         self._cm.unload_all_models()
         self._cm.soft_empty_cache()
+
+    def unload_clip(self, clip) -> None:
+        """Free the text encoder's weights once its prompts are encoded.
+
+        `load_models_gpu` keeps the patcher in ComfyUI's loaded-models list, so
+        dropping the Python reference alone does not return the VRAM; this is
+        the same unload ComfyUI runs when it swaps models.
+        """
+        self._cm.unload_model_and_clones(clip.patcher)
 
 
 def model_index(comfyui: str | Path, folders: dict | None = None) -> dict:

@@ -403,7 +403,13 @@ def _run_sequential(
         )
 
         started = time.time()
-        with ComfyEnv(comfyui, cal.get("folders")) as env:
+        # DynamicVRAM stays off here: sequential mode installs each quantized
+        # block by writing into `module.weight` in place, and under
+        # DynamicVRAM the weights are read-only safetensors mmaps
+        # (utils.load_safetensors) until loaded into the VBAR -- writing to one
+        # segfaults. The per-block Hessians are small, so the extra VRAM
+        # DynamicVRAM frees buys nothing here.
+        with ComfyEnv(comfyui, cal.get("folders"), dynamic=False) as env:
             model = env.load_diffusion_model(src)
             # Only the calibration path has a live model, so only here can a
             # layer be checked for being a GEMM at all: a 2-D weight inside a
@@ -416,12 +422,15 @@ def _run_sequential(
                 clip = env.load_clip(
                     cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
                 )
-            # At cfg 1 the sampler never looks at the unconditional pass.
-            negative = (
-                inputs.encode(clip, sampling["negative"])
-                if clip and sampling["cfg"] != 1.0
-                else None
-            )
+            # Encode every prompt (and the negative, even at cfg 1: the guider
+            # walks both conds when the patcher is dynamic, and None is not
+            # iterable), then let the text encoder go: its VRAM is free while
+            # blocks are calibrated instead of sitting next to the activations.
+            negative = inputs.encode(clip, sampling["negative"]) if clip else None
+            positives = [inputs.encode(clip, prompt) for prompt in prompts] if clip else None
+            if clip is not None:
+                env.unload_clip(clip)
+                clip = None
             from .ptq import algo as algos
             from .ptq.hooks import NativeCapture
             from .ptq.progress import Bars
@@ -438,9 +447,10 @@ def _run_sequential(
             def sample_block(gi: int) -> None:
                 start = (gi * per_block) % len(prompts)
                 for n in range(per_block):
-                    prompt = prompts[(start + n) % len(prompts)]
                     latent = inputs.empty_latent(model, sampling["resolution"])
-                    positive = inputs.encode(clip, prompt) if clip else None
+                    positive = (
+                        positives[(start + n) % len(prompts)] if positives is not None else None
+                    )
                     bars.begin()
                     inputs.sample(
                         model,

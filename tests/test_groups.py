@@ -1,6 +1,7 @@
 """Group splitting for calibration (no model needed)."""
 import tempfile
 import unittest
+from unittest import mock
 
 from ditquant.ptq.calibration import _estimate_bytes, _passes, _split
 
@@ -44,6 +45,20 @@ class PassesTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as f:
             groups = _passes({"a": (1, 64)}, f.name, None, lambda m: None)
         self.assertEqual(groups, [{"a": (1, 64)}])
+
+    def test_splits_to_fit_the_gpu_budget(self):
+        # Six 32768-wide layers: 24 GiB of fp32 accumulators against an 8 GiB
+        # GPU budget -> three passes of two layers each.
+        shapes = {f"l{i}": (1, 32768) for i in range(6)}
+        logs: list[str] = []
+        with tempfile.NamedTemporaryFile() as f, \
+                mock.patch("ditquant.ptq.calibration.gpu_budget", lambda reserve=0: 8 << 30), \
+                mock.patch("ditquant.ptq.calibration._available_bytes", lambda: 1 << 40):
+            groups = _passes(shapes, f.name, None, logs.append)
+        self.assertEqual(len(groups), 3)
+        self.assertEqual(sum(len(g) for g in groups), 6)
+        self.assertTrue(logs and "3 passes" in logs[0])
+        self.assertTrue("GPU budget" in logs[0])
 
 
 if __name__ == "__main__":

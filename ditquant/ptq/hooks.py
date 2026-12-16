@@ -1,6 +1,8 @@
 """Forward pre-hooks that accumulate H = X^T X per linear layer."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import torch
 
 
@@ -104,20 +106,87 @@ def _flatten(x: torch.Tensor) -> torch.Tensor:
     return x.reshape(-1, x.shape[-1]) if x.dim() > 2 else x
 
 
-def _fits_vram(need: int) -> bool:
-    """Whether `need` bytes can sit on the GPU next to the model and activations.
+# Room the sampling pass needs for its activations on top of the accumulators.
+ACCUMULATOR_RESERVE = 2 << 30
 
-    Half of the free VRAM, not all of it: the sampling pass that fills these
-    accumulators allocates its own activations, and a collector sized to the
-    last free byte would OOM partway through the run rather than at the start.
-    """
-    if not torch.cuda.is_available():
+
+def _dynamic_vram() -> bool:
+    """Whether ComfyUI's DynamicVRAM (comfy-aimdo) is managing the weights."""
+    try:
+        import comfy.memory_management as mm
+    except Exception:  # ComfyUI is not imported (unit tests, plain tools)
         return False
+    return bool(getattr(mm, "aimdo_enabled", False))
+
+
+def _free_vram() -> int | None:
+    if not torch.cuda.is_available():
+        return None
     try:
         free, _ = torch.cuda.mem_get_info()
     except RuntimeError:  # no current device
-        return False
-    return need <= free * 0.5
+        return None
+    return free
+
+
+def gpu_budget(reserve: int = 0) -> int | None:
+    """Bytes of Hessian accumulators one pass may keep on the GPU, or None.
+
+    Without DynamicVRAM the weights are pinned in VRAM and are loaded when
+    sampling starts, so the budget is half of what is left once `reserve`
+    bytes of them are in place: the sampling pass allocates its own
+    activations and a collector sized to the last free byte would OOM partway
+    through the run. With DynamicVRAM the weights are evictable VBAR pages, so
+    the accumulators can take everything but a reserve for the activations.
+    """
+    free = _free_vram()
+    if free is None:
+        return None
+    if _dynamic_vram():
+        return max(0, free - ACCUMULATOR_RESERVE)
+    return max(0, int((free - reserve) * 0.5))
+
+
+def model_reserve(model) -> int:
+    """Weight bytes that will take VRAM on top of the free VRAM during sampling.
+
+    With DynamicVRAM the weights are evictable pages and cost nothing here;
+    without it they are loaded when sampling starts, after the accumulators
+    were already sized.
+    """
+    if _dynamic_vram():
+        return 0
+    try:
+        return int(model.model_size())
+    except Exception:
+        return 0
+
+
+def _fits_vram(need: int) -> bool:
+    """Whether `need` bytes of accumulators fit one GPU pass (`gpu_budget`)."""
+    budget = gpu_budget()
+    return budget is not None and need <= budget
+
+
+@contextmanager
+def _tf32(device: torch.device):
+    """TF32 for the Hessian matmuls on the GPU, restored on the way out.
+
+    PyTorch leaves fp32 matmuls on the SIMT path: 46.9 TFLOPS on a 5090
+    against 86.4 with TF32, and these k x k products are most of a calibration
+    step. TF32 keeps 10-bit mantissas (2.5e-5 relative error on the Hessians),
+    below the fp16 the bundle stores them in. The flag is global, so it is
+    scoped to the matmul and put back afterwards.
+    """
+    if device.type != "cuda":
+        yield
+        return
+    prev = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
 
 
 class NativeCapture:
@@ -182,16 +251,20 @@ class HessianCollector:
     Nothing about the arithmetic changes -- the same matmul feeds the same
     in-order add -- so the Hessians agree to fp32 rounding.
 
-    The GPU is used only when the accumulators fit in half of the free VRAM at
-    construction time; otherwise this falls back to the host, where `max_bytes`
-    applies as before.
+    The GPU is used only when the accumulators fit one pass of `gpu_budget`;
+    otherwise this falls back to the host, where `max_bytes` applies as before.
+
+    The matmul is fused into `addmm_` and fed fp32 chunks of `chunk_bytes`
+    rows: the product is k x k whatever the chunking, so splitting only adds
+    k x k writes, and a full fp32 copy of the activations is what the chunk
+    bounds. On the GPU the product runs in TF32 (`_tf32`).
     """
 
     def __init__(
         self,
         shapes: dict[str, tuple[int, ...]],
         max_bytes: int = 8 << 30,
-        chunk: int = 2048,
+        chunk_bytes: int = 256 << 20,
         native: dict[str, list[torch.Tensor]] | None = None,
         delta_only: bool = False,
         device: str | None = None,
@@ -216,7 +289,7 @@ class HessianCollector:
             for n, k in self.k.items()
         }
         self.tokens = {n: 0 for n in self.k}
-        self.chunk = chunk
+        self.chunk_bytes = chunk_bytes
         self.native = native
         self.dXXT = (
             {
@@ -238,12 +311,15 @@ class HessianCollector:
         want = self.k[name]
         H = self.H[name]
         D = self.dXXT[name] if self.dXXT is not None else None
+        host = self.device.type == "cpu"
+        # Rows per fp32 cast; a k x k product does not shrink with the chunk.
+        step = max(1, self.chunk_bytes // (4 * want))
 
         def hook(_module, args):
             x = args[0]
             if not isinstance(x, torch.Tensor) or x.shape[-1] != want:
                 return
-            x = _flatten(x.detach()).float()
+            x = _flatten(x.detach())
             nat = None
             if D is not None:
                 captured = self.native.get(name) or []
@@ -253,16 +329,22 @@ class HessianCollector:
                     nat = captured[idx].to(x.device, torch.float32)
                     if nat.shape != x.shape:
                         nat = None  # token counts differ; skip the correction
-            host = self.device.type == "cpu"
-            for n, part in enumerate(x.split(self.chunk)):
-                if not self.delta_only:
-                    prod = part.T @ part
-                    H.add_(prod.cpu() if host else prod)
-                if nat is not None and D is not None:
-                    ref = nat[n * self.chunk : (n + 1) * self.chunk]
-                    if ref.shape[0] == part.shape[0]:
-                        prod = (ref - part).T @ part
-                        D.add_(prod.cpu() if host else prod)
+            with _tf32(self.device):
+                for a in range(0, x.shape[0], step):
+                    part = x[a : a + step].float()
+                    if not self.delta_only:
+                        if host:
+                            H.add_((part.T @ part).cpu())
+                        else:
+                            H.addmm_(part.T, part)
+                    if nat is not None and D is not None:
+                        ref = nat[a : a + step]
+                        if ref.shape[0] == part.shape[0]:
+                            diff = ref - part
+                            if host:
+                                D.add_((diff.T @ part).cpu())
+                            else:
+                                D.addmm_(diff.T, part)
             self.tokens[name] += x.shape[0]
 
         return hook

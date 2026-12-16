@@ -23,7 +23,7 @@ from ..source import Source
 from . import inputs
 from .comfy_env import ComfyEnv
 from .hessian import file_sha16, load_bundle, save_bundle
-from .hooks import HessianCollector
+from .hooks import HessianCollector, gpu_budget, model_reserve
 
 
 def _estimate_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
@@ -53,26 +53,31 @@ def _split(shapes: dict[str, tuple[int, ...]], n: int) -> list[dict[str, tuple[i
     return [g for g in groups if g]
 
 
-def _passes(shapes, src, requested, log) -> list[dict[str, tuple[int, ...]]]:
-    """One pass when the Hessians fit in RAM, otherwise as many as needed.
+def _passes(shapes, src, requested, log, reserve: int = 0) -> list[dict[str, tuple[int, ...]]]:
+    """One pass when the Hessians fit, otherwise as many as needed.
 
-    Accumulators are dense and live in RAM, so this is the one place where a
-    large bundle actually costs memory. Splitting costs one extra sampling run
-    per pass and changes nothing else.
+    A pass's fp32 accumulators have to fit the GPU budget (`hooks.gpu_budget`:
+    most of free VRAM with DynamicVRAM, half of it minus `reserve` without)
+    and the host has to hold the bundle at `finish()`. Splitting costs one
+    extra sampling run per pass and changes nothing else.
     """
-    need = _estimate_bytes(shapes)
     if requested and requested > 1:
         groups = _split(shapes, requested)
         log(f"calibration: {len(groups)} passes over {len(shapes)} layers (requested)")
         return groups
+    need = _estimate_bytes(shapes)
+    budget = gpu_budget(reserve)
+    n_gpu = math.ceil(need * 4 / budget) if budget else 1
     avail = _available_bytes() - Path(src).stat().st_size - (2 << 30)
-    n = math.ceil(need / max(avail * 0.8, 512 << 20))
+    n_host = math.ceil(need / max(avail * 0.8, 512 << 20))
+    n = max(n_gpu, n_host)
     if n <= 1:
         return [shapes]
     groups = _split(shapes, n)
     log(
         f"calibration: {len(groups)} passes "
-        f"({need / 2**30:.1f} GiB of Hessians, {avail / 2**30:.1f} GiB usable)"
+        f"({need * 4 / 2**30:.1f} GiB of fp32 accumulators, "
+        f"{(budget or 0) / 2**30:.1f} GiB GPU budget)"
     )
     return groups
 
@@ -367,17 +372,23 @@ def _measure(
         # Every target non-linear: nothing to measure, but the bundle is still
         # written with its `nonlinear` record so those layers stay plain.
         if shapes:
-            passes = _passes(shapes, src, groups or cal.get("groups"), log)
+            passes = _passes(shapes, src, groups or cal.get("groups"), log,
+                             reserve=model_reserve(model))
             clip = None
             if cal.get("clip"):
                 clip = env.load_clip(cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion"))
 
-            # At cfg 1 the sampler never looks at the unconditional pass.
-            negative = (
-                inputs.encode(clip, sampling["negative"])
-                if clip and sampling["cfg"] != 1.0
-                else None
-            )
+            # Encode every prompt up front, then let the text encoder go: it is
+            # several GiB of VRAM (qwen_3_4b is 8) that the Hessian
+            # accumulators and the activations can use while sampling. The
+            # negative is encoded even at cfg 1: the sampler never evaluates it
+            # there, but ComfyUI's guider walks both conds when the patcher is
+            # dynamic (`cond_has_hooks`), and None is not iterable.
+            negative = inputs.encode(clip, sampling["negative"]) if clip else None
+            positives = [inputs.encode(clip, prompt) for prompt in prompts] if clip else None
+            if clip is not None:
+                env.unload_clip(clip)
+                clip = None
             from .progress import Bars
 
             # ComfyUI's own per-call bar is off: one bar over prompts, one over
@@ -389,9 +400,9 @@ def _measure(
                     if i == 0:
                         log(f"  hessians on {collector.device.type}")
                     collector.attach(model)
-                    for n, prompt in enumerate(prompts):
+                    for n in range(len(prompts)):
                         latent = inputs.empty_latent(model, sampling["resolution"])
-                        positive = inputs.encode(clip, prompt) if clip else None
+                        positive = positives[n] if positives is not None else None
                         bars.begin()
                         inputs.sample(
                             model,
