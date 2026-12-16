@@ -42,7 +42,6 @@ CALIBRATION_KEYS = {
     "resolution",
     "prompts",
     "clip",
-    "clip_type",
     "vae",
     "folders",
     "max_gb",

@@ -7,7 +7,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ditquant.config import parse
-from ditquant.ptq.calibration import _targets
+from ditquant.ptq.calibration import (
+    _base_targets,
+    _targets,
+    bundle_identity,
+    overlay_identity,
+)
 
 LAYERS = [
     "net.blocks.0.self_attn.q_proj",
@@ -62,3 +67,67 @@ def test_a_rule_may_name_the_algorithm(tmp_path):
         "t",
     )
     assert len(_targets(cfg, str(src))) == 2
+
+
+def test_the_base_set_does_not_depend_on_the_config(tmp_path):
+    """It is the checkpoint's structural defaults -- every config can use it."""
+    src = _checkpoint(tmp_path / "m.safetensors")
+    assert sorted(_base_targets(str(src))) == sorted(LAYERS)
+
+
+def test_rtn_config_still_shares_the_base_identity(tmp_path):
+    src = _checkpoint(tmp_path / "m.safetensors")
+    rtn = _cfg("rtn")
+    assert bundle_identity(rtn, str(src))["shapes"] == {}
+    assert bundle_identity(rtn, str(src))["key"] == bundle_identity(_cfg("ldlq"), str(src))["key"]
+
+
+def test_a_named_denied_layer_is_an_extra_not_a_base_layer(tmp_path):
+    src = _checkpoint(tmp_path / "m.safetensors", LAYERS + ["net.blocks.0.adaln_modulation.1"])
+    denied = "net.blocks.0.adaln_modulation.1"
+    assert denied not in _base_targets(str(src))
+
+    cfg = parse({"algorithm": "ldlq",
+                 "rules": [{"match": ["adaln_modulation"], "policy": "int8_convrot"}]}, "t")
+    extra = overlay_identity(cfg, str(src))
+    assert extra is not None
+    assert extra["shapes"] == {denied: (256, 256)}
+    assert extra["key"] == bundle_identity(cfg, str(src))["key"]
+    assert overlay_identity(_cfg("ldlq"), str(src)) is None
+
+
+def test_split_targets_separates_base_and_extras(tmp_path):
+    from ditquant.ptq.calibration import split_targets
+
+    denied = "net.blocks.0.adaln_modulation.1"
+    src = _checkpoint(tmp_path / "m.safetensors", LAYERS + [denied])
+    cfg = parse({"algorithm": "ldlq", "rules": [
+        {"match": ["q_proj", ".mlp"], "policy": "int8_convrot"},
+        {"match": ["adaln_modulation"], "policy": "int8_convrot"},
+    ]}, "t")
+    base, extras = split_targets(cfg, str(src))
+    assert sorted(base) == sorted(LAYERS)
+    assert sorted(extras) == [denied]
+
+
+def test_a_rule_override_to_rtn_leaves_nothing_to_calibrate(tmp_path):
+    """Root gptq + every calibrated rule rtn/keep: no Hessian is needed."""
+    from ditquant.ptq.calibration import split_targets
+
+    src = _checkpoint(tmp_path / "m.safetensors")
+    cfg = parse({"algorithm": "gptq", "default": "keep",
+                 "rules": [{"match": ["blocks."], "policy": "int8_convrot",
+                            "algorithm": "rtn"}]}, "t")
+    assert split_targets(cfg, str(src)) == ({}, {})
+
+
+def test_an_extras_only_config_has_no_base_targets(tmp_path):
+    from ditquant.ptq.calibration import split_targets
+
+    denied = "net.blocks.0.adaln_modulation.1"
+    src = _checkpoint(tmp_path / "m.safetensors", LAYERS + [denied])
+    cfg = parse({"algorithm": "ldlq", "default": "keep",
+                 "rules": [{"match": ["adaln_modulation"], "policy": "int8_convrot"}]}, "t")
+    base, extras = split_targets(cfg, str(src))
+    assert base == {}
+    assert sorted(extras) == [denied]

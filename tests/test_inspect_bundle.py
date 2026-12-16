@@ -36,7 +36,7 @@ def _manifest(**over):
             "bytes": 3_100_000_000,
             "sha256_16": "45f2a751d7f47c8a",
         },
-        "selection": "0f1e2d3c4b5a6978",
+        "arch": "0f1e2d3c4b5a6978",
         "mode": "global",
         "clip": {"name": "qwen_3_06b_base.safetensors", "sha256_16": "aa11bb22cc33dd44"},
         "attention": "sdpa",

@@ -26,6 +26,12 @@ class ParseTest(unittest.TestCase):
             parse({"calibration": {"per-block": 2}}, "t")
         self.assertIn("per-block", str(cm.exception))
 
+    def test_clip_type_is_not_a_calibration_key(self):
+        # It was allowed and never read; the type belongs under clip.type.
+        with self.assertRaises(ConfigError) as cm:
+            parse({"calibration": {"clip_type": "qwen_image"}}, "t")
+        self.assertIn("clip_type", str(cm.exception))
+
     def test_calibration_mode_defaults_to_global(self):
         from ditquant.config import calibration_settings
 

@@ -154,6 +154,24 @@ def test_linear_like_accepts_a_module_that_only_looks_like_a_linear():
     assert linear_like(Wrapped())
 
 
+def test_linear_shapes_drops_2d_weights_that_are_not_linears():
+    """A table in a block has a 2-D weight but no GEMM behind it."""
+    from ditquant.ptq.hooks import linear_shapes
+
+    class _Net(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+            self.model.blocks.add_module("table", torch.nn.Embedding(8, 4))
+
+    kept, nonlinear = linear_shapes(
+        _Net(), {"blocks.0": (4, 4), "blocks.table": (8, 4)}
+    )
+    assert sorted(kept) == ["blocks.0"]
+    assert nonlinear == ["blocks.table"]
+
+
 def test_global_gptaq_is_refused_before_the_calibration_runs():
     """gptaq has no delta in global mode; that must be an error, not a gptq run."""
     cfg = Config(default="int8_convrot", algorithm="gptaq", calibration={"mode": "global"})

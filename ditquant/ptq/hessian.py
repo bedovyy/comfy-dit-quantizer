@@ -154,6 +154,37 @@ def load_bundle(path: str | Path) -> Bundle:
     return Bundle(path)
 
 
+class Overlay:
+    """Two bundles read as one: a config's extras first, then the base set."""
+
+    def __init__(self, base: Bundle, extra: Bundle | None = None):
+        self.base = base
+        self.extra = extra
+
+    @property
+    def meta(self) -> dict:
+        return self.base.meta
+
+    def __contains__(self, layer: str) -> bool:
+        return (self.extra is not None and layer in self.extra) or layer in self.base
+
+    def __len__(self) -> int:
+        return len(self.base) + (len(self.extra) if self.extra is not None else 0)
+
+    def get(self, layer: str) -> torch.Tensor | None:
+        if self.extra is not None:
+            hit = self.extra.get(layer)
+            if hit is not None:
+                return hit
+        return self.base.get(layer)
+
+    def keys(self) -> list[str]:
+        out = set(self.base.keys())
+        if self.extra is not None:
+            out.update(self.extra.keys())
+        return sorted(out)
+
+
 def file_sha16(path: str | Path) -> str:
     """Content identity of a checkpoint: a name can be changed, its bytes cannot."""
     h = hashlib.sha256()

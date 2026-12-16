@@ -18,7 +18,7 @@ import torch
 from .. import __version__, paths, provenance
 from ..config import Config, ConfigError, calibration_settings
 from ..policy import Plan
-from ..selection import quantizable
+from ..selection import quantizable, rejected
 from ..source import Source
 from . import inputs
 from .comfy_env import ComfyEnv
@@ -94,6 +94,27 @@ def _targets(cfg: Config, src: str) -> dict[str, tuple[int, ...]]:
     return out
 
 
+def _base_targets(src: str) -> dict[str, tuple[int, ...]]:
+    """The layers any config may ask for without naming a denied one.
+
+    A function of the checkpoint alone: 2-D weights inside an indexed block,
+    N >= MIN_OUT, not denylisted (`selection.rejected`).  A base bundle holds
+    this set, so every config's default selection is a subset of it and one
+    bundle serves them all.  A layer a config names past those defaults (say
+    `adaln_modulation`) goes in an overlay of its own (`overlay_identity`).
+    """
+    out: dict[str, tuple[int, ...]] = {}
+    with Source(src) as s:
+        for key in s.weights():
+            if not key.endswith(".weight"):
+                continue
+            layer = key[: -len(".weight")]
+            shape = tuple(s.shape(key))
+            if rejected(layer, shape) is None:
+                out[layer] = shape
+    return out
+
+
 def _signature(shapes: dict[str, tuple[int, ...]]) -> str:
     blob = "\n".join(
         f"{layer}:{','.join(str(d) for d in dims)}" for layer, dims in sorted(shapes.items())
@@ -101,47 +122,60 @@ def _signature(shapes: dict[str, tuple[int, ...]]) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-def target_signature(cfg: Config, src: str) -> tuple[dict[str, tuple[int, ...]], str]:
-    """The layers a calibrated run would fit, and a hash of their names + shapes."""
-    shapes = _targets(cfg, src)
-    return shapes, _signature(shapes)
+# Bump when the base-set rules (`selection.rejected`) or the linear filter
+# (`hooks.linear_like`) change: the architecture hash feeds the bundle key, so
+# a change lands on new files instead of trusting an old bundle's `nonlinear`
+# list.
+BASE_RULES_VERSION = "rules-1"
+
+
+def _arch(shapes: dict[str, tuple[int, ...]]) -> str:
+    return hashlib.sha256(f"{BASE_RULES_VERSION}\n{_signature(shapes)}".encode()).hexdigest()[:16]
+
+
+def split_targets(
+    cfg: Config, src: str
+) -> tuple[dict[str, tuple[int, ...]], dict[str, tuple[int, ...]]]:
+    """(base targets, extras) for this config.
+
+    Base targets are the layers the config quantizes with a calibrated
+    algorithm that the base set holds; extras are the ones past it (overlay).
+    Both empty means this config has nothing to calibrate, whatever the root
+    algorithm says.
+    """
+    base = _base_targets(src)
+    targets = _targets(cfg, src)
+    return (
+        {k: v for k, v in targets.items() if k in base},
+        {k: v for k, v in targets.items() if k not in base},
+    )
 
 
 def _clip_identity(cfg: Config, comfyui) -> dict | None:
     cal = calibration_settings(cfg)
-    path = (cal.get("clip") or {}).get("path")
+    clip = cal.get("clip") or {}
+    path = clip.get("path")
     if not path:
         return None
     try:
         path = paths.resolve_model(path, comfyui, "clip", cal.get("folders"))
     except FileNotFoundError:
         pass
-    return provenance._file(path)
+    record = dict(provenance._file(path) or {})
+    record["type"] = clip.get("type", "stable_diffusion")
+    return record
 
 
 def _differs(a: dict, b: dict) -> bool:
     if a.get("name") != b.get("name"):
         return True
-    for key in ("bytes", "sha256_16"):
+    for key in ("bytes", "sha256_16", "type"):
         if a.get(key) is not None and b.get(key) is not None and a[key] != b[key]:
             return True
     return False
 
 
-def bundle_identity(cfg: Config, src: str, comfyui=None,
-                    shapes: dict[str, tuple[int, ...]] | None = None) -> dict:
-    """What this run's Hessians would describe, and the key that names them.
-
-    The key covers exactly the inputs that change the matrices: the checkpoint's
-    bytes, the layer selection and shapes, the text encoder, the sampling
-    settings, and the prompts. `damp`, `max_gb` and `groups` are not in it --
-    they change how the numbers are used or how memory is spent, not the
-    numbers -- so tuning them reuses the bundle instead of re-measuring.
-    """
-    if shapes is None:
-        shapes, selection = target_signature(cfg, src)
-    else:
-        selection = _signature(shapes)
+def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]) -> dict:
     cal = calibration_settings(cfg)
     clip = _clip_identity(cfg, comfyui)
     prompts_hash = hashlib.sha256(
@@ -152,10 +186,12 @@ def bundle_identity(cfg: Config, src: str, comfyui=None,
         "bytes": Path(src).stat().st_size,
         "sha256_16": file_sha16(src),
     }
+    arch = _arch(_base_targets(src))
     parts = "|".join([
         source["sha256_16"],
-        selection,
+        arch,
         (clip or {}).get("sha256_16") or (clip or {}).get("name") or "-",
+        (clip or {}).get("type") or "-",
         str(cal.get("steps")),
         str(cal.get("resolution")),
         prompts_hash,
@@ -163,20 +199,53 @@ def bundle_identity(cfg: Config, src: str, comfyui=None,
     return {
         "key": hashlib.sha256(parts.encode()).hexdigest()[:12],
         "source": source,
-        "selection": selection,
         "clip": clip,
         "steps": cal.get("steps"),
         "resolution": cal.get("resolution"),
         "prompts": prompts_hash,
+        "arch": arch,
         "shapes": shapes,
     }
 
 
+def bundle_identity(cfg: Config, src: str, comfyui=None) -> dict:
+    """What this run's base Hessians would describe, and the key that names them.
+
+    The key covers exactly the inputs that change the matrices: the
+    checkpoint's bytes, the base layer set and shapes (`arch`, which also
+    moves when the default rules in `selection` change), the text encoder
+    (file and type), the sampling settings, and the prompts.  `damp`, `max_gb`
+    and `groups` are not in it -- they change how the numbers are used or how
+    memory is spent, not the numbers -- so tuning them reuses the bundle
+    instead of re-measuring.  The rules, the policy and the algorithm are not
+    in it either: the base set is a function of the checkpoint and the code,
+    and layers a config names past it go in an overlay (`overlay_identity`).
+    """
+    base_shapes, _ = split_targets(cfg, src)
+    return _identity(cfg, src, comfyui, base_shapes)
+
+
+def overlay_identity(cfg: Config, src: str, comfyui=None, identity: dict | None = None) -> dict | None:
+    """The extras a config names past the base set, or None when it names none.
+
+    Pass `identity` (the base bundle's) to reuse its hashes instead of reading
+    the checkpoint again.
+    """
+    _, extras = split_targets(cfg, src)
+    if not extras:
+        return None
+    ident = dict(identity) if identity is not None else _identity(cfg, src, comfyui, extras)
+    ident["shapes"] = extras
+    ident["extras"] = _signature(extras)
+    return ident
+
+
 def bundle_path(hessian_dir: str | Path, identity: dict) -> Path:
-    """<dir>/<model>-<key>.safetensors -- the model half is for human eyes."""
-    return Path(hessian_dir) / (
-        f"{identity['source']['sha256_16']}-{identity['key']}.safetensors"
-    )
+    """<dir>/<model>-<key>.safetensors; an extras overlay adds `-x<hash>`."""
+    name = f"{identity['source']['sha256_16']}-{identity['key']}"
+    if identity.get("extras"):
+        name += f"-x{identity['extras']}"
+    return Path(hessian_dir) / f"{name}.safetensors"
 
 
 def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
@@ -201,20 +270,26 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
     elif not stored_source:
         odd.append("the bundle records no source hash")
 
-    if meta.get("selection") not in (None, identity["selection"]):
-        wrong.append("the layer selection or a layer's shape differs")
+    if meta.get("arch") not in (None, identity.get("arch")):
+        wrong.append("the model's layer set or a layer's shape differs")
+    elif not meta.get("arch"):
+        odd.append("the bundle records no architecture hash")
+
+    if identity.get("extras"):
+        if meta.get("extras") != identity["extras"]:
+            wrong.append("the extra-layer set differs")
+        elif meta.get("base_key") != identity["key"]:
+            wrong.append("the overlay was measured for another base bundle")
 
     stored_layers = meta.get("layers")
-    if stored_layers:
-        missing = sorted(set(identity["shapes"]) - set(stored_layers))
+    if stored_layers is not None:
+        known = set(stored_layers) | set(meta.get("nonlinear") or [])
+        missing = sorted(set(identity["shapes"]) - known)
         if missing:
             wrong.append(
                 f"{len(missing)} layer(s) this config quantizes have no Hessian "
                 f"(e.g. {missing[0]})"
             )
-        extra = sorted(set(stored_layers) - set(identity["shapes"]))
-        if extra:
-            odd.append(f"{len(extra)} Hessian(s) unused by this config (e.g. {extra[0]})")
 
     have_clip, want_clip = meta.get("clip"), identity.get("clip")
     if have_clip and want_clip and _differs(want_clip, have_clip):
@@ -239,59 +314,67 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         )
 
 
-def calibrate(
+def _measure(
     cfg: Config,
     src: str,
+    shapes: dict[str, tuple[int, ...]],
     out_path: str | Path,
+    identity: dict,
     quiet: bool = False,
     dtype: str | None = None,
     groups: int | None = None,
-    identity: dict | None = None,
-) -> dict:
-    """Measure the Hessians and write one bundle file. Returns its identity."""
+    extra: bool = False,
+) -> None:
+    """Run the sampler over `shapes` and write their Hessians to `out_path`."""
     cal = calibration_settings(cfg)
     try:
         comfyui = paths.comfyui_root()
     except FileNotFoundError as exc:
         raise ConfigError(str(exc)) from exc
-
-    shapes = _targets(cfg, src)
-    if not shapes:
-        raise ConfigError("no layer uses a calibrated algorithm")
-    if identity is None:
-        identity = bundle_identity(cfg, src, comfyui, shapes=shapes)
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
-    log(f"calibration: {len(shapes)} layers, source={src}")
 
     steps = int(cal.get("steps", 8))
     resolution = int(cal.get("resolution", 512))
     max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
     prompts = inputs.prompts(cal.get("prompts"))
-    passes = _passes(shapes, src, groups or cal.get("groups"), log)
     started = time.time()
 
     H: dict[str, torch.Tensor] = {}
     with ComfyEnv(comfyui, cal.get("folders")) as env:
         model = env.load_diffusion_model(src)
-        clip = None
-        if cal.get("clip"):
-            clip = env.load_clip(cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion"))
+        from .hooks import linear_shapes
 
-        negative = inputs.encode(clip, "") if clip else None
-        for i, group in enumerate(passes):
-            collector = HessianCollector(group, max_bytes=max_bytes)
-            if i == 0:
-                log(f"  hessians on {collector.device.type}")
-            collector.attach(model)
-            for n, prompt in enumerate(prompts):
-                latent = inputs.empty_latent(model, resolution)
-                positive = inputs.encode(clip, prompt) if clip else None
-                inputs.sample(model, positive, negative, latent, steps, seed=n)
-                if len(passes) == 1:
-                    log(f"  prompt {n + 1}/{len(prompts)}")
-            H.update(collector.finish())
-            if len(passes) > 1:
-                log(f"  pass {i + 1}/{len(passes)}: {len(group)} layers")
+        # A 2-D weight in a block can still be an embedding or a table: no
+        # GEMM, no meaningful Hessian, and quantizing it fails ComfyUI's load.
+        try:
+            shapes, nonlinear = linear_shapes(model, shapes)
+        except KeyError as exc:
+            raise ConfigError(str(exc)) from exc
+        if nonlinear:
+            log(f"  keep {len(nonlinear)} layer(s): not a linear module (e.g. {nonlinear[0]})")
+        # Every target non-linear: nothing to measure, but the bundle is still
+        # written with its `nonlinear` record so those layers stay plain.
+        if shapes:
+            passes = _passes(shapes, src, groups or cal.get("groups"), log)
+            clip = None
+            if cal.get("clip"):
+                clip = env.load_clip(cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion"))
+
+            negative = inputs.encode(clip, "") if clip else None
+            for i, group in enumerate(passes):
+                collector = HessianCollector(group, max_bytes=max_bytes)
+                if i == 0:
+                    log(f"  hessians on {collector.device.type}")
+                collector.attach(model)
+                for n, prompt in enumerate(prompts):
+                    latent = inputs.empty_latent(model, resolution)
+                    positive = inputs.encode(clip, prompt) if clip else None
+                    inputs.sample(model, positive, negative, latent, steps, seed=n)
+                    if len(passes) == 1:
+                        log(f"  prompt {n + 1}/{len(prompts)}")
+                H.update(collector.finish())
+                if len(passes) > 1:
+                    log(f"  pass {i + 1}/{len(passes)}: {len(group)} layers")
         env.unload()
         del model
 
@@ -300,7 +383,7 @@ def calibrate(
         "mode": "global",
         "source": identity["source"],
         "layers": sorted(H),
-        "selection": identity["selection"],
+        "arch": identity["arch"],
         "clip": identity["clip"],
         "attention": provenance.attention(),
         "prompts": identity["prompts"],
@@ -310,9 +393,64 @@ def calibrate(
         "damp": float(cal.get("damp", 0.01)),
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
+    if nonlinear:
+        meta["nonlinear"] = nonlinear
+    if extra:
+        meta["base_key"] = identity["key"]
+        meta["extras"] = identity["extras"]
     save_bundle(out_path, H, meta, dtype=dtype or cal.get("hessian_dtype", "fp16"))
     log(
         f"hessians: {len(meta['layers'])} layers -> {out_path} "
         f"in {time.time() - started:.1f}s"
     )
+
+
+def calibrate(
+    cfg: Config,
+    src: str,
+    out_path: str | Path,
+    quiet: bool = False,
+    dtype: str | None = None,
+    groups: int | None = None,
+    identity: dict | None = None,
+) -> dict:
+    """Measure the base Hessians and write one bundle file. Returns its identity.
+
+    The base set is every layer a config can ask for by default (`_base_targets`)
+    -- one bundle serves every config of that model, whatever rules it has.
+    """
+    shapes = _base_targets(src)
+    if not shapes:
+        raise ConfigError("no layer in this checkpoint is a quantizable linear")
+    if identity is None:
+        identity = bundle_identity(cfg, src)
+    log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
+    log(f"calibration: {len(shapes)} layers, source={src}")
+    _measure(cfg, src, shapes, out_path, identity, quiet=quiet, dtype=dtype, groups=groups)
+    return identity
+
+
+def calibrate_extras(
+    cfg: Config,
+    src: str,
+    out_path: str | Path,
+    quiet: bool = False,
+    dtype: str | None = None,
+    groups: int | None = None,
+    identity: dict | None = None,
+) -> dict:
+    """Measure the layers a config names past the base set; write an overlay."""
+    base = _base_targets(src)
+    extras = {k: v for k, v in _targets(cfg, src).items() if k not in base}
+    if not extras:
+        raise ConfigError("no layer outside the base set is a calibration target")
+    if identity is None:
+        found = overlay_identity(cfg, src)
+        if found is None:
+            raise ConfigError("no layer outside the base set is a calibration target")
+        identity = found
+    log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
+    log(f"calibration: {len(extras)} extra layers, source={src}")
+    _measure(cfg, src, extras, out_path, identity, quiet=quiet, dtype=dtype, groups=groups,
+             extra=True)
     return identity

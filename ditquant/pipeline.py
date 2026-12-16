@@ -33,6 +33,12 @@ def progress(done: int, total: int, layer: str) -> None:
 
 
 def needs_hessian(cfg: Config) -> bool:
+    """Cheap pre-check: could any layer need a Hessian?
+
+    Coarse on purpose -- it does not read the checkpoint. A config can still
+    resolve to no calibrated layer (`calibration.split_targets` empty, e.g.
+    every rule overridden to rtn or kept) and then calibrates nothing.
+    """
     if cfg.algorithm != "rtn":
         return True
     return any(r.algorithm not in (None, "rtn") for r in cfg.rules)
@@ -586,61 +592,90 @@ def run(
             metrics_json=metrics_json,
         )
 
+    nonlinear: set[str] = set()
     if needs_hessian(cfg):
         from .ptq.calibration import (
             bundle_identity,
             bundle_path,
             calibrate,
+            calibrate_extras,
+            overlay_identity,
+            split_targets,
             verify_bundle,
         )
-        from .ptq.hessian import load_bundle
+        from .ptq.hessian import Overlay, load_bundle
 
-        identity: dict | None = None
-        target: Path | None = None
-        if hessian_dir:
-            identity = bundle_identity(cfg, srcs[0])
-            target = bundle_path(hessian_dir, identity)
-
-        if calibrate_only:
-            if target is None:
+        base_shapes, extras = split_targets(cfg, srcs[0])
+        if not base_shapes and not extras:
+            # Every rule that would calibrate is overridden to rtn or kept:
+            # nothing to measure, whatever the root algorithm says.
+            if calibrate_only:
+                raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")
+        else:
+            if calibrate_only and not hessian_dir:
                 raise ConfigError(
                     "--calibrate-only writes a bundle: set calibration.hessian_dir "
                     "or pass --hessian-dir DIR"
                 )
-            calibrate(
-                cfg, srcs[0], target, quiet=quiet, dtype=hessian_dtype,
-                groups=groups, identity=identity,
-            )
-            return 0
+            identity = bundle_identity(cfg, srcs[0]) if base_shapes else None
+            extra = overlay_identity(cfg, srcs[0], identity=identity) if extras else None
 
-        if identity is not None and target is not None and target.is_file():
-            hess = load_bundle(target)
-            verify_bundle(hess.meta, identity, quiet=quiet)
-            log(f"hessians: {len(hess)} layers from {target.name}", quiet)
-        else:
-            # A miss is a measurement, not a problem: the key names the inputs,
-            # so a bundle for other settings lives under another name.
             import shutil
             import tempfile
 
-            if target is not None:
-                path, tmp = target, None
+            tmp = None
+            if hessian_dir:
+                base_path = bundle_path(hessian_dir, identity) if identity else None
+                extra_path = bundle_path(hessian_dir, extra) if extra is not None else None
             else:
                 tmp = tempfile.mkdtemp(prefix="ditquant-h-")
-                path = Path(tmp) / "bundle.safetensors"
-            log(f"calibrating -> {path}", quiet)
+                base_path = Path(tmp) / "bundle.safetensors" if identity else None
+                extra_path = Path(tmp) / "extras.safetensors" if extra is not None else None
+
             try:
-                calibrate(cfg, srcs[0], path, quiet=quiet, dtype=hessian_dtype,
-                          groups=groups, identity=identity)
-                hess = load_bundle(path)
+                base = None
+                if base_path is not None and identity is not None:
+                    # A miss is a measurement, not a problem: the key names the
+                    # inputs, so a bundle for other settings lives under
+                    # another name.
+                    if not base_path.is_file():
+                        log(f"calibrating -> {base_path}", quiet)
+                        calibrate(cfg, srcs[0], base_path, quiet=quiet, dtype=hessian_dtype,
+                                  groups=groups, identity=identity)
+                    base = load_bundle(base_path)
+                    verify_bundle(base.meta, identity, quiet=quiet)
+                overlay = None
+                if extra_path is not None and extra is not None:
+                    if not extra_path.is_file():
+                        log(f"calibrating extras -> {extra_path}", quiet)
+                        calibrate_extras(cfg, srcs[0], extra_path, quiet=quiet,
+                                         dtype=hessian_dtype, groups=groups, identity=extra)
+                    overlay = load_bundle(extra_path)
+                    verify_bundle(overlay.meta, extra, quiet=quiet)
+                if calibrate_only:
+                    return 0
+                if base is not None:
+                    hess = Overlay(base, overlay)
+                elif overlay is not None:
+                    hess = overlay
+                else:
+                    raise ConfigError(
+                        "a calibrated algorithm (gptq, ldlq, gptaq) is in use but no "
+                        "Hessian was produced: check the calibration block"
+                    )
+                if base is not None:
+                    nonlinear.update(base.meta.get("nonlinear") or [])
+                if overlay is not None:
+                    nonlinear.update(overlay.meta.get("nonlinear") or [])
+                loaded = [
+                    p.name
+                    for p, bundle in ((base_path, base), (extra_path, overlay))
+                    if p is not None and bundle is not None
+                ]
+                log(f"hessians: {len(hess)} layers from {' + '.join(loaded)}", quiet)
             finally:
                 if tmp:
                     shutil.rmtree(tmp, ignore_errors=True)
-        if not hess:
-            raise ConfigError(
-                "a calibrated algorithm (gptq, ldlq, gptaq) is in use but no "
-                "Hessian was produced: check the calibration block"
-            )
     elif calibrate_only:
         raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")
 
@@ -665,6 +700,12 @@ def run(
                 layer = key[: -len(".weight")]
                 qtype, ctx, named = plan.resolve(layer)
                 w = s.dequantize(layer) if layer in s.conf else s.get(key)
+                if layer in nonlinear:
+                    # The loaded model runs this 2-D weight as something other
+                    # than a linear: no GEMM, so no Hessian and no quantization.
+                    kept["not-a-linear"] = kept.get("not-a-linear", 0) + 1
+                    writer.add_plain(key, _downcast(w, cfg))
+                    continue
                 why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
                 if qtype is None or why:
                     if why:

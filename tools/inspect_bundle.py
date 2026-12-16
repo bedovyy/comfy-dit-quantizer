@@ -71,7 +71,9 @@ def collect(bundle: Path) -> dict:
         "bundle": str(bundle),
         "source": (meta.get("source") or {}).get("name"),
         "source_sha": (meta.get("source") or {}).get("sha256_16"),
-        "selection": meta.get("selection"),
+        "arch": meta.get("arch"),
+        "base_key": meta.get("base_key"),
+        "extras": meta.get("extras"),
         "mode": meta.get("mode"),
         "clip": (meta.get("clip") or {}).get("name"),
         "attention": meta.get("attention"),
@@ -84,6 +86,7 @@ def collect(bundle: Path) -> dict:
         "layout": meta.get("layout"),
         "created": meta.get("created"),
         "layers": count,
+        "nonlinear": meta.get("nonlinear"),
         "size_bytes": bundle.stat().st_size,
         "corrections": any(n.endswith(CORRECTION_SUFFIXES) for n in names),
     }

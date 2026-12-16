@@ -12,6 +12,7 @@ from ditquant.config import ConfigError, parse
 from ditquant.ptq.calibration import (
     bundle_identity,
     bundle_path,
+    overlay_identity,
     verify_bundle,
 )
 
@@ -20,6 +21,7 @@ LAYERS = [
     "net.blocks.0.mlp.layer1",
     "net.blocks.1.self_attn.q_proj",
 ]
+DENIED = "net.blocks.0.adaln_modulation.1"
 
 
 def _checkpoint(path: Path, layers=LAYERS, shape=(256, 256)) -> Path:
@@ -42,6 +44,17 @@ def _cfg(**cal):
         {
             "algorithm": "ldlq",
             "rules": [{"match": ["q_proj", ".mlp"], "policy": "int8_convrot"}],
+            "calibration": cal,
+        },
+        "t",
+    )
+
+
+def _cfg_extras(**cal):
+    return parse(
+        {
+            "algorithm": "ldlq",
+            "rules": [{"match": ["adaln_modulation"], "policy": "int8_convrot"}],
             "calibration": cal,
         },
         "t",
@@ -81,19 +94,11 @@ def test_a_missing_layer_is_refused(tmp_path):
         verify_bundle(meta, _identity(src))
 
 
-def test_an_extra_layer_is_only_noted(tmp_path, capsys):
-    src = _checkpoint(tmp_path / "m.safetensors")
-    meta = _meta(src)
-    meta["layers"] = meta["layers"] + ["net.blocks.9.self_attn.q_proj"]
-    verify_bundle(meta, _identity(src))
-    assert "unused by this config" in capsys.readouterr().err
-
-
 def test_a_changed_shape_is_refused(tmp_path):
-    """Same names, different shapes: the set matches, the matrices do not."""
+    """A manifest whose architecture hash does not match the run is refused."""
     src = _checkpoint(tmp_path / "m.safetensors")
     meta = _meta(src)
-    meta["selection"] = "0" * 16
+    meta["arch"] = "0" * 16
     with pytest.raises(ConfigError, match="shape differs"):
         verify_bundle(meta, _identity(src))
 
@@ -130,6 +135,31 @@ def test_the_key_names_the_settings_that_change_the_matrices(tmp_path):
         assert _identity(src, _cfg(**cal))["key"] != base, cal
 
 
+def test_the_key_ignores_the_rules_and_the_algorithm(tmp_path):
+    """One base bundle serves every config of the model, whatever it quantizes."""
+    src = _checkpoint(tmp_path / "m.safetensors")
+    base = _identity(src)["key"]
+    narrow = parse(
+        {"algorithm": "gptq",
+         "rules": [{"match": ["q_proj"], "policy": "int8_convrot"}]},
+        "t",
+    )
+    assert _identity(src, narrow)["key"] == base
+    assert _identity(src, narrow)["shapes"] == {"net.blocks.0.self_attn.q_proj":
+                                               (256, 256), "net.blocks.1.self_attn.q_proj":
+                                               (256, 256)}
+
+
+def test_the_clip_type_is_part_of_the_key(tmp_path):
+    src = _checkpoint(tmp_path / "m.safetensors")
+    clip = {"path": "qwen_3_06b_base.safetensors"}
+    a = _identity(src, _cfg(clip={**clip, "type": "qwen_image"}))
+    b = _identity(src, _cfg(clip={**clip, "type": "flux2"}))
+    assert a["key"] != b["key"]
+    with pytest.raises(ConfigError, match="measured with"):
+        verify_bundle({**a, "layers": sorted(a["shapes"])}, b)
+
+
 def test_the_key_follows_the_bytes_not_the_name(tmp_path):
     src = _checkpoint(tmp_path / "m.safetensors")
     copy = tmp_path / "renamed.safetensors"
@@ -143,3 +173,90 @@ def test_a_bundle_is_named_by_model_and_key(tmp_path):
     path = bundle_path(tmp_path / "cache", ident)
     assert path.parent == tmp_path / "cache"
     assert path.name == f"{ident['source']['sha256_16']}-{ident['key']}.safetensors"
+
+
+def test_a_config_that_names_a_denied_layer_gets_an_overlay(tmp_path):
+    src = _checkpoint(tmp_path / "m.safetensors", LAYERS + [DENIED])
+    assert overlay_identity(_cfg(), str(src)) is None
+
+    extra = overlay_identity(_cfg_extras(), str(src))
+    assert extra is not None
+    assert extra["shapes"] == {DENIED: (256, 256)}
+    assert extra["key"] == bundle_identity(_cfg(), str(src))["key"]
+    assert extra["extras"]
+
+    path = bundle_path(tmp_path / "cache", extra)
+    base_path = bundle_path(tmp_path / "cache", bundle_identity(_cfg(), str(src)))
+    assert path.name == base_path.name.replace(
+        ".safetensors", f"-x{extra['extras']}.safetensors"
+    )
+
+    meta = {**extra, "layers": [DENIED], "base_key": extra["key"], "extras": extra["extras"]}
+    verify_bundle(meta, extra)
+
+    meta["base_key"] = "0" * 12
+    with pytest.raises(ConfigError, match="another base bundle"):
+        verify_bundle(meta, extra)
+
+
+def test_an_overlay_must_record_its_extras_and_base_key(tmp_path):
+    src = _checkpoint(tmp_path / "m.safetensors", LAYERS + [DENIED])
+    extra = overlay_identity(_cfg_extras(), str(src))
+    assert extra is not None
+    manifest = {k: v for k, v in extra.items() if k not in ("shapes", "extras")}
+    good = {**manifest, "layers": [DENIED], "base_key": extra["key"], "extras": extra["extras"]}
+    verify_bundle(good, extra)
+    with pytest.raises(ConfigError, match="extra-layer set differs"):
+        verify_bundle({**good, "extras": "0" * 16}, extra)
+    with pytest.raises(ConfigError, match="extra-layer set differs"):
+        verify_bundle({k: v for k, v in good.items() if k != "extras"}, extra)
+    with pytest.raises(ConfigError, match="another base bundle"):
+        verify_bundle({k: v for k, v in good.items() if k != "base_key"}, extra)
+
+
+def test_a_layer_the_model_does_not_run_as_a_linear_is_not_missing(tmp_path):
+    table = "net.blocks.0.mlp.table"
+    src = _checkpoint(tmp_path / "m.safetensors", LAYERS + [table])
+    meta = _meta(src)  # the config quantizes `table` too
+    assert table in meta["shapes"]
+    meta["layers"] = [layer for layer in meta["layers"] if layer != table]
+    with pytest.raises(ConfigError, match="no Hessian"):
+        verify_bundle(meta, _identity(src))
+    meta["nonlinear"] = [table]
+    verify_bundle(meta, _identity(src))
+
+
+def test_the_key_moves_when_the_base_set_definition_does(tmp_path, monkeypatch):
+    """A code change to the default rules lands on a new file, not an error."""
+    from ditquant.ptq import calibration
+
+    src = _checkpoint(tmp_path / "m.safetensors")
+    before = _identity(src)["key"]
+    real = calibration._base_targets
+    monkeypatch.setattr(
+        calibration, "_base_targets",
+        lambda s: {k: v for k, v in real(s).items() if "mlp" not in k},
+    )
+    assert _identity(src)["key"] != before
+
+
+def test_the_key_moves_when_the_classifier_version_does(tmp_path, monkeypatch):
+    from ditquant.ptq import calibration
+
+    src = _checkpoint(tmp_path / "m.safetensors")
+    before = _identity(src)["key"]
+    monkeypatch.setattr(calibration, "BASE_RULES_VERSION", "rules-2")
+    assert _identity(src)["key"] != before
+
+
+def test_a_bundle_with_no_hessians_is_valid_when_every_target_is_nonlinear(tmp_path):
+    table = "net.blocks.0.mlp.table"
+    src = _checkpoint(tmp_path / "m.safetensors", LAYERS + [table])
+    cfg = parse({"algorithm": "ldlq", "default": "keep",
+                 "rules": [{"match": ["table"], "policy": "int8_convrot"}]}, "t")
+    ident = bundle_identity(cfg, str(src))
+    assert ident["shapes"] == {table: (256, 256)}
+    verify_bundle({**ident, "layers": [], "nonlinear": [table]}, ident)
+    # An empty layer list is still checked: only `nonlinear` excuses a target.
+    with pytest.raises(ConfigError, match="no Hessian"):
+        verify_bundle({**ident, "layers": []}, ident)

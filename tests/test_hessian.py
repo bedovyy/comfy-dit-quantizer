@@ -100,6 +100,40 @@ class BundleTest(unittest.TestCase):
             self.assertIsNone(b.get("b"))
             self.assertIn("a", b)
 
+    def test_a_bundle_can_hold_no_hessians(self):
+        import tempfile
+        from pathlib import Path
+
+        from ditquant.ptq.hessian import load_bundle, save_bundle
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "b.safetensors"
+            save_bundle(path, {}, {"layers": [], "nonlinear": ["blocks.0.table"]})
+            b = load_bundle(path)
+            self.assertEqual(len(b), 0)
+            self.assertEqual(b.meta["nonlinear"], ["blocks.0.table"])
+
+    def test_overlay_reads_extras_before_the_base(self):
+        import tempfile
+        from pathlib import Path
+
+        from ditquant.ptq.hessian import Overlay, load_bundle, save_bundle
+
+        with tempfile.TemporaryDirectory() as d:
+            base_path = Path(d) / "base.safetensors"
+            extra_path = Path(d) / "extras.safetensors"
+            save_bundle(base_path, {"a": torch.eye(4), "b": torch.eye(4)}, {"layers": ["a", "b"]})
+            save_bundle(extra_path, {"c": torch.eye(4)}, {"layers": ["c"], "extras": "x"})
+            base = load_bundle(base_path)
+            overlay = Overlay(base, load_bundle(extra_path))
+            self.assertEqual(len(overlay), 3)
+            self.assertIn("c", overlay)
+            self.assertIsNotNone(overlay.get("c"))
+            self.assertIsNotNone(overlay.get("a"))
+            self.assertIsNone(overlay.get("z"))
+            self.assertEqual(overlay.keys(), ["a", "b", "c"])
+            self.assertEqual(overlay.meta, base.meta)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -86,6 +86,20 @@ def resolve_modules(model, shapes: dict[str, tuple[int, ...]]) -> dict[str, obje
     return {layer: index.resolve(layer, shape) for layer, shape in shapes.items()}
 
 
+def linear_shapes(model, shapes: dict[str, tuple[int, ...]]) -> tuple[dict[str, tuple[int, ...]], list[str]]:
+    """Split `shapes` into the layers the model runs as a linear and the rest.
+
+    `resolve_modules` matches by name and weight shape only; a 2-D weight can
+    still be an embedding or a table (`linear_like`). Those are not GEMMs: a
+    Hessian of them is meaningless and quantizing one makes ComfyUI's strict
+    load fail, so they are returned separately and stay at plain precision.
+    """
+    resolved = resolve_modules(model, shapes)
+    nonlinear = sorted(layer for layer, module in resolved.items() if not linear_like(module))
+    drop = set(nonlinear)
+    return {layer: shape for layer, shape in shapes.items() if layer not in drop}, nonlinear
+
+
 def _flatten(x: torch.Tensor) -> torch.Tensor:
     return x.reshape(-1, x.shape[-1]) if x.dim() > 2 else x
 
@@ -192,7 +206,7 @@ class HessianCollector:
         if self.device.type == "cpu" and need > max_bytes:
             raise RuntimeError(
                 f"hessians need {need / 2**30:.1f} GiB > limit {max_bytes / 2**30:.1f} GiB; "
-                "narrow the calibrated rules or raise calibration.max_gb"
+                "raise calibration.max_gb or set calibration.groups to split the passes"
             )
         self.shapes = dict(shapes)
         self.k = {n: s[-1] for n, s in shapes.items()}
@@ -274,7 +288,10 @@ class HessianCollector:
         self.detach()
         empty = [n for n, t in self.tokens.items() if t == 0]
         if empty:
-            raise RuntimeError(f"no activations captured for {len(empty)} layers: {empty[:5]}")
+            raise RuntimeError(
+                f"no activations captured for {len(empty)} layer(s): {empty[:5]} "
+                "-- the sampler never ran them; they cannot be calibrated"
+            )
         # The caller works on the host, and holding the GPU copies past this
         # point would keep a whole pass's accumulators resident for nothing.
         out = {n: t.cpu() for n, t in self.H.items()}
