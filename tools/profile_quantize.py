@@ -29,6 +29,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from ditquant.ptq.progress import Bar  # noqa: E402
+
 
 def gpu_util() -> str:
     try:
@@ -151,32 +153,44 @@ def main() -> int:
     a = None if rot is None else rot.to(device)
 
     totals = {"freeze": 0.0, "rotation": 0.0, "inverse": 0.0, "loop": 0.0}
-    for i in range(args.layers):
-        g = torch.Generator(device="cpu").manual_seed(i)
-        w = (torch.randn(out_dim, in_dim, generator=g) * 0.02).to(device, torch.bfloat16)
-        x = torch.randn(4096, in_dim, generator=g).to(device, torch.bfloat16)
-        H = (x.T.float() @ x.float()).cpu()
+    bar = Bar(args.layers, desc="layers")
+    try:
+        for i in range(args.layers):
+            bar.set_desc(f"layer {i} {out_dim}x{in_dim}")
+            g = torch.Generator(device="cpu").manual_seed(i)
+            w = (torch.randn(out_dim, in_dim, generator=g) * 0.02).to(device, torch.bfloat16)
+            x = torch.randn(4096, in_dim, generator=g).to(device, torch.bfloat16)
+            # Keep H on the device: the pipeline hands `algorithm.prepare` a
+            # tensor that is already there, and the round trip to the host only
+            # makes the profile slower than the real build.
+            H = x.T.float() @ x.float()
 
-        dt, _ = timeit(lambda w=w: qt.freeze(w, ctx))
-        totals["freeze"] += dt
+            # One freeze per layer, as in `_quantize`: the grid is fitted once
+            # and handed to the algorithm, not fitted a second time inside the
+            # timed loop.
+            dt, grid = timeit(lambda w=w: qt.freeze(w, ctx))
+            totals["freeze"] += dt
 
-        dt, _ = timeit(lambda: qt.rotation(in_dim, ctx))
-        totals["rotation"] += dt
+            dt, _ = timeit(lambda: qt.rotation(in_dim, ctx))
+            totals["rotation"] += dt
 
-        wr = w if a is None else w @ a.to(w.dtype)
-        Hr = H if a is None else (a.T.float() @ H.to(device) @ a.float()).cpu()
+            wr = w if a is None else w @ a.to(w.dtype)
+            Hr = H if a is None else (a.T.float() @ H @ a.float())
 
-        algorithm = algos.get(algo, **knobs)
-        dt, state = timeit(lambda algorithm=algorithm, wr=wr, Hr=Hr: algorithm.prepare(wr, Hr.to(device)))
-        totals["inverse"] += dt
+            algorithm = algos.get(algo, **knobs)
+            dt, state = timeit(lambda algorithm=algorithm, wr=wr, Hr=Hr: algorithm.prepare(wr, Hr))
+            totals["inverse"] += dt
 
-        dt, _ = timeit(
-            lambda algorithm=algorithm, wr=wr, w=w, state=state: algorithm.run(
-                wr, qt.freeze(w, ctx), qt, state
+            dt, _ = timeit(
+                lambda algorithm=algorithm, wr=wr, grid=grid, state=state: algorithm.run(
+                    wr, grid, qt, state
+                )
             )
-        )
-        totals["loop"] += dt
-        print(f"  layer {i}: loop {dt:6.2f}s   gpu {gpu_util()}")
+            totals["loop"] += dt
+            bar.write(f"  layer {i}: loop {dt:6.2f}s   gpu {gpu_util()}")
+            bar.step()
+    finally:
+        bar.close()
 
     print("\nper layer (s):")
     for k, v in totals.items():

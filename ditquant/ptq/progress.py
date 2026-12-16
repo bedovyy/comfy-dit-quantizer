@@ -93,7 +93,9 @@ class Bars:
 
     def end(self) -> None:
         """The sampler run finished; fill its steps even if the last one was skipped."""
-        self._target(self._base + self._steps)
+        inner = self._inner
+        steps = int(inner.total or self._steps) if inner is not None else self._steps
+        self._target(self._base + steps)
 
     def outer(self) -> None:
         """One outer unit finished."""

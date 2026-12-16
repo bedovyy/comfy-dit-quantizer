@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 from safetensors.torch import load_file, save_file
+from ditquant.ptq.progress import Bar  # noqa: E402
 
 #: What a layer gets when neither the config nor a flag says otherwise.
 DEFAULTS = {
@@ -164,29 +165,38 @@ def main() -> int:
         names = [n.strip() for n in args.layers.split(",") if n.strip()] or sorted(bundle.keys())[:4]
         out.mkdir(parents=True, exist_ok=True)
         entries = {}
-        with safe_open(args.model, framework="pt", device="cpu") as f:
-            keys = set(f.keys())
-            for layer in names:
-                key = f"{layer}.weight"
-                if key not in keys:
-                    print(f"  skip {layer}: no weight in checkpoint")
-                    continue
-                w = f.get_tensor(key)
-                H = bundle[layer]
-                settings = settings_for(layer, args.config, overrides)
-                save_file({"w": w}, str(out / f"{layer}.w.safetensors"))
-                save_file({"H": H.float()}, str(out / f"{layer}.H.safetensors"))
-                qt = _run(w, H, **settings)
-                save_file({"qt": qt}, str(out / f"{layer}.qt.safetensors"))
-                entries[layer] = {
-                    "shape": list(w.shape),
-                    "settings": settings,
-                    "sha": {
-                        part: _sha(out / f"{layer}.{part}.safetensors")
-                        for part in ("w", "H", "qt")
-                    },
-                }
-                print(f"  wrote {layer} {tuple(w.shape)} {settings['policy']}/{settings['algo']}")
+        bar = Bar(len(names), desc="write")
+        try:
+            with safe_open(args.model, framework="pt", device="cpu") as f:
+                keys = set(f.keys())
+                for layer in names:
+                    bar.set_desc(layer)
+                    key = f"{layer}.weight"
+                    if key not in keys:
+                        bar.write(f"  skip {layer}: no weight in checkpoint")
+                        bar.step()
+                        continue
+                    w = f.get_tensor(key)
+                    H = bundle[layer]
+                    settings = settings_for(layer, args.config, overrides)
+                    save_file({"w": w}, str(out / f"{layer}.w.safetensors"))
+                    save_file({"H": H.float()}, str(out / f"{layer}.H.safetensors"))
+                    qt = _run(w, H, **settings)
+                    save_file({"qt": qt}, str(out / f"{layer}.qt.safetensors"))
+                    entries[layer] = {
+                        "shape": list(w.shape),
+                        "settings": settings,
+                        "sha": {
+                            part: _sha(out / f"{layer}.{part}.safetensors")
+                            for part in ("w", "H", "qt")
+                        },
+                    }
+                    bar.write(
+                        f"  wrote {layer} {tuple(w.shape)} {settings['policy']}/{settings['algo']}"
+                    )
+                    bar.step()
+        finally:
+            bar.close()
         manifest_path.write_text(json.dumps({"layers": entries}, indent=2))
         print(f"manifest: {manifest_path} ({len(entries)} layers)")
         return 0
@@ -201,33 +211,39 @@ def main() -> int:
     # config for the whole fixture; use it, or say how to get a usable one.
     legacy = manifest.get("config") or {}
     ok = True
-    for layer, entry in manifest["layers"].items():
-        w = load_file(str(out / f"{layer}.w.safetensors"))["w"]
-        H = load_file(str(out / f"{layer}.H.safetensors"))["H"]
-        want = load_file(str(out / f"{layer}.qt.safetensors"))["qt"]
-        # The manifest is the fixture; a flag on the command line overrides it,
-        # silence does not.
-        saved = entry.get("settings") or legacy
-        if not saved:
-            raise SystemExit(
-                f"{manifest_path}: {layer} records no settings; "
-                "regenerate the fixture with --write"
+    bar = Bar(len(manifest["layers"]), desc="check")
+    try:
+        for layer, entry in manifest["layers"].items():
+            bar.set_desc(layer)
+            w = load_file(str(out / f"{layer}.w.safetensors"))["w"]
+            H = load_file(str(out / f"{layer}.H.safetensors"))["H"]
+            want = load_file(str(out / f"{layer}.qt.safetensors"))["qt"]
+            # The manifest is the fixture; a flag on the command line overrides it,
+            # silence does not.
+            saved = entry.get("settings") or legacy
+            if not saved:
+                raise SystemExit(
+                    f"{manifest_path}: {layer} records no settings; "
+                    "regenerate the fixture with --write"
+                )
+            settings = {k: saved.get(k, DEFAULTS[k]) for k in KNOBS}
+            settings.update({k: v for k, v in overrides.items() if v is not None})
+            got = _run(w, H, **settings)
+            diff = (got.float() - want.float()).abs()
+            exact = torch.equal(got, want)
+            scale = want.float().abs().max().clamp_min(1e-8)
+            worst = float(diff.max())
+            rel = worst / float(scale)
+            verdict = "identical" if exact else ("within tol" if worst <= args.tol else "CHANGED")
+            if not exact and worst > args.tol:
+                ok = False
+            bar.write(
+                f"  {layer:44s} {verdict:11s} max|d|={worst:.3e} rel={rel:.3e} "
+                f"differing={(diff > 0).sum().item()}/{diff.numel()}"
             )
-        settings = {k: saved.get(k, DEFAULTS[k]) for k in KNOBS}
-        settings.update({k: v for k, v in overrides.items() if v is not None})
-        got = _run(w, H, **settings)
-        diff = (got.float() - want.float()).abs()
-        exact = torch.equal(got, want)
-        scale = want.float().abs().max().clamp_min(1e-8)
-        worst = float(diff.max())
-        rel = worst / float(scale)
-        verdict = "identical" if exact else ("within tol" if worst <= args.tol else "CHANGED")
-        if not exact and worst > args.tol:
-            ok = False
-        print(
-            f"  {layer:44s} {verdict:11s} max|d|={worst:.3e} rel={rel:.3e} "
-            f"differing={(diff > 0).sum().item()}/{diff.numel()}"
-        )
+            bar.step()
+    finally:
+        bar.close()
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

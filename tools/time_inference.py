@@ -8,7 +8,9 @@ not the average of the format names.
 
 Each model is warmed up once and then timed on the same prompt and seed, with a
 device synchronisation on both sides of the clock so the number is sampling and
-not launch overhead.
+not launch overhead. The prompt is encoded once and the text encoder is
+unloaded before timing, so its VRAM does not sit next to the model being timed;
+ComfyUI's per-call bar is off and one two-line bar counts runs and steps.
 """
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ from tools.compare_latents import inherited_model_facts, load_spec  # noqa: E402
 from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 from ditquant.ptq import inputs  # noqa: E402
 from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
+from ditquant.ptq.progress import Bars  # noqa: E402
 
 
 def _sync() -> None:
@@ -33,15 +36,13 @@ def _sync() -> None:
         torch.cuda.synchronize()
 
 
-def timed_sample(model, clip, s: dict) -> float:
+def timed_sample(model, positive, negative, s: dict, callback=None) -> float:
     latent = inputs.empty_latent(model, (s["width"], s["height"]))
-    positive = inputs.encode(clip, s["prompt"]) if clip else None
-    negative = inputs.encode(clip, s["negative"]) if clip else None
     _sync()
     started = time.perf_counter()
     inputs.sample(
         model, positive, negative, latent, s["steps"], s["seed"],
-        cfg=s["cfg"], sampler=s["sampler"],
+        cfg=s["cfg"], sampler=s["sampler"], callback=callback, disable_pbar=True,
     )
     _sync()
     return time.perf_counter() - started
@@ -76,19 +77,43 @@ def main(argv=None) -> int:
 
     rows = []
     with ComfyEnv(args.comfyui) as env:
-        clip = None
+        positive = negative = None
         if clip_spec:
             clip = env.load_clip(clip_spec["path"], clip_spec.get("type", "stable_diffusion"))
             print(f"[clip] {clip_spec['path']} ({clip_spec.get('type')})")
-        for name, path in models:
-            model = env.load_diffusion_model(path)
-            for _ in range(args.warmup):
-                timed_sample(model, clip, s)
-            times = [timed_sample(model, clip, s) for _ in range(args.repeat)]
-            rows.append((name, statistics.median(times), min(times), max(times)))
-            print(f"  {name}: {rows[-1][1]:.2f}s median of {args.repeat}")
-            del model
-            env.unload()
+            # Encode once, then let the text encoder go: its VRAM would
+            # otherwise sit next to the model whose speed is being measured.
+            positive = inputs.encode(clip, s["prompt"])
+            negative = inputs.encode(clip, s["negative"])
+            env.unload_clip(clip)
+            clip = None
+        # ComfyUI's own per-call bar is off: one bar over runs, one over the
+        # steps of the run in flight, both reused in place.
+        runs = args.warmup + args.repeat
+        bars = Bars(len(models) * runs, s["steps"], desc="runs")
+        try:
+            for name, path in models:
+                bars.set_desc(name)
+                model = env.load_diffusion_model(path)
+                for _ in range(args.warmup):
+                    bars.begin()
+                    timed_sample(model, positive, negative, s, bars.callback)
+                    bars.end()
+                    bars.outer()
+                    bars.reset_inner()
+                times = []
+                for _ in range(args.repeat):
+                    bars.begin()
+                    times.append(timed_sample(model, positive, negative, s, bars.callback))
+                    bars.end()
+                    bars.outer()
+                    bars.reset_inner()
+                rows.append((name, statistics.median(times), min(times), max(times)))
+                bars.write(f"  {name}: {rows[-1][1]:.2f}s median of {args.repeat}")
+                del model
+                env.unload()
+        finally:
+            bars.close()
 
     base = rows[0][1]
     print()

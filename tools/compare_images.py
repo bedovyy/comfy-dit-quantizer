@@ -27,6 +27,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ditquant.ptq.progress import Bar  # noqa: E402
+
 NAME = re.compile(r"^(?P<model>.+?)__(?P<sample>.+?)__s(?P<step>\d+)\.png$")
 
 
@@ -101,23 +105,34 @@ def main() -> int:
     ssim = None if args.no_ssim else make_ssim()
     lpips = make_lpips() if args.lpips else None
 
+    pairs = [
+        (model, step, s)
+        for model in models if model != args.ref
+        for step in want
+        for s in samples
+        if (args.ref, s, step) in files and (model, s, step) in files
+    ]
     rows = []
-    for model in models:
-        if model == args.ref:
-            continue
-        for step in want:
-            vals, ssims, lps = [], [], []
-            for s in samples:
-                a, b = files.get((args.ref, s, step)), files.get((model, s, step))
-                if not a or not b:
+    bar = Bar(len(pairs), desc="pairs")
+    try:
+        for model in models:
+            if model == args.ref:
+                continue
+            for step in want:
+                mine = [s for (m, st, s) in pairs if m == model and st == step]
+                if not mine:
                     continue
-                x, y = load(a), load(b)
-                vals.append(psnr(x, y))
-                if ssim is not None:
-                    ssims.append(ssim(x, y))
-                if lpips is not None:
-                    lps.append(lpips(x, y))
-            if vals:
+                vals, ssims, lps = [], [], []
+                for s in mine:
+                    bar.set_desc(f"{model} s{step}")
+                    x = load(files[(args.ref, s, step)])
+                    y = load(files[(model, s, step)])
+                    vals.append(psnr(x, y))
+                    if ssim is not None:
+                        ssims.append(ssim(x, y))
+                    if lpips is not None:
+                        lps.append(lpips(x, y))
+                    bar.step()
                 rows.append({
                     "model": model,
                     "step": step,
@@ -128,9 +143,10 @@ def main() -> int:
                     "psnr_values": vals,
                     "ssim_values": ssims,
                     "lpips_values": lps or None,
-                    "samples": [s for s in samples if (args.ref, s, step) in files
-                                and (model, s, step) in files],
+                    "samples": mine,
                 })
+    finally:
+        bar.close()
 
     final = max(steps)
     print(f"{len(samples)} samples, {len(steps)} steps, reference {args.ref!r}\n")

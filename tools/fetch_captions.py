@@ -11,9 +11,14 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ditquant.ptq.progress import Bar  # noqa: E402
 
 API = "https://datasets-server.huggingface.co/rows"
 DATASET = "CaptionEmporium/anime-caption-danbooru-2021-sfw-5m-hq"
@@ -46,16 +51,22 @@ def tags_of(caption: str) -> list[str]:
 def collect(min_tags: int, max_tags: int) -> list[list[str]]:
     seen: set[frozenset] = set()
     keep: list[list[str]] = []
-    for offset in OFFSETS:
-        for row in fetch(offset):
-            tags = tags_of(row["row"].get("mldanbooru_tag_caption") or "")
-            if not (min_tags <= len(tags) <= max_tags):
-                continue
-            key = frozenset(tags)
-            if key in seen:
-                continue
-            seen.add(key)
-            keep.append(tags)
+    bar = Bar(len(OFFSETS), desc="offsets")
+    try:
+        for offset in OFFSETS:
+            bar.set_desc(f"offset {offset}")
+            for row in fetch(offset):
+                tags = tags_of(row["row"].get("mldanbooru_tag_caption") or "")
+                if not (min_tags <= len(tags) <= max_tags):
+                    continue
+                key = frozenset(tags)
+                if key in seen:
+                    continue
+                seen.add(key)
+                keep.append(tags)
+            bar.step()
+    finally:
+        bar.close()
     return keep
 
 

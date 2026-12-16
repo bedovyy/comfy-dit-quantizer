@@ -79,7 +79,9 @@ Per-step latents are captured via a sampler callback, but the last callback valu
 - `--json FILE` — sample × model × step metrics table (mse, mae, max, rel_rmse, snr_db, cos,
   var_ratio, outlier_pct). Steps with noise exactly identical to the reference model's (pre-denoise noise) are counted as `identical_steps`.
 - `--images DIR` — PNGs decoded through the VAE, `{model}__{sample}__s{step:03d}.png`. Requires a `vae` entry.
-- Progress goes out as one-line `PROGRESS {...}` JSON, so a WebUI can follow it directly.
+- On a terminal sampling draws two tqdm lines (sample runs, sampler steps) and the pixel
+  and image passes one each; ComfyUI's own per-call bar is off. Piped output (the WebUI)
+  gets the same progress as one-line `PROGRESS {...}` / `PIXELS {...}` JSON instead.
 
 The T2 tab in the WebUI runs this tool as a subprocess and shows the result table and images
 (`/api/t2`, `/api/t2/runs`, `/api/t2/result`, `/api/t2/image`). No separate HTML report is produced.

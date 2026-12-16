@@ -55,6 +55,18 @@ def test_piped_output_gets_no_bars():
     bars.close()
 
 
+def test_end_fills_the_step_bar_to_the_reset_total():
+    """compare_latents gives each sample its own step count via reset_inner."""
+    out = _Tty()
+    bars = Bars(total=2, steps=3, desc="samples", stream=out)
+    bars.reset_inner(5)
+    bars.begin()
+    bars.callback(0, None, None, 5)
+    bars.end()
+    assert bars.steps_done == 5
+    bars.close()
+
+
 def test_disabled_bars_are_no_ops():
     bars = Bars(total=2, steps=3, desc="prompts", enabled=False, stream=_Tty())
     assert not bars.enabled

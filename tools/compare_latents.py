@@ -20,7 +20,9 @@ Input file (JSON):
     }
 
 Prints a summary table on stdout and, with --json, the full per-step rows.
-PROGRESS lines are single-line JSON so the WebUI can follow along.
+On a terminal sampling and the pixel pass draw tqdm bars (ComfyUI's own
+per-call bar is off); piped output (the WebUI) gets the same progress as
+single-line PROGRESS / PIXELS JSON instead.
 """
 from __future__ import annotations
 
@@ -37,8 +39,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ditquant.ptq import inputs  # noqa: E402
+from ditquant.ptq import inputs, progress  # noqa: E402
 from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
+from ditquant.ptq.progress import Bar, Bars  # noqa: E402
 from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 
 METRICS = ("mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outlier_pct")
@@ -174,15 +177,21 @@ def metrics(a: torch.Tensor, b: torch.Tensor) -> dict:
     }
 
 
-def run_sample(model, clip, s: dict) -> dict[int, torch.Tensor]:
-    """Sample one prompt and keep the latent after every step."""
+def run_sample(model, positive, negative, s: dict, bars=None) -> dict[int, torch.Tensor]:
+    """Sample one prompt and keep the latent after every step.
+
+    `positive`/`negative` are the pre-encoded embeddings (or None without a
+    clip); the prompts are encoded once for all models, before sampling starts.
+    `bars` drives the two-line progress display: its step callback is chained
+    with the latent capture, and ComfyUI's own per-call bar is turned off.
+    """
     latent = inputs.empty_latent(model, (s["width"], s["height"]))
-    positive = inputs.encode(clip, s["prompt"]) if clip else None
-    negative = inputs.encode(clip, s["negative"]) if clip else None
     steps: dict[int, torch.Tensor] = {}
 
     def callback(step, x0, x, total):
         steps[int(step)] = x.detach().to("cpu", dtype=torch.float32).clone()
+        if bars is not None:
+            bars.callback(step, x0, x, total)
 
     final = inputs.sample(
         model,
@@ -194,6 +203,7 @@ def run_sample(model, clip, s: dict) -> dict[int, torch.Tensor]:
         callback=callback,
         cfg=s["cfg"],
         sampler=s["sampler"],
+        disable_pbar=True,
     )
     # The callback reports the state *before* the last denoise, which is still
     # noisy; the sampler's return value is the finished latent. Keep the latter
@@ -426,8 +436,7 @@ def main(argv=None) -> int:
             "checkpoint whose metadata records it"
         )
 
-    log = (lambda *a: None) if args.quiet else print
-    total = len(models) * len(samples)
+    log = (lambda *a: None) if args.quiet else progress.write
     captured: dict[tuple[str, str], dict[int, torch.Tensor]] = {}
     if args.latents and Path(args.latents).is_file():
         # Sampling is the expensive half; a second pass over the same latents
@@ -437,31 +446,60 @@ def main(argv=None) -> int:
     pixel_summary: list[dict] = []
     pixel_keys: list[str] = []
     done = 0
+    runs = [
+        (name, s) for name, _ in models for s in samples
+        if (name, s["name"]) not in captured
+    ]
+    total = len(runs)
 
     with ComfyEnv(args.comfyui) as env:
-        clip = None
-        if clip_spec:
+        positive: dict[str, object] = {}
+        negative: dict[str, object] = {}
+        needed = {s["name"] for _, s in runs}
+        if needed and clip_spec:
             clip = env.load_clip(
                 clip_spec["path"], clip_spec.get("type", "stable_diffusion")
             )
             log(f"[clip] {clip_spec['path']} ({clip_spec.get('type')})")
-        for name, path in models:
-            missing = [s for s in samples if (name, s["name"]) not in captured]
-            if not missing:
-                log(f"[{name}] cached")
-                continue
-            log(f"[{name}] {path}")
-            model = env.load_diffusion_model(path)
-            for s in missing:
-                t0 = time.time()
-                captured[(name, s["name"])] = run_sample(model, clip, s)
-                done += 1
-                print("PROGRESS " + json.dumps({
-                    "done": done, "total": total, "model": name,
-                    "sample": s["name"], "seconds": round(time.time() - t0, 1),
-                }), flush=True)
-            del model
-            env.unload()
+            # Encode every prompt up front, then let the text encoder go: it is
+            # several GiB of VRAM the diffusion models can use while sampling.
+            for s in samples:
+                if s["name"] in needed:
+                    positive[s["name"]] = inputs.encode(clip, s["prompt"])
+                    negative[s["name"]] = inputs.encode(clip, s["negative"])
+            env.unload_clip(clip)
+            clip = None
+        # ComfyUI's own per-call bar is off: one bar over sample runs, one over
+        # the steps of the run that is going, both reused in place.
+        bars = Bars(total, max((s["steps"] for _, s in runs), default=1), desc="samples")
+        try:
+            for name, path in models:
+                missing = [s for s in samples if (name, s["name"]) not in captured]
+                if not missing:
+                    log(f"[{name}] cached")
+                    continue
+                log(f"[{name}] {path}")
+                model = env.load_diffusion_model(path)
+                for s in missing:
+                    t0 = time.time()
+                    bars.set_desc(f"{name}/{s['name']}")
+                    bars.reset_inner(s["steps"])
+                    bars.begin()
+                    captured[(name, s["name"])] = run_sample(
+                        model, positive.get(s["name"]), negative.get(s["name"]), s, bars
+                    )
+                    bars.end()
+                    bars.outer()
+                    done += 1
+                    if not bars.enabled:
+                        print("PROGRESS " + json.dumps({
+                            "done": done, "total": total, "model": name,
+                            "sample": s["name"], "seconds": round(time.time() - t0, 1),
+                        }), flush=True)
+                del model
+                env.unload()
+        finally:
+            bars.close()
 
         if args.latents:
             Path(args.latents).parent.mkdir(parents=True, exist_ok=True)
@@ -528,7 +566,7 @@ def main(argv=None) -> int:
             # Built on the first decoded pair's device, not env.device(): the
             # VAE decides where its output lands, and a metric on another device
             # fails on the first call with "found at least two devices".
-            fns = None
+            plans = []
             for s in samples:
                 ref_steps = captured[(ref, s["name"])]
                 for name in names[1:]:
@@ -536,10 +574,23 @@ def main(argv=None) -> int:
                     steps = sorted(set(ref_steps) & set(mine))
                     if args.pixels == "final":
                         steps = steps[-1:]  # the step that decides the image
+                    plans.append((s, name, steps))
+            fns = None
+            pbar = Bar(sum(len(steps) for _, _, steps in plans), desc="pixels")
+            try:
+                for s, name, steps in plans:
+                    ref_steps = captured[(ref, s["name"])]
+                    # The reference latent is the same for every model: decode
+                    # it once per sample instead of once per comparison.
+                    ref_pix: dict[int, torch.Tensor] = {}
                     for step in steps:
-                        a = decode_pixels(vae, ref_steps[step], pixel_device)
-                        b = decode_pixels(vae, mine[step], pixel_device)
+                        pbar.set_desc(f"{name}/{s['name']} s{step}")
+                        if step not in ref_pix:
+                            ref_pix[step] = decode_pixels(vae, ref_steps[step], pixel_device)
+                        a = ref_pix[step]
+                        b = decode_pixels(vae, captured[(name, s["name"])][step], pixel_device)
                         if torch.equal(a, b):
+                            pbar.step()
                             continue
                         if fns is None:
                             fns = build_pixel_metrics(pixel_keys, a.device)
@@ -548,22 +599,33 @@ def main(argv=None) -> int:
                         pixel_rows.append(
                             {"model": name, "sample": s["name"], "step": step, **row}
                         )
-                        del a, b
-                        print("PIXELS " + json.dumps({
-                            "done": len(pixel_rows), "sample": s["name"], "model": name,
-                        }), flush=True)
+                        del b
+                        if not pbar.enabled:
+                            print("PIXELS " + json.dumps({
+                                "done": len(pixel_rows), "sample": s["name"], "model": name,
+                            }), flush=True)
+                        pbar.step()
+                    ref_pix.clear()
+            finally:
+                pbar.close()
             pixel_summary = aggregate_pixels(pixel_rows, names, pixel_keys)
 
         images: dict[str, dict[str, list[str]]] = {}
         if args.images:
             out = Path(args.images)
             out.mkdir(parents=True, exist_ok=True)
-            for (name, sname), steps in captured.items():
-                files = images.setdefault(name, {}).setdefault(sname, [])
-                for step in sorted(steps):
-                    fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
-                    save_png(vae, steps[step], out / fn, pixel_device)
-                    files.append(fn)
+            ibar = Bar(sum(len(steps) for steps in captured.values()), desc="images")
+            try:
+                for (name, sname), steps in captured.items():
+                    files = images.setdefault(name, {}).setdefault(sname, [])
+                    for step in sorted(steps):
+                        ibar.set_desc(f"{name}/{sname} s{step}")
+                        fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
+                        save_png(vae, steps[step], out / fn, pixel_device)
+                        files.append(fn)
+                        ibar.step()
+            finally:
+                ibar.close()
         if vae is not None:
             del vae
             env.unload()
