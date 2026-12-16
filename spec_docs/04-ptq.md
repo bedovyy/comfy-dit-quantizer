@@ -39,6 +39,14 @@ below the fp16 the bundle stores. The negative is encoded even at `cfg: 1.0`: th
 never evaluates it there, but ComfyUI's guider walks both conds when the patcher is dynamic
 (`cond_has_hooks`), and None is not iterable.
 
+One exit hazard comes with aimdo: its CUDA allocator logs through a ctypes callback into Python.
+At interpreter exit the cuBLAS/cuSOLVER static destructors free their workspaces through that
+allocator, the log reaches a finalising interpreter and segfaults — after the output is written and
+the metrics printed, so the run looks like it failed for no reason (exit code 139). `ComfyEnv`
+registers an `atexit` handler that calls `aimdo.set_log_none()`, so the callback is never entered
+during exit; a process that initialised aimdo but never quantized in the same process did not hit
+it because cuSOLVER's handle pool was never created.
+
 ComfyUI code is not modified. The sampler runs with the config's `calibration.cfg`,
 `sampler` and `scheduler` (`5.0`, `euler`, `simple` by default) and its
 `calibration.negative` as the unconditional prompt. At `cfg: 1.0`

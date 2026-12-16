@@ -1,6 +1,7 @@
 """Import ComfyUI in-process without touching its CLI or its files."""
 from __future__ import annotations
 
+import atexit
 import importlib
 import sys
 from pathlib import Path
@@ -8,6 +9,24 @@ from pathlib import Path
 import torch
 
 from .. import paths
+
+
+def _mute_aimdo_log() -> None:
+    """Stop aimdo's allocator calling back into Python during interpreter exit.
+
+    aimdo logs through a ctypes callback into Python. At exit the cuBLAS and
+    cuSOLVER static destructors free their workspaces through that allocator,
+    and a call into a finalising interpreter segfaults -- after the output has
+    been written and the metrics printed, so it looks like a crash for no
+    reason. Muting the native log keeps the callback out of the way.
+    """
+    try:
+        import comfy_aimdo.control as aimdo
+
+        if aimdo.lib is not None:
+            aimdo.set_log_none()
+    except Exception:
+        pass
 
 
 class ComfyEnv:
@@ -50,6 +69,7 @@ class ComfyEnv:
                 return False
         except Exception:
             return False
+        atexit.register(_mute_aimdo_log)
         # A comfy module imported before this point would have captured a
         # None `lib`; reload those aimdo submodules now that lib is set.
         for name in ("host_buffer", "model_vbar", "vram_buffer", "model_mmap", "storage"):
