@@ -161,5 +161,25 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(cfg.rules[0].match, ("",))
 
 
+class LoadTest(unittest.TestCase):
+    def test_a_missing_file_is_a_config_error(self):
+        from ditquant.config import load
+
+        with self.assertRaises(ConfigError) as cm:
+            load("/nonexistent/preset.yaml")
+        self.assertIn("No such file", str(cm.exception))
+
+    def test_broken_yaml_is_a_config_error(self):
+        import tempfile
+        from pathlib import Path
+        from ditquant.config import load
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bad.yaml"
+            p.write_text("rules: [\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load(p)
+
+
 if __name__ == "__main__":
     unittest.main()

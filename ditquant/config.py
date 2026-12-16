@@ -377,11 +377,21 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
 
 def load(path: str | Path) -> Config:
     path = Path(path)
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        # A missing or unreadable config is a config error, not a traceback.
+        raise ConfigError(f"{path}: {exc.strerror or exc}") from None
     if path.suffix.lower() in (".yaml", ".yml"):
-        raw = yaml.safe_load(text)
+        try:
+            raw = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"{path}: {exc}") from None
     elif path.suffix.lower() == ".json":
-        raw = json.loads(text)
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"{path}: {exc}") from None
     else:
         raise ConfigError(f"{path}: expected .yaml/.yml/.json")
     raw = raw or {}

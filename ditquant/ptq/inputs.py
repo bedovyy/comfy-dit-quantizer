@@ -32,6 +32,7 @@ def sample(
     cfg: float = 1.0,
     sampler: str = "euler",
     scheduler: str = "simple",
+    disable_pbar: bool = False,
 ) -> torch.Tensor:
     """One denoising pass through ComfyUI's own sampler.
 
@@ -39,6 +40,9 @@ def sample(
     carries the unconditional pass, so every step costs a second model
     evaluation. The calibration block's `cfg`, `sampler` and `scheduler` decide
     these, so the Hessians describe the settings the model is really run with.
+
+    `disable_pbar` turns off ComfyUI's per-call progress bar; calibration does
+    that and draws its own (`progress.Bars`), driven by `callback`.
     """
     import comfy.sample
 
@@ -55,6 +59,7 @@ def sample(
         latent,
         denoise=1.0,
         callback=callback,
+        disable_pbar=disable_pbar,
     )
 
 

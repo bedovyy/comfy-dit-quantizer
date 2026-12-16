@@ -61,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
              + _choices(POLICIES)
              + "\nsee docs/formats.md for what each one is",
     )
-    p.add_argument("-m", "--scale", "--method", dest="scale",
+    p.add_argument("-s", "--scale", dest="scale",
                    help=_choices(SCALES, shown=4))
     p.add_argument("-a", "--algorithm", help=_choices(ALGORITHMS, shown=4))
     p.add_argument("-d", "--downcast-fp32", dest="downcast",
@@ -71,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--calibrate-only", action="store_true",
                    help="collect Hessians and exit; nothing is written")
     p.add_argument(
+        "-m",
         "--mode",
         choices=["sequential", "global"],
         help="how the Hessians are measured: one pass over the clean model, or "

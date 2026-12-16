@@ -18,7 +18,7 @@ source or the destination.
 |---|---|
 | `--policy NAME` | quantize every layer with one format, no config file. See [formats.md](formats.md). The three reserved names (`awq_w4a16`, `mxfp4`, `svdquant_w4a4`) are rejected with a reason. |
 | `-a, --algorithm NAME` | `rtn`, `gptq`, `ldlq`, `gptaq`. Default `rtn`. `ldlq`/`gptaq` are GPTQ variants and need the same calibration. |
-| `-m, --scale NAME` | `amax`, `mse`, `percentile`, `none`. Default `amax`. `--method` is an accepted alias. |
+| `-s, --scale NAME` | `amax`, `mse`, `percentile`, `none`. Default `amax`. |
 | `-d, --downcast-fp32 NAME` | `bf16` or `fp16`. Casts fp32 weights that stay unquantized on the way out. Unset leaves them as they are. |
 | `--requantize` | the source already carries quantization metadata; rewrite it instead of refusing. |
 
@@ -39,7 +39,7 @@ model on real prompts and records the second moment of each linear layer's input
 
 | option | meaning |
 |---|---|
-| `--mode {sequential,global}` | Overrides `calibration.mode`. `global` is one pass over the clean model; `sequential` is block by block, on the blocks already quantized. Default: the config's value, `global` when it sets none. |
+| `-m, --mode {sequential,global}` | Overrides `calibration.mode`. `global` is one pass over the clean model; `sequential` is block by block, on the blocks already quantized. Default: the config's value, `global` when it sets none. |
 | `--per-block N` | Prompts per block in sequential mode. Overrides `calibration.sequential.per_block`; default: all prompts in the resolved prompt file (auto). |
 | `--calibrate-only` | collect the Hessians, write nothing but the bundle: the base bundle when the config needs it and it is missing, the extras overlay when the config names layers past the base set; a bundle that already exists is verified. Takes `CONFIG SRC` and no DST, and needs `--hessian-dir`. |
 | `--hessian-dtype {fp16,fp32}` | bundle storage. Overrides `calibration.hessian_dtype`; `fp32` doubles the file. |
@@ -71,6 +71,11 @@ quantizes the first source only.
 | `--dump-resolved-config FILE` | write the config with every layer's resolved policy, so a mixed build can be read back. |
 | `--verify` | re-read the output and check its structure before reporting success. |
 | `-q, --quiet` | errors and progress only. |
+
+Calibration shows two progress lines on a terminal: prompts (blocks in
+sequential mode) and the sampler steps of the pass that is running. ComfyUI's
+own per-call bar is turned off; piped output gets plain `prompt N/M` lines
+instead.
 
 ## Other
 

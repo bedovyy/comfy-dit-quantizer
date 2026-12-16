@@ -1,0 +1,67 @@
+"""The calibration bars: one line of prompts, one of steps, both reused."""
+import io
+
+from ditquant.ptq.progress import Bars
+
+
+class _Tty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_a_run_fills_its_steps_and_the_outer_bar_counts():
+    bars = Bars(total=2, steps=4, desc="prompts", stream=_Tty())
+    assert bars.enabled
+    for _ in range(2):
+        bars.begin()
+        bars.callback(0, None, None, 4)
+        bars.callback(1, None, None, 4)
+        bars.end()  # steps 2 and 3 never reported: end() fills them
+        assert bars.steps_done == 4
+        bars.outer()
+        bars.reset_inner()
+    assert bars.units_done == 2
+    assert bars.steps_done == 0
+    bars.close()
+
+
+def test_the_step_bar_continues_across_runs_in_one_outer_unit():
+    """Sequential mode: per_block prompts share one inner bar per block."""
+    bars = Bars(total=1, steps=2, desc="blocks", stream=_Tty())
+    bars.reset_inner(total=4)  # 2 prompts x 2 steps
+    bars.begin()
+    bars.callback(0, None, None, 2)
+    bars.callback(1, None, None, 2)
+    bars.end()
+    bars.begin()  # second prompt of the same block
+    bars.callback(0, None, None, 2)
+    bars.end()
+    assert bars.steps_done == 4
+    bars.outer()
+    assert bars.units_done == 1
+    bars.close()
+
+
+def test_piped_output_gets_no_bars():
+    """A pipe (WebUI, log file) cannot redraw lines: callers log plain lines."""
+    bars = Bars(total=2, steps=3, desc="prompts", stream=io.StringIO())
+    assert not bars.enabled
+    bars.begin()
+    bars.callback(1, None, None, 3)
+    bars.end()
+    bars.outer()
+    bars.reset_inner()
+    bars.write("a line")
+    bars.close()
+
+
+def test_disabled_bars_are_no_ops():
+    bars = Bars(total=2, steps=3, desc="prompts", enabled=False, stream=_Tty())
+    assert not bars.enabled
+    bars.begin()
+    bars.callback(1, None, None, 3)
+    bars.end()
+    bars.outer()
+    bars.reset_inner()
+    bars.write("a line")
+    bars.close()

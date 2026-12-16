@@ -25,7 +25,9 @@ PROGRESS_EVERY = 10
 
 def log(msg: str, quiet: bool = False) -> None:
     if not quiet:
-        print(msg, flush=True)
+        from .ptq.progress import write
+
+        write(msg)
 
 
 def progress(done: int, total: int, layer: str) -> None:
@@ -422,6 +424,16 @@ def _run_sequential(
             )
             from .ptq import algo as algos
             from .ptq.hooks import NativeCapture
+            from .ptq.progress import Bars
+
+            # ComfyUI's per-call bar is off: one bar over blocks, one over the
+            # steps of the block's sampling passes, both reused in place.
+            bars = Bars(len(order), sampling["steps"], desc="blocks")
+            bars.reset_inner(per_block * sampling["steps"])
+
+            def end_block() -> None:
+                bars.outer()
+                bars.reset_inner(per_block * sampling["steps"])
 
             def sample_block(gi: int) -> None:
                 start = (gi * per_block) % len(prompts)
@@ -429,6 +441,7 @@ def _run_sequential(
                     prompt = prompts[(start + n) % len(prompts)]
                     latent = inputs.empty_latent(model, sampling["resolution"])
                     positive = inputs.encode(clip, prompt) if clip else None
+                    bars.begin()
                     inputs.sample(
                         model,
                         positive,
@@ -439,9 +452,13 @@ def _run_sequential(
                         cfg=sampling["cfg"],
                         sampler=sampling["sampler"],
                         scheduler=sampling["scheduler"],
+                        callback=bars.callback,
+                        disable_pbar=True,
                     )
+                    bars.end()
 
             for gi, name in enumerate(order):
+                bars.set_desc(name)
                 group = groups[name]
                 shapes = {layer: shape for (layer, _, _, _, shape) in group}
                 needs_delta = any(
@@ -466,6 +483,7 @@ def _run_sequential(
                         f"{time.time() - started:.0f}s elapsed",
                         quiet,
                     )
+                    end_block()
                     continue
 
                 # gptaq measures the pair (input to correct from, input the
@@ -534,6 +552,8 @@ def _run_sequential(
                     f"{time.time() - started:.0f}s elapsed",
                     quiet,
                 )
+                end_block()
+            bars.close()
             env.unload()
             # Drop the reference so the allocator can have the weights back;
             # `del` here makes pyflakes treat the closure's use as undefined.

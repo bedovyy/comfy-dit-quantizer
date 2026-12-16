@@ -57,6 +57,17 @@ def test_quantization_flags_override_the_preset(tmp_path):
     assert cfg.algorithm == "rtn"
 
 
+def test_short_flags_s_for_scale_and_m_for_mode(tmp_path):
+    cfg = _load(tmp_path, "-s", "mse", "-m", "sequential")
+    assert cfg.scale == "mse"
+    assert cfg.calibration["mode"] == "sequential"
+
+
+def test_scale_has_no_method_alias(tmp_path):
+    with pytest.raises(SystemExit):
+        _load(tmp_path, "--method", "mse")
+
+
 def _paths(tmp_path, *paths):
     cfg = tmp_path / "preset.yaml"
     cfg.write_text(
@@ -94,3 +105,11 @@ def test_a_normal_build_still_needs_a_destination(tmp_path):
 
     with pytest.raises(ConfigError, match="SRC and one DST"):
         _paths(tmp_path)
+
+
+def test_a_missing_config_prints_only_the_error(tmp_path, capsys):
+    rc = cli.main([str(tmp_path / "nope.yaml"), "base.safetensors", "out.safetensors"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert err.startswith("error: ")
+    assert "Traceback" not in err

@@ -337,7 +337,9 @@ def _measure(
         comfyui = paths.comfyui_root()
     except FileNotFoundError as exc:
         raise ConfigError(str(exc)) from exc
-    log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
+    from .progress import Bars, write as _write
+
+    log = (lambda m: None) if quiet else _write
 
     sampling = inputs.sampling(cal)
     max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
@@ -376,30 +378,44 @@ def _measure(
                 if clip and sampling["cfg"] != 1.0
                 else None
             )
-            for i, group in enumerate(passes):
-                collector = HessianCollector(group, max_bytes=max_bytes)
-                if i == 0:
-                    log(f"  hessians on {collector.device.type}")
-                collector.attach(model)
-                for n, prompt in enumerate(prompts):
-                    latent = inputs.empty_latent(model, sampling["resolution"])
-                    positive = inputs.encode(clip, prompt) if clip else None
-                    inputs.sample(
-                        model,
-                        positive,
-                        negative,
-                        latent,
-                        sampling["steps"],
-                        seed=n,
-                        cfg=sampling["cfg"],
-                        sampler=sampling["sampler"],
-                        scheduler=sampling["scheduler"],
-                    )
-                    if len(passes) == 1:
-                        log(f"  prompt {n + 1}/{len(prompts)}")
-                H.update(collector.finish())
-                if len(passes) > 1:
-                    log(f"  pass {i + 1}/{len(passes)}: {len(group)} layers")
+            from .progress import Bars
+
+            # ComfyUI's own per-call bar is off: one bar over prompts, one over
+            # the steps of the pass that is running, both reused in place.
+            bars = Bars(len(passes) * len(prompts), sampling["steps"], desc="prompts")
+            try:
+                for i, group in enumerate(passes):
+                    collector = HessianCollector(group, max_bytes=max_bytes)
+                    if i == 0:
+                        log(f"  hessians on {collector.device.type}")
+                    collector.attach(model)
+                    for n, prompt in enumerate(prompts):
+                        latent = inputs.empty_latent(model, sampling["resolution"])
+                        positive = inputs.encode(clip, prompt) if clip else None
+                        bars.begin()
+                        inputs.sample(
+                            model,
+                            positive,
+                            negative,
+                            latent,
+                            sampling["steps"],
+                            seed=n,
+                            cfg=sampling["cfg"],
+                            sampler=sampling["sampler"],
+                            scheduler=sampling["scheduler"],
+                            callback=bars.callback,
+                            disable_pbar=True,
+                        )
+                        bars.end()
+                        bars.outer()
+                        bars.reset_inner()
+                        if not bars.enabled and len(passes) == 1:
+                            log(f"  prompt {n + 1}/{len(prompts)}")
+                    H.update(collector.finish())
+                    if len(passes) > 1:
+                        log(f"  pass {i + 1}/{len(passes)}: {len(group)} layers")
+            finally:
+                bars.close()
         env.unload()
         del model
 
