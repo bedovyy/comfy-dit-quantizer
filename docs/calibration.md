@@ -75,18 +75,19 @@ pairs and the prompt-count difference is gone.
 
 ## What each algorithm can run in
 
-| algorithm | `mode: global` | `mode: sequential` | Hessian bundle (`hessian_dir`, `--calibrate-only`) |
+| algorithm | `mode: global` | `mode: sequential` | Hessian bundle (`global.hessian_dir`, `--calibrate-only`) |
 |---|---|---|---|
 | `rtn` | n/a — no calibration | n/a — no calibration | no |
 | `gptq` | yes | yes | global only |
 | `ldlq` | yes | yes | global only |
 | `gptaq` | refused by `validate_plan`: a global pass has no delta | yes | no — sequential builds its own per block |
 
-- `--calibrate-only` needs `calibration.hessian_dir` (or `--hessian-dir`) and
-  `mode: global`; the bundle key covers the inputs that change the matrices —
-  the source checkpoint, the base layer set and shapes (`arch`), the text
-  encoder and its type, steps, resolution and the prompts — so changing any of
-  them writes a new file. The policy (format), the algorithm and the rules are
+- `--calibrate-only` needs `calibration.global.hessian_dir` (or `--hessian-dir`)
+  and `mode: global`; the bundle key covers the inputs that change the matrices
+  — the source checkpoint, the base layer set and shapes (`arch`), the text
+  encoder and its type, the sampling settings (`steps`, `resolution`, `cfg`,
+  `sampler`, `scheduler`, `negative`) and the prompts — so changing any of them
+  writes a new file. The policy (format), the algorithm and the rules are
   not in the key: one base bundle serves every config for that model. The base
   bundle is only measured (or verified) when the config actually quantizes a
   base layer with a calibrated algorithm; a config that names a layer the base
@@ -94,15 +95,15 @@ pairs and the prompt-count difference is gone.
   layer outside an indexed block) gets an overlay file with just those extras,
   and an extras-only config never measures the base bundle at all. An existing
   bundle is verified before `--calibrate-only` returns. See "The bundle cache".
-- `sequential` refuses both `--calibrate-only` and `calibration.hessian_dir`.
+- `sequential` refuses both `--calibrate-only` and
+  `calibration.global.hessian_dir`.
 - `gptaq` ignores `calibration.actorder` — the correction has no column
   permutation.
 
 **`gptaq` runs only in `sequential`.** Its correction is fitted against the input
 the partially quantized model produces, which exists block by block; a global
 run has no delta at all, so it is refused rather than quietly becoming `gptq`.
-Sequential measures its own Hessians, so `calibration.hessian_dir` does not
-apply. Each dependency stage measures its own pair in one pass on the same
+Sequential measures its own Hessians, so `global.hessian_dir` does not apply. Each dependency stage measures its own pair in one pass on the same
 quantized-side input `X_q`: `H = X_qᵀX_q` and `dXXT = (X_ref − X_q)ᵀX_q`
 (paper Alg. 2, eqs. 9–11); `H` and `dXXT` are never taken from different
 inputs. `X_ref` is the block's entry input, not the full-precision model's
@@ -129,14 +130,18 @@ Everything below lives under `calibration:` and every key is optional.
 | key | default | meaning |
 |---|---|---|
 | `mode` | `global` | `global` or `sequential`; see above. |
-| `per_block` | all prompts in the resolved file (`null` = auto) | Prompts per block in sequential mode. The sample count is `blocks x per_block x steps`. Omitted or `null` uses every prompt in the file (N), so calibration costs about N times the `per_block: 1` arm. `per_block: 1` is a measured practical trade-off — results disagree by model and bit width ([spec_docs/04-ptq.md](../spec_docs/04-ptq.md#prompts-per-block-more-is-worse), [spec_docs/10-calibration-sensitivity.md](../spec_docs/10-calibration-sensitivity.md), [spec_docs/benchmarks.md](../spec_docs/benchmarks.md)). |
+| `sequential.per_block` | all prompts in the resolved file (`null` = auto) | Prompts per block in sequential mode. The sample count is `blocks x per_block x steps`. Omitted or `null` uses every prompt in the file (N), so calibration costs about N times the `per_block: 1` arm. `per_block: 1` is a measured practical trade-off — results disagree by model and bit width ([spec_docs/04-ptq.md](../spec_docs/04-ptq.md#prompts-per-block-more-is-worse), [spec_docs/10-calibration-sensitivity.md](../spec_docs/10-calibration-sensitivity.md), [spec_docs/benchmarks.md](../spec_docs/benchmarks.md)). |
 | `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type, e.g. `qwen_image` or `flux2`. |
 | `vae.path` | from the checkpoint | VAE, needed only by the comparison tools that render images. |
 | `prompts` | bundled 64 | Text file, one prompt per line. Blank lines and `#` comments are skipped. A relative path is resolved next to the config first. |
-| `steps` | `8` | Sampling steps during calibration. |
-| `resolution` | `512` | Calibration resolution in pixels. |
+| `cfg` | `5.0` | Classifier-free guidance the activations are collected at. Above 1 the sampler runs the unconditional pass too, so every step costs a second model evaluation: a distilled checkpoint that always runs at cfg 1 should set `cfg: 1.0`. |
+| `negative` | `worst quality, blurry, jittery, artifacts, distorted` | The unconditional prompt of the same run. Ignored at `cfg: 1.0`. |
+| `steps` | `30` | Sampling steps during calibration. |
+| `resolution` | `1024` | Calibration resolution in pixels. |
+| `sampler` | `euler` | ComfyUI sampler name; an unknown one fails when the sampler is built. |
+| `scheduler` | `simple` | ComfyUI scheduler name. |
 | `folders` | ComfyUI's own | Folder overrides, e.g. `{diffusion: [unet]}`. |
-| `hessian_dir` | unset | Directory of bundles (`mode: global` only; sequential refuses it): reuse the base bundle this run's settings name and its overlay for layers the config names past the base set, measure what is missing. Unset means a temporary file, deleted when the run ends. |
+| `global.hessian_dir` | unset | Directory of bundles (`mode: global` only; sequential refuses it): reuse the base bundle this run's settings name and its overlay for layers the config names past the base set, measure what is missing. Unset means a temporary file, deleted when the run ends. |
 | `max_gb` | `8` | RAM cap for the Hessians. Above it, calibration splits into passes. |
 | `groups` | automatic | Number of passes, overriding the automatic split. |
 | `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |
@@ -167,7 +172,9 @@ python quantize.py my.yaml model.safetensors out.safetensors
 
 That is the whole thing: one pass over the model, then the quantization. On
 anima-turbo-v1.2b with the bundled 64 prompts at 1024 px the two halves took
-315 s and 86 s; at the default 512 px the calibration pass is quicker.
+315 s and 86 s. That was measured at `cfg: 1.0`, the calibration setting then;
+at the `cfg: 5.0` default the sampler also runs the unconditional pass, so
+expect roughly twice the model evaluations.
 
 ## A config that picks everything
 
@@ -179,19 +186,26 @@ rules:
 
 calibration:
   mode: sequential            # block by block, on the quantized prefix
-  per_block: 2                # two prompts per block
+  sequential:
+    per_block: 2              # two prompts per block
   clip: {path: qwen_3_06b_base.safetensors, type: qwen_image}
   vae: {path: qwen_image_vae.safetensors}
   prompts: prompts/anima-calib.txt
-  steps: 8
+  cfg: 5.0
+  steps: 30
   resolution: 1024
+  sampler: euler
+  scheduler: simple
   max_gb: 16
   actorder: true
 ```
 
-`hessian_dir` is not in that block on purpose: `mode: sequential` refuses it,
+No `global:` block here on purpose: `mode: sequential` refuses `hessian_dir`,
 because each block's Hessian describes the already-quantized prefix of that run
-(see "The bundle cache" below — bundles are for `mode: global`).
+(see "The bundle cache" below — bundles are for `mode: global`). The two
+mode-bound keys are nested under the mode that reads them for that reason;
+`per_block` and `hessian_dir` spelled flat are still read, in configs written
+before the blocks existed, but never both spellings at once.
 
 Anything here can be overridden for one run without editing the file:
 
@@ -203,8 +217,9 @@ python quantize.py my.yaml model.safetensors out.safetensors \
 ## The bundle cache
 
 A bundle is format-independent — one calibration serves every format and every
-build of that model — so a sweep should measure once. Point `hessian_dir` at a
-directory and each run looks for the bundle its settings name:
+build of that model — so a sweep should measure once. Point
+`global.hessian_dir` (or `--hessian-dir`) at a directory and each run looks for
+the bundle its settings name:
 
 ```bash
 # first run: nothing matches, so it measures and keeps the bundle
@@ -217,8 +232,9 @@ python quantize.py w4a8.yaml model.safetensors out-w4a8.safetensors \
 ```
 
 The second run reads the file the first one wrote, because nothing that changes
-the matrices changed. Change `steps`, `resolution`, `prompts`, `clip` (its
-file or its `type`) or the source checkpoint and the name changes with them:
+the matrices changed. Change `steps`, `resolution`, `cfg`, `sampler`,
+`scheduler`, `negative`, `prompts` or `clip` (its file or its `type`), or the
+source checkpoint, and the name changes with them:
 the run measures a new bundle beside the old one rather than reusing a stale
 one. `damp`, `max_gb` and `groups` are not in the name — they change how the
 numbers are used, not the numbers — so tuning them is free.
@@ -261,7 +277,7 @@ already-quantized prefix, so its Hessians describe that run and nothing else.
 
 | | |
 |---|---|
-| time | ~5 min global, ~26 min sequential at `per_block: 1` for a 1.2B model on a 5090 with the bundled 64 prompts at 1024 px; sequential with `per_block` omitted (all 64 prompts per block) is about 64x that. Global scales with `prompts x steps x resolution`, sequential with `blocks x per_block x steps x resolution`. An overlay costs one more global pass for its extras. |
+| time | ~5 min global, ~26 min sequential at `per_block: 1` for a 1.2B model on a 5090 with the bundled 64 prompts at 1024 px (measured at `cfg: 1.0`); sequential with `per_block` omitted (all 64 prompts per block) is about 64x that. Global scales with `prompts x steps x resolution`, sequential with `blocks x per_block x steps x resolution`; `cfg` above 1 roughly doubles the model evaluations per step, since the unconditional pass runs too. An overlay costs one more global pass for its extras. |
 | disk | the bundle is one matrix per layer, `in_features² x 2` bytes at `hessian_dtype: fp16`. An int8 build of a 1.2B model is 3.1 GB; `fp32` doubles it. Each distinct set of calibration settings keeps its own file. An overlay adds only its extras (Anima's 168 adaLN layers: ~0.36 GB). |
 | RAM | `max_gb` (8 by default) caps the accumulators; above it the run splits into `groups` passes and re-runs the sampler for each. |
 
@@ -289,7 +305,7 @@ error.
 | `layers` | every layer the config quantizes must be present — **error**, naming the first one missing |
 | `nonlinear` | base layers the model runs as something other than a linear; they stay plain and are not expected to have a Hessian |
 | `clip` | name, size, hash and `type` of the text encoder — **error** if the config names another |
-| `steps`, `resolution`, `prompts` | **note** only: they are part of the key, so a mismatch means the file was renamed or edited |
+| `steps`, `resolution`, `cfg`, `sampler`, `scheduler`, `negative`, `prompts` | **note** only: they are part of the key, so a mismatch means the file was renamed or edited |
 | `damp`, `mode`, `attention`, `n_prompts`, `version`, `created`, `dtype`, `layout` | recorded, not compared |
 
 A base bundle holds more layers than most configs quantize; that is expected

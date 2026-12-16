@@ -131,7 +131,14 @@ def test_the_key_names_the_settings_that_change_the_matrices(tmp_path):
         assert _identity(src, _cfg(**cal))["key"] == base, cal
 
     # Changing what is measured must.
-    for cal in ({"steps": 16}, {"resolution": 1024}):
+    for cal in (
+        {"steps": 16},
+        {"resolution": 768},
+        {"cfg": 1.0},
+        {"sampler": "dpmpp_2m"},
+        {"scheduler": "karras"},
+        {"negative": "bad"},
+    ):
         assert _identity(src, _cfg(**cal))["key"] != base, cal
 
 

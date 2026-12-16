@@ -1,17 +1,12 @@
-# Every quantizable linear in the DiT blocks, nothing exempt.
-#
-# This is the probe as much as it is a model: the per-layer metrics it emits are
-# what a keep-list gets derived from, and a keep-list can only rank layers it has
-# seen quantized. Run it with --metrics-json.
-#
-# llm_adapter and the embedders are outside the scope on purpose: they are not
-# DiT blocks, and nothing has shown they survive quantization.
+# Every quantizable linear in the DiT blocks, nothing exempt: the probe a keep-list is ranked from (--metrics-json).
+# llm_adapter and the embedders stay out of scope: they are not DiT blocks.
 scale: amax
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp", "adaln_modulation"], policy: "int8_convrot"}
 algorithm: ldlq
 calibration:
+  cfg: 1.0  # measured CFG-free
   clip:
     path: /ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors
     type: qwen_image
@@ -22,4 +17,5 @@ calibration:
   resolution: 1024
   max_gb: 16
   actorder: false
-  hessian_dir: /ai/ditquant/hessians
+  global:
+    hessian_dir: /ai/ditquant/hessians

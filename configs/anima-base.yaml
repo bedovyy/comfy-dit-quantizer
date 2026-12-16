@@ -1,56 +1,21 @@
-# Preset: Anima base, int8. These are the settings the benchmark settled on.
-#
-# Use it as is, copy it, or override any value on the command line -- flags win
-# over the file, and only the keys you pass are replaced:
-#
-#   ditquant configs/anima-base.yaml anima-base-v1.0.safetensors out.safetensors
-#   ditquant configs/anima-base.yaml anima-base-v1.0.safetensors out.safetensors \
-#       --calib-steps 4 --prompts my-tags.txt --scale percentile
-#
-# Model files are named, not pathed. A bare name is looked up the way ComfyUI
-# looks it up -- `models/diffusion_models`, `models/text_encoders`, `models/vae`
-# under $COMFYUI_PATH. An absolute path still wins if you write one, and
-# `calibration.folders` renames the folders themselves for a box that files
-# models elsewhere.
+# Anima base preset: int8_convrot, bf16 keep list (first/last block, adaLN, widening). Measured 15.46 dB.
 scale: amax
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
-  # Anima keeps the first and last block, adaLN and the feed-forward widening
-  # layers in bf16; the attention projections and both MLP linears are quantized.
-  - {match: ["blocks.0.", "blocks.27.", "adaln_modulation", ".1.mlp", ".2.mlp", ".3.mlp"], policy: "keep"}
+  - {match: ["blocks.0.", "blocks.27.", "adaln_modulation", ".1.mlp", ".2.mlp", ".3.mlp"], policy: "keep"}  # bf16 exemptions
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
 algorithm: gptq
 calibration:
-  # Block-by-block, the mode this preset was measured in. (The 280-layer
-  # catch-all numbers now put global ahead for gptq, 16.17 vs 15.46 dB; this
-  # preset is kept as measured and is due a re-check. See docs/calibration.md.)
-  mode: sequential
-  # Measured practical trade-off; omit to use all prompts in the file (which
-  # costs that many times more). See spec_docs/benchmarks.md.
-  per_block: 1
-  # Rename any of these if your install files models differently. The values
-  # below are ComfyUI's own defaults, so most configs can omit this block.
-  # folders:
-  #   diffusion: [diffusion_models, unet]
-  #   clip: [text_encoders, clip]
-  #   vae: [vae]
+  mode: sequential  # as measured; global is faster (16.17 vs 15.46 dB catch-all, due a re-check)
+  sequential:
+    per_block: 1  # omit = all prompts in the file
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image
-  # Recorded so a comparison can decode with the right VAE without repeating it
-  # in the sample spec. Quantization itself never touches it.
   vae:
-    path: qwen_image_vae.safetensors
-  # Optional. Without it the 64 bundled natural-language prompts are used. Anima
-  # also reads danbooru tags, and a tag set is a reasonable alternative -- but
-  # measured on Anima, tag calibration was no better even when the evaluation
-  # prompts were tags, so natural language is the default here too.
-  # prompts: anima-calib.txt
-  steps: 8
+    path: qwen_image_vae.safetensors  # eval decode only
+  cfg: 5.0  # measured at 1.0; set 1.0 to repeat exactly (5.0 costs ~2x per step)
+  steps: 30 # measured at 8
   resolution: 1024
   max_gb: 16
-  # At int8 act-order is worth about +0.7 dB on this model, unlike at w4a4/w4a8
-  # where it was not significant.
-  actorder: true
-# No VAE here: calibration runs in latent space. The VAE belongs to the eval spec,
-# which is the only place an image is decoded.
+  actorder: true  # +0.7 dB at int8

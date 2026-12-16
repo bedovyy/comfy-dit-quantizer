@@ -4,6 +4,7 @@ rules:
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
 algorithm: gptq
 calibration:
+  cfg: 1.0  # measured CFG-free
   clip:
     path: /ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors
     type: qwen_image
@@ -11,4 +12,5 @@ calibration:
   steps: 8
   resolution: 1024
   max_gb: 16
-  hessian_dir: /ai/ditquant/hessians
+  global:
+    hessian_dir: /ai/ditquant/hessians

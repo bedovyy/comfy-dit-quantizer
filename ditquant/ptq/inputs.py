@@ -31,12 +31,14 @@ def sample(
     callback=None,
     cfg: float = 1.0,
     sampler: str = "euler",
+    scheduler: str = "simple",
 ) -> torch.Tensor:
     """One denoising pass through ComfyUI's own sampler.
 
-    `cfg=1` keeps it single-pass, which is what the turbo checkpoints want. The
-    base and aesthetic checkpoints are not distilled and need cfg around 5 with
-    30 steps, so both are arguments rather than constants.
+    `cfg=1` keeps it single-pass and ignores `negative`; above 1 the batch also
+    carries the unconditional pass, so every step costs a second model
+    evaluation. The calibration block's `cfg`, `sampler` and `scheduler` decide
+    these, so the Hessians describe the settings the model is really run with.
     """
     import comfy.sample
 
@@ -47,7 +49,7 @@ def sample(
         steps,
         cfg,
         sampler,
-        "simple",
+        scheduler,
         positive,
         negative,
         latent,
@@ -62,3 +64,21 @@ def encode(clip, prompt: str):
 
 def prompts(path: str | None) -> list[str]:
     return load_prompts(path)
+
+
+def sampling(cal: dict) -> dict:
+    """The sampling settings of a calibration run, as one small dict.
+
+    One place reads them, so the global and the sequential path cannot drift
+    apart and the bundle key cannot name settings a run did not use.
+    """
+    from ..config import CALIBRATION_DEFAULTS as D
+
+    return {
+        "steps": int(cal.get("steps", D["steps"])),
+        "resolution": int(cal.get("resolution", D["resolution"])),
+        "cfg": float(cal.get("cfg", D["cfg"])),
+        "sampler": str(cal.get("sampler", D["sampler"])),
+        "scheduler": str(cal.get("scheduler", D["scheduler"])),
+        "negative": str(cal.get("negative", D["negative"]) or ""),
+    }

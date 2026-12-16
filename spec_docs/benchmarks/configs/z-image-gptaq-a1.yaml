@@ -1,16 +1,15 @@
-# z_image_turbo, int8_convrot, GPTAQ sequential, alpha 1.0.
-# Native settings: 8 steps, CFG-free — cfg 1.0 in ComfyUI (0 is not accepted;
-# the official workflow uses 1.0), 1024 px. Scope is layers.*
-# only; noise_refiner / context_refiner stay in their source dtype.
+# z_image_turbo, int8_convrot, GPTAQ sequential, alpha 1.0; native 8 steps, cfg 1.0 (CFG-free), 1024 px.
 scale: amax
-scope: ["layers"]
+scope: ["layers"]  # noise_refiner / context_refiner stay in their source dtype
 rules:
   - {match: ["adaLN_modulation.0", "attention.out", "attention.qkv", "feed_forward"], policy: "int8_convrot"}
 algorithm: gptaq
 calibration:
   mode: sequential
+  cfg: 1.0  # measured CFG-free
   alpha: 1.0
-  per_block: 1
+  sequential:
+    per_block: 1
   clip:
     path: qwen_3_4b.safetensors
     type: lumina2

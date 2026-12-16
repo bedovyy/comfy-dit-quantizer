@@ -187,21 +187,25 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
         "sha256_16": file_sha16(src),
     }
     arch = _arch(_base_targets(src))
+    sampling = inputs.sampling(cal)
     parts = "|".join([
         source["sha256_16"],
         arch,
         (clip or {}).get("sha256_16") or (clip or {}).get("name") or "-",
         (clip or {}).get("type") or "-",
-        str(cal.get("steps")),
-        str(cal.get("resolution")),
+        str(sampling["steps"]),
+        str(sampling["resolution"]),
+        str(sampling["cfg"]),
+        sampling["sampler"],
+        sampling["scheduler"],
+        sampling["negative"],
         prompts_hash,
     ])
     return {
         "key": hashlib.sha256(parts.encode()).hexdigest()[:12],
         "source": source,
         "clip": clip,
-        "steps": cal.get("steps"),
-        "resolution": cal.get("resolution"),
+        **sampling,
         "prompts": prompts_hash,
         "arch": arch,
         "shapes": shapes,
@@ -214,7 +218,9 @@ def bundle_identity(cfg: Config, src: str, comfyui=None) -> dict:
     The key covers exactly the inputs that change the matrices: the
     checkpoint's bytes, the base layer set and shapes (`arch`, which also
     moves when the default rules in `selection` change), the text encoder
-    (file and type), the sampling settings, and the prompts.  `damp`, `max_gb`
+    (file and type), the sampling settings (`steps`, `resolution`, `cfg`,
+    `sampler`, `scheduler` and the `negative` prompt), and the prompts.
+    `damp`, `max_gb`
     and `groups` are not in it -- they change how the numbers are used or how
     memory is spent, not the numbers -- so tuning them reuses the bundle
     instead of re-measuring.  The rules, the policy and the algorithm are not
@@ -298,7 +304,7 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
             f"the config names {want_clip.get('name')!r}"
         )
 
-    for key in ("steps", "resolution", "prompts"):
+    for key in ("steps", "resolution", "cfg", "sampler", "scheduler", "negative", "prompts"):
         have, want = meta.get(key), identity.get(key)
         if have is not None and want is not None and have != want:
             odd.append(f"measured with {key}={have}, this run uses {want}")
@@ -333,11 +339,15 @@ def _measure(
         raise ConfigError(str(exc)) from exc
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
 
-    steps = int(cal.get("steps", 8))
-    resolution = int(cal.get("resolution", 512))
+    sampling = inputs.sampling(cal)
     max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
     prompts = inputs.prompts(cal.get("prompts"))
     started = time.time()
+    log(
+        f"  sampling: cfg {sampling['cfg']}, {sampling['steps']} step(s), "
+        f"{sampling['sampler']}/{sampling['scheduler']} at "
+        f"{sampling['resolution']}px, {len(prompts)} prompt(s)"
+    )
 
     H: dict[str, torch.Tensor] = {}
     with ComfyEnv(comfyui, cal.get("folders")) as env:
@@ -360,16 +370,31 @@ def _measure(
             if cal.get("clip"):
                 clip = env.load_clip(cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion"))
 
-            negative = inputs.encode(clip, "") if clip else None
+            # At cfg 1 the sampler never looks at the unconditional pass.
+            negative = (
+                inputs.encode(clip, sampling["negative"])
+                if clip and sampling["cfg"] != 1.0
+                else None
+            )
             for i, group in enumerate(passes):
                 collector = HessianCollector(group, max_bytes=max_bytes)
                 if i == 0:
                     log(f"  hessians on {collector.device.type}")
                 collector.attach(model)
                 for n, prompt in enumerate(prompts):
-                    latent = inputs.empty_latent(model, resolution)
+                    latent = inputs.empty_latent(model, sampling["resolution"])
                     positive = inputs.encode(clip, prompt) if clip else None
-                    inputs.sample(model, positive, negative, latent, steps, seed=n)
+                    inputs.sample(
+                        model,
+                        positive,
+                        negative,
+                        latent,
+                        sampling["steps"],
+                        seed=n,
+                        cfg=sampling["cfg"],
+                        sampler=sampling["sampler"],
+                        scheduler=sampling["scheduler"],
+                    )
                     if len(passes) == 1:
                         log(f"  prompt {n + 1}/{len(prompts)}")
                 H.update(collector.finish())
@@ -388,8 +413,12 @@ def _measure(
         "attention": provenance.attention(),
         "prompts": identity["prompts"],
         "n_prompts": len(prompts),
-        "steps": identity["steps"],
-        "resolution": identity["resolution"],
+        "steps": sampling["steps"],
+        "resolution": sampling["resolution"],
+        "cfg": sampling["cfg"],
+        "sampler": sampling["sampler"],
+        "scheduler": sampling["scheduler"],
+        "negative": sampling["negative"],
         "damp": float(cal.get("damp", 0.01)),
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }

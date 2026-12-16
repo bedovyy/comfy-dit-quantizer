@@ -1,38 +1,21 @@
-# Anima Turbo preset: int8_convrot + LDLQ, modulation layers left in bf16.
-#
-# Measured on v1.2b at 8 steps, cfg 1.0, 1024 px: 1.62x faster than bf16 with a
-# final-step latent SNR of 16.72 dB against it.
-#
-# The one exemption is adaln_modulation, and it is worth 4.4 dB. Those layers are
-# small, so they never look important by weight error, but their output scales a
-# whole block before it is used. Exempting blocks 0/27 and the mlp of the first
-# blocks as well -- the older hand-written list -- measures 0.88 dB *worse* and
-# costs 0.23 GB. See spec_docs/14-keep-list.md.
+# Anima Turbo preset: int8_convrot + LDLQ; measured v1.2b: 16.72 dB, 1.62x faster than bf16.
+# The hand-written keep list is 0.88 dB worse and 0.23 GB bigger (spec_docs/14-keep-list.md).
 scale: amax
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
-  - {match: ["adaln_modulation"], policy: "keep"}
+  - {match: ["adaln_modulation"], policy: "keep"}  # worth 4.4 dB
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
 algorithm: ldlq
 calibration:
-  # Block-by-block, which is how the 16.72 dB below was measured (with
-  # --per-block 2; this preset pins 1 to keep the previous implicit default).
-  # `mode: global` is one pass over the clean model: about 5 minutes instead of
-  # 26 at per_block 1, and measured 15.89 vs 14.88 dB for ldlq on the 280-layer
-  # selection (docs/calibration.md).
-  mode: sequential
-  # Preserves the previous implicit default; omit to use all prompts in the
-  # file (which costs that many times more). See spec_docs/benchmarks.md.
-  per_block: 1
+  mode: sequential  # as measured (per_block 2); global: ~5 min vs 26, 15.89 vs 14.88 dB ldlq (docs/calibration.md)
+  sequential:
+    per_block: 1  # omit = all prompts in the file
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image
   vae:
     path: qwen_image_vae.safetensors
-  # Optional: the 64 bundled natural-language prompts are the default. With
-  # per_block set, file length costs nothing (only per_block and steps do);
-  # without it, every prompt in the file is used per block.
-  # prompts: my-prompts.txt
+  cfg: 1.0  # distilled, runs at cfg 1; the 5.0 default costs ~2x per step
   steps: 8
   resolution: 1024
   max_gb: 16

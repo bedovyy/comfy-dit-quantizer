@@ -45,7 +45,8 @@ def test_flags_extend_the_preset_without_erasing_it(tmp_path):
                  "--per-block", "4")
     assert cfg.calibration["prompts"] == "calib-nl.txt"
     assert cfg.calibration["mode"] == "sequential"
-    assert cfg.calibration["per_block"] == 4
+    # per_block belongs to the sequential mode: the flag writes the nested form.
+    assert cfg.calibration["sequential"]["per_block"] == 4
     assert cfg.calibration["clip"]["type"] == "qwen_image"  # untouched
     assert cfg.calibration["steps"] == 8  # untouched
 

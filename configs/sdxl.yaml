@@ -1,5 +1,4 @@
 scope: ["transformer_blocks"]
 rules:
-  # narrow first: a broad rule above this one would shadow it
-  - {match: ["attn"], policy: "nvfp4"}
+  - {match: ["attn"], policy: "nvfp4"}  # narrow first: a broad rule above would shadow it
   - {match: ["transformer_blocks"], policy: "float8_e4m3fn"}

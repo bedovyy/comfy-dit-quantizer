@@ -118,14 +118,18 @@ run costs, and what the measurements say; this is the schema.
 | key | default | meaning |
 |---|---|---|
 | `mode` | `global` | `global` collects the Hessians in one pass over the clean model; `sequential` collects them block by block, on the blocks already quantized. `gptaq` requires `sequential`. |
-| `per_block` | all prompts in the resolved file (`null` = auto) | Prompts per block in sequential mode. Omitted or `null` means every prompt in the resolved prompt file (N), so calibration costs about N times the `per_block: 1` arm. The sample count is `blocks x per_block x steps`. |
+| `sequential.per_block` | all prompts in the resolved file (`null` = auto) | Prompts per block in sequential mode. Omitted or `null` means every prompt in the resolved prompt file (N), so calibration costs about N times the `per_block: 1` arm. The sample count is `blocks x per_block x steps`. |
+| `cfg` | `5.0` | Classifier-free guidance used to collect the activations. Above 1 the sampler also runs the unconditional pass, so a step costs two model evaluations; a distilled checkpoint that always runs at cfg 1 should say `cfg: 1.0`. |
 | `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type. |
 | `vae.path` | from the checkpoint | VAE, needed only when the comparison tools render images. |
 | `prompts` | bundled set | Text file, one prompt per line. A relative path is resolved next to the config first. |
-| `steps` | 8 | Sampling steps during calibration. |
-| `resolution` | 512 | Calibration resolution in pixels. |
+| `negative` | `worst quality, blurry, jittery, artifacts, distorted` | The unconditional prompt of the same run. Ignored at `cfg: 1.0`. |
+| `steps` | 30 | Sampling steps during calibration. |
+| `resolution` | 1024 | Calibration resolution in pixels. |
+| `sampler` | `euler` | ComfyUI sampler name. A name ComfyUI does not have fails when the sampler is built. |
+| `scheduler` | `simple` | ComfyUI scheduler name. |
 | `folders` | ComfyUI's own | Folder overrides for resolving model names. |
-| `hessian_dir` | unset | Directory of calibration bundles: reuse the base bundle this run's settings name (and its overlay for layers the config names past the base set), measure what is missing. Unset means a temporary file, removed when the run ends. |
+| `global.hessian_dir` | unset | Directory of calibration bundles (`mode: global` only; sequential refuses it): reuse the base bundle this run's settings name (and its overlay for layers the config names past the base set), measure what is missing. Unset means a temporary file, removed when the run ends. |
 | `max_gb` | 8 | RAM cap for the Hessians; above it calibration splits into passes. Only applies when the accumulators cannot stay on the GPU. |
 | `groups` | auto | Number of passes, overriding the automatic split. |
 | `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |
@@ -138,16 +142,34 @@ run costs, and what the measurements say; this is the schema.
 | `trust` | `true` | Use the trust-region path when solving with the Hessian. |
 | `rtn_frozen` | `false` | Keep the round-to-nearest solution instead of letting the algorithm move it. |
 
+Two keys belong to one mode only, so they are nested under it: `hessian_dir`
+under `global` (sequential measures its own Hessians and never reuses a
+bundle), `per_block` under `sequential` (global runs a single pass). The flat
+spelling — `calibration.per_block`, `calibration.hessian_dir` — is still read,
+for configs written before the blocks existed; naming one in both places is an
+error. Either way the mode block of the mode that is not running is ignored, so
+one file can be run both ways with `mode` or `--mode`.
+
+```yaml
+calibration:
+  mode: sequential
+  sequential:
+    per_block: 1
+  global:
+    hessian_dir: /srv/hessians   # ignored here, used with mode: global
+```
+
 ## Provenance
 
 Every written checkpoint carries a `ditquant` entry in `__metadata__`: version,
 UTC timestamp, source file name (never a path), the scale and algorithm, the
 attention backend ComfyUI ran, the rules, and the calibration inputs (prompt
-file name, CLIP type, steps, resolution, mode, per_block, damp, block, carry,
-trust, alpha). It is enough to reproduce a build without recording where the
-machine kept its files. `per_block` in that record is the integer actually
-used: with `per_block` omitted (`null`, auto) the sequential run writes the
-resolved prompt count N, not `null`.
+file name, CLIP type, steps, resolution, cfg, sampler, scheduler, negative
+prompt, mode, per_block, damp, block, carry, trust, alpha). It is enough to
+reproduce a build without recording where the machine kept its files.
+`per_block` in that record is the integer actually used: with `per_block`
+omitted (`null`, auto) the sequential run writes the resolved prompt count N,
+not `null`.
 
 `attention` is worth watching when two builds of one config disagree. ComfyUI
 picks its kernel when it imports, and the choice is not numerically neutral:
@@ -182,9 +204,14 @@ calibration:
     path: qwen_3_06b_base.safetensors
     type: qwen_image
   prompts: prompts/anima-base-64.txt
-  steps: 8
-  resolution: 512
+  cfg: 5.0
+  steps: 30
+  resolution: 1024
+  sampler: euler
+  scheduler: simple
   actorder: true
+  global:
+    hessian_dir: /srv/hessians
 ```
 
 `--dump-resolved-config FILE` writes this back out with every layer's resolved

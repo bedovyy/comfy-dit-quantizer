@@ -1,9 +1,4 @@
-# flux-2-klein-4b, int8_convrot, GPTQ global — the global baseline for the
-# sequential α sweep. Same selection and settings as flux2-klein-gptaq-a0.yaml
-# except `mode: global` (and the prompts: calib-default-25.txt, the 25 prompts
-# the sequential groups 0-24 drew with per_block 1).
-# groups: 3 because the Hessians total 16.2 GB and the collector only takes the
-# GPU when one pass fits in half the free VRAM next to the model and clip.
+# flux-2-klein-4b, int8_convrot, GPTQ global: sequential alpha-sweep baseline (same as gptaq-a0 except `mode`; prompts calib-default-25.txt).
 scale: amax
 scope: ["double_blocks.", "single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
 rules:
@@ -11,7 +6,8 @@ rules:
 algorithm: gptq
 calibration:
   mode: global
-  groups: 3
+  cfg: 1.0  # measured CFG-free
+  groups: 3  # Hessians total 16.2 GB; one pass must fit in half the free VRAM
   clip:
     path: qwen_3_4b.safetensors
     type: flux2

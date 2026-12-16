@@ -10,7 +10,8 @@ Phase 0  calibrate()
   HessianCollector.attach(model)          # forward_pre_hook
   for prompt in prompts:
       latent = empty_latent(model, resolution)
-      sample(model, positive, negative, latent, steps, seed)   # comfy.sample.sample
+      sample(model, positive, negative, latent, steps, seed,   # comfy.sample.sample
+             cfg, sampler, scheduler)
   H = collector.finish()                  # keep the accumulation device as-is → copy to CPU fp32
   unload_all_models() + soft_empty_cache()
 
@@ -24,19 +25,23 @@ over PCIe and waits for those copies — on the 254 layers of Anima that was 24.
 With the same accumulator on the GPU it takes 1.2 s — the arithmetic is identical (fp32 add order
 unchanged) and results match at fp32 rounding level. `max_gb` applies only when it stays on the host.
 
-ComfyUI code is not modified. `comfy.sample.sample(..., cfg=1.0)` runs in a single pass,
-calling `apply_model`, and its input is captured by the hook.
+ComfyUI code is not modified. The sampler runs with the config's `calibration.cfg`,
+`sampler` and `scheduler` (`5.0`, `euler`, `simple` by default) and its
+`calibration.negative` as the unconditional prompt. At `cfg: 1.0`
+`comfy.sample.sample(...)` runs in a single pass, calling `apply_model`, and its
+input is captured by the hook; above 1 the unconditional pass runs as well, so
+each step costs two evaluations.
 
 ## Bundles
 
 ```
 <hessian_dir>/<model sha16>-<key12>.safetensors            base set
 <hessian_dir>/<model sha16>-<key12>-x<extras16>.safetensors  overlay: base-set misses the config names
-    __metadata__["ditquant"]   source (name, bytes, sha16), arch, layers, clip (name, bytes, sha16, type), steps, resolution, prompts hash, layout, dtype; nonlinear when the model runs a base layer as something other than a linear; overlays add base_key, extras
+    __metadata__["ditquant"]   source (name, bytes, sha16), arch, layers, clip (name, bytes, sha16, type), steps, resolution, cfg, sampler, scheduler, negative, prompts hash, layout, dtype; nonlinear when the model runs a base layer as something other than a linear; overlays add base_key, extras
     "<layer>.H"                lower triangle (K(K+1)/2), fp16 + "<layer>.H_scale"
 ```
 
-The file name is the cache key: the model half is the checkpoint's first 16 sha256 hex digits for human eyes, and the second half is 12 hex digits of a hash over the checkpoint's bytes, the base set (`arch`: layer names and shapes, plus `BASE_RULES_VERSION` from calibration.py), the text encoder (file and `type`), the prompts and the sampling settings — everything that changes the matrices. `damp`, `max_gb` and `groups` are not in it: they change how the numbers are used, not the numbers. The config's rules, policy and algorithm are not in it either: the base bundle holds every layer a config can ask for without naming a denylisted one (`selection.rejected`: 2-D, inside a block, N >= 8, not denylisted — 280 on Anima). `arch` in the key also means a code change to those default rules — or to `hooks.linear_like`, via the rules version — lands on a new file rather than failing verification against the old one. Layers a config names past the base set — a denylisted one (e.g. `adaln_modulation`) or a named 2-D layer outside an indexed block — go in an overlay file whose name adds a hash of that extra layer set; the overlay must record `extras` and the base key (`base_key`) it was measured for. Only what the config needs is measured: a config whose calibrated rules all resolve to `rtn`/`keep` calibrates nothing, and an extras-only config never touches the base bundle. A base layer the loaded model runs as a non-linear (`hooks.linear_like` false: an embedding or a table) is recorded in `nonlinear`, stays at plain precision and is skipped by the collector; a bundle whose every target is non-linear holds no Hessians, only that record. The filter needs the loaded model, so it covers the calibrated path only: a plain `rtn` run loads no model and reads no bundle.
+The file name is the cache key: the model half is the checkpoint's first 16 sha256 hex digits for human eyes, and the second half is 12 hex digits of a hash over the checkpoint's bytes, the base set (`arch`: layer names and shapes, plus `BASE_RULES_VERSION` from calibration.py), the text encoder (file and `type`), the prompts and the sampling settings (`steps`, `resolution`, `cfg`, `sampler`, `scheduler` and the `negative` prompt) — everything that changes the matrices. `damp`, `max_gb` and `groups` are not in it: they change how the numbers are used, not the numbers. The config's rules, policy and algorithm are not in it either: the base bundle holds every layer a config can ask for without naming a denylisted one (`selection.rejected`: 2-D, inside a block, N >= 8, not denylisted — 280 on Anima). `arch` in the key also means a code change to those default rules — or to `hooks.linear_like`, via the rules version — lands on a new file rather than failing verification against the old one. Layers a config names past the base set — a denylisted one (e.g. `adaln_modulation`) or a named 2-D layer outside an indexed block — go in an overlay file whose name adds a hash of that extra layer set; the overlay must record `extras` and the base key (`base_key`) it was measured for. Only what the config needs is measured: a config whose calibrated rules all resolve to `rtn`/`keep` calibrates nothing, and an extras-only config never touches the base bundle. A base layer the loaded model runs as a non-linear (`hooks.linear_like` false: an embedding or a table) is recorded in `nonlinear`, stays at plain precision and is skipped by the collector; a bundle whose every target is non-linear holds no Hessians, only that record. The filter needs the loaded model, so it covers the calibrated path only: a plain `rtn` run loads no model and reads no bundle.
 
 - H is symmetric, so only the lower triangle is stored. The file becomes exactly half, and is mirrored on load.
 - The BLAS covariance is asymmetric by as much as floating-point noise, so the upper triangle is made by copying the lower

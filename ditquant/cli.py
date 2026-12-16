@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--per-block",
         type=int,
         metavar="N",
-        help="prompts per block in sequential mode (calibration.per_block; default: "
+        help="prompts per block in sequential mode (calibration.sequential.per_block; default: "
              "all prompts in the resolved prompt file, auto)",
     )
     p.add_argument(
@@ -92,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--hessian-dir",
         metavar="DIR",
         help="directory of calibration bundles: reuse the one this run's settings "
-             "name, measure it when it is missing (calibration.hessian_dir)",
+             "name, measure it when it is missing (calibration.global.hessian_dir)",
     )
     p.add_argument(
         "--actorder",
@@ -158,7 +158,12 @@ def _calibration_overrides(cfg, args):
     if args.mode:
         cal["mode"] = args.mode
     if args.per_block is not None:
-        cal["per_block"] = args.per_block
+        # Write the canonical spelling: the key belongs to the sequential mode,
+        # and a flat one would collide with a config that nests it.
+        seq = dict(cal.get("sequential") or {})
+        seq["per_block"] = args.per_block
+        cal["sequential"] = seq
+        cal.pop("per_block", None)
     if args.actorder is not None:
         cal["actorder"] = args.actorder
     return cal if cal != before else None

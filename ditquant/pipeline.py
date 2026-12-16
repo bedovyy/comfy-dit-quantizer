@@ -260,7 +260,7 @@ def validate_plan(cfg: Config, mode: str | None = None) -> None:
             f"calibration.mode={mode} cannot run {', '.join(sorted(delta))}: the "
             "correction is fitted against the input the partially quantized model "
             "produces, which exists only block by block. Set calibration.mode: "
-            "sequential, and drop calibration.hessian_dir -- sequential measures "
+            "sequential, and drop calibration.global.hessian_dir -- sequential measures "
             "its own Hessians and cannot reuse a bundle."
         )
 
@@ -348,8 +348,7 @@ def _run_sequential(
     except FileNotFoundError as exc:
         raise ConfigError(str(exc)) from exc
     prompts = inputs.prompts(cal.get("prompts"))
-    steps = int(cal.get("steps", 8))
-    resolution = int(cal.get("resolution", 512))
+    sampling = inputs.sampling(cal)
     max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
     auto = per_block is None
     per_block = resolve_per_block(per_block, prompts)
@@ -395,7 +394,9 @@ def _run_sequential(
         total = sum(len(g) for g in groups.values())
         log(
             f"sequential: {total} layers in {len(order)} groups, "
-            f"{per_block} prompt(s) x {steps} step(s) at {resolution}px each",
+            f"{per_block} prompt(s) x {sampling['steps']} step(s) at "
+            f"{sampling['resolution']}px each, cfg {sampling['cfg']} "
+            f"{sampling['sampler']}/{sampling['scheduler']}",
             quiet,
         )
 
@@ -413,7 +414,12 @@ def _run_sequential(
                 clip = env.load_clip(
                     cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
                 )
-            negative = inputs.encode(clip, "") if clip else None
+            # At cfg 1 the sampler never looks at the unconditional pass.
+            negative = (
+                inputs.encode(clip, sampling["negative"])
+                if clip and sampling["cfg"] != 1.0
+                else None
+            )
             from .ptq import algo as algos
             from .ptq.hooks import NativeCapture
 
@@ -421,9 +427,19 @@ def _run_sequential(
                 start = (gi * per_block) % len(prompts)
                 for n in range(per_block):
                     prompt = prompts[(start + n) % len(prompts)]
-                    latent = inputs.empty_latent(model, resolution)
+                    latent = inputs.empty_latent(model, sampling["resolution"])
                     positive = inputs.encode(clip, prompt) if clip else None
-                    inputs.sample(model, positive, negative, latent, steps, seed=n)
+                    inputs.sample(
+                        model,
+                        positive,
+                        negative,
+                        latent,
+                        sampling["steps"],
+                        seed=n,
+                        cfg=sampling["cfg"],
+                        sampler=sampling["sampler"],
+                        scheduler=sampling["scheduler"],
+                    )
 
             for gi, name in enumerate(order):
                 group = groups[name]
@@ -556,6 +572,12 @@ def run(
     mode = mode or str(cal["mode"])
     per_block = per_block if per_block is not None else cal["per_block"]
     hessian_dir = hessian_dir or cal.get("hessian_dir")
+    if mode == "global" and per_block is not None:
+        log(
+            "  note: calibration.sequential.per_block does not apply to "
+            "mode: global; one pass runs every prompt",
+            quiet,
+        )
 
     validate_plan(cfg, mode)
     if mode == "sequential" and bool(cal.get("actorder")) and _delta_algorithms(cfg):
@@ -575,7 +597,7 @@ def run(
         if hessian_dir:
             raise ConfigError(
                 "calibration.mode=sequential builds its own Hessians block by "
-                "block and never reuses a bundle; drop calibration.hessian_dir "
+                "block and never reuses a bundle; drop calibration.global.hessian_dir "
                 "or use mode: global"
             )
         return _run_sequential(
@@ -614,7 +636,7 @@ def run(
         else:
             if calibrate_only and not hessian_dir:
                 raise ConfigError(
-                    "--calibrate-only writes a bundle: set calibration.hessian_dir "
+                    "--calibrate-only writes a bundle: set calibration.global.hessian_dir "
                     "or pass --hessian-dir DIR"
                 )
             identity = bundle_identity(cfg, srcs[0]) if base_shapes else None

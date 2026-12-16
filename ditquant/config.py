@@ -37,9 +37,15 @@ DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
 # without an error.
 CALIBRATION_KEYS = {
     "mode",
+    "global",
+    "sequential",
     "per_block",
+    "cfg",
     "steps",
     "resolution",
+    "sampler",
+    "scheduler",
+    "negative",
     "prompts",
     "clip",
     "vae",
@@ -58,11 +64,27 @@ CALIBRATION_KEYS = {
     "hessian_dtype",
 }
 CALIBRATION_MODES = ("sequential", "global")
+
+# Two keys belong to one mode only: `sequential` measures its own Hessians block
+# by block so it has no bundle directory, and `global` runs one pass so it has
+# no prompts-per-block. Nesting them under the mode that reads them says so in
+# the file. The flat spelling is still read, for configs written before the
+# blocks existed; both at once is an error.
+MODE_KEYS = {"global": ("hessian_dir",), "sequential": ("per_block",)}
+
 CALIBRATION_DEFAULTS = {
     "mode": "global",
     "per_block": None,
-    "steps": 8,
-    "resolution": 512,
+    # The sampling settings are the run's own: a Hessian is only worth what the
+    # activations it measured are worth. cfg above 1 costs a second model
+    # evaluation per step (the unconditional pass), so a distilled checkpoint
+    # that always runs at cfg 1 should say so here.
+    "cfg": 5.0,
+    "steps": 30,
+    "resolution": 1024,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "negative": "worst quality, blurry, jittery, artifacts, distorted",
     "max_gb": 8,
     "damp": 0.01,
     "actorder": False,
@@ -181,7 +203,24 @@ def _check_calibration(cal) -> None:
         raise ConfigError(
             f"calibration.mode: {mode!r} not in {list(CALIBRATION_MODES)}"
         )
-    per_block = cal.get("per_block", CALIBRATION_DEFAULTS["per_block"])
+    for name, keys in MODE_KEYS.items():
+        block = cal.get(name)
+        if block is None:
+            continue
+        if not isinstance(block, dict):
+            raise ConfigError(
+                f"calibration.{name}: expected a mapping of {list(keys)}"
+            )
+        _unknown(f"calibration.{name}", block, keys)
+        for key in keys:
+            if key in block and key in cal:
+                raise ConfigError(
+                    f"calibration.{key}: set it under calibration.{name} or at the "
+                    "top level, not both"
+                )
+    # The block only carries what a mode reads; the block for the other mode may
+    # stay, so one file can be run either way with `mode` or --mode.
+    per_block = _mode_value(cal, "per_block")
     if per_block is not None and (
         not isinstance(per_block, int) or isinstance(per_block, bool) or per_block < 1
     ):
@@ -189,6 +228,27 @@ def _check_calibration(cal) -> None:
             "calibration.per_block: expected an integer >= 1, or null for all "
             "prompts in the file (auto)"
         )
+    steps = cal.get("steps", CALIBRATION_DEFAULTS["steps"])
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
+        raise ConfigError(f"calibration.steps: expected an integer >= 1, got {steps!r}")
+    resolution = cal.get("resolution", CALIBRATION_DEFAULTS["resolution"])
+    if not isinstance(resolution, int) or isinstance(resolution, bool) or resolution < 16:
+        raise ConfigError(
+            f"calibration.resolution: expected an integer >= 16, got {resolution!r}"
+        )
+    guidance = cal.get("cfg", CALIBRATION_DEFAULTS["cfg"])
+    if isinstance(guidance, bool) or not isinstance(guidance, (int, float)) or guidance < 0:
+        raise ConfigError(f"calibration.cfg: expected a number >= 0, got {guidance!r}")
+    for key in ("sampler", "scheduler"):
+        value = cal.get(key, CALIBRATION_DEFAULTS[key])
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(
+                f"calibration.{key}: expected a ComfyUI sampler name as a string, "
+                f"got {value!r}"
+            )
+    negative = cal.get("negative", CALIBRATION_DEFAULTS["negative"])
+    if not isinstance(negative, str):
+        raise ConfigError(f"calibration.negative: expected a string, got {negative!r}")
     dtype = cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"])
     if dtype not in ("fp16", "fp32"):
         raise ConfigError(f"calibration.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']")
@@ -199,10 +259,29 @@ def _check_calibration(cal) -> None:
             raise ConfigError(f"calibration.{key}: expected true or false")
 
 
+def _mode_value(cal: dict, key: str):
+    """A mode-block value if it has one, else the flat value."""
+    for name, keys in MODE_KEYS.items():
+        block = cal.get(name)
+        if isinstance(block, dict) and key in block:
+            return block[key]
+    return cal.get(key)
+
+
 def calibration_settings(cfg: Config) -> dict:
-    """The calibration block with every documented default filled in."""
+    """The calibration block with every documented default filled in.
+
+    The mode blocks are flattened: the pipeline reads `cal["per_block"]` and
+    `cal["hessian_dir"]` whichever spelling the file used.
+    """
     cal = dict(CALIBRATION_DEFAULTS)
-    cal.update(cfg.calibration or {})
+    raw = dict(cfg.calibration or {})
+    for name, keys in MODE_KEYS.items():
+        block = raw.pop(name, None) or {}
+        for key in keys:
+            if key in block:
+                cal[key] = block[key]
+    cal.update(raw)
     return cal
 
 

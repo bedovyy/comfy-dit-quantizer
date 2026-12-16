@@ -1,5 +1,4 @@
-# z_image_turbo, int8_convrot, GPTAQ sequential, alpha 0.0 (plain GPTQ).
-# Same as z-image-gptaq-a1.yaml except `alpha`.
+# z_image_turbo, int8_convrot, GPTAQ sequential, alpha 0.0 (plain GPTQ); same as z-image-gptaq-a1.yaml except `alpha`.
 scale: amax
 scope: ["layers"]
 rules:
@@ -7,8 +6,10 @@ rules:
 algorithm: gptaq
 calibration:
   mode: sequential
+  cfg: 1.0  # measured CFG-free
   alpha: 0.0
-  per_block: 1
+  sequential:
+    per_block: 1
   clip:
     path: qwen_3_4b.safetensors
     type: lumina2

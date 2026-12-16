@@ -1,8 +1,4 @@
-# The hand-written keep list, as used before this experiment.
-#
-# Blocks 0 and 27 stay bf16 whole, the mlp of blocks 1-3 stays bf16, and every
-# adaln_modulation stays bf16. This is the baseline the automated choice has to
-# beat at the same bf16 budget (0.75 GiB).
+# Hand-written keep list (blocks 0/27 whole, mlp 0-3, adaln_modulation in bf16); baseline to beat at 0.75 GiB.
 scale: amax
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
@@ -10,6 +6,7 @@ rules:
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
 algorithm: ldlq
 calibration:
+  cfg: 1.0  # measured CFG-free
   clip:
     path: /ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors
     type: qwen_image
@@ -20,4 +17,5 @@ calibration:
   resolution: 1024
   max_gb: 16
   actorder: false
-  hessian_dir: /ai/ditquant/hessians
+  global:
+    hessian_dir: /ai/ditquant/hessians

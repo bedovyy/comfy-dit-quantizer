@@ -1,29 +1,13 @@
-# Preset: any model, int8 with a rotation and rowwise scales, LDLQ.
-#
-# `match: [""]` is the catch-all -- the same thing as `default:` -- so nothing
-# here names an architecture. What counts as a quantizable layer comes from the
-# structural rules (docs/config.md): a per-token GEMM inside a numbered block,
-# never rope/position tables, embedders, gate or router logits, timestep MLPs,
-# output heads, norms, or the adaln/modulation branches.
-#
-# `int8_convrot` is rowwise scales plus the Hadamard rotation ComfyUI applies
-# before the int8 GEMM; the rotation is what makes one scale per output row
-# enough. LDLQ is a GPTQ variant, so a Hessian is needed. `mode: global` takes
-# one pass over the clean model -- about five minutes for a 1.2B model on a
-# 5090 with the bundled prompts, against roughly 26 for `mode: sequential` with
-# `per_block: 1` (sequential with per_block omitted uses every prompt in the
-# file and costs that many times more) -- and measured about 1 dB above
-# sequential and RTN on the 280-layer selection (docs/calibration.md).
-#
-# `clip` is the only genuinely per-model line: point it at the text encoder the
-# model was trained with. Everything else is structural.
+# Any model: int8_convrot + LDLQ; one global pass (~5 min for a 1.2B on a 5090, bundled prompts).
+# `clip` is the only per-model line; measured ~1 dB above sequential/RTN on the 280-layer selection.
 scale: amax
 algorithm: ldlq
 scope: [""]
 rules:
   - {match: [""], policy: "int8_convrot"}
 calibration:
-  mode: global
+  mode: global  # one pass over the clean model
+  cfg: 1.0  # measured CFG-free
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image

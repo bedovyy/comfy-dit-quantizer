@@ -1,5 +1,4 @@
-# flux-2-klein-4b, int8_convrot, GPTAQ sequential, alpha 0.5.
-# Same as flux2-klein-gptaq-a1.yaml except `alpha`.
+# flux-2-klein-4b, int8_convrot, GPTAQ sequential, alpha 0.5; same as flux2-klein-gptaq-a1.yaml except `alpha`.
 scale: amax
 scope: ["double_blocks.", "single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
 rules:
@@ -7,8 +6,10 @@ rules:
 algorithm: gptaq
 calibration:
   mode: sequential
+  cfg: 1.0  # measured CFG-free
   alpha: 0.5
-  per_block: 1
+  sequential:
+    per_block: 1
   clip:
     path: qwen_3_4b.safetensors
     type: flux2

@@ -1,57 +1,19 @@
-# Preset: Flux 2 Klein 4B, int8. These are the settings the benchmark settled on.
-#
-# Use it as is, copy it, or override any value on the command line -- flags win
-# over the file, and only the keys you pass are replaced:
-#
-#   ditquant configs/flux2-klein-base.yaml flux-2-klein-base-4b.safetensors out.safetensors
-#   ditquant configs/flux2-klein-base.yaml flux-2-klein-base-4b.safetensors out.safetensors \
-#       --calib-steps 8 --prompts my-prompts.txt
-#
-# Model files are named, not pathed. A bare name is looked up the way ComfyUI
-# looks it up -- `models/diffusion_models`, `models/text_encoders`, `models/vae`
-# under $COMFYUI_PATH -- so this file works on any box that
-# has the files. An absolute path still wins if you write one.
-#
-# Where to get them: the Comfy-Org repositories on Hugging Face publish
-# single-file checkpoints for ComfyUI. Put the diffusion model in
-# models/diffusion_models and the text encoder in models/text_encoders, and the
-# names below resolve with no editing.
-#
-# There is no VAE here on purpose: calibration runs in latent space, so only the
-# text encoder is needed. The VAE is named in the eval spec instead, because it
-# is only used to decode images for `compare_latents.py --images`.
+# Flux 2 Klein preset: int8_convrot on both block families; final_layer/time_in/embedders stay bf16.
 scale: amax
 scope: ["double_blocks.", "single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
 rules:
-  # Flux 2 puts every linear inside these two block families: fused qkv and
-  # attention projections in double_blocks, fused qkv+mlp in single_blocks.
-  # final_layer, time_in and the embedders stay bf16, which is what keeps the
-  # file loadable and the bits where they cost least.
-  - {match: ["double_blocks", "single_blocks"], policy: "int8_convrot"}
+  - {match: ["double_blocks", "single_blocks"], policy: "int8_convrot"}  # fused qkv, attention and MLP linears
 algorithm: gptq
 calibration:
-  # Block-by-block, the mode this preset was set up with; see
-  # spec_docs/benchmarks.md for the flux2 numbers.
-  mode: sequential
-  # Preserves the previous implicit default; omit to use all prompts in the
-  # file (which costs that many times more). See spec_docs/benchmarks.md.
-  per_block: 1
+  mode: sequential  # as measured (spec_docs/benchmarks.md)
+  sequential:
+    per_block: 1  # omit = all prompts in the file
   clip:
     path: qwen_3_4b.safetensors
     type: flux2
-  # Recorded so a comparison can decode with the right VAE without repeating it
-  # in the sample spec. Quantization itself never touches it.
   vae:
-    path: flux2-vae.safetensors
-  # 64 prompts ship with the package, so this key is optional. With per_block
-  # set, the file length is free: samples per linear is blocks x per_block x
-  # steps, and the file only decides which prompts get drawn, so a longer file
-  # buys diversity at no extra cost. Without per_block the whole file is used
-  # per block, so its length sets the calibration cost. Flux 2 reads natural
-  # language only, so the bundled set is the right one.
-  # prompts: my-prompts.txt
-  # Klein's native schedule is 4 steps at cfg 1: the sampler runs single-pass, so
-  # calibration costs a fraction of what a longer schedule would.
+    path: flux2-vae.safetensors  # eval decode only
+  cfg: 1.0  # Klein's native schedule: 4 steps at cfg 1 (single pass)
   steps: 4
   resolution: 1024
   max_gb: 16
