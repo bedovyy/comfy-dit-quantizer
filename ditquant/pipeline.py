@@ -344,6 +344,7 @@ def _run_sequential(
     from .ptq.stages import StageProbe, load_arch, split_stages
     from .ptq.algo import gptaq as gptaq_mod
 
+    started = time.time()
     cal = calibration_settings(cfg)
     try:
         comfyui = paths.comfyui_root()
@@ -397,12 +398,12 @@ def _run_sequential(
         log(
             f"sequential: {total} layers in {len(order)} groups, "
             f"{per_block} prompt(s) x {sampling['steps']} step(s) at "
-            f"{sampling['resolution']}px each, cfg {sampling['cfg']} "
+            f"{sampling['resolution']}px each, cfg {sampling['cfg']}, "
+            f"seed {sampling['seed']}, "
             f"{sampling['sampler']}/{sampling['scheduler']}",
             quiet,
         )
 
-        started = time.time()
         # DynamicVRAM stays off here: sequential mode installs each quantized
         # block by writing into `module.weight` in place, and under
         # DynamicVRAM the weights are read-only safetensors mmaps
@@ -493,6 +494,8 @@ def _run_sequential(
                         f"{time.time() - started:.0f}s elapsed",
                         quiet,
                     )
+                    if not bars.enabled:
+                        progress(gi + 1, len(order), name)
                     end_block()
                     continue
 
@@ -562,6 +565,8 @@ def _run_sequential(
                     f"{time.time() - started:.0f}s elapsed",
                     quiet,
                 )
+                if not bars.enabled:
+                    progress(gi + 1, len(order), name)
                 end_block()
             bars.close()
             env.unload()
@@ -595,6 +600,7 @@ def run(
     quiet: bool = False,
     metrics_json: str | None = None,
 ) -> int:
+    started = time.time()
     plan = Plan(cfg)
     hess: Any = {}
 
@@ -751,15 +757,18 @@ def run(
     resolved: dict[str, dict] = {}
     done = 0
     kept: dict[str, int] = {}
-    started = time.time()
 
+    from .ptq.progress import Bar
+
+    bar = Bar(total, desc="quantize")
     for src in srcs:
         with Source(src) as s:
             for key in s.weights():
-                done += 1
                 if not key.endswith(".weight"):
                     writer.add_plain(key, _downcast(s.get(key), cfg))
                     continue
+                done += 1
+                bar.step()
                 layer = key[: -len(".weight")]
                 qtype, ctx, named = plan.resolve(layer)
                 w = s.dequantize(layer) if layer in s.conf else s.get(key)
@@ -778,6 +787,7 @@ def run(
 
                 if named:
                     _warn_named_denied(layer, tuple(w.shape), quiet)
+                bar.set_desc(layer)
                 w = w.to(device, non_blocking=True)
                 qt = _quantize(w, qtype, ctx, layer, hess, cfg, device, quiet)
                 writer.add_quantized(layer, qt, qtype)
@@ -792,11 +802,12 @@ def run(
                     rows.append((layer, m))
                     if metrics_mode == "layer":
                         log(f"  {layer}: {m.row()}", quiet)
-                if done % PROGRESS_EVERY == 0:
+                if not bar.enabled and done % PROGRESS_EVERY == 0:
                     progress(done, total, layer)
                 del w, qt
                 if device.type == "cuda" and done % 64 == 0:
                     torch.cuda.empty_cache()
+    bar.close()
 
     if kept:
         detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))

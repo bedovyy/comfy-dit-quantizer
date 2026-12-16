@@ -1,11 +1,13 @@
-"""Two fixed progress bars for calibration sampling.
+"""Progress lines for calibration sampling and the quantization pass.
 
 ComfyUI's sampler draws a tqdm bar of its own for every call, so a 64-prompt
 calibration scrolls 64 bars past the log. `inputs.sample(..., disable_pbar=True)`
 turns that bar off; the sampler's step callback drives the inner bar here
 instead. One line counts the outer work (prompts, or blocks in sequential
 mode), the other the steps of the pass that is running; both are reused, so
-the display stays at two lines.
+the display stays at two lines. The quantization pass gets a line of its own
+(`Bar`, one weight at a time) in rtn and global mode; sequential mode quantizes
+each block inside its `Bars` loop, so the block line is its progress.
 """
 from __future__ import annotations
 
@@ -16,7 +18,7 @@ try:
 except ImportError:  # tqdm ships with ComfyUI; without it the bars are no-ops
     _tqdm = None
 
-_ACTIVE: "Bars | None" = None
+_ACTIVE: "Bars | Bar | None" = None
 
 
 def write(msg: str) -> None:
@@ -51,10 +53,12 @@ class Bars:
         self._inner = None
         if bar is not None and use:
             self._outer = bar(
-                total=total, desc=desc, position=0, leave=True, file=stream
+                total=total, desc=desc, position=0, leave=True, file=stream,
+                dynamic_ncols=True,
             )
             self._inner = bar(
-                total=self._steps, desc="steps", position=1, leave=False, file=stream
+                total=self._steps, desc="steps", position=1, leave=False, file=stream,
+                dynamic_ncols=True,
             )
             global _ACTIVE
             _ACTIVE = self
@@ -128,3 +132,54 @@ class Bars:
         if self._outer is not None:
             self._outer.close()
         self._inner = self._outer = None
+
+
+class Bar:
+    """One tqdm line for a straight loop: the quantization pass.
+
+    On a terminal the description is the item being worked on (the layer, or
+    the block in sequential mode, where `Bars` counts the blocks instead);
+    piped output (the WebUI, a log file) gets the caller's plain lines.
+    """
+
+    def __init__(self, total: int, desc: str = "quantize", enabled: bool = True,
+                 stream=None):
+        bar = _tqdm
+        stream = sys.stdout if stream is None else stream
+        self._stream = stream
+        self.enabled = bool(enabled) and bar is not None and stream.isatty()
+        self._bar = None
+        if self.enabled and bar is not None:
+            self._bar = bar(total=total, desc=desc, position=0, leave=True, file=stream,
+                            dynamic_ncols=True)
+            global _ACTIVE
+            _ACTIVE = self
+
+    def set_desc(self, desc: str) -> None:
+        """Name what is running now (the layer being quantized)."""
+        if self._bar is not None:
+            self._bar.set_description(desc, refresh=False)
+
+    @property
+    def done(self) -> int:
+        return int(self._bar.n or 0) if self._bar is not None else 0
+
+    def step(self) -> None:
+        """One unit done."""
+        if self._bar is not None:
+            self._bar.update(1)
+
+    def write(self, msg: str) -> None:
+        """A log line that does not break the bar."""
+        if self._bar is None or _tqdm is None:
+            print(msg, file=self._stream, flush=True)
+        else:
+            _tqdm.write(msg, file=self._stream)
+
+    def close(self) -> None:
+        global _ACTIVE
+        if _ACTIVE is self:
+            _ACTIVE = None
+        if self._bar is not None:
+            self._bar.close()
+        self._bar = None

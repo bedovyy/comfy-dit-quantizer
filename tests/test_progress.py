@@ -1,7 +1,7 @@
-"""The calibration bars: one line of prompts, one of steps, both reused."""
+"""Progress lines: the calibration bars and the quantization bar."""
 import io
 
-from ditquant.ptq.progress import Bars
+from ditquant.ptq.progress import Bar, Bars
 
 
 class _Tty(io.StringIO):
@@ -65,3 +65,28 @@ def test_disabled_bars_are_no_ops():
     bars.reset_inner()
     bars.write("a line")
     bars.close()
+
+
+def test_the_quantize_bar_counts_and_names_the_layer():
+    out = _Tty()
+    bar = Bar(total=3, stream=out)
+    assert bar.enabled
+    bar.set_desc("blocks.0.mlp")
+    bar.step()
+    assert bar.done == 1
+    bar.write("a line")
+    bar.step()
+    bar.close()
+    assert bar.done == 0  # closed: the bar is gone
+
+
+def test_a_piped_quantize_bar_is_off_and_writes_plain_lines():
+    out = io.StringIO()
+    bar = Bar(total=3, stream=out)
+    assert not bar.enabled
+    bar.set_desc("blocks.0.mlp")
+    bar.step()
+    bar.write("a line")
+    bar.close()
+    assert bar.done == 0
+    assert "a line" in out.getvalue()

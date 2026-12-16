@@ -59,7 +59,7 @@ rewriting a model already distributed in that form.
 
 - `--validate-only` writes `{"ok":true,"config":{...}}` or `{"ok":false,"errors":[...]}` to
   stdout and exits with 0/2. WebUIs and scripts only look at this JSON.
-- Writes `PROGRESS {"i":n,"n":total,"layer":"..."}` one line at a time to stdout (parsed by the WebUI).
+- Writes `PROGRESS {"i":n,"n":total,"layer":"..."}` one line at a time to stdout when stdout is not a terminal (parsed by the WebUI; sequential mode reports each block as `i/n`). On a terminal the same progress is one tqdm line: the layer being quantized and the weights done.
 - Exit codes: 0 success, 2 config/unsupported error, 3 `--fail-under` not met, 130 interrupted.
 - `--help` and `--version` run without torch (`ditquant/catalog.py`).
 

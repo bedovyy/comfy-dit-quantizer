@@ -73,9 +73,12 @@ quantizes the first source only.
 | `-q, --quiet` | errors and progress only. |
 
 Calibration shows two progress lines on a terminal: prompts (blocks in
-sequential mode) and the sampler steps of the pass that is running. ComfyUI's
-own per-call bar is turned off; piped output gets plain `prompt N/M` lines
-instead.
+sequential mode) and the sampler steps of the pass that is running; the
+quantization pass shows one line, the layer being quantized and the weights
+done (sequential mode quantizes each block inside its block line, so the block
+count is the progress). ComfyUI's own per-call bar is turned off. Piped output
+gets plain lines instead (`prompt N/M`, `[i/N] block ...`) and quantization
+progress as one-line `PROGRESS {...}` JSON, which the WebUI follows.
 
 ## Other
 
