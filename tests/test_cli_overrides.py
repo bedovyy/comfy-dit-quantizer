@@ -16,7 +16,7 @@ def _load(tmp_path, *extra):
         "  prompts: calib-tag.txt\n"
         "  clip: {path: qwen_3_06b_base.safetensors, type: qwen_image}\n"
         "rules:\n"
-        "  - {match: ['q_proj'], policy: int8_convrot}\n",
+        "  - {match: ['q_proj'], policy: int8_tensorwise}\n",
         encoding="utf-8",
     )
     src = tmp_path / "base.safetensors"
@@ -77,7 +77,7 @@ def _paths(tmp_path, *paths):
         "  steps: 8\n"
         "  resolution: 1024\n"
         "rules:\n"
-        "  - {match: ['q_proj'], policy: int8_convrot}\n",
+        "  - {match: ['q_proj'], policy: int8_tensorwise}\n",
         encoding="utf-8",
     )
     src = tmp_path / "base.safetensors"

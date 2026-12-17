@@ -1,8 +1,8 @@
-# z_image_turbo, int8_convrot, GPTAQ sequential, alpha 0.25; same as z-image-gptaq-a1.yaml except `alpha`.
+# z_image_turbo, int8_tensorwise, GPTAQ sequential, alpha 0.25; same as z-image-gptaq-a1.yaml except `alpha`.
 scale: amax
 scope: ["layers"]
 rules:
-  - {match: ["adaLN_modulation.0", "attention.out", "attention.qkv", "feed_forward"], policy: "int8_convrot"}
+  - {match: ["adaLN_modulation.0", "attention.out", "attention.qkv", "feed_forward"], policy: "int8_tensorwise"}
 algorithm: gptaq
 calibration:
   mode: sequential

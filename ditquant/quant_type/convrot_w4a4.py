@@ -27,12 +27,18 @@ class ConvRotW4A4(QuantType):
     algorithms = frozenset({"rtn", "gptq"})
 
     def rotation(self, k, ctx):
-        if k % ROT:
-            raise UnsupportedError(f"convrot_w4a4: in_features {k} must be divisible by {ROT}")
-        return convrot_matrix(k, ROT)
+        rot = self._rot(ctx)
+        if k % rot:
+            raise UnsupportedError(f"convrot_w4a4: in_features {k} must be divisible by {rot}")
+        return convrot_matrix(k, rot)
+
+    def _rot(self, ctx):
+        # Experimental knob; 256 is the measured configuration and the value the
+        # fused kernels require.
+        return int(ctx.opt("convrot_groupsize", ROT))
 
     def supports_shape(self, n, k, ctx):
-        return k % ROT == 0
+        return k % self._rot(ctx) == 0
 
     def freeze(self, w, ctx):
         """Per-row scales of the rotated weight, which is all the grid needs."""
@@ -44,6 +50,7 @@ class ConvRotW4A4(QuantType):
         return (w.float() / s).round().clamp(LOW, HIGH) * s
 
     def quantize(self, w, ctx, *, scale=None, prepared=False):
+        rot = self._rot(ctx)
         if prepared:
             from comfy_kitchen.backends.eager.convrot_w4a4 import _pack_int4_row_major
 
@@ -55,7 +62,7 @@ class ConvRotW4A4(QuantType):
                 scale=scale,
                 orig_dtype=torch.bfloat16,
                 orig_shape=tuple(w.shape),
-                convrot_groupsize=ROT,
+                convrot_groupsize=rot,
                 quant_group_size=GROUP,
                 linear_dtype="int4",
             )
@@ -63,12 +70,13 @@ class ConvRotW4A4(QuantType):
                 _pack_int4_row_major(q), "TensorCoreConvRotW4A4Layout", params
             )
         q, params = TensorCoreConvRotW4A4Layout.quantize(
-            w, convrot_groupsize=ROT, quant_group_size=GROUP
+            w, convrot_groupsize=rot, quant_group_size=GROUP
         )
         return QuantizedTensor(q, "TensorCoreConvRotW4A4Layout", params)
 
     def comfy_conf(self, qt):
-        return {"format": self.comfy_format, "convrot_groupsize": ROT}
+        p = getattr(qt, "_params", None)
+        return {"format": self.comfy_format, "convrot_groupsize": int(getattr(p, "convrot_groupsize", ROT))}
 
     @classmethod
     def load(cls, prefix, get, conf):

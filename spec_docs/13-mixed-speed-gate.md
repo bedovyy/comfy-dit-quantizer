@@ -24,7 +24,7 @@ Calibration 8 steps at 1024 px, `--per-block 2`, 26 groups, LDLQ, amax:
 
 | checkpoint | layers | mean bits | layer SQNR | build |
 |---|---|---|---|---|
-| int8_convrot | 254 | 8.02 | 38.9 dB | ~190 s |
+| int8_tensorwise | 254 | 8.02 | 38.9 dB | ~190 s |
 | mixed quarter (7 blocks) | 254 | 6.95 | 32.3 dB | **217 s** |
 | mixed half (13 blocks) | 254 | 6.03 | 26.6 dB | **216 s** |
 
@@ -40,7 +40,7 @@ spread across repeats was ≤0.02 s.
 | model | median | vs bf16 | vs int8 | it/s |
 |---|---|---|---|---|
 | bf16 | 7.17 s | 1.00× | 0.65× | 4.18 |
-| **int8_convrot** | **4.68 s** | **1.53×** | **1.00×** | **6.40** |
+| **int8_tensorwise** | **4.68 s** | **1.53×** | **1.00×** | **6.40** |
 | mixed quarter | 4.87 s | 1.47× | 0.96× | 6.16 |
 | mixed half | 4.97 s | 1.44× | 0.94× | 6.04 |
 | pure w4a4 | 5.05 s | 1.42× | **0.93×** | 5.94 |
@@ -81,7 +81,7 @@ measurement of the mixed model and not of a silent dequantize.
 ## Decision
 
 Stop. The proposal traded quality for speed; there is no speed to trade. Pure
-int8_convrot is both the fastest and the most accurate option measured, and
+int8_tensorwise is both the fastest and the most accurate option measured, and
 int8 already delivers 1.53× over bf16 — the actual speed story of this project.
 
 `spec_docs/benchmarks/configs/anima-base10-mixed-{quarter,half}.yaml` are kept as the record of the

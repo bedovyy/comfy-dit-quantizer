@@ -120,7 +120,7 @@ def test_quant_fixtures_check_replays_the_manifest(tmp_path, monkeypatch):
     settings = {**fixtures.DEFAULTS, "damp": 0.5}
 
     torch.manual_seed(0)
-    # int8_convrot wants in_features divisible by 256, and H must be non-trivial
+    # int8_tensorwise wants in_features divisible by 256, and H must be non-trivial
     # or damp would have nothing to change.
     w = torch.randn(256, 256) * 0.02
     a = torch.randn(256, 256) * 0.1
@@ -152,7 +152,7 @@ def test_quant_fixtures_reads_a_manifest_without_per_layer_settings(tmp_path, mo
     from safetensors.torch import save_file
 
     fixtures = _load("quant_fixtures")
-    legacy = {"algo": "gptq", "scale": "amax", "policy": "int8_convrot",
+    legacy = {"algo": "gptq", "scale": "amax", "policy": "int8_tensorwise",
               "block": 128, "damp": 0.01, "alpha": 1.0}
     settings = {**fixtures.DEFAULTS, **legacy}
 

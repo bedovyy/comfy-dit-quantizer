@@ -9,9 +9,21 @@ rather than at the repo root so the decisions and the work left are read togethe
 - [x] LDLQ, verified against `quip-sharp` (16.57 dB on int8, best of the four)
 - [x] GPTAQ with the staged calibration, the square-root `L`, a trust region and
       an accept-if-better gate
-- [x] Every format on the algorithm axis except w5a8/w6a8 (see
+- [x] Every format on the algorithm axis (see
       `spec_docs/08-format-algorithm-matrix.md`)
-- [x] w4a8 group-crossing fix: GPTQ 7.18 → 7.66 dB, level with RTN
+- [x] w5a8_int8/w6a8_int8 on the algorithm axis: comfy_kitchen's eager decoder
+      (`backends/eager/w4a8_int8.py`) defines the uniform levels (`q -
+      2^(bits-1)` on -L..L); `freeze` builds that table, the stored code is the
+      level index + 1 and no `weight_codebook` is written. Rounding on the
+      frozen grid reproduces the kernel's own quantizer (GPU-verified).
+- [x] asym_w4a8_int8 group-crossing fix: GPTQ 7.18 → 7.66 dB, level with RTN
+- [x] Policy names equal the `comfy_quant` format strings: one `int8_tensorwise`
+      policy (rowwise scale + 256-wide ConvRot by default) instead of
+      `int8_rowwise`/`int8_convrot`/`int8_tensorwise`, and the w4a8 family as
+      `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8`. The old sizes
+      are experimental rule options: `per_channel`, `convrot`,
+      `convrot_groupsize` (int8, w4a8, convrot_w4a4) and `group_size` (w4a8) —
+      defaults are the measured configuration, see `08-format-algorithm-matrix.md`
 - [x] Profiling (`tools/profile_quantize.py`) and golden fixtures
       (`tools/quant_fixtures.py`)
 - [x] Paper-vs-implementation audit (`spec_docs/05-paper-deltas.md`)
@@ -50,12 +62,6 @@ rather than at the repo root so the decisions and the work left are read togethe
 
 ## Open
 
-- [ ] **w5a8/w6a8 on the algorithm axis.** Blocked on information, not effort: the
-      GPTQ loop needs the exact levels the kernel decodes each code to, and
-      comfy_kitchen's codebook only exists for 3/4 bits (8 and 16 levels). The
-      5/6-bit decode is uniform and lives in the kernel. The code would be about
-      fifteen lines; a wrong guess would produce a silently corrupt checkpoint,
-      so they declare `rtn` only. Do not guess.
 - [ ] **Is the `refit_channel` gain worth keeping?** Its multipliers land within a
       couple of percent, so it may be inert. Compare with it off on 32 prompts.
 - [ ] **GPTAQ's `alpha`.** 0.25 is the reference default and 1.0 won the synthetic
@@ -110,8 +116,8 @@ rather than at the repo root so the decisions and the work left are read togethe
   not have. `mxfp4` has no kernel on either side. The names are registered so a
   config that asks for one fails with the reason.
 
-- `int8_convrot` is rowwise (per-channel). A tensorwise comparison is
-  `int8_tensorwise`, not a change to convrot.
+- `int8_tensorwise` is rowwise (per-channel) + 256-wide ConvRot by default; the
+  tensorwise comparison is the `per_channel: false` option on the same policy.
 - `int8_tensorwise` in a checkpoint is ComfyUI's legacy name for the int8 layout
   family, not a statement about granularity; the scale tensor's shape is what
   decides (`12-third-party-comparison.md`).

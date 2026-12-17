@@ -54,7 +54,7 @@ def test_the_destination_is_never_resolved(tmp_path):
     from ditquant import cli
 
     cfg = tmp_path / "c.yaml"
-    cfg.write_text("scale: amax\nrules:\n  - {match: ['q_proj'], policy: int8_convrot}\n")
+    cfg.write_text("scale: amax\nrules:\n  - {match: ['q_proj'], policy: int8_tensorwise}\n")
     src = tmp_path / "src.safetensors"
     src.write_bytes(b"")
     dst = tmp_path / "out" / "new.safetensors"

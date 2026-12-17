@@ -19,9 +19,9 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 |---|---|
 | 7 | Format = one file, `ditquant/quant_type/<name>.py`; auto-discovery via `pkgutil` + `@register` |
 | 8 | nvfp4 4/6 scale search dropped (unsupported by ck; rtn uses `ck.quantize_nvfp4` as-is) |
-| 9 | `w3a8/w4a8/w5a8/w6a8` included (one ck call each; loader supported by ComfyUI v0.32.0+) |
+| 9 | `w3a8_int8/asym_w4a8_int8/w5a8_int8/w6a8_int8` included (one ck call each; loader supported by ComfyUI v0.32.0+) |
 | 10 | `awq_w4a16`, `svdquant_w4a4`, `mxfp4` are registered but raise an explicit error at config validation |
-| 11 | int8 convrot is a separate policy `int8_convrot` (no option magic) |
+| 11 | int8 is one policy, `int8_tensorwise` (the comfy_kitchen format string): rowwise scale + 256-wide ConvRot by default. `per_channel`, `convrot`, `convrot_groupsize` are experimental rule options, not separate policies |
 | 12 | Embedding tables are excluded by default (`skip` default) — ComfyUI does not treat them as Linear, and packed formats change the shape |
 
 ## Scale / algorithm
@@ -31,7 +31,7 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 13 | `scale` and `algorithm` are orthogonal axes, both under a rule |
 | 14 | `scale` default = `amax` |
 | 15 | `algorithm` default = `rtn`. v1 GPTQ scope = fp8 + int8(tensorwise/rowwise/convrot) |
-| 16 | GPTQ for nvfp4/mxfp8/convrot_w4a4/w4a8 is deferred to v2 (no scale-injection API → fixed-scale quantizer needed) |
+| 16 | GPTQ for nvfp4/mxfp8/convrot_w4a4/asym_w4a8_int8 is deferred to v2 (no scale-injection API → fixed-scale quantizer needed) |
 | 17 | Impossible combinations are a **config validation stage error**. No runtime fallback |
 
 ## config
@@ -70,10 +70,16 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 
 ## v2 TODO
 
-1. nvfp4 / mxfp8 / convrot_w4a4 / w4a8 GPTQ — needs format-specific fixed-scale quantizers
+1. nvfp4 / mxfp8 / convrot_w4a4 / asym_w4a8_int8 GPTQ — needs format-specific fixed-scale quantizers
 2. ~~`auto` section: auto-promote sensitive layers~~ — discarded (decision 41). `spec_docs/13`, `14`
 3. Sequential propagation (block mode) calibration
 4. T2 latent evaluation harness (`tools/compare_latents.py`) — compare against inference results
 5. int8 K-blockwise scales — requires adding ComfyUI/ck formats first
 
 Done: 6 lower-triangular + fp16 (decision 36) · 7 group splitting (decision 38) · 8 lazy load (no measured gain, reverted)
+
+## Policy naming and options (2026-12-17)
+
+| # | Decision |
+|---|---|
+| 42 | Policy names equal the `comfy_quant` format strings (`w3a8_int8`, `asym_w4a8_int8`, `w5a8_int8`, `w6a8_int8`, `convrot_w4a4`, `int8_tensorwise`). Sizes that used to be module constants (`group_size`, `convrot_groupsize`) and the int8 `per_channel`/`convrot` switches are experimental rule options; the defaults are the measured configuration and only `spec_docs` mentions them |

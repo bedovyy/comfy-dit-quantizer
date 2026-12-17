@@ -7,8 +7,8 @@ what error it lands at. Anything left unset means "all".
 
     python tests/check_matrix.py --help
     python tests/check_matrix.py                       # everything
-    python tests/check_matrix.py --type int8row        # algorithm/scale/rot all
-    python tests/check_matrix.py --type w4a4,w4a8 --algo gptq,ldlq --scale amax
+    python tests/check_matrix.py --type int8           # algorithm/scale/rot all
+    python tests/check_matrix.py --type w4a4,asym_w4a8_int8 --algo gptq,ldlq --scale amax
 """
 from __future__ import annotations
 

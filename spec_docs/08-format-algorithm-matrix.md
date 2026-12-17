@@ -14,19 +14,42 @@ after a 400-second build.
 
 | format | rtn | gptq | ldlq | gptaq | notes |
 |---|---|---|---|---|---|
-| int8_tensorwise | ✓ | ✓ | ✓ | ✓ | |
-| int8_rowwise | ✓ | ✓ | ✓ | ✓ | |
-| int8_convrot | ✓ | ✓ | ✓ | ✓ | rowwise scale (per_channel) plus a 256-wide rotation |
+| int8_tensorwise | ✓ | ✓ | ✓ | ✓ | rowwise scale + 256 ConvRot by default; options below |
 | convrot_w4a4 | ✓ | ✓ | ✓ | ✓ | |
-| w3a8 | ✓ | ✓ | ✓ | ✓ | 3-bit codebook |
-| w4a8 | ✓ | ✓ | ✓ | ✓ | `algo_block = 16` |
-| w5a8 | ✓ | — | — | — | uniform storage, no level table (see below) |
-| w6a8 | ✓ | — | — | — | same |
+| w3a8_int8 | ✓ | ✓ | ✓ | ✓ | 3-bit codebook |
+| asym_w4a8_int8 | ✓ | ✓ | ✓ | ✓ | `algo_block = group_size` (16) |
+| w5a8_int8 | ✓ | ✓ | ✓ | ✓ | uniform levels -15..15, no stored codebook |
+| w6a8_int8 | ✓ | ✓ | ✓ | ✓ | uniform levels -31..31 |
 | float8_e4m3fn | ✓ | ✓ | ✓ | ✓ | |
 | float8_e5m2 | ✓ | ✓ | ✓ | ✓ | |
 | mxfp8 | ✓ | ✓ | ✓ | ✓ | `algo_block = 32` |
 | nvfp4 | ✓ | ✓ | ✓ | ✓ | `algo_block = 16` |
 | awq_w4a16, mxfp4, svdquant_w4a4 | — | — | — | — | offline-only: we can load but not produce them |
+
+Policy names are the `comfy_quant` format strings, so `policy` in a config can be
+grepped straight out of a checkpoint's `comfy_quant` JSON.
+
+## Experimental policy options
+
+Every size that used to be a module constant can be changed per rule through
+`options`. The defaults are the measured configuration and nothing in `docs/`
+mentions these knobs — they are for experiments, validated only by comfy_kitchen
+when the layer is quantized (a wrong size raises there).
+
+| policy | option | default | allowed |
+|---|---|---|---|
+| `int8_tensorwise` | `per_channel` | `true` (rowwise `[N,1]` scale) | `false` → one scalar scale |
+| `int8_tensorwise` | `convrot` | `true` | `false` → no rotation |
+| `int8_tensorwise` | `convrot_groupsize` | 256 | power of 4 (4,16,64,256,1024…), divides K |
+| `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `group_size` | 16 | ≥4 and divides 16 or multiple of 16; 3/5/6-bit: multiple of 16 |
+| same four | `convrot_groupsize` | 256 | power of 4, divides K; 3/5/6-bit also needs K%64 / K%32 |
+| `convrot_w4a4` | `convrot_groupsize` | 256 | power of 4, divides K (`quant_group_size` stays 64) |
+
+Speed caveats from the kernels (cuda backend): the fused ConvRot kernels and the
+w4a8 decode GEMV are gated on `convrot_groupsize == 256`, `group_size >= 16` and
+`group_size % 16 == 0`, `correction is None` and fp8 `s_rel`; anything else falls
+back to the slower generic path. `algo_block` follows `group_size` for the w4a8
+family so GPTQ feedback stays inside one group.
 
 ## What each format had to add
 
@@ -39,21 +62,29 @@ after a 400-second build.
 - **mxfp8**: the grid is E8M0 exponents, so the inherited `grid_step` returned
   the mean *exponent* (~127) as if it were a step. Overridden to decode the
   scale first.
-- **w4a8 / mxfp8 / nvfp4**: gained `algo_block` equal to their block size. A
+- **asym_w4a8_int8 / mxfp8 / nvfp4**: gained `algo_block` equal to their block size. A
   scale fitted before the loop must not see a column the loop pushed; crossing
-  the boundary is what made w4a8's GPTQ lose to RTN.
+  the boundary is what made asym_w4a8_int8's GPTQ lose to RTN.
 
-## Why w5a8 and w6a8 are refused
+## How w5a8_int8 and w6a8_int8 joined the axis
 
 Their storage is uniform: the codes decode to the integers `-15..15` (5-bit) or
-`-31..31` (6-bit) and the kernel keeps no level table, so `freeze` gets
-`codebook=None`. Synthesising the implied table from `s_rel` and rounding on it
-does **not** reproduce the kernel's own quantization — measured directly, the
-relative disagreement is far above the 2% the round-trip test allows. Since a
-loop that optimises against a grid the checkpoint does not use would produce
-numbers that look plausible and mean nothing, they raise
-`UnsupportedError("uniform storage, no codebook to freeze")` instead. Revisiting
-this needs the kernel's own scale convention for the uniform path, not a guess.
+`-31..31` (6-bit) and the checkpoint keeps no codebook. comfy_kitchen's eager
+decoder (`backends/eager/w4a8_int8.py`, `_dequant_int4_grouped_to_int8`) makes
+the convention explicit: `level = q - 2^(bits-1)`, then
+`round(clamp(level * s_rel, -127, 127)) * s_channel` — exactly what the
+codebook path does with its table, so `_W4A8.freeze()` supplies the uniform
+table `arange(-L, L+1)` (L = 2^(bits-1) - 1) in place of the codebook and the
+loop runs unchanged. Two details follow from the kernel, not from a guess:
+
+- the stored code is the level index + 1 (`1..31` / `1..63`); `quantize(...,
+  prepared=True)` adds the offset before packing and passes `codebook=None` to
+  the layout, because ComfyUI rejects a `weight_codebook` for uniform widths;
+- the level table is never written to the checkpoint.
+
+Verified on the GPU: rounding on the frozen grid reproduces the kernel's own
+quantizer (code match 1.0 at 5-bit, 0.998 at 6-bit with identical
+reconstructions) — `tests/test_algo_all_types.py::test_frozen_grid_reproduces_the_kernel`.
 
 ## Scope note
 
@@ -79,17 +110,17 @@ when it is in fact doing its job.
 
 ### What it says about the current tree
 
-90 combinations ran, 6 refused, 0 errors. Best algorithm by `H-rel`:
+72 combinations ran, 0 refused, 0 errors. Best algorithm by `H-rel`:
 
 | width | formats | best |
 |---|---|---|
-| 8-bit | float8_e4m3fn, float8_e5m2, int8_rowwise, int8_tensorwise, mxfp8 | **ldlq** |
-| 8-bit | int8_convrot (amax) | gptq |
-| 4-bit | convrot_w4a4, w3a8, w4a8, nvfp4 | **rtn** |
-| 5/6-bit | w5a8, w6a8 | rtn (the rest refused) |
+| 8-bit | float8_e4m3fn, float8_e5m2, mxfp8 | **ldlq** |
+| 8-bit | int8_tensorwise (default: rowwise + ConvRot) | **gptq** (0.76% at amax vs rtn 0.83%; rtn edges it at mse, 0.75%) |
+| 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8, nvfp4 | **rtn** |
+| 5/6-bit | w5a8_int8, w6a8_int8 | rtn / gptq tie (4.02%, 2.05%); ldlq worse |
 
 The 4-bit row is the important one: at that width the grid is coarse enough that
-the loops stop paying. On w4a8 the GPTQ result is *identical* to RTN here — the
+the loops stop paying. On asym_w4a8_int8 the GPTQ result is *identical* to RTN here — the
 column loop's compensation is re-rounded onto the same codes, so it has no effect
 at all — and on w4a4 and nvfp4 it is measurably worse. This reproduces on
 synthetic tensors what the model-level runs showed, which means it is a property

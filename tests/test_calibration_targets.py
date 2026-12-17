@@ -38,7 +38,7 @@ def _checkpoint(path: Path, layers=LAYERS, shape=(256, 256)) -> Path:
 
 
 def _cfg(algorithm: str, **rule):
-    body = {"match": ["q_proj"], "policy": "int8_convrot", **rule}
+    body = {"match": ["q_proj"], "policy": "int8_tensorwise", **rule}
     return parse({"algorithm": algorithm, "rules": [body]}, "t")
 
 
@@ -63,7 +63,7 @@ def test_a_rule_may_name_the_algorithm(tmp_path):
     src = _checkpoint(tmp_path / "m.safetensors")
     cfg = parse(
         {"algorithm": "rtn",
-         "rules": [{"match": ["q_proj"], "policy": "int8_convrot", "algorithm": "ldlq"}]},
+         "rules": [{"match": ["q_proj"], "policy": "int8_tensorwise", "algorithm": "ldlq"}]},
         "t",
     )
     assert len(_targets(cfg, str(src))) == 2
@@ -88,7 +88,7 @@ def test_a_named_denied_layer_is_an_extra_not_a_base_layer(tmp_path):
     assert denied not in _base_targets(str(src))
 
     cfg = parse({"algorithm": "ldlq",
-                 "rules": [{"match": ["adaln_modulation"], "policy": "int8_convrot"}]}, "t")
+                 "rules": [{"match": ["adaln_modulation"], "policy": "int8_tensorwise"}]}, "t")
     extra = overlay_identity(cfg, str(src))
     assert extra is not None
     assert extra["shapes"] == {denied: (256, 256)}
@@ -102,8 +102,8 @@ def test_split_targets_separates_base_and_extras(tmp_path):
     denied = "net.blocks.0.adaln_modulation.1"
     src = _checkpoint(tmp_path / "m.safetensors", LAYERS + [denied])
     cfg = parse({"algorithm": "ldlq", "rules": [
-        {"match": ["q_proj", ".mlp"], "policy": "int8_convrot"},
-        {"match": ["adaln_modulation"], "policy": "int8_convrot"},
+        {"match": ["q_proj", ".mlp"], "policy": "int8_tensorwise"},
+        {"match": ["adaln_modulation"], "policy": "int8_tensorwise"},
     ]}, "t")
     base, extras = split_targets(cfg, str(src))
     assert sorted(base) == sorted(LAYERS)
@@ -116,7 +116,7 @@ def test_a_rule_override_to_rtn_leaves_nothing_to_calibrate(tmp_path):
 
     src = _checkpoint(tmp_path / "m.safetensors")
     cfg = parse({"algorithm": "gptq", "default": "keep",
-                 "rules": [{"match": ["blocks."], "policy": "int8_convrot",
+                 "rules": [{"match": ["blocks."], "policy": "int8_tensorwise",
                             "algorithm": "rtn"}]}, "t")
     assert split_targets(cfg, str(src)) == ({}, {})
 
@@ -127,7 +127,7 @@ def test_an_extras_only_config_has_no_base_targets(tmp_path):
     denied = "net.blocks.0.adaln_modulation.1"
     src = _checkpoint(tmp_path / "m.safetensors", LAYERS + [denied])
     cfg = parse({"algorithm": "ldlq", "default": "keep",
-                 "rules": [{"match": ["adaln_modulation"], "policy": "int8_convrot"}]}, "t")
+                 "rules": [{"match": ["adaln_modulation"], "policy": "int8_tensorwise"}]}, "t")
     base, extras = split_targets(cfg, str(src))
     assert base == {}
     assert sorted(extras) == [denied]

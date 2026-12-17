@@ -34,7 +34,7 @@ pip install -e .
 
 ```bash
 # one format, no config file
-python quantize.py --policy int8_convrot --scale amax \
+python quantize.py --policy int8_tensorwise --scale amax \
     model.safetensors model-int8.safetensors
 
 # a preset, calibrated on real activations
@@ -58,7 +58,7 @@ read before installing anything.
 | [cli.md](cli.md) | every option, exit codes, examples |
 | [config.md](config.md) | the YAML schema, rule matching, calibration keys |
 | [calibration.md](calibration.md) | the two modes, their cost, and what they measure |
-| [formats.md](formats.md) | the twelve policies, the three reserved names, and what ComfyUI loads |
+| [formats.md](formats.md) | the ten policies, the three reserved names, and what ComfyUI loads |
 | [presets.md](presets.md) | the configs that ship, and how to pick one |
 | `spec_docs/` | why it is built this way, with the measurements behind each choice |
 | `spec_docs/benchmarks/configs/` | the configs that produced those measurements |

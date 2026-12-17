@@ -93,11 +93,12 @@ def _quantize(
             af = a.float()
             extra = {**extra, "dXXT": af.T @ extra["dXXT"] @ af}
     block = int(cfg.calibration.get("block", 128))
-    if qtype.algo_block:
+    limit = qtype.block_limit(ctx)
+    if limit:
         # A per-group scale was fitted before the loop; keep the feedback inside
         # one group so a pushed column is never re-quantized against a scale
         # that never saw it.
-        block = min(block, qtype.algo_block)
+        block = min(block, limit)
     algorithm = algo.get(
         ctx.algorithm,
         damp=float(cfg.calibration.get("damp", 0.01)),

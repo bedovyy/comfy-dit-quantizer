@@ -1,6 +1,6 @@
-# Why GPTQ and GPTAQ lose to RTN at w4a8
+# Why GPTQ and GPTAQ lose to RTN at asym_w4a8_int8
 
-Static reading of the code plus the numbers in an actual w4a8 checkpoint. No new
+Static reading of the code plus the numbers in an actual asym_w4a8_int8 checkpoint. No new
 runs. Four mechanisms, ranked by how much they can explain, and one outright bug.
 
 ## 1. RTN and GPTQ do not use the same grid (path asymmetry)
@@ -38,7 +38,7 @@ predicts the measured ordering exactly: ldlq 8.77 > rtn 7.65 > gptq 7.18.
 
 ## 3. The stored scale is fp8 e4m3, so part of the compensation is discarded
 
-Measured in `anima-w4a8-gptq.safetensors`, block 1 `cross_attn.k_proj`:
+Measured in `anima-asym_w4a8_int8-gptq.safetensors`, block 1 `cross_attn.k_proj`:
 
 | tensor | dtype | values |
 |---|---|---|
@@ -53,7 +53,7 @@ a level**, at these values.
 
 GPTQ compensates against the exact scale, but the checkpoint stores an
 fp8-rounded one. Compensation finer than half a level cannot survive that. The
-int8 path has no such loss: `int8_convrot` stores a plain fp32 `weight_scale`.
+int8 path has no such loss: `int8_tensorwise` stores a plain fp32 `weight_scale`.
 
 ## 4. GPTQ deliberately correlates the error, and at 4 bits the correlation compounds
 
@@ -72,7 +72,7 @@ GPTAQ intensifies this trade rather than adding anything: its objective
 calibration output matches. On a 16-level grid the only way to satisfy it is
 large moves, which is why gptaq (6.87) lands below gptq (7.18).
 
-## Bug: the trust region's unit is wrong for w4a8
+## Bug: the trust region's unit is wrong for asym_w4a8_int8
 
 `w4a8.py:93-96`:
 
@@ -84,12 +84,12 @@ def grid_step(self, grid):
 
 `s_channel` is the per-row factor, not the step. The step is
 `codebook_spacing × s_rel × s_channel`, about 13.5x larger for the values above.
-So GPTAQ's correction on w4a8 is capped at roughly 1/27 of the intended half
+So GPTAQ's correction on asym_w4a8_int8 is capped at roughly 1/27 of the intended half
 step, which makes it nearly inert — and explains why its layer sqnr is identical
 to GPTQ's (22.26 dB for both) while the end-to-end numbers differ only slightly.
 
-On `int8_convrot` the same function returns the tensorwise scale, which *is* the
-step, so the cap behaved as designed there. The seam was added for w4a8 and the
+On `int8_tensorwise` the same function returns the tensorwise scale, which *is* the
+step, so the cap behaved as designed there. The seam was added for asym_w4a8_int8 and the
 override got the unit wrong.
 
 ## What this predicts, and what would settle it

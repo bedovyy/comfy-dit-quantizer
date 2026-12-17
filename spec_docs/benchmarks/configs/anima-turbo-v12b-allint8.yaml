@@ -3,7 +3,7 @@
 scale: amax
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
-  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp", "adaln_modulation"], policy: "int8_convrot"}
+  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp", "adaln_modulation"], policy: "int8_tensorwise"}
 algorithm: ldlq
 calibration:
   cfg: 1.0  # measured CFG-free

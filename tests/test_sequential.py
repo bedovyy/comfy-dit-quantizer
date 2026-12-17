@@ -174,7 +174,7 @@ def test_linear_shapes_drops_2d_weights_that_are_not_linears():
 
 def test_global_gptaq_is_refused_before_the_calibration_runs():
     """gptaq has no delta in global mode; that must be an error, not a gptq run."""
-    cfg = Config(default="int8_convrot", algorithm="gptaq", calibration={"mode": "global"})
+    cfg = Config(default="int8_tensorwise", algorithm="gptaq", calibration={"mode": "global"})
     try:
         validate_plan(cfg)
     except ConfigError as exc:
@@ -183,9 +183,9 @@ def test_global_gptaq_is_refused_before_the_calibration_runs():
         raise AssertionError("global gptaq was accepted")
 
     # Sequential is the mode it works in, and gptq is fine either way.
-    validate_plan(Config(default="int8_convrot", algorithm="gptaq",
+    validate_plan(Config(default="int8_tensorwise", algorithm="gptaq",
                          calibration={"mode": "sequential"}))
-    validate_plan(Config(default="int8_convrot", algorithm="gptq",
+    validate_plan(Config(default="int8_tensorwise", algorithm="gptq",
                          calibration={"mode": "global"}))
 
 
@@ -195,7 +195,7 @@ def test_a_rule_that_names_gptaq_counts_even_when_the_default_does_not():
     cfg = Config(
         default="keep",
         algorithm="gptq",
-        rules=(Rule(match=("mlp",), policy="int8_convrot", algorithm="gptaq"),),
+        rules=(Rule(match=("mlp",), policy="int8_tensorwise", algorithm="gptaq"),),
         calibration={"mode": "global"},
     )
     try:

@@ -12,18 +12,16 @@ than quietly disappearing from the help.
 
 #: Formats this tool can actually write.
 POLICIES = (
+    "asym_w4a8_int8",
     "convrot_w4a4",
     "float8_e4m3fn",
     "float8_e5m2",
-    "int8_convrot",
-    "int8_rowwise",
     "int8_tensorwise",
     "mxfp8",
     "nvfp4",
-    "w3a8",
-    "w4a8",
-    "w5a8",
-    "w6a8",
+    "w3a8_int8",
+    "w5a8_int8",
+    "w6a8_int8",
 )
 
 #: Registered so a config that names one fails with a reason instead of quietly

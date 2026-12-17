@@ -43,7 +43,7 @@ def _loop(
         # block-local rather than GPTQ. It measured worse once (int8 39.5 ->
         # 33.8 dB) but that run divided by a dense inverse instead of the
         # triangular factor, so the term was steering the wrong way. With the
-        # factor it is worth +1.42 dB at w4a8 (25/32 prompts, p=0.002) and
+        # factor it is worth +1.42 dB at asym_w4a8_int8 (25/32 prompts, p=0.002) and
         # +0.62 dB at w4a4, and it is what llm-compressor's `bmm` term does.
         if carry and i1 < k:
             W[:, i1:] -= Err1 @ U[i0:i1, i1:]

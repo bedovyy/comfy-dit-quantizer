@@ -1,4 +1,13 @@
-"""W3A8 / W4A8 / W5A8 / W6A8: ConvRot + grouped int8 scales (+ codebook)."""
+"""W3A8 / W4A8 / W5A8 / W6A8: ConvRot + grouped int8 scales (+ codebook).
+
+3/4-bit codes index a stored Lloyd-Max codebook; 5/6-bit storage is uniform
+and carries no table. The decoder in comfy_kitchen's eager backend
+(`backends/eager/w4a8_int8.py`) reads a uniform code as `q - 2^(bits-1)` on
+the integers `-L..L` (L = 2^(bits-1) - 1), multiplies by `s_rel`, rounds to
+the int8 grid and applies `s_channel` — the same arithmetic the codebook path
+does, so `freeze` builds that table for the algorithm loop while the stored
+checkpoint still has no `weight_codebook`.
+"""
 from __future__ import annotations
 
 import torch
@@ -11,7 +20,17 @@ ROT = 256
 FORMATS = {3: "w3a8_int8", 4: "asym_w4a8_int8", 5: "w5a8_int8", 6: "w6a8_int8"}
 
 
-def _quantize_weight(w, bits):
+def _uniform_table(bits: int, device) -> torch.Tensor:
+    """Levels a uniform code decodes to: the integers -L..L (L = 2^(bits-1) - 1).
+
+    The stored code is the level index + 1 (1..2L+1); comfy_kitchen's decoder
+    unpacks it back with `q - 2^(bits-1)`.
+    """
+    lmax = (1 << (bits - 1)) - 1
+    return torch.arange(-lmax, lmax + 1, dtype=torch.float32, device=device)
+
+
+def _quantize_weight(w, bits, group=GROUP, rot=ROT):
     """Run comfy_kitchen's own quantizer and hand back its parts."""
     try:
         from comfy_kitchen.tensor import quantize_w4a8_int8_weight
@@ -19,8 +38,8 @@ def _quantize_weight(w, bits):
         from comfy_kitchen.tensor.w4a8_int8 import quantize_w4a8_int8_weight
     return quantize_w4a8_int8_weight(
         w,
-        group_size=GROUP,
-        convrot_groupsize=ROT,
+        group_size=group,
+        convrot_groupsize=rot,
         symmetric=True,
         codebook=bits in (3, 4),
         bits=bits,
@@ -33,7 +52,7 @@ def _pack_codes(codes: torch.Tensor, bits: int) -> torch.Tensor:
     return pack(codes, bits)
 
 
-def _params(scale, s_channel, correction, codebook, shape):
+def _params(scale, s_channel, correction, codebook, shape, group=GROUP, rot=ROT):
     return AsymW4A8Int8Layout.Params(
         scale=scale,
         s_channel=s_channel,
@@ -41,8 +60,8 @@ def _params(scale, s_channel, correction, codebook, shape):
         codebook=codebook,
         orig_dtype=torch.bfloat16,
         orig_shape=tuple(shape),
-        group_size=GROUP,
-        convrot_groupsize=ROT,
+        group_size=group,
+        convrot_groupsize=rot,
     )
 
 
@@ -50,47 +69,62 @@ class _W4A8(QuantType):
     bits: int = 4
     scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
-    # The group scale is fp8 and fitted before the loop, so feedback must stay
-    # inside one group or the pushed column meets a scale that never saw it.
-    algo_block = GROUP
+
+    # Experimental knobs; the defaults are the measured configuration.
+    def _group(self, ctx):
+        return int(ctx.opt("group_size", GROUP))
+
+    def _rot(self, ctx):
+        return int(ctx.opt("convrot_groupsize", ROT))
+
+    def block_limit(self, ctx):
+        # The group scale is fp8 and fitted before the loop, so feedback must
+        # stay inside one group or the pushed column meets a scale that never
+        # saw it.
+        return self._group(ctx)
 
     def check(self, ctx):
         super().check(ctx)
         if ctx.opt("symmetric", True) is not True:
             raise UnsupportedError(f"{self.name}: ComfyUI ignores weight_correction, symmetric only")
-        if ctx.algorithm != "rtn" and self.bits not in (3, 4):
-            raise UnsupportedError(f"{self.name}: uniform storage, no codebook to freeze")
+
+    @property
+    def uniform(self) -> bool:
+        """5/6-bit storage has no codebook: the codes decode to uniform integers."""
+        return self.bits not in (3, 4)
 
     def rotation(self, k, ctx):
-        if k % ROT:
-            raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {ROT}")
-        return convrot_matrix(k, ROT)
+        rot = self._rot(ctx)
+        if k % rot:
+            raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {rot}")
+        return convrot_matrix(k, rot)
 
     def supports_shape(self, n, k, ctx):
-        return k % ROT == 0
+        return k % 16 == 0 and k % self._group(ctx) == 0 and k % self._rot(ctx) == 0
 
     def freeze(self, w, ctx):
-        """Scales and codebook from the untouched weight.
+        """Scales and level table from the untouched weight.
 
         comfy_kitchen rotates internally, so this runs on the unrotated weight
         and the returned scales already describe the rotated space that GPTQ
         works in. The packer refits the group scale with ALS after it picks
         codes, so the codes we store have to be chosen here as well.
+
+        For 5/6-bit storage the kernel returns no codebook; the level table is
+        the uniform integers `-L..L` that its decoder reads (`_uniform_table`).
         """
-        if self.bits not in (3, 4):
-            # 5/6-bit storage is uniform and the kernel keeps no level table; the
-            # reconstruction we can build from `s_rel` does not reproduce its own
-            # quantization, so these stay out of the algorithm axis rather than
-            # run against a grid the checkpoint does not use.
-            raise UnsupportedError(f"{self.name}: uniform storage, no codebook to freeze")
-        _, s_rel, s_channel, correction, codebook = _quantize_weight(w, self.bits)
+        group, rot = self._group(ctx), self._rot(ctx)
+        _, s_rel, s_channel, correction, codebook = _quantize_weight(w, self.bits, group, rot)
         if correction is not None:
             raise UnsupportedError(f"{self.name}: GPTQ does not carry the correction term")
+        if codebook is None:
+            codebook = _uniform_table(self.bits, w.device)
         return {
             "s_rel": s_rel.float(),
             "s_channel": s_channel.float(),
             "codebook": codebook.float(),
             "correction": None,
+            "group_size": group,
         }
 
     @staticmethod
@@ -139,42 +173,62 @@ class _W4A8(QuantType):
     def quantize_block(self, w, grid, col=None):
         if col is None:
             raise UnsupportedError(f"{self.name}: GPTQ needs the column index for its group")
-        levels = self._levels(grid, col // GROUP)
+        group = int(grid.get("group_size", GROUP))
+        levels = self._levels(grid, col // group)
         s_ch = grid["s_channel"]
         code = (w.float().unsqueeze(1) / s_ch.unsqueeze(1) - levels).abs().argmin(1)
         return levels.gather(1, code.unsqueeze(1)).squeeze(1) * s_ch
 
     def _codes(self, w, grid):
-        """Codebook index per element on the frozen grid (w already rotated)."""
+        """Level index per element on the frozen grid (w already rotated).
+
+        Uniform 5/6-bit tables index the integers -L..L; the stored code is the
+        index + 1, which `quantize` applies when it packs.
+        """
         n, k = w.shape
+        group = int(grid.get("group_size", GROUP))
         s_ch = grid["s_channel"].view(n, 1)
         out = []
-        for g in range(k // GROUP):
+        for g in range(k // group):
             levels = self._levels(grid, g)
-            target = w[:, g * GROUP : (g + 1) * GROUP].float() / s_ch
+            target = w[:, g * group : (g + 1) * group].float() / s_ch
             out.append((target.unsqueeze(-1) - levels.unsqueeze(1)).abs().argmin(-1))
         return torch.cat(out, dim=1).to(torch.int32)
 
     def quantize(self, w, ctx, *, scale=None, prepared=False):
         n, k = w.shape
-        if k % ROT or k % GROUP:
-            raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {ROT}")
+        group, rot = self._group(ctx), self._rot(ctx)
+        if k % rot or k % group:
+            raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {rot}")
         if prepared:
             # Store the codes GPTQ chose, on the scales it compensated against.
             # Repacking through ck would refit those scales and void the loop.
-            params = _params(
-                scale["s_rel"], scale["s_channel"], None, scale["codebook"], w.shape
-            )
+            # The uniform table is ours (the kernel decodes `q - 2^(bits-1)` on its
+            # own), so 5/6-bit checkpoints carry no `weight_codebook`; their stored
+            # code is the level index + 1.
+            assert isinstance(scale, dict)
+            codebook = None if self.uniform else scale["codebook"]
+            params = _params(scale["s_rel"], scale["s_channel"], None, codebook, w.shape, group, rot)
+            codes = self._codes(w, scale)
+            if self.uniform:
+                codes = codes + 1
             return QuantizedTensor(
-                _pack_codes(self._codes(w, scale), self.bits), "AsymW4A8Int8Layout", params
+                _pack_codes(codes, self.bits), "AsymW4A8Int8Layout", params
             )
-        qdata, s_rel, s_channel, correction, codebook = _quantize_weight(w, self.bits)
+        qdata, s_rel, s_channel, correction, codebook = _quantize_weight(w, self.bits, group, rot)
         return QuantizedTensor(
-            qdata, "AsymW4A8Int8Layout", _params(s_rel, s_channel, correction, codebook, w.shape)
+            qdata,
+            "AsymW4A8Int8Layout",
+            _params(s_rel, s_channel, correction, codebook, w.shape, group, rot),
         )
 
     def comfy_conf(self, qt):
-        return {"format": self.comfy_format, "group_size": GROUP, "convrot_groupsize": ROT}
+        p = getattr(qt, "_params", None)
+        return {
+            "format": self.comfy_format,
+            "group_size": int(getattr(p, "group_size", GROUP)),
+            "convrot_groupsize": int(getattr(p, "convrot_groupsize", ROT)),
+        }
 
     @classmethod
     def load(cls, prefix, get, conf):
@@ -203,31 +257,22 @@ class _W4A8(QuantType):
 @register
 class W3A8(_W4A8):
     bits = 3
-    name = "w3a8"
-    comfy_format = FORMATS[3]
+    name = comfy_format = FORMATS[3]
 
 
 @register
 class W4A8(_W4A8):
     bits = 4
-    name = "w4a8"
-    comfy_format = FORMATS[4]
+    name = comfy_format = FORMATS[4]
 
 
 @register
 class W5A8(_W4A8):
     bits = 5
-    name = "w5a8"
-    comfy_format = FORMATS[5]
-    # 5-bit storage is uniform and the kernel keeps no level table, so there is
-    # nothing to freeze a GPTQ loop against. Declared here so the refusal comes
-    # from check() with the supported list, not from deep inside freeze().
-    algorithms = frozenset({"rtn"})
+    name = comfy_format = FORMATS[5]
 
 
 @register
 class W6A8(_W4A8):
     bits = 6
-    name = "w6a8"
-    comfy_format = FORMATS[6]
-    algorithms = frozenset({"rtn"})
+    name = comfy_format = FORMATS[6]

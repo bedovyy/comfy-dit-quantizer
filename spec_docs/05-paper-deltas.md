@@ -16,7 +16,7 @@ blocked columns, `Hinv = cholesky_inverse(cholesky(H + λI))`, then per column
 | 1 | scale/zero refit inside the loop | grid frozen before the loop (`qtype.freeze`) | the checkpoint fixes the stored scale and codebook; the loop may only choose which point on that grid |
 | 2 | fixed `λ` added to the diagonal | `damp · mean(diag H)`, ×10 per retry | a bf16-rounded `H` can be indefinite; a relative damp scales with the layer |
 | 3 | `pinv` as a fallback | no `pinv` | its off-diagonals blow up and the column updates diverge into garbage |
-| 4 | feedback limited to the block | `carry` on by default | without it the compensation stops at the block edge and the algorithm is block-local. It once measured worse (int8 39.5 → 33.8 dB) but that run divided by a dense inverse instead of the triangular factor, so the term steered the wrong way. With the factor: **+1.42 dB at w4a8** (25/32, p=0.002) and **+0.62 dB at w4a4** (22/32, p=0.05) |
+| 4 | feedback limited to the block | `carry` on by default | without it the compensation stops at the block edge and the algorithm is block-local. It once measured worse (int8 39.5 → 33.8 dB) but that run divided by a dense inverse instead of the triangular factor, so the term steered the wrong way. With the factor: **+1.42 dB at asym_w4a8_int8** (25/32, p=0.002) and **+0.62 dB at w4a4** (22/32, p=0.05) |
 | 5 | one pass per block | sequential propagation by default | the reference implementation (`llama.py`) re-runs the layer per group and replaces weights in place, so later groups see the quantized prefix. Measured: 32-prompt mean 15.33 vs 14.46 for one-shot |
 
 `--per-block` (prompts per calibration group) is ours; the reference uses 128
@@ -40,7 +40,7 @@ cost 5 dB (documented in `04-ptq.md`). Differences:
 |---|---|---|---|
 | 1 | block size = codebook size (4 for D4) | block size 1 | our `quantize_block` handles one column; int8 has no lattice codebook |
 | 2 | `actorder` via greedy coordinate descent inside the loop | static sort by descending `diag(H)` before the loop | the greedy variant was not implemented; the static sort is QuIP's LDLQ-RG first half. At 8 bits it measured slightly worse (16.15 vs 16.57), so it is off by default |
-| 3 | incoherence processing (random/Hadamard rotations) as part of QuIP | the format's own rotation (`int8_convrot`) | the rotation belongs to the format so the checkpoint can describe it; LDLQ sees only the rotated weight |
+| 3 | incoherence processing (random/Hadamard rotations) as part of QuIP | the format's own rotation (`int8_tensorwise`) | the rotation belongs to the format so the checkpoint can describe it; LDLQ sees only the rotated weight |
 
 ## GPTAQ — arXiv:2504.02692
 

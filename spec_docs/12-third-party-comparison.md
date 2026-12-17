@@ -28,7 +28,7 @@ algorithm, not the format.
 
 ## Ours
 
-`int8_convrot` + LDLQ (our best int8 algorithm), rowwise, at `scale: amax` and
+`int8_tensorwise` + LDLQ (our best int8 algorithm), rowwise, at `scale: amax` and
 `scale: percentile` (`p = 0.999995`, the format's own default). Calibration is our
 standard: one prompt per block, 8 sampling steps, ~32k tokens per linear.
 
@@ -127,7 +127,7 @@ prompts, 30 steps at CFG 5:
 * **Calibration schedule is not the cause.** A 30-step calibration instead of 8
   moved it by −0.19 dB (p=0.455).
 * **Per-row scale is worth 7.2 dB** over one scalar per tensor.
-* **act-order helps at int8** (+0.73 dB), unlike at w4a4/w4a8 where it was not
+* **act-order helps at int8** (+0.73 dB), unlike at w4a4/asym_w4a8_int8 where it was not
   significant and flipped sign with width.
 
 The honest caveat: 16 prompts cannot resolve differences below roughly 1.5 dB.

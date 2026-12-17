@@ -28,15 +28,11 @@ def _ours():
         if type(get_type(n)).__module__.startswith("ditquant.quant_type")
         and not getattr(get_type(n), "offline", False)
     ]
-from ditquant.quant_type.base import QuantContext, UnsupportedError
+from ditquant.quant_type.base import QuantContext
 
 ALGOS = ("gptq", "ldlq", "gptaq")
-# Uniform 5/6-bit storage keeps no level table, and the reconstruction we can
-# build does not reproduce the kernel's own quantization, so these are refused
-# with a reason rather than run on a grid the checkpoint does not use.
-REFUSED = {"w5a8", "w6a8"}
 # 256 is a multiple of every block/group/rotation size in the tree (ROT 256,
-# w4a8 GROUP 16, mxfp8/nvfp4 BLOCK 32).
+# asym_w4a8_int8 GROUP 16, mxfp8/nvfp4 BLOCK 32).
 K, N, T = 256, 48, 256
 
 
@@ -72,10 +68,6 @@ def test_format_runs_algorithm(name, algo):
     rtn = qtype.quantize(w.cuda(), ctx).dequantize().float().cpu()
 
     extra = {"dXXT": dXXT} if algo == "gptaq" else None
-    if name in REFUSED:
-        with pytest.raises(UnsupportedError):
-            _quantize(w.cuda(), qtype, ctx, "layer", {"layer": H}, cfg, "cuda", True, extra)
-        return
     qt = _quantize(w.cuda(), qtype, ctx, "layer", {"layer": H}, cfg, "cuda", True, extra)
     got = qt.dequantize().float().cpu()
 
@@ -94,10 +86,6 @@ def test_grid_step_is_a_real_step(name):
     w, _, _ = _case()
     qtype = get_type(name)
     ctx = QuantContext(scale="amax", algorithm="gptq")
-    if name in REFUSED:
-        with pytest.raises(UnsupportedError):
-            qtype.freeze(w.cuda(), ctx)
-        return
     grid = qtype.freeze(w.cuda(), ctx)
     step = qtype.grid_step(grid)
     if step is None:
@@ -109,13 +97,14 @@ def test_grid_step_is_a_real_step(name):
     assert step <= float(w.abs().max()) * 2.0, f"{name}: step {step} exceeds the weight range"
 
 
-@pytest.mark.parametrize("name", ["w3a8", "w4a8"])
+@pytest.mark.parametrize("name", ["w3a8_int8", "asym_w4a8_int8", "w5a8_int8", "w6a8_int8"])
 def test_frozen_grid_reproduces_the_kernel(name):
     """Rounding on our frozen grid must agree with the kernel's own quantizer.
 
-    5/6-bit storage has no stored codebook, so `freeze` reconstructs a uniform
-    one. If that reconstruction were wrong the loop would optimise against a grid
-    the checkpoint does not use, and every algorithm result would be fiction.
+    5/6-bit storage has no stored codebook, so `freeze` supplies the uniform
+    level table the kernel decodes (`_uniform_table`). If that table were wrong
+    the loop would optimise against a grid the checkpoint does not use, and
+    every algorithm result would be fiction.
     """
     if not torch.cuda.is_available():
         pytest.skip("needs cuda for comfy_kitchen")

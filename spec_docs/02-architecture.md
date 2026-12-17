@@ -90,14 +90,12 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 | policy | comfy format | scale | algorithm | notes |
 |---|---|---|---|---|
 | `float8_e4m3fn` / `float8_e5m2` | same | amax/mse/percentile | rtn/gptq family | scale injection possible |
-| `int8_tensorwise` | int8_tensorwise | ditto | rtn/gptq family | |
-| `int8_rowwise` | int8_tensorwise | ditto | rtn/gptq family | amax delegated to ck, otherwise three local lines |
-| `int8_convrot` | int8_tensorwise + convrot | ditto | rtn/gptq family | per_channel(rowwise) + rotation |
+| `int8_tensorwise` | int8_tensorwise | ditto | rtn/gptq family | defaults: rowwise scale + 256 ConvRot; options `per_channel`, `convrot`, `convrot_groupsize` |
 | `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | block scale handled by the kernel, `algo_block=16` |
 | `mxfp8` | mxfp8 | amax/none | rtn/gptq family | E8M0, `algo_block=32` |
-| `convrot_w4a4` | convrot_w4a4 | amax/none | rtn/gptq family | |
-| `w3a8` / `w4a8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=16` |
-| `w5a8` / `w6a8` | w5a8_int8 / w6a8_int8 | amax/none | rtn only | uniform storage: no level table |
+| `convrot_w4a4` | convrot_w4a4 | amax/none | rtn/gptq family | option `convrot_groupsize` (default 256) |
+| `w3a8_int8` / `asym_w4a8_int8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=group_size`; options `group_size` (16), `convrot_groupsize` (256) |
+| `w5a8_int8` / `w6a8_int8` | w5a8_int8 / w6a8_int8 | amax/none | rtn/gptq family | uniform storage: `freeze` builds the -L..L level table, no codebook stored |
 | `awq_w4a16` / `svdquant_w4a4` / `mxfp4` | — | — | — | **Not implemented**. Only the name is registered, so the config fails with a reason (`quant_type/offline.py`) |
 
 ## Error policy
@@ -105,9 +103,8 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 | situation | handling |
 |---|---|
 | `mxfp8` + `scale: mse` | validation error ("block scale is decided by the kernel") |
-| `w5a8`/`w6a8` + `algorithm: gptq` family | validation error (uniform storage: no grid to freeze) |
 | offline format | validation error (with reason) |
-| `w4a8` + `options.symmetric: false` | validation error (ComfyUI does not use correction) |
+| `asym_w4a8_int8` + `options.symmetric: false` | validation error (ComfyUI does not use correction) |
 | K not divisible by the rotation group (256) | runtime error (includes layer name) |
 | 3D tensor / non-quantizable dtype | keep original + one warning |
 | already-quantized input (no `--requantize`) | error |

@@ -1,8 +1,8 @@
-# z_image_turbo, int8_convrot, GPTAQ sequential, alpha 1.0; native 8 steps, cfg 1.0 (CFG-free), 1024 px.
+# z_image_turbo, int8_tensorwise, GPTAQ sequential, alpha 1.0; native 8 steps, cfg 1.0 (CFG-free), 1024 px.
 scale: amax
 scope: ["layers"]  # noise_refiner / context_refiner stay in their source dtype
 rules:
-  - {match: ["adaLN_modulation.0", "attention.out", "attention.qkv", "feed_forward"], policy: "int8_convrot"}
+  - {match: ["adaLN_modulation.0", "attention.out", "attention.qkv", "feed_forward"], policy: "int8_tensorwise"}
 algorithm: gptaq
 calibration:
   mode: sequential

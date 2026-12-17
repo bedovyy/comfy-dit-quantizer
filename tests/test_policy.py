@@ -62,7 +62,7 @@ class ResolveTest(unittest.TestCase):
         p = plan(
             scale="amax",
             algorithm="rtn",
-            rules=[{"match": [""], "policy": "int8_rowwise", "scale": "mse", "algorithm": "gptq"}],
+            rules=[{"match": [""], "policy": "int8_tensorwise", "scale": "mse", "algorithm": "gptq"}],
         )
         _, ctx, _ = p.resolve("blocks.1.mlp")
         self.assertEqual((ctx.scale, ctx.algorithm), ("mse", "gptq"))

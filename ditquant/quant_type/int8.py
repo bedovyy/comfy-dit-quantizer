@@ -1,4 +1,10 @@
-"""INT8: tensorwise, rowwise, rowwise+convrot (all stored as comfy `int8_tensorwise`)."""
+"""INT8: one container format (`int8_tensorwise`) with optional rowwise scale and ConvRot.
+
+comfy_kitchen has a single int8 layout: the scale shape decides tensorwise
+(scalar) vs rowwise ([N,1]) and `convrot` decides the rotation. The measured
+best configuration — rowwise scale + 256-wide ConvRot — is the default here;
+the other combinations are experimental policy options.
+"""
 from __future__ import annotations
 
 import torch
@@ -18,13 +24,36 @@ def _flat(scale: torch.Tensor) -> torch.Tensor:
     return scale.reshape(-1) if scale.numel() > 1 else scale.reshape(())
 
 
-class _INT8(QuantType):
+@register
+class Int8Tensorwise(QuantType):
+    name = "int8_tensorwise"
+    comfy_format = "int8_tensorwise"
     algorithms = frozenset({"rtn", "gptq"})
-    convrot = False
-    percentile_p = 0.99999
+
+    # Experimental knobs; the defaults are the measured configuration.
+    def _per_channel(self, ctx: QuantContext) -> bool:
+        return bool(ctx.opt("per_channel", True))
+
+    def _convrot(self, ctx: QuantContext) -> bool:
+        return bool(ctx.opt("convrot", True))
 
     def _gs(self, ctx: QuantContext) -> int:
         return int(ctx.opt("convrot_groupsize", 256))
+
+    def _p(self, ctx: QuantContext) -> float:
+        # The rotation already flattens the outliers, so clip almost nothing.
+        return 0.999995 if self._convrot(ctx) else 0.99999
+
+    def rotation(self, k, ctx):
+        if not self._convrot(ctx):
+            return None
+        gs = self._gs(ctx)
+        if k % gs:
+            raise UnsupportedError(f"{self.name}: in_features {k} not divisible by {gs}")
+        return convrot_matrix(k, gs)
+
+    def supports_shape(self, n, k, ctx):
+        return k % self._gs(ctx) == 0 if self._convrot(ctx) else True
 
     def _params(self, w, s, ctx):
         return TensorWiseINT8Layout.Params(
@@ -32,7 +61,7 @@ class _INT8(QuantType):
             orig_dtype=w.dtype,
             orig_shape=tuple(w.shape),
             is_weight=True,
-            convrot=self.convrot,
+            convrot=self._convrot(ctx),
             convrot_groupsize=self._gs(ctx),
         )
 
@@ -54,81 +83,39 @@ class _INT8(QuantType):
         )
         return QuantizedTensor(q, "TensorWiseINT8Layout", params).dequantize()
 
-
-@register
-class Int8Tensorwise(_INT8):
-    name = "int8_tensorwise"
-    comfy_format = "int8_tensorwise"
-
     def make_scale(self, w, ctx):
-        return resolve(w, ctx.scale, MAXV, _qd, p=self.percentile_p)
-
-    def quantize(self, w, ctx, *, scale=None, prepared=False):
-        s = self.make_scale(w, ctx) if scale is None else scale
-        q, params = TensorWiseINT8Layout.quantize(w, scale=s)
-        return QuantizedTensor(q, "TensorWiseINT8Layout", params)
-
-    def quantize_block(self, w, scale, col=None):
-        return _qd(w, _flat(scale))
-
-
-@register
-class Int8Rowwise(_INT8):
-    name = "int8_rowwise"
-    comfy_format = "int8_tensorwise"
-
-    def make_scale(self, w, ctx):
-        return resolve(w, ctx.scale, MAXV, _qd, dim=1, p=self.percentile_p).unsqueeze(1)
-
-    def quantize(self, w, ctx, *, scale=None, prepared=False):
-        if scale is None and ctx.scale == "amax":
-            # ck computes the same absmax/127 scale; keep the fast path.
-            q, params = TensorWiseINT8Layout.quantize(w, per_channel=True)
-            return QuantizedTensor(q, "TensorWiseINT8Layout", params)
-        s = self.make_scale(w, ctx) if scale is None else scale
-        return self._local(w, s, ctx)
-
-    def quantize_block(self, w, scale, col=None):
-        return _qd(w, _flat(scale))
-
-
-@register
-class Int8Convrot(_INT8):
-    name = "int8_convrot"
-    comfy_format = "int8_tensorwise"
-    convrot = True
-    # The rotation already flattens the outliers, so clip almost nothing.
-    percentile_p = 0.999995
-
-    def rotation(self, k, ctx):
-        gs = self._gs(ctx)
-        if k % gs:
-            raise UnsupportedError(f"int8_convrot: in_features {k} not divisible by {gs}")
-        return convrot_matrix(k, gs)
-
-    def supports_shape(self, n, k, ctx):
-        return k % self._gs(ctx) == 0
-
-    def comfy_conf(self, qt):
-        gs = getattr(getattr(qt, "_params", None), "convrot_groupsize", 256)
-        return {"format": self.comfy_format, "convrot": True, "convrot_groupsize": int(gs)}
-
-    def make_scale(self, w, ctx):
-        return resolve(w, ctx.scale, MAXV, _qd, dim=1, p=self.percentile_p).unsqueeze(1)
+        dim = 1 if self._per_channel(ctx) else None
+        s = resolve(w, ctx.scale, MAXV, _qd, dim=dim, p=self._p(ctx))
+        return s.unsqueeze(1) if dim is not None else s
 
     def quantize(self, w, ctx, *, scale=None, prepared=False):
         if prepared:
             s = self.make_scale(w, ctx) if scale is None else scale
             return self._local(w, s, ctx)
         if scale is None and ctx.scale == "amax":
-            q, params = TensorWiseINT8Layout.quantize(
-                w, per_channel=True, convrot=True, convrot_groupsize=self._gs(ctx)
-            )
+            # ck computes the same absmax scale; keep its fast paths.
+            if self._convrot(ctx):
+                q, params = TensorWiseINT8Layout.quantize(
+                    w, per_channel=self._per_channel(ctx), convrot=True,
+                    convrot_groupsize=self._gs(ctx),
+                )
+            elif self._per_channel(ctx):
+                q, params = TensorWiseINT8Layout.quantize(w, per_channel=True)
+            else:
+                q, params = TensorWiseINT8Layout.quantize(w, scale=self.make_scale(w, ctx))
             return QuantizedTensor(q, "TensorWiseINT8Layout", params)
-        a = self.rotation(w.shape[1], ctx)
-        w = w @ a.to(w.device, w.dtype)
+        if self._convrot(ctx):
+            a = self.rotation(w.shape[1], ctx)
+            w = w @ a.to(w.device, w.dtype)
         s = self.make_scale(w, ctx) if scale is None else scale
         return self._local(w, s, ctx)
 
     def quantize_block(self, w, scale, col=None):
         return _qd(w, _flat(scale))
+
+    def comfy_conf(self, qt):
+        p = getattr(qt, "_params", None)
+        if getattr(p, "convrot", False):
+            gs = getattr(p, "convrot_groupsize", 256)
+            return {"format": self.comfy_format, "convrot": True, "convrot_groupsize": int(gs)}
+        return {"format": self.comfy_format}

@@ -48,7 +48,7 @@ class _Model:
 
 def _group(names=("q", "k", "out", "w1", "w2"), k: int = 8):
     return [
-        (f"blocks.0.{n}", f"blocks.0.{n}.weight", "int8_convrot", {}, (k, k))
+        (f"blocks.0.{n}", f"blocks.0.{n}.weight", "int8_tensorwise", {}, (k, k))
         for n in names
     ]
 
@@ -147,7 +147,7 @@ def test_shipped_anima_yaml_places_every_anima_layer():
     ]
     arch, name = st.load_arch("anima-turbo")
     assert name == "anima.yaml"
-    group = [(n, n + ".weight", "int8_convrot", {}, (8, 8)) for n in names]
+    group = [(n, n + ".weight", "int8_tensorwise", {}, (8, 8)) for n in names]
     got, source = st.split_stages(group, arch=arch)
     assert source == "yaml"
     assert len(got) == 6

@@ -68,13 +68,13 @@ def main() -> int:
     ap.add_argument("--algorithm", help="override the config's algorithm (default gptq)")
     ap.add_argument("--scale", help="override the config's scale (default amax)")
     ap.add_argument("--block", type=int, help="override the config's block (default 128)")
-    ap.add_argument("--policy", help="quant format to time (default int8_convrot)")
+    ap.add_argument("--policy", help="quant format to time (default int8_tensorwise)")
     args = ap.parse_args()
 
     # Profiling the wrong path is worse than not profiling, so the settings come
     # from the same config the build reads -- including the format and the
     # algorithm knobs, which change both the cost and the code that runs.
-    policy, algo, scale = "int8_convrot", "gptq", "amax"
+    policy, algo, scale = "int8_tensorwise", "gptq", "amax"
     options: dict = {}
     knobs = {"block": 128, "damp": 0.01, "alpha": 1.0,
              "carry": True, "actorder": False, "trust": True}

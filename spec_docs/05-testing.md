@@ -96,7 +96,7 @@ cos 0.9823, rel_rmse 1.33e-01.
 | 12 formats, synthetic tensors | all pass. w6(33.7) > w5(27.9) > w4(22.8) > w3(16.5) dB |
 | convrot effect | rel_max 0.0220 → 0.0082 (vs rowwise) |
 | full-model nvfp4 | 2.4s, 1.17GB, 516 layers |
-| ComfyUI load | fp8 / int8_rowwise / int8_convrot / nvfp4 / mxfp8 / w4a8 **6/6 OK** |
+| ComfyUI load | fp8 / int8_tensorwise (rowwise) / int8_tensorwise (rowwise+convrot) / nvfp4 / mxfp8 / asym_w4a8_int8 **6/6 OK** |
 | metadata container | OK (32 modules recognized) |
 | requantize fp8→nvfp4 | OK, SQNR 21.30 (direct 21.38) |
 | GPTQ | NMSE −11%, load OK |
@@ -115,4 +115,5 @@ cos 0.9823, rel_rmse 1.33e-01.
 - `latent_image` in `comfy.sample.sample` is a tensor (in this version). Passing a dict gives an `is_nested` error.
 - The dtype for `load_diffusion_model` is passed via `model_options={"dtype": ...}`.
 - Hook layer names differ from checkpoint keys (the `model.diffusion_model.` prefix). Use suffix matching.
-- `ck.quantize_int8_rowwise` returns scales as [N,1] and does not accept external scales.
+- `ck.quantize_int8_rowwise` returns scales as [N,1] and does not accept external
+  scales; only `quantize_int8_tensorwise` takes a `scale` argument.

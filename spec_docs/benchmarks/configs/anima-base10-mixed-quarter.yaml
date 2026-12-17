@@ -4,7 +4,7 @@ scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
   - {match: ["blocks.0.", "blocks.27.", "adaln_modulation", ".1.mlp", ".2.mlp", ".3.mlp"], policy: "keep"}  # bf16 exemptions
   - {match: ["blocks\\.(1|5|9|13|17|21|25)\\."], regex: true, policy: "convrot_w4a4"}  # blocks 1,5,9,...,25: 4-bit activations
-  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
+  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_tensorwise"}
 algorithm: ldlq
 calibration:
   cfg: 1.0  # measured CFG-free

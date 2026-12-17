@@ -43,7 +43,7 @@ def _cfg(**cal):
     return parse(
         {
             "algorithm": "ldlq",
-            "rules": [{"match": ["q_proj", ".mlp"], "policy": "int8_convrot"}],
+            "rules": [{"match": ["q_proj", ".mlp"], "policy": "int8_tensorwise"}],
             "calibration": cal,
         },
         "t",
@@ -54,7 +54,7 @@ def _cfg_extras(**cal):
     return parse(
         {
             "algorithm": "ldlq",
-            "rules": [{"match": ["adaln_modulation"], "policy": "int8_convrot"}],
+            "rules": [{"match": ["adaln_modulation"], "policy": "int8_tensorwise"}],
             "calibration": cal,
         },
         "t",
@@ -148,7 +148,7 @@ def test_the_key_ignores_the_rules_and_the_algorithm(tmp_path):
     base = _identity(src)["key"]
     narrow = parse(
         {"algorithm": "gptq",
-         "rules": [{"match": ["q_proj"], "policy": "int8_convrot"}]},
+         "rules": [{"match": ["q_proj"], "policy": "int8_tensorwise"}]},
         "t",
     )
     assert _identity(src, narrow)["key"] == base
@@ -260,7 +260,7 @@ def test_a_bundle_with_no_hessians_is_valid_when_every_target_is_nonlinear(tmp_p
     table = "net.blocks.0.mlp.table"
     src = _checkpoint(tmp_path / "m.safetensors", LAYERS + [table])
     cfg = parse({"algorithm": "ldlq", "default": "keep",
-                 "rules": [{"match": ["table"], "policy": "int8_convrot"}]}, "t")
+                 "rules": [{"match": ["table"], "policy": "int8_tensorwise"}]}, "t")
     ident = bundle_identity(cfg, str(src))
     assert ident["shapes"] == {table: (256, 256)}
     verify_bundle({**ident, "layers": [], "nonlinear": [table]}, ident)

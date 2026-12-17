@@ -26,10 +26,10 @@ worth cleaning up:
 
 ## 2. What the formats cost and buy
 
-Measured bits per weight from the written bundles: `int8_convrot` 8.02, `w4a8`
+Measured bits per weight from the written bundles: `int8_tensorwise` 8.02, `asym_w4a8_int8`
 6.02, `w4a4` 4.52.
 
-The premise in the request holds and it decides the objective: int8 and w4a8 both
+The premise in the request holds and it decides the objective: int8 and asym_w4a8_int8 both
 run 8-bit activations, so they take the same tensor-core path and differ only in
 bytes. w4a4 and nvfp4 run 4-bit activations, which is the only way to get compute
 back. So the allocation problem is not "which format is best" but "which layers
@@ -41,9 +41,9 @@ can afford 4-bit activations".
 
 | format, mode | rtn | gptq | ldlq | gptaq |
 |---|---|---|---|---|
-| int8_convrot, global | -- | **16.17** | 15.89 | not implemented (the plan validator refuses it) |
-| int8_convrot, sequential | 14.96 | 15.46 | 14.88 | 15.23 at α=1.0, **15.44** at α=0.5 |
-| w4a8, sequential | 7.72 | **8.77** | 8.70 | 7.96 |
+| int8_tensorwise, global | -- | **16.17** | 15.89 | not implemented (the plan validator refuses it) |
+| int8_tensorwise, sequential | 14.96 | 15.46 | 14.88 | 15.23 at α=1.0, **15.44** at α=0.5 |
+| asym_w4a8_int8, sequential | 7.72 | **8.77** | 8.70 | 7.96 |
 | w4a4, sequential | 5.76 | 6.33 | **6.49** | 5.82 |
 
 Every row is the same measurement: 32-prompt final-step SNR against bf16,
@@ -60,15 +60,15 @@ beaten at the tail.
 Two things to carry into the plan:
 
 - **At 4 bits the algorithm still matters, and the winner changes with the
-  format.** w4a8: gptq 8.77, ldlq 8.70, gptaq 7.96, rtn 7.72. w4a4: ldlq 6.49,
+  format.** asym_w4a8_int8: gptq 8.77, ldlq 8.70, gptaq 7.96, rtn 7.72. w4a4: ldlq 6.49,
   gptq 6.33, gptaq 5.82, rtn 5.76. "Use the strongest algorithm" is wrong; the
   algorithm is part of the search space and has to be chosen per format. The
   earlier claim that GPTQ and GPTAQ lose to plain rounding at 4 bits was from
   the old run and no longer holds.
-- **w4a8 is not a useful format for this model** at 1024px/8 steps: 8.77 dB
+- **asym_w4a8_int8 is not a useful format for this model** at 1024px/8 steps: 8.77 dB
   against int8's 15.46. If a mixed configuration is going to work, the low-bit
   candidate has to be 4-bit activations to earn its keep, which makes w4a4 and
-  nvfp4 the interesting ones and w4a8 a dead end.
+  nvfp4 the interesting ones and asym_w4a8_int8 a dead end.
 
 ## 4. How to decide automatically
 

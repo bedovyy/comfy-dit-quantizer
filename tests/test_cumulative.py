@@ -48,7 +48,7 @@ def _cfg(prompts: Path, **extra):
     return parse(
         {
             "algorithm": "ldlq",
-            "rules": [{"match": ["q_proj", ".mlp"], "policy": "int8_convrot"}],
+            "rules": [{"match": ["q_proj", ".mlp"], "policy": "int8_tensorwise"}],
             "calibration": {
                 "prompts": str(prompts),
                 "steps": 2,
@@ -65,7 +65,7 @@ def _cfg_extras(prompts: Path):
     return parse(
         {
             "algorithm": "ldlq",
-            "rules": [{"match": ["adaln_modulation"], "policy": "int8_convrot"}],
+            "rules": [{"match": ["adaln_modulation"], "policy": "int8_tensorwise"}],
             "calibration": {
                 "prompts": str(prompts),
                 "steps": 2,

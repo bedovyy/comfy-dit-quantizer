@@ -1,10 +1,10 @@
-# Anima Turbo preset: int8_convrot + LDLQ; measured v1.2b: 16.72 dB, 1.62x faster than bf16.
+# Anima Turbo preset: int8_tensorwise + LDLQ; measured v1.2b: 16.72 dB, 1.62x faster than bf16.
 # The hand-written keep list is 0.88 dB worse and 0.23 GB bigger (spec_docs/14-keep-list.md).
 scale: amax
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
   - {match: ["adaln_modulation"], policy: "keep"}  # worth 4.4 dB
-  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_convrot"}
+  - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_tensorwise"}
 algorithm: ldlq
 calibration:
   mode: sequential  # as measured (per_block 2); global: ~5 min vs 26, 15.89 vs 14.88 dB ldlq (docs/calibration.md)

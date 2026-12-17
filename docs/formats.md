@@ -1,30 +1,27 @@
 # Formats
 
 A policy name is both the quantizer to run and the format ComfyUI will pick at
-inference. The name encodes the widths: `w4a8` is 4-bit weights, 8-bit
-activations. This tool writes weights only — the activation width is what the
-kernel does with them.
+inference. The name is the `comfy_quant` format string itself: `asym_w4a8_int8`
+is 4-bit weights, 8-bit activations. This tool writes weights only — the
+activation width is what the kernel does with them.
 
-## The twelve policies
+## The ten policies
 
 | policy | written as | W/A | scales | algorithms | notes |
 |---|---|---|---|---|---|
 | `convrot_w4a4` | `convrot_w4a4` | 4/4 | amax, none | rtn, gptq | Rotation before 4-bit quantization. Runs on the INT8 compute path — see below. |
 | `float8_e4m3fn` | `float8_e4m3fn` | 8/8 | amax, mse, percentile | rtn, gptq | FP8 with 3 mantissa bits; the safer of the two FP8s. |
 | `float8_e5m2` | `float8_e5m2` | 8/8 | amax, mse, percentile | rtn, gptq | FP8 with 2 mantissa bits; more range, less precision. |
-| `int8_convrot` | `int8_tensorwise` | 8/8 | amax, mse, percentile | rtn, gptq | int8 with a rotation applied first. The fastest thing measured on Anima. |
-| `int8_rowwise` | `int8_tensorwise` | 8/8 | amax, mse, percentile | rtn, gptq | One scale per output row. The usual int8 baseline. |
-| `int8_tensorwise` | `int8_tensorwise` | 8/8 | amax, mse, percentile | rtn, gptq | One scale for the whole tensor. Cheapest to store, most exposed to outliers. |
+| `int8_tensorwise` | `int8_tensorwise` | 8/8 | amax, mse, percentile | rtn, gptq | Rowwise scale plus a 256-wide ConvRot: the fastest thing measured on Anima. |
 | `mxfp8` | `mxfp8` | 8/8 | amax, none | rtn, gptq | MXFP8: 8-bit with a shared exponent per 32 values. |
 | `nvfp4` | `nvfp4` | 4/4 | amax, mse, percentile | rtn, gptq | NVFP4: 4-bit with an FP8 scale per 16 values. |
-| `w3a8` | `w3a8_int8` | 3/8 | amax, none | rtn, gptq | 3-bit codes on an 8-level Lloyd-Max codebook, int8 activations. |
-| `w4a8` | `asym_w4a8_int8` | 4/8 | amax, none | rtn, gptq | 4-bit codes on a 16-level codebook, int8 activations. |
-| `w5a8` | `w5a8_int8` | 5/8 | amax, none | rtn | Uniform 5-bit storage: no codebook, so no grid to run GPTQ against. |
-| `w6a8` | `w6a8_int8` | 6/8 | amax, none | rtn | Uniform 6-bit storage, same reason. |
+| `w3a8_int8` | `w3a8_int8` | 3/8 | amax, none | rtn, gptq | 3-bit codes on an 8-level Lloyd-Max codebook, int8 activations. |
+| `asym_w4a8_int8` | `asym_w4a8_int8` | 4/8 | amax, none | rtn, gptq | 4-bit codes on a 16-level codebook, int8 activations. |
+| `w5a8_int8` | `w5a8_int8` | 5/8 | amax, none | rtn, gptq | Uniform 5-bit storage: codes decode to the integers -15..15, no codebook. |
+| `w6a8_int8` | `w6a8_int8` | 6/8 | amax, none | rtn, gptq | Uniform 6-bit storage: codes decode to -31..31, no codebook. |
 
-Three policies write the same `int8_tensorwise` container format and differ only
-in how the scale is computed and whether a rotation is applied first:
-`int8_convrot`, `int8_rowwise`, `int8_tensorwise`.
+`int8_tensorwise` is the only int8 policy, and the same name as the container
+format ComfyUI loads: one scale per output row plus a 256-wide ConvRot.
 
 ## Reading the columns
 
@@ -36,13 +33,17 @@ has no free scale to search (the block exponent is the scale).
 format can take Hessian-based error feedback; `ldlq` and `gptaq` are GPTQ
 variants and are accepted wherever `gptq` is.
 
-`w5a8` and `w6a8` refuse anything but `rtn` at validation time. The GPTQ loop
-needs `freeze()` to hand back the exact levels the kernel decodes each code to;
-3- and 4-bit have a codebook for that, 5- and 6-bit are uniform and the decode
-convention lives in the kernel, not in readable Python. Guessing it would produce
-a checkpoint that is wrong without failing, so the names stay `rtn`.
+`w5a8_int8` and `w6a8_int8` carry no codebook in the checkpoint: the kernel decodes a
+uniform code as `q - 2^(bits-1)`, giving the integers -15..15 (5-bit) or
+-31..31 (6-bit). comfy_kitchen's eager decoder (`backends/eager/w4a8_int8.py`)
+multiplies that level by `s_rel`, rounds to the int8 grid and applies
+`s_channel` — the same arithmetic the codebook path does. `freeze()` builds
+that uniform table for the loop (level index + 1 is the stored code) and the
+written layer still has no `weight_codebook`, which ComfyUI rejects for 5/6-bit.
+`tests/test_algo_all_types.py` checks that rounding on the frozen grid
+reproduces the kernel's own quantizer for all four widths.
 
-Formats with a fixed group size (`mxfp8` 32, `nvfp4`/`w3a8`–`w6a8` 16) run GPTQ
+Formats with a fixed group size (`mxfp8` 32, `nvfp4`/`w3a8_int8`–`w6a8_int8` 16) run GPTQ
 error feedback inside that group. `block` in the calibration section is a
 separate knob for the formats that do not fix one.
 
@@ -50,7 +51,7 @@ separate knob for the formats that do not fix one.
 
 Three names are registered but **not implemented**. A config that uses one fails
 at validation with the reason, instead of leaving the layer in bf16 and saying
-nothing. `--policy` offers the twelve above; naming a reserved one is rejected.
+nothing. `--policy` offers the ten above; naming a reserved one is rejected.
 
 | name | why it is not producible |
 |---|---|
@@ -60,7 +61,7 @@ nothing. `--policy` offers the twelve above; naming a reserved one is rejected.
 
 ## What ComfyUI will load
 
-All twelve write a format the target ComfyUI build has an entry for in
+All ten write a format the target ComfyUI build has an entry for in
 `comfy/quant_ops.py`:
 
 ```
@@ -89,10 +90,9 @@ real reason to use them; it is not a speed argument.
 
 ## Picking one
 
-- **int8, no surprises** — `int8_rowwise`. Baseline quality, 8-bit weights.
-- **int8, faster** — `int8_convrot`. The rotation buys speed on tensor cores at
-  the cost of a per-build rotation pass. Measured 1.51x over bf16 on Anima.
-- **4-bit weights, 8-bit activations** — `w4a8`. The safest step below 8 bits;
+- **int8** — `int8_tensorwise`. Rowwise scale plus a 256-wide rotation: the
+  fastest thing measured on Anima (1.51x over bf16), 8-bit weights.
+- **4-bit weights, 8-bit activations** — `asym_w4a8_int8`. The safest step below 8 bits;
   activations keep their width.
 - **4-bit activations** — `convrot_w4a4` or `nvfp4`. Smaller files, and measured
   slower than int8 on this hardware, so check the speed gate before trading

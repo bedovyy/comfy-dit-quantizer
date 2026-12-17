@@ -1,8 +1,8 @@
-# Flux 2 Klein preset: int8_convrot on both block families; final_layer/time_in/embedders stay bf16.
+# Flux 2 Klein preset: int8_tensorwise on both block families; final_layer/time_in/embedders stay bf16.
 scale: amax
 scope: ["double_blocks.", "single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
 rules:
-  - {match: ["double_blocks", "single_blocks"], policy: "int8_convrot"}  # fused qkv, attention and MLP linears
+  - {match: ["double_blocks", "single_blocks"], policy: "int8_tensorwise"}  # fused qkv, attention and MLP linears
 algorithm: gptq
 calibration:
   mode: sequential  # as measured (spec_docs/benchmarks.md)

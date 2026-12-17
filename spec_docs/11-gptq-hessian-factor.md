@@ -60,7 +60,7 @@ Three things conspired:
    `H⁻¹` is diagonal, its Cholesky factor is diagonal, and both have zero
    off-diagonals — no feedback either way. That is exactly our matrix harness:
    Gaussian `X` with a small perturbation gives a nearly diagonal Hessian, which
-   is why `gptq` came out bit-identical to `rtn` there for w4a8 and only
+   is why `gptq` came out bit-identical to `rtn` there for asym_w4a8_int8 and only
    marginally different elsewhere. The harness could not see the bug.
 3. **LDLQ was unaffected**, because it never uses `H⁻¹`: it takes the unit
    lower-triangular factor of `H` (`_unit_lower`) and quantizes last-to-first.
@@ -79,7 +79,7 @@ Every GPTQ and GPTAQ number produced before this fix:
 | run | gptq | gptaq | rtn (control) |
 |---|---|---|---|
 | int8, 32p | 15.33 | 14.66 | 14.55 |
-| w4a8 v2, 32p | 7.66 | 7.71 | 7.65 |
+| asym_w4a8_int8 v2, 32p | 7.66 | 7.71 | 7.65 |
 | w4a4, 32p | 5.16 | 5.09 | 5.84 |
 
 The RTN and LDLQ numbers stand: neither touches `H⁻¹`. The `gptaq` column also
@@ -101,9 +101,9 @@ The earlier claim that activation precision explains the ladder was wrong as
 stated, because int8 in this stack is **W8A8**, not weight-only:
 `int8_linear` "quantizes x dynamically per-row". So:
 
-* int8 → w4a8 changes only the weight width (8→4) and the algorithms fall from a
+* int8 → asym_w4a8_int8 changes only the weight width (8→4) and the algorithms fall from a
   win to a tie,
-* w4a8 → w4a4 changes only the activation width (8→4) and they fall from a tie to
+* asym_w4a8_int8 → w4a4 changes only the activation width (8→4) and they fall from a tie to
   a loss.
 
 Two separate steps, and the first one is weight-side. With the factor fixed, both
@@ -137,19 +137,19 @@ re-run.
 
 ## Next
 
-1. ~~Re-run w4a8 and w4a4 with the fixed factor, RTN as the control.~~ **Done.**
-   The factor alone changed nothing (w4a8 +0.16 dB, 17/32, p=0.86; w4a4 still
+1. ~~Re-run asym_w4a8_int8 and w4a4 with the fixed factor, RTN as the control.~~ **Done.**
+   The factor alone changed nothing (asym_w4a8_int8 +0.16 dB, 17/32, p=0.86; w4a4 still
    −0.80 dB, 6/32, p=0.0005). It was correct but it was not the cause.
 2. ~~Re-measure `carry` and `algo_block` on the corrected factor.~~ **`carry` done,
    and it is the answer.** With the factor, cross-block propagation is worth
-   **+1.42 dB at w4a8** (25/32, p=0.002, CI [+0.67,+2.16]) and **+0.62 dB at w4a4**
+   **+1.42 dB at asym_w4a8_int8** (25/32, p=0.002, CI [+0.67,+2.16]) and **+0.62 dB at w4a4**
    (22/32, p=0.05, CI [+0.11,+1.13]). That moves GPTQ from below RTN to above it
-   at both widths, and to a statistical tie with LDLQ (+0.49 dB w4a8 p=0.60;
+   at both widths, and to a statistical tie with LDLQ (+0.49 dB asym_w4a8_int8 p=0.60;
    +0.20 dB w4a4 p=0.22). It is now on by default. `algo_block` is still unmeasured
    on its own.
 3. `act-order` was measured at both widths and does **not** earn a default: +0.45 dB
-   at w4a4 (p=0.60) but −0.41 dB at w4a8 (p=0.38). The sign flips with width, which
-   fits the mechanism — w4a8's scale is per 16-column group, so permuting columns
+   at w4a4 (p=0.60) but −0.41 dB at asym_w4a8_int8 (p=0.38). The sign flips with width, which
+   fits the mechanism — asym_w4a8_int8's scale is per 16-column group, so permuting columns
    scatters a block across group boundaries, while w4a4's scale is per row and is
    indifferent. Kept as an option, off by default.
 4. GPTAQ's `alpha` was 0.25, borrowed from gptqmodel's `alpha` — which is the AWQ

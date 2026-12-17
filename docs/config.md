@@ -31,7 +31,7 @@ rules:
     regex: true
     algorithm: gptq
   - match: [".mlp"]
-    policy: int8_rowwise
+    policy: int8_tensorwise
 ```
 
 | key | required | meaning |
@@ -66,8 +66,8 @@ Two limits hold regardless of the config, because they are properties of the
 kernels rather than taste:
 
 - the weight must be 2-D;
-- `in_features` must divide the format's block (256 for `int8_convrot`,
-  `convrot_w4a4` and the `w4a8` family, 32 for `mxfp8`; `nvfp4` pads instead).
+- `in_features` must divide the format's block (256 for `int8_tensorwise`,
+  `convrot_w4a4` and the `asym_w4a8_int8` family, 32 for `mxfp8`; `nvfp4` pads instead).
 
 Everything else is a default that a rule can override:
 
@@ -196,7 +196,7 @@ rules:
             "self_attn.output_proj"]
     policy: convrot_w4a4
   - match: [".mlp"]
-    policy: int8_rowwise
+    policy: int8_tensorwise
 
 calibration:
   mode: global

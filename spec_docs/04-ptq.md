@@ -135,10 +135,10 @@ Calibration 8.4 min / bundle 13.2GB. Full-model GPTQ 82 s.
 
 | variant | NMSE (mean) | median | vs RTN |
 |---|---|---|---|
-| int8_rowwise RTN | 3.430e-05 | 3.037e-05 | — |
-| int8_rowwise GPTQ | 2.618e-05 | 2.400e-05 | **−24%** |
-| int8_convrot RTN | 2.990e-05 | 2.356e-05 | — |
-| int8_convrot GPTQ | **2.536e-05** | 1.829e-05 | **−15%** |
+| int8_tensorwise (convrot off) RTN | 3.430e-05 | 3.037e-05 | — |
+| int8_tensorwise (convrot off) GPTQ | 2.618e-05 | 2.400e-05 | **−24%** |
+| int8_tensorwise (convrot) RTN | 2.990e-05 | 2.356e-05 | — |
+| int8_tensorwise (convrot) GPTQ | **2.536e-05** | 1.829e-05 | **−15%** |
 
 Average NMSE per K:
 
@@ -178,13 +178,13 @@ and the same layer policy. T2 = final latent vs the original.
 
 | policy | algorithm | scale | snr_db | cos |
 |---|---|---|---|---|
-| int8_convrot | gptq | percentile 0.999995 | **39.64** | 0.9974 |
-| int8_convrot | gptq | amax | 39.52 | 0.9964 |
-| int8_convrot | gptq | mse | 36.38 | 0.9926 |
-| int8_convrot | rtn | amax | 35.78 | 0.9937 |
-| int8_rowwise | gptq | amax | 26.77 | 0.9673 |
+| int8_tensorwise (convrot) | gptq | percentile 0.999995 | **39.64** | 0.9974 |
+| int8_tensorwise (convrot) | gptq | amax | 39.52 | 0.9964 |
+| int8_tensorwise (convrot) | gptq | mse | 36.38 | 0.9926 |
+| int8_tensorwise (convrot) | rtn | amax | 35.78 | 0.9937 |
+| int8_tensorwise (convrot off) | gptq | amax | 26.77 | 0.9673 |
 | mxfp8 | rtn | (kernel) | 26.92 | 0.9719 |
-| w4a8 | rtn | (kernel) | 26.69 | 0.9755 |
+| asym_w4a8_int8 | rtn | (kernel) | 26.69 | 0.9755 |
 
 - **Rotation is the biggest variable**: rowwise 26.77 → convrot 39.52 (+12.8dB). Rotation spreads
   outliers out, so per-row amax shrinks.
@@ -194,25 +194,25 @@ and the same layer policy. T2 = final latent vs the original.
   so barely clipping is right. Defaults were set to 0.99999 / convrot 0.999995.
 - **mse is a loss** (36.38): its objective directly reduces per-row weight error, which overlaps with
   GPTQ's output-error correction, and it is actually worse on rotated weights.
-- **mxfp8 / w4a8 are still RTN-only**: `quantize()` builds the scales inside the kernel and accepts no injection.
+- **mxfp8 / asym_w4a8_int8 are still RTN-only**: `quantize()` builds the scales inside the kernel and accepts no injection.
   The Hessian itself is format-independent (XᵀX of the input activations X), so it can be used as-is, but
   GPTQ requires a format-specific fixed-grid quantizer first (v2 item).
 
-## GPTQ for mxfp8 / w4a8 (same conditions, 1024², seed 39)
+## GPTQ for mxfp8 / asym_w4a8_int8 (same conditions, 1024², seed 39)
 
 `freeze()` fixes the grid from the original weights first, and GPTQ only moves within it.
 
 | policy | bits | rtn | gptq |
 |---|---|---|---|
-| int8_convrot | 8 | 35.78 dB | **39.52 dB** |
+| int8_tensorwise | 8 | 35.78 dB | **39.52 dB** |
 | mxfp8 | 8 | 26.92 dB | **30.80 dB** |
-| w4a8 | 4 | 26.69 dB | 24.00 dB |
+| asym_w4a8_int8 | 4 | 26.69 dB | 24.00 dB |
 | convrot_w4a4 | 4 | 21.19 dB | 18.62 dB |
 
 - **mxfp8 works**: it freezes the block (E8M0, 32-element) scales from the original and
   rounds each column to E4M3. Our column quantizer **reproduces ck's RTN bit for bit** (validation error 0.0).
   Re-quantizing GPTQ results with ck leaves the values unchanged (error 0.0) — they are already on the grid.
-- **w4a8 is still a loss**: ck's packer picks the codes and then refits the group scales with ALS
+- **asym_w4a8_int8 is still a loss**: ck's packer picks the codes and then refits the group scales with ALS
   (`_quantize_rotated_w4a8_int8_weight`). So the grid GPTQ assumes is not the grid that gets stored.
   GPTQ only makes sense once there is a packer that accepts fixed scales.
 
@@ -227,7 +227,7 @@ and the same layer policy. T2 = final latent vs the original.
 
 ## v2
 
-- nvfp4/mxfp8/convrot_w4a4/w4a8 GPTQ: needs a format-specific fixed-scale quantizer (ck takes no scale injection)
+- nvfp4/mxfp8/convrot_w4a4/asym_w4a8_int8 GPTQ: needs a format-specific fixed-scale quantizer (ck takes no scale injection)
 - `auto`: auto-promote sensitive layers by Hessian NMSE
 - Sequential propagation (block mode)
 
@@ -236,7 +236,7 @@ and the same layer policy. T2 = final latent vs the original.
 Both 4-bit formats are fully wired for GPTQ now: the codes we store are the ones
 the loop chose (`_pack_codes` / `_pack_int4_row_major`, so no ALS refit stands
 between the two), and a saved checkpoint holds exactly what GPTQ computed
-(w4a8 difference 0.0). Layer by layer the objective still improves -- w4a8
+(asym_w4a8_int8 difference 0.0). Layer by layer the objective still improves -- asym_w4a8_int8
 1.70 -> 1.06%, w4a4 3.22 -> 1.90% output error on blocks.0 -- yet the sampled
 latent ends up further from the original. At 8 bits the same code gains 3.7 and
 3.9 dB, so the loop is not the problem; the 4-bit grid is.
@@ -244,7 +244,7 @@ latent ends up further from the original. At 8 bits the same code gains 3.7 and
 Two levers were measured:
 
 - Carrying each block's error into every later column (`carry=True`) is now the
-  default and is worth **+1.42 dB at w4a8** and **+0.62 dB at w4a4**. The earlier
+  default and is worth **+1.42 dB at asym_w4a8_int8** and **+0.62 dB at w4a4**. The earlier
   "costs 5.8 dB end to end" reading was taken while the loop divided by a dense
   `H⁻¹` rather than the triangular factor `U`; with the wrong divisor the
   cross-block term steered the error the wrong way. See
@@ -254,7 +254,7 @@ Two levers were measured:
   both the caption and the negative prompt, and block-sequential propagation --
   each quantized block feeding the next block's calibration.
 
-## Standing baseline: int8_convrot
+## Standing baseline: int8_tensorwise
 
 This is the format that ships, so it gets measured every time, on both sample
 sets, RTN and GPTQ:
@@ -285,7 +285,7 @@ trusting either sign.
 
 ## Activation width is its own cost
 
-w4a8 and w4a4 hold the same 4-bit weights and differ in the activation
+asym_w4a8_int8 and w4a4 hold the same 4-bit weights and differ in the activation
 quantizer: 26.69 dB for A8 against 21.19 dB for A4, so dropping activations
 from 8 to 4 bits costs about 5.5 dB on its own. It is not what decides whether
 GPTQ pays, though -- at A8 the 8-bit formats gain 2.8-3.9 dB while the 4-bit
@@ -302,12 +302,12 @@ Per 2048x2048 layer, GPTQ:
 
 | policy | freeze (grid) | rotate + H | GPTQ loop |
 |---|---|---|---|
-| int8_convrot | 0.00 s | 0.00 s | 0.13 s |
+| int8_tensorwise | 0.00 s | 0.00 s | 0.13 s |
 | mxfp8 | 0.02 s | 0.00 s | 0.18 s |
-| w4a8 | 0.12 s | 0.14 s | 0.27 s |
+| asym_w4a8_int8 | 0.12 s | 0.14 s | 0.27 s |
 
 The loop is Python over columns and dominates, so swapping backends is not the
-lever. w4a8's freeze is a real cost because ck's quantizer fits a codebook and
+lever. asym_w4a8_int8's freeze is a real cost because ck's quantizer fits a codebook and
 runs ALS there, once per layer.
 
 ## Sequential propagation
@@ -351,7 +351,7 @@ Keep the output outside the repo.
 
 ### What sequential buys, on 32 danbooru prompts
 
-Same policy (int8_convrot), same source model, four ways. 32 held-out tag
+Same policy (int8_tensorwise), same source model, four ways. 32 held-out tag
 captions at 1024 px, 8 steps, final-step SNR against the unquantized model:
 
 | model | mean | median | p10 | p90 | wins vs rtn |
@@ -470,7 +470,7 @@ watching the layer metric.
 
 ## Where the time goes, and what a faster loop would have to preserve
 
-Per layer of `blocks.N.self_attn.q_proj` (2048x2048, int8_convrot, gptq, measured
+Per layer of `blocks.N.self_attn.q_proj` (2048x2048, int8_tensorwise, gptq, measured
 on the calibration box):
 
 | step | cost | note |
@@ -583,7 +583,7 @@ Every row above was produced with these settings; quote them with the numbers:
 | knob | sequential arms | global arms |
 |---|---|---|
 | model | anima-turbo-v1.2b (sha256_16 `15e47432107d9786`) | same |
-| selection | catch-all `int8_convrot`, 280 layers | same |
+| selection | catch-all `int8_tensorwise`, 280 layers | same |
 | scale | `amax` | `amax` |
 | mode | `sequential`, `per_block: 1` | `global` |
 | calibration | 1 prompt per block, sampled by the pipeline | 64 prompts, bundle `15e47432107d9786-97ed1f3e0523` |
@@ -631,7 +631,7 @@ objective. The normal equations give `E* = W C H⁻¹`, so 1.0 is the exact
 correction and the default here. Same arm, same settings, only `alpha` differs
 (pre-stage-H-fix: these numbers used the block-entry `H` and need re-measuring
 after the fix; `mode: sequential`, `per_block: 1`, 1 prompt, 8 steps, 1024 px,
-`amax`, `int8_convrot` 280 layers, damp 0.01, block 128, carry/trust on, eval
+`amax`, `int8_tensorwise` 280 layers, damp 0.01, block 128, carry/trust on, eval
 `anima-eval32` 32 prompts × 8 steps):
 
 | alpha | mean | px_psnr | ssim | ms-ssim | lpips | dists |

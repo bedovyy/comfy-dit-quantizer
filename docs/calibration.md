@@ -24,7 +24,7 @@ read the same variable.
 
 `calibration.mode` decides how the Hessians are collected.
 
-| mode | what it does | time, 1.2B on a 5090 | int8_convrot + ldlq, final-step SNR |
+| mode | what it does | time, 1.2B on a 5090 | int8_tensorwise + ldlq, final-step SNR |
 |---|---|---|---|
 | `rtn` | no calibration: per-row scales, no second moments | 6 s | 14.96 dB |
 | `global` (default) | one pass over the clean model, all layers at once | 5.3 min calibrate + 1.4 min quantize | 15.89 dB |
@@ -162,7 +162,7 @@ Everything below lives under `calibration:` and every key is optional.
 scale: amax
 algorithm: ldlq
 rules:
-  - {match: [""], policy: int8_convrot}
+  - {match: [""], policy: int8_tensorwise}
 
 calibration:
   clip: {path: qwen_3_06b_base.safetensors, type: qwen_image}
@@ -184,7 +184,7 @@ expect roughly twice the model evaluations.
 scale: amax
 algorithm: ldlq
 rules:
-  - {match: ["self_attn", ".mlp"], policy: int8_convrot}
+  - {match: ["self_attn", ".mlp"], policy: int8_tensorwise}
 
 calibration:
   mode: sequential            # block by block, on the quantized prefix
@@ -229,7 +229,7 @@ python quantize.py w4a4.yaml model.safetensors out-w4a4.safetensors \
     --hessian-dir hessians/
 
 # later runs: same model, same calibration settings, no re-measurement
-python quantize.py w4a8.yaml model.safetensors out-w4a8.safetensors \
+python quantize.py w4a8.yaml model.safetensors out-asym_w4a8_int8.safetensors \
     --hessian-dir hessians/
 ```
 

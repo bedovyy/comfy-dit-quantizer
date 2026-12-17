@@ -113,6 +113,10 @@ class QuantType:
     #: scale fitted before the push, which is how a 4-bit codebook saturates.
     algo_block: int | None = None
 
+    def block_limit(self, ctx: QuantContext) -> int | None:
+        """The block for this context; formats with a configurable group override."""
+        return self.algo_block
+
     def refit_channel(self, w, wq, H):
         """Absorb a per-output-row gain into the stored channel scale.
 

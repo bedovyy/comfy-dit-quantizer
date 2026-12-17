@@ -102,7 +102,7 @@ progress as one-line `PROGRESS {...}` JSON, which the WebUI follows.
 
 ```bash
 # int8 with a rotation, everything else left alone
-python quantize.py --policy int8_convrot model.safetensors out.safetensors
+python quantize.py --policy int8_tensorwise model.safetensors out.safetensors
 
 # LDLQ on a preset: one global calibration pass, then the quantization
 python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors

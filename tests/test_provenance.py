@@ -12,7 +12,7 @@ def _cfg(tmp_path, **cal):
         "scale": "amax",
         "algorithm": "gptq",
         "calibration": {"steps": 4, "resolution": 1024, "actorder": True, **cal},
-        "rules": [{"match": ["blocks"], "policy": "int8_convrot"}],
+        "rules": [{"match": ["blocks"], "policy": "int8_tensorwise"}],
     }
     return cfgmod.parse(raw)
 

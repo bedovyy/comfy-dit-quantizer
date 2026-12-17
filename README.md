@@ -28,7 +28,7 @@ python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safe
 python quantize.py configs/anima-base.yaml model.safetensors out.safetensors
 
 # One format over everything, no config file at all
-python quantize.py --policy int8_convrot model.safetensors out.safetensors
+python quantize.py --policy int8_tensorwise model.safetensors out.safetensors
 ```
 
 ### Which layers are quantized
@@ -47,7 +47,7 @@ The config is YAML and the first matching rule wins:
 scope: [""]
 default: keep
 rules:
-  - {match: [""], policy: int8_convrot}                     # everything the rules allow
+  - {match: [""], policy: int8_tensorwise}                     # everything the rules allow
   - {match: ["v_proj", ".mlp"], policy: float8_e4m3fn, scale: mse}
   - {match: ["adaln_modulation"], policy: keep}
 ```
@@ -57,8 +57,8 @@ every layer. A rule placed above a narrower one silently shadows it.
 
 ### Supported formats
 
-`convrot_w4a4` `float8_e4m3fn` `float8_e5m2` `int8_convrot` `int8_rowwise`
-`int8_tensorwise` `mxfp8` `nvfp4` `w3a8` `w4a8` `w5a8` `w6a8`
+`asym_w4a8_int8` `convrot_w4a4` `float8_e4m3fn` `float8_e5m2` `int8_tensorwise`
+`mxfp8` `nvfp4` `w3a8_int8` `w5a8_int8` `w6a8_int8`
 
 `awq_w4a16` `mxfp4` `svdquant_w4a4` are unimplemented formats registered by name only (using one in a config
 raises a validation error with the reason). Per-format scales, algorithms, and ComfyUI loadability are
@@ -165,5 +165,5 @@ pytest -q        # no model needed (torch is required)
 
 ### Credits
 
-The rotation in `int8_convrot` uses comfy_kitchen `rotate_int8_convrot_weight` as-is.
+The rotation in `int8_tensorwise` uses comfy_kitchen `rotate_int8_convrot_weight` as-is.
 ConvRot (2025) Theorem 3.3, original: https://github.com/newgrit1004/ComfyUI-ZImage-Triton (MIT)

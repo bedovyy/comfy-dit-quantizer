@@ -103,7 +103,7 @@ CALIBRATION_DEFAULTS = {
 }
 
 # Embedding tables are not Linear: ComfyUI keeps them out of the quantized path,
-# and packed formats (nvfp4/w4a8) change their shape. Patterns match layer names
+# and packed formats (nvfp4/asym_w4a8_int8) change their shape. Patterns match layer names
 # (no ".weight" suffix).
 DEFAULT_SKIP = (
     ".embed",

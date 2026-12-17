@@ -63,7 +63,7 @@ the file it came from.
 
 ## Results
 
-### z_image_turbo, int8_convrot, GPTAQ sequential, α sweep (2026-12-15)
+### z_image_turbo, int8_tensorwise, GPTAQ sequential, α sweep (2026-12-15)
 
 Configs `benchmarks/configs/z-image-gptaq-a*.yaml` (commit `76dde57`), built
 with the code at `eab2705` (model `z_image_turbo_bf16.safetensors` sha256_16
@@ -92,7 +92,7 @@ Guard: 180 layers in scope, 30 skipped (stage 0 has no delta), 150 evaluated;
 131–150 of 180 layers (73–83%). Weight SQNR `mean_sqnr` drops from 39.00 dB
 (α=0) to 37.20 dB (α=1.0).
 
-### flux-2-klein-4b, int8_convrot, GPTAQ sequential, α sweep (2026-12-15, at 1024 px)
+### flux-2-klein-4b, int8_tensorwise, GPTAQ sequential, α sweep (2026-12-15, at 1024 px)
 
 Configs `benchmarks/configs/flux2-klein-gptaq-a*.yaml` (commit `76dde57`),
 built with the code at `b7a1290` (model `flux-2-klein-4b.safetensors`

@@ -36,7 +36,7 @@ from ditquant.ptq.progress import Bar  # noqa: E402
 
 #: What a layer gets when neither the config nor a flag says otherwise.
 DEFAULTS = {
-    "policy": "int8_convrot",
+    "policy": "int8_tensorwise",
     "algo": "gptq",
     "scale": "amax",
     "block": 128,

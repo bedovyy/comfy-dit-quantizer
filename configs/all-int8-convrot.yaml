@@ -1,6 +1,6 @@
-# Any model: int8_convrot (rowwise scales + Hadamard rotation), no calibration; ~6 s for a 1.2B model.
+# Any model: int8_tensorwise (rowwise scales + Hadamard rotation), no calibration; ~6 s for a 1.2B model.
 # `match: [""]` is the catch-all; for the last ~2 dB add algorithm: ldlq (configs/all-int8-convrot-ldlq.yaml).
 scale: amax
 scope: [""]
 rules:
-  - {match: [""], policy: "int8_convrot"}
+  - {match: [""], policy: "int8_tensorwise"}

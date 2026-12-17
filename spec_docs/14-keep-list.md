@@ -13,7 +13,7 @@ layers beats the hand list on quality, size and speed at once.**
 Anima Turbo v1.2b, 8 steps, cfg 1.0, 1024 px, euler/simple. RTX 5090 at 400 W,
 ComfyUI `35415aed1`, torch 2.15.0+cu132.
 
-Calibration: 8 steps at 1024 px, `--per-block 2`, LDLQ, amax, int8_convrot
+Calibration: 8 steps at 1024 px, `--per-block 2`, LDLQ, amax, int8_tensorwise
 (row-wise scales), 64 prompts from `anima-calib.txt`.
 
 Evaluation: 64 natural-language prompts from `calib-nl.txt`, which shares
