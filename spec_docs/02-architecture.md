@@ -43,6 +43,7 @@ tools/compare_weights.py   T1: weight-space comparison (model required)
 tools/compare_latents.py   T2: latent agreement
 tools/time_inference.py    median-of-N inference time
 tools/check_comfy_load.py  verify actual ComfyUI load
+tools/check_matrix.py      format x algorithm x scale on a small tensor (GPU)
 tests/                 pytest (no model needed, torch required)
 ```
 
@@ -94,7 +95,7 @@ A format joins the algorithm axis under three conditions: `freeze` hands back a 
 `quantize_block` receives **one column**, and `quantize(..., prepared=True)` stores the codes
 chosen by the loop. `algorithms` is now informational, and the gate is decided by
 `algorithm_family()` (e.g., ldlq/gptaq → gptq family).
-`tests/check_matrix.py` runs every format × algorithm × scale combination through the real path.
+`tools/check_matrix.py` runs every format × algorithm × scale combination through the real path.
 
 ## Format matrix
 
@@ -124,4 +125,4 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 
 1. Write `ditquant/quant_type/mxfp4.py`: `@register class MXFP4(QuantType)` + `name`, `comfy_format`, `scales`, `algorithms`, `option_types`, `quantize`, `comfy_conf`, `load` (and `freeze`/`quantize_block`/`grid_step` if it joins the algorithm axis)
 2. Add the name to `ditquant/catalog.py` (`POLICIES`; the CLI help is torch-free and reads only that list). A rule in `configs/` is optional.
-3. Verify with synthetic tensors via `python quantize.py <cfg> --test` → `tests/check_matrix.py --type <name>` → loading via `tools/check_comfy_load.py`
+3. Verify with synthetic tensors via `python quantize.py <cfg> --test` → `tools/check_matrix.py --type <name>` → loading via `tools/check_comfy_load.py`

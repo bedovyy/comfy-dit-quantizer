@@ -34,6 +34,9 @@ ditquant = ["data/*.txt", "architectures/*.yaml"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# `import ditquant` / `from tools import ...` work without a tests/__init__.py.
+pythonpath = ["."]
+markers = ["gpu: needs CUDA and comfy_kitchen (deselect with -m 'not gpu')"]
 
 [tool.ruff]
 line-length = 100

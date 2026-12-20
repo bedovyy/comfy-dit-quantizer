@@ -9,10 +9,16 @@ python3 -m compileall -q ditquant quantize.py webui/server.py tools
 ## Unit tests (no model needed)
 
 ```bash
-python -m unittest discover -s tests -t .
+pytest -q                      # the whole suite (needs torch; GPU tests skip)
+pytest -q -m "not gpu"         # CPU only: deselects the comfy_kitchen/CUDA tests
 ```
 
-`tests/` does not read model files. `tools/` requires a model or GPU.
+`tests/` does not read model files; `tools/` requires a model or GPU.
+`tests/conftest.py` puts the repo root on `sys.path` and holds the shared
+synthetic problem (`make_case`) and checkpoint writer (`write_checkpoint`).
+GPU tests carry the `gpu` marker (`pyproject.toml`); `tools/check_matrix.py`
+runs the format x algorithm x scale matrix with the pipeline's own defaults
+(`--no-carry`, `--actorder`, `--refit-channel`, `--alpha` for the variants).
 
 ## Remote (ComfyUI venv)
 

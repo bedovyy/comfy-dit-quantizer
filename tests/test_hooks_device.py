@@ -73,6 +73,7 @@ def test_without_cuda_the_accumulators_stay_on_the_host():
     assert collector.device.type == ("cuda" if torch.cuda.is_available() else "cpu")
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_the_gpu_path_ignores_the_host_budget(monkeypatch):
     monkeypatch.setattr(hooks, "_fits_vram", lambda need: True)
@@ -81,6 +82,7 @@ def test_the_gpu_path_ignores_the_host_budget(monkeypatch):
     assert collector.H["lin"].device.type == "cuda"
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_both_devices_agree_and_finish_returns_the_host():
     torch.manual_seed(0)

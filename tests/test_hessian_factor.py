@@ -135,3 +135,29 @@ def test_a_non_finite_hessian_raises_instead_of_falling_back_to_rtn():
         assert "non-finite" in str(exc)
     else:
         raise AssertionError("a NaN Hessian was accepted")
+
+
+def test_ldlq_actorder_improves_the_objective_on_a_correlated_hessian():
+    """The reverse loop must quantize the heaviest column first (ascending)."""
+    from ditquant.ptq.algo.ldlq import LDLQ, _loop as ldlq_loop, _unit_lower
+
+    W, H, grid = _problem()
+    q = Uniform4Bit()
+    k = W.shape[1]
+
+    def run(perm=None):
+        if perm is None:
+            alg = LDLQ(damp=0.01, actorder=False)
+            Lu, _ = alg.prepare(W, H, None)
+            return alg.run(W, grid, q, (Lu, None))
+        Lu = _unit_lower(H[perm][:, perm], 0.01).to(W.dtype)
+        out = ldlq_loop(W[:, perm].clone(), Lu, perm, q, grid)
+        full = torch.empty_like(out)
+        full[:, perm] = out
+        return full
+
+    asc = torch.argsort(torch.diagonal(H), descending=False)
+    desc = torch.argsort(torch.diagonal(H), descending=True)
+    off, got, worse = run(), run(asc), run(desc)
+    assert _objective(W, got, H) < _objective(W, off, H)
+    assert _objective(W, got, H) < _objective(W, worse, H)

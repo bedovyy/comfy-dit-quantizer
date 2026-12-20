@@ -98,13 +98,13 @@ silently skipped.
 
 ## The matrix tool
 
-`tests/check_matrix.py` runs a small tensor through every
+`tools/check_matrix.py` runs a small tensor through every
 (format, algorithm, scale) triple on one command and prints sqnr, plain relative
 error, the calibration-metric error and cosine, plus whether the packed form is
 describable. Unset dimensions mean all; `--help` lists what is supported.
 
-    python tests/check_matrix.py --type int8           # algo/scale/rot all
-    python tests/check_matrix.py --scale amax --algo gptq,ldlq
+    python tools/check_matrix.py --type int8           # algo/scale/rot all
+    python tools/check_matrix.py --scale amax --algo gptq,ldlq
 
 The `H-rel` column is the one that matters for the GPTQ family. Plain L2 error
 usually gets *worse* with a loop, because the loop spends it to cancel the output
@@ -113,24 +113,23 @@ when it is in fact doing its job.
 
 ### What it says about the current tree
 
-72 combinations ran, 0 refused, 0 errors. Best algorithm by `H-rel`:
+72 combinations ran, 0 refused, 0 errors, with the pipeline's own defaults
+(`carry: true`, `alpha: 1.0`, `refit_channel: false`, `actorder: false`; the
+`--no-carry`, `--actorder`, `--refit-channel` and `--alpha` flags measure the
+variants). Best algorithm by `H-rel`:
 
 | width | formats | best |
 |---|---|---|
-| 8-bit | float8_e4m3fn, float8_e5m2, mxfp8 | **ldlq** |
-| 8-bit | int8_tensorwise (default: rowwise + ConvRot) | **gptq** (0.76% at amax vs rtn 0.83%; rtn edges it at mse, 0.75%) |
-| 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8 | **rtn** |
-| 4-bit | nvfp4 | **ldlq** (8.93% vs rtn 9.51%; gptq/gptaq 9.48%) |
-| 5/6-bit | w5a8_int8, w6a8_int8 | rtn / gptq tie (4.02%, 2.05%); ldlq worse |
+| 8-bit | float8_e4m3fn, float8_e5m2, mxfp8, int8_tensorwise | **gptq / ldlq** (int8: 0.71% at amax vs rtn 0.83%; rtn keeps 0.75% at mse) |
+| 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8, nvfp4 | **gptq / ldlq** (asym_w4a8_int8 6.90% vs rtn 7.28%; w4a4 12.19% vs 13.05%; w3a8 14.16% vs 14.91%; nvfp4 8.93% vs 9.51%) |
+| 5/6-bit | w5a8_int8, w6a8_int8 | **gptq / ldlq** (3.84%, 1.95% vs rtn 4.04%, 2.05%) |
 
-nvfp4 was re-measured after `freeze` started fixing its per-16 block scales:
-the loops now beat RTN on H-rel (ldlq 8.93%), though plain rel and sqnr still
-favour rtn (19.86 vs 20.43 dB).
-
-The 4-bit row is the important one: at that width the grid is coarse enough that
-the loops stop paying. On asym_w4a8_int8 the GPTQ result is *identical* to RTN here — the
-column loop's compensation is re-rounded onto the same codes, so it has no effect
-at all — and on w4a4 it is measurably worse. nvfp4 is the exception once its
-block scales are frozen: ldlq gains about 0.6 points of H-rel. This reproduces
-on synthetic tensors what the model-level runs showed, which means it is a
-property of the width and not of the calibration.
+With `carry` on — the default — the loop is exact GPTQ and beats RTN on H-rel
+at every width here; gptq and ldlq land at the same value to two decimals (one
+walks forward, one backward, both solve the same triangular system), and gptaq
+trails slightly (its correction is capped and gated). The earlier version of
+this table showed the loops *losing* at 4-bit: that harness hardcoded
+`carry: false` and `alpha: 0.25` — the block-local variant — and evaluated the
+H-rel column of rotated formats against the rotated H. With the defaults and
+the original-basis metric the matrix agrees with the model-level result in
+04-ptq (carry is worth +1.42 dB at asym_w4a8_int8).

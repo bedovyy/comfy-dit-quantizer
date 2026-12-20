@@ -31,6 +31,11 @@ rather than at the repo root so the decisions and the work left are read togethe
       (validate-only/dump/provenance see them), `rules[].options` key/type
       validation, `clip`/`vae`/`folders` validation, cross-platform host RAM
       probe, `NativeCapture` RAM cap, sequential single-source guard
+- [x] Test tooling: `check_matrix` moved to `tools/` and runs the pipeline
+      defaults (`--no-carry`, `--actorder`, `--refit-channel`, `--alpha` for
+      variants), H-rel in the original basis; merged metrics and
+      compare_latents tests, conftest fixtures, `gpu` marker, pytest-style
+      tests throughout, integration tests for checkpoint/source and `run()`
 - [x] Profiling (`tools/profile_quantize.py`) and golden fixtures
       (`tools/quant_fixtures.py`)
 - [x] Paper-vs-implementation audit (`spec_docs/05-paper-deltas.md`)

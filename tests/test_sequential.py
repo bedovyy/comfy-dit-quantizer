@@ -19,6 +19,12 @@ def test_block_key_orders_blocks_numerically():
     ]
 
 
+def test_flux_double_and_single_blocks_are_their_own_groups():
+    assert _block_key("double_blocks.0.img_attn.qkv") == _block_key("double_blocks.0.img_mlp.0")
+    assert _block_key("single_blocks.0.linear1") == _block_key("single_blocks.0.linear2")
+    assert _block_key("double_blocks.0.img_attn.qkv") != _block_key("single_blocks.0.linear1")
+
+
 def test_block_key_keeps_one_key_per_block():
     keys = {
         _block_key("model.diffusion_model.blocks.7.self_attn.q_proj"),

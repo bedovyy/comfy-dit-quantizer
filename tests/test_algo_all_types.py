@@ -17,6 +17,8 @@ from ditquant.pipeline import _quantize
 from ditquant.quant_type import get as get_type
 from ditquant.quant_type import names
 
+pytestmark = pytest.mark.gpu
+
 
 def _ours():
     """Formats this repo implements. comfy_kitchen also registers layouts of its
@@ -36,30 +38,28 @@ ALGOS = ("gptq", "ldlq", "gptaq")
 K, N, T = 256, 48, 256
 
 
-def _case(seed=0):
-    g = torch.Generator(device="cpu").manual_seed(seed)
-    # bfloat16 like a real module weight: the mxfp8 kernel rejects float32.
-    w = (torch.randn(N, K, generator=g) * 0.05).to(torch.bfloat16)
-    x = torch.randn(T, K, generator=g)
-    xt = x + torch.randn(T, K, generator=g) * 0.05
-    H = xt.T @ xt
-    dXXT = (x - xt).T @ xt
-    return w, H, dXXT
-
-
 def _cfg(**cal):
-    base = {"damp": 0.01, "block": 128, "carry": False, "actorder": False,
-            "alpha": 0.25, "trust": True, "refit_channel": True}
+    """The pipeline's calibration defaults, with the test's overrides on top."""
+    base = {"damp": 0.01, "block": 128, "carry": True, "actorder": False,
+            "alpha": 1.0, "trust": True, "refit_channel": False}
     base.update(cal)
     return types.SimpleNamespace(calibration=base)
 
 
+def _hrel(w, wq, H):
+    """H-weighted relative error: the objective the GPTQ family minimises."""
+    d = (wq - w).float()
+    num = torch.einsum("ij,jk,ik->", d, H.float(), d)
+    den = torch.einsum("ij,jk,ik->", w.float(), H.float(), w.float())
+    return float((num / den.clamp_min(1e-30)).sqrt())
+
+
 @pytest.mark.parametrize("name", _ours())
 @pytest.mark.parametrize("algo", ALGOS)
-def test_format_runs_algorithm(name, algo):
+def test_format_runs_algorithm(name, algo, make_case):
     if not torch.cuda.is_available():
         pytest.skip("needs cuda for comfy_kitchen")
-    w, H, dXXT = _case()
+    w, H, dXXT = make_case(n=N, k=K, tokens=T)
     qtype = get_type(name)
     ctx = QuantContext(scale="amax", algorithm=algo)
     cfg = _cfg()
@@ -76,14 +76,20 @@ def test_format_runs_algorithm(name, algo):
     # The loop must actually change something; an inert algorithm is a silent
     # wiring bug (GPTAQ with a plain inverse used to be bit-identical to GPTQ).
     assert not torch.equal(got, rtn), f"{name}/{algo} left the weights untouched"
+    # ...and it must not blow the calibration metric up: a divergent loop or a
+    # grid the checkpoint does not use shows here as an H-rel far above RTN's.
+    rtn_h, got_h = _hrel(w, rtn, H), _hrel(w, got, H)
+    assert got_h <= max(2.0 * rtn_h, rtn_h + 1e-6), (
+        f"{name}/{algo}: H-rel {got_h:.4f} vs rtn {rtn_h:.4f}"
+    )
 
 
 @pytest.mark.parametrize("name", _ours())
-def test_grid_step_is_a_real_step(name):
+def test_grid_step_is_a_real_step(name, make_case):
     """The trust region is meaningless if the step is off by a factor of 100."""
     if not torch.cuda.is_available():
         pytest.skip("needs cuda for comfy_kitchen")
-    w, _, _ = _case()
+    w, _, _ = make_case(n=N, k=K, tokens=T)
     qtype = get_type(name)
     ctx = QuantContext(scale="amax", algorithm="gptq")
     grid = qtype.freeze(w.cuda(), ctx)
@@ -101,7 +107,7 @@ def test_grid_step_is_a_real_step(name):
     "name",
     ["w3a8_int8", "asym_w4a8_int8", "w5a8_int8", "w6a8_int8", "nvfp4", "mxfp8"],
 )
-def test_frozen_grid_reproduces_the_kernel(name):
+def test_frozen_grid_reproduces_the_kernel(name, make_case):
     """Rounding on our frozen grid must agree with the kernel's own quantizer.
 
     5/6-bit storage has no stored codebook, so `freeze` supplies the uniform
@@ -112,7 +118,7 @@ def test_frozen_grid_reproduces_the_kernel(name):
     """
     if not torch.cuda.is_available():
         pytest.skip("needs cuda for comfy_kitchen")
-    w, _, _ = _case()
+    w, _, _ = make_case(n=N, k=K, tokens=T)
     qtype = get_type(name)
     ctx = QuantContext(scale="amax", algorithm="rtn")
     ref = qtype.quantize(w.cuda(), ctx).dequantize().float().cpu()

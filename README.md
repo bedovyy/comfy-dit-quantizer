@@ -160,6 +160,7 @@ Manual tools that need a model or GPU. Tests that run without a model are in `te
 | `tools/inspect_bundle.py` | inspect Hessian bundle contents |
 | `tools/profile_quantize.py` | time per build segment |
 | `tools/quant_fixtures.py` | generate fixed tensors per format |
+| `tools/check_matrix.py` | run every format × algorithm × scale on a small tensor |
 
 ```bash
 pytest -q        # no model needed (torch is required)

@@ -5,10 +5,13 @@ Small tensors, no model, no calibration: the point is to see that each
 (format, algorithm, scale) triple runs, that the packed form round-trips, and
 what error it lands at. Anything left unset means "all".
 
-    python tests/check_matrix.py --help
-    python tests/check_matrix.py                       # everything
-    python tests/check_matrix.py --type int8           # algorithm/scale/rot all
-    python tests/check_matrix.py --type w4a4,asym_w4a8_int8 --algo gptq,ldlq --scale amax
+    python tools/check_matrix.py --help
+    python tools/check_matrix.py                       # everything
+    python tools/check_matrix.py --type int8           # algorithm/scale/rot all
+    python tools/check_matrix.py --type w4a4,asym_w4a8_int8 --algo gptq,ldlq --scale amax
+
+Calibration knobs default to the pipeline's own (`config.CALIBRATION_DEFAULTS`);
+--no-carry, --actorder, --refit-channel and --alpha compare the variants.
 """
 from __future__ import annotations
 
@@ -69,16 +72,17 @@ def _case(shape, seed=0):
     return w, xt.T @ xt, (x - xt).T @ xt
 
 
-def _cfg():
+def _cfg(args) -> types.SimpleNamespace:
+    """The pipeline's calibration defaults, with the matrix flags on top."""
+    from ditquant.config import CALIBRATION_DEFAULTS
+
     return types.SimpleNamespace(
         calibration={
-            "damp": 0.01,
-            "block": 128,
-            "carry": False,
-            "actorder": False,
-            "alpha": 0.25,
-            "trust": True,
-            "refit_channel": True,
+            **CALIBRATION_DEFAULTS,
+            "carry": bool(args.carry),
+            "actorder": bool(args.actorder),
+            "alpha": float(args.alpha),
+            "refit_channel": bool(args.refit_channel),
         }
     )
 
@@ -138,13 +142,6 @@ def run(args) -> dict:
             continue
         w, H, dXXT = _case(shape)
         wc, Hc, dc = w.cuda(), H.cuda(), dXXT.cuda()
-        a = None
-        try:
-            a = qtype.rotation(shape[1], QuantContext())
-        except Exception:  # noqa: BLE001 - formats may need their own size
-            a = None
-        af = None if a is None else a.float().cuda()
-        H_unrot = Hc.float() if af is None else af.T @ Hc.float() @ af
         for scale in scales:
             if scale not in getattr(qtype, "scales", set()):
                 continue
@@ -156,7 +153,7 @@ def run(args) -> dict:
                     if algo == "rtn":
                         qt = qtype.quantize(wc, ctx)
                     else:
-                        qt = _quantize(wc, qtype, ctx, "layer", {"layer": Hc}, _cfg(), "cuda", True, extra)
+                        qt = _quantize(wc, qtype, ctx, "layer", {"layer": Hc}, _cfg(args), "cuda", True, extra)
                     wq = qt.dequantize().float().cpu()
                     if not torch.isfinite(wq).all():
                         raise RuntimeError("non-finite weights")
@@ -164,7 +161,9 @@ def run(args) -> dict:
                     rows.append(
                         {
                             "key": key,
-                            "h_rel": _h_rel(w, wq, H_unrot),
+                            # The objective is in the original basis: the rotated
+                            # loop's tr(E_rot H_rot E_rot^T) equals tr(E H E^T).
+                            "h_rel": _h_rel(w, wq, Hc),
                             "type": name,
                             "algo": algo,
                             "scale": scale,
@@ -233,6 +232,15 @@ def main(argv=None) -> int:
     p.add_argument("--scale", help="scales to include (default all)")
     p.add_argument("--rot", help="none|convrot (default all)")
     p.add_argument("--shape", default=f"{DEFAULT_SHAPE[0]},{DEFAULT_SHAPE[1]}", help="N,K")
+    p.add_argument("--carry", action=argparse.BooleanOptionalAction, default=True,
+                   help="carry the block error into later columns (calibration.carry; default on)")
+    p.add_argument("--actorder", action=argparse.BooleanOptionalAction, default=False,
+                   help="Hessian-ordered columns (calibration.actorder; default off)")
+    p.add_argument("--refit-channel", dest="refit_channel",
+                   action=argparse.BooleanOptionalAction, default=False,
+                   help="refit the per-channel scale after the loop (default off)")
+    p.add_argument("--alpha", type=float, default=1.0,
+                   help="GPTAQ correction strength (calibration.alpha; default 1.0)")
     p.add_argument("--json", help="write the full result here")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)

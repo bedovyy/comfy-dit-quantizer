@@ -11,7 +11,10 @@ import torch
 from ditquant.quant_type import get
 from ditquant.quant_type.base import QuantContext
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda for comfy_kitchen")
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda for comfy_kitchen"),
+]
 
 W = (48, 512)
 
