@@ -212,6 +212,7 @@ def _overrides(cfg, args):
 
 def _load(args):
     from . import config as cfgmod
+    from . import memory as memmod
     from . import paths as pathsmod
     from .config import ConfigError
 
@@ -239,18 +240,31 @@ def _load(args):
             )
         src = pathsmod.resolve_model(paths[0], comfyui, "diffusion", folders)
         return cfg, [str(src)], None
+    if args.validate_only:
+        # No DST is needed here: every positional after the config is a SRC.
+        # The DST slot of a normal invocation is still tolerated as the last
+        # positional: it is skipped when it does not exist, repeats an earlier
+        # source, or is a previous output of this tool (it carries the
+        # `ditquant` record) -- an existing DST would otherwise be counted as
+        # another source in the memory estimate.
+        srcs = []
+        last = len(paths) - 1
+        for i, p in enumerate(paths):
+            try:
+                resolved = str(pathsmod.resolve_model(p, comfyui, "diffusion", folders))
+            except FileNotFoundError as exc:
+                if i == last and last > 0:
+                    continue
+                raise ConfigError(str(exc)) from None
+            if i == last and last > 0 and srcs:
+                same = any(os.path.realpath(resolved) == os.path.realpath(s) for s in srcs)
+                if same or "ditquant" in memmod.safetensors_metadata(resolved):
+                    continue
+            srcs.append(resolved)
+        return cfg, srcs, None
     if len(paths) < 2:
         if args.test:
             return cfg, [], None
-        if args.validate_only:
-            # SRC is optional here and only feeds the memory estimate.
-            srcs = []
-            for p in paths:
-                try:
-                    srcs.append(str(pathsmod.resolve_model(p, comfyui, "diffusion", folders)))
-                except FileNotFoundError as exc:
-                    raise ConfigError(str(exc)) from None
-            return cfg, srcs, None
         raise ConfigError("need at least one SRC and one DST")
     # Only sources are looked up: the destination does not exist yet.
     srcs = [str(pathsmod.resolve_model(p, comfyui, "diffusion", folders))

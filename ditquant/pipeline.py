@@ -235,10 +235,12 @@ def _gate(qtype, ctx, layer: str, w, named: tuple[str, ...]) -> str | None:
     return quantizable(qtype, ctx, layer, tuple(w.shape), named)
 
 
-def _announce_memory(cfg, srcs, plan, hessian_dir, quiet):
+def _announce_memory(cfg, srcs, plan, hessian_dir, quiet, mode=None, per_block=None):
     """Print the one-line memory estimate and any warnings; return the estimate."""
     try:
-        est = estimate_memory(cfg, srcs, plan, hessian_dir=hessian_dir)
+        est = estimate_memory(
+            cfg, srcs, plan, hessian_dir=hessian_dir, mode=mode, per_block=per_block
+        )
     except Exception as exc:  # advisory only: never block a run on the estimate
         log(f"memory estimate unavailable: {exc}", quiet)
         return None
@@ -747,7 +749,10 @@ def run(
             quiet,
         )
 
-    est = _announce_memory(cfg, srcs, plan, hessian_dir if mode == "global" else None, quiet)
+    est = _announce_memory(
+        cfg, srcs, plan, hessian_dir if mode == "global" else None, quiet,
+        mode=mode, per_block=per_block,
+    )
     tracker = PeakTracker()
 
     if mode == "sequential":

@@ -119,7 +119,11 @@ def _windows_ram() -> tuple[int, int] | None:
 
         st = _MemStatus()
         st.dwLength = ctypes.sizeof(st)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        fn = k32.GlobalMemoryStatusEx
+        fn.argtypes = [ctypes.POINTER(_MemStatus)]
+        fn.restype = ctypes.c_int
+        if fn(ctypes.byref(st)):
             return int(st.ullAvailPhys), int(st.ullTotalPhys)
     except Exception:
         pass
@@ -143,6 +147,11 @@ def _host_ram() -> tuple[int | None, int | None]:
         return got if got is not None else (None, None)
     got = _sysconf_ram()
     return got if got is not None else (None, None)
+
+
+def host_ram_available() -> int | None:
+    """Available physical RAM in bytes; no CUDA query (for callers that only need RAM)."""
+    return _host_ram()[0]
 
 
 def probe_hardware() -> HardwareMem:
@@ -185,8 +194,15 @@ def _peak_rss() -> int | None:
 
             pmc = _Pmc()
             pmc.cb = ctypes.sizeof(pmc)
-            proc = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(proc, ctypes.byref(pmc), pmc.cb):
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(_Pmc), ctypes.c_ulong,
+            ]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            proc = k32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(proc, ctypes.byref(pmc), pmc.cb):
                 return int(pmc.PeakWorkingSetSize)
         except Exception:
             pass
@@ -247,14 +263,28 @@ class PeakTracker:
 # -- estimate ------------------------------------------------------------------
 
 
-def _read_header(path: str | Path) -> dict[str, tuple[str, tuple[int, ...], int]]:
-    """safetensors header only: tensor name -> (dtype, shape, nbytes)."""
+def _read_json_header(path: str | Path) -> dict:
+    """The safetensors JSON header (tensors + __metadata__), stdlib only."""
     with Path(path).open("rb") as f:
         raw = f.read(8)
         if len(raw) != 8:
             raise ValueError(f"{path}: not a safetensors file (short header)")
         (length,) = struct.unpack("<Q", raw)
-        header = json.loads(f.read(length).decode("utf-8"))
+        return json.loads(f.read(length).decode("utf-8"))
+
+
+def safetensors_metadata(path: str | Path) -> dict:
+    """The `__metadata__` mapping of a safetensors file ({} when absent)."""
+    try:
+        meta = _read_json_header(path).get("__metadata__")
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _read_header(path: str | Path) -> dict[str, tuple[str, tuple[int, ...], int]]:
+    """safetensors header only: tensor name -> (dtype, shape, nbytes)."""
+    header = _read_json_header(path)
     out: dict[str, tuple[str, tuple[int, ...], int]] = {}
     for name, info in header.items():
         if name == "__metadata__" or not isinstance(info, dict):
@@ -305,7 +335,10 @@ def _bundle_hit(cfg, src: str, hessian_dir: str | None) -> bool:
     return False
 
 
-def estimate_memory(cfg, srcs, plan, *, hessian_dir: str | None = None) -> MemoryEstimate:
+def estimate_memory(
+    cfg, srcs, plan, *, hessian_dir: str | None = None,
+    mode: str | None = None, per_block: int | None = None,
+) -> MemoryEstimate:
     """Predict peak VRAM and host RAM for this run from headers and the config.
 
     Deterministic parts: tensor bytes from the safetensors header, the Hessian
@@ -319,7 +352,7 @@ def estimate_memory(cfg, srcs, plan, *, hessian_dir: str | None = None) -> Memor
     from .selection import quantizable, rejected
 
     cal = calibration_settings(cfg)
-    mode = str(cal.get("mode", "global"))
+    mode = str(mode or cal.get("mode", "global"))
 
     model_bytes = 0
     layers: dict[str, tuple[tuple[int, ...], str, int]] = {}
@@ -394,7 +427,7 @@ def estimate_memory(cfg, srcs, plan, *, hessian_dir: str | None = None) -> Memor
         vram = max((0 if dynamic else model_bytes) + 4 * max_group + margin, phase1)
         ram = model_bytes + 4 * max_group
         if needs_delta:
-            per_block = cal.get("per_block")
+            per_block = per_block if per_block is not None else cal.get("per_block")
             if per_block is None:
                 try:
                     from .ptq import inputs as inputsmod
@@ -495,11 +528,26 @@ def check_memory(est: MemoryEstimate, hw: HardwareMem, threshold: float = 0.90) 
     out: list[str] = []
     pct = int(threshold * 100)
     if hw.vram_free is not None and hw.vram_free > 0 and est.vram_est > hw.vram_free * threshold:
-        out.append(
+        head = (
             f"estimated VRAM ~{est.vram_est / GIB:.1f} GiB > {pct}% of free VRAM "
-            f"({hw.vram_free / GIB:.1f} GiB): check other GPU processes, pass -g N to split "
-            "the calibration passes, or use --mode global"
+            f"({hw.vram_free / GIB:.1f} GiB)"
         )
+        hints = []
+        if est.model_bytes and hw.vram_free < est.model_bytes:
+            hints.append("free VRAM is below the model size: check for other GPU processes")
+        if est.mode == "global":
+            if est.n_passes > 1:
+                hints.append(
+                    f"pass -g N to split the calibration passes (currently {est.n_passes})"
+                )
+            else:
+                hints.append("pass -g N to split the calibration passes")
+        elif est.mode == "sequential":
+            hints.append("use --mode global (one pass, splittable with -g N)")
+            hints.append("lower calibration.sequential.per_block")
+        if not hints:
+            hints.append("check for other GPU processes")
+        out.append(f"{head}: " + ", ".join(hints))
     if hw.ram_avail is not None and hw.ram_avail > 0 and est.ram_est > hw.ram_avail * threshold:
         out.append(
             f"estimated RAM ~{est.ram_est / GIB:.1f} GiB > {pct}% of available RAM "

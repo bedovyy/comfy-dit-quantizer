@@ -42,7 +42,7 @@ def _available_bytes() -> int:
     """
     from .. import memory
 
-    return int(memory.probe_hardware().ram_avail or 0)
+    return int(memory.host_ram_available() or 0)
 
 
 def _split(shapes: dict[str, tuple[int, ...]], n: int) -> list[dict[str, tuple[int, ...]]]:

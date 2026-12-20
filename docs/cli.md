@@ -84,7 +84,7 @@ progress as one-line `PROGRESS {...}` JSON, which the WebUI follows.
 
 | option | meaning |
 |---|---|
-| `--validate-only` | parse and check the config, print the resolved JSON, quantize nothing. CLI flags are merged into the config first, so `--mode sequential --hessian-dir DIR --validate-only` reports the conflict. With a SRC checkpoint it also adds a `memory` block: the peak VRAM/RAM estimate, free hardware memory, and warnings. It still imports the model stack, so unlike `--help` it needs torch. |
+| `--validate-only` | parse and check the config, print the resolved JSON, quantize nothing. CLI flags are merged into the config first, so `--mode sequential --hessian-dir DIR --validate-only` reports the conflict. With a SRC checkpoint it also adds a `memory` block: the peak VRAM/RAM estimate, free hardware memory, and warnings. With `--validate-only` every positional is a source; a trailing DST placeholder that does not exist, repeats a source, or is a previous output (carries the `ditquant` record) is ignored. It still imports the model stack, so unlike `--help` it needs torch. |
 | `--dump-paths` | print every model ComfyUI resolves as JSON, with absolute paths, and exit. `extra_model_paths.yaml` is included, which is how you find the name to put in a config. Pass a CONFIG too and its `calibration.folders` are added, so the list matches what that build will see. |
 | `-t, --test` | quantize a synthetic tensor with every policy in the config, to check the code path on a new machine. |
 | `--version` | print the version. Also works without torch. |

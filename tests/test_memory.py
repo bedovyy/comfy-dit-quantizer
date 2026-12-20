@@ -176,14 +176,47 @@ def test_check_memory_is_silent_when_there_is_room():
 
 
 def test_check_memory_warns_with_the_mitigations():
-    est = memory.MemoryEstimate(mode="global", vram_est=10 << 30, ram_est=10 << 30)
+    est = memory.MemoryEstimate(mode="sequential", vram_est=10 << 30, ram_est=10 << 30)
     hw = memory.HardwareMem(vram_free=2 << 30, vram_total=8 << 30,
                             ram_avail=2 << 30, ram_total=16 << 30)
     warns = memory.check_memory(est, hw)
     assert len(warns) == 2
-    assert "-g" in warns[0] and "--mode global" in warns[0]
+    assert "--mode global" in warns[0] and "per_block" in warns[0]
     assert "--hessian-dtype fp16" in warns[1] and "per_block" in warns[1]
     assert "max_gb" in warns[1]
+
+
+def test_vram_warning_in_global_mode_names_the_pass_count():
+    est = memory.MemoryEstimate(mode="global", vram_est=10 << 30, ram_est=1 << 30,
+                                n_passes=20)
+    hw = memory.HardwareMem(vram_free=2 << 30, vram_total=8 << 30,
+                            ram_avail=64 << 30, ram_total=128 << 30)
+    warns = memory.check_memory(est, hw)
+    assert len(warns) == 1
+    assert "currently 20" in warns[0]
+    assert "--mode global" not in warns[0]
+
+
+def test_vram_warning_leads_with_other_processes_when_free_is_below_the_model():
+    est = memory.MemoryEstimate(mode="global", vram_est=10 << 30, ram_est=1 << 30,
+                                model_bytes=8 << 30)
+    hw = memory.HardwareMem(vram_free=2 << 30, vram_total=8 << 30,
+                            ram_avail=64 << 30, ram_total=128 << 30)
+    warns = memory.check_memory(est, hw)
+    assert warns[0].startswith("estimated VRAM")
+    assert "other GPU processes" in warns[0]
+    assert warns[0].index("other GPU processes") < warns[0].index("-g")
+
+
+def test_vram_warning_in_rtn_mode_does_not_suggest_mode_flags():
+    est = memory.MemoryEstimate(mode="rtn", vram_est=10 << 30, ram_est=1 << 30)
+    hw = memory.HardwareMem(vram_free=2 << 30, vram_total=8 << 30,
+                            ram_avail=64 << 30, ram_total=128 << 30)
+    warns = memory.check_memory(est, hw)
+    assert len(warns) == 1
+    assert "check for other GPU processes" in warns[0]
+    assert "--mode global" not in warns[0]
+    assert "per_block" not in warns[0]
 
 
 def test_check_memory_ignores_unknown_hardware():
@@ -262,3 +295,75 @@ def test_validate_only_without_a_source_has_no_memory_block(tmp_path, capsys):
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert "memory" not in payload
+
+
+def test_host_ram_available_skips_the_cuda_probe(monkeypatch):
+    from ditquant.ptq import calibration
+
+    monkeypatch.setattr(memory, "_host_ram", lambda: (11 << 30, 32 << 30))
+    assert memory.host_ram_available() == 11 << 30
+
+    def boom():
+        raise AssertionError("probe_hardware must not be called for RAM only")
+
+    monkeypatch.setattr(memory, "probe_hardware", boom)
+    assert calibration._available_bytes() == 11 << 30
+
+
+def test_estimate_memory_accepts_mode_and_per_block_overrides(tmp_path):
+    src = _model(tmp_path)
+    cfg = _cfg(algorithm="gptaq")          # the config itself says global
+    assert memory.estimate_memory(cfg, [str(src)], Plan(cfg)).mode == "global"
+    auto = memory.estimate_memory(cfg, [str(src)], Plan(cfg), mode="sequential")
+    pb1 = memory.estimate_memory(cfg, [str(src)], Plan(cfg), mode="sequential", per_block=1)
+    assert auto.mode == "sequential" and pb1.mode == "sequential"
+    assert pb1.ram_est < auto.ram_est      # the capture estimate shrinks with per_block
+    assert any("capture" in n for n in pb1.notes)
+
+
+def test_validate_only_estimates_every_source(tmp_path, capsys):
+    from ditquant import cli
+
+    s1 = _model(tmp_path, "s1.safetensors")
+    s2 = _model(tmp_path, "s2.safetensors", tensors={
+        "blocks.0.mlp.layer1.weight": torch.zeros(16, 64, dtype=torch.bfloat16),
+    })
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "rules:\n  - {match: ['mlp'], policy: int8_tensorwise, options: {convrot: false}}\n",
+        encoding="utf-8",
+    )
+    cfg_obj = _cfg()
+    want = memory.estimate_memory(cfg_obj, [str(s1), str(s2)], Plan(cfg_obj)).model_bytes
+    assert want > memory.estimate_memory(cfg_obj, [str(s1)], Plan(cfg_obj)).model_bytes
+
+    # no DST: both positionals are sources
+    assert cli.main([str(cfg), str(s1), str(s2), "--validate-only"]) == 0
+    got = json.loads(capsys.readouterr().out)["memory"]["estimate"]["model_bytes"]
+    assert got == want
+    # a trailing DST placeholder is ignored
+    assert cli.main([str(cfg), str(s1), str(s2), str(tmp_path / "out.safetensors"),
+                     "--validate-only"]) == 0
+    got2 = json.loads(capsys.readouterr().out)["memory"]["estimate"]["model_bytes"]
+    assert got2 == want
+
+
+def test_validate_only_ignores_an_existing_output_as_dst(tmp_path, capsys):
+    from ditquant import cli
+
+    s1 = _model(tmp_path, "s1.safetensors")
+    # a previous output of this tool carries the ditquant record
+    s2 = tmp_path / "out.safetensors"
+    save_file({"blocks.0.mlp.layer1.weight": torch.zeros(16, 64, dtype=torch.bfloat16)},
+              str(s2), metadata={"ditquant": json.dumps({"version": "x"})})
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "rules:\n  - {match: ['mlp'], policy: int8_tensorwise, options: {convrot: false}}\n",
+        encoding="utf-8",
+    )
+    only = memory.estimate_memory(_cfg(), [str(s1)], Plan(_cfg())).model_bytes
+    assert cli.main([str(cfg), str(s1), str(s2), "--validate-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["memory"]["estimate"]["model_bytes"] == only
+    # an in-place DST (same path as the source) is not counted twice either
+    assert cli.main([str(cfg), str(s1), str(s1), "--validate-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["memory"]["estimate"]["model_bytes"] == only
