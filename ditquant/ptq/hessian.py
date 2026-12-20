@@ -23,8 +23,18 @@ SUFFIX = ".safetensors"
 
 
 @lru_cache(maxsize=4)
-def _lower_mask(k: int) -> torch.Tensor:
-    return torch.tril(torch.ones(k, k, dtype=torch.bool))
+def _lower_index(k: int) -> torch.Tensor:
+    """Flat row-major indices of the lower triangle, int64 (k(k+1)/2 entries).
+
+    Built from `tril_indices` instead of a bool mask: on torch 2.15 indexing an
+    (8192, 8192) tensor with a bool mask intermittently raised an out-of-bounds
+    index error (garbage index values) in both `H[mask]` and `out[mask] = v`.
+    The integer-index path does not go through the mask-to-index conversion.
+    One flat int64 vector, not the (2, n) pair: 256 MB instead of 512 MB for
+    k=8192 (2048 -> 16 MB, 1024 -> 4 MB); the cache holds four sizes at most.
+    """
+    rows, cols = torch.tril_indices(k, k)
+    return rows * k + cols
 
 
 def pack(H: torch.Tensor) -> torch.Tensor:
@@ -34,7 +44,8 @@ def pack(H: torch.Tensor) -> torch.Tensor:
     lower half for the upper half. GPTQ damps H anyway; the difference is far
     below the quantization step.
     """
-    return H[_lower_mask(H.shape[0])].contiguous()
+    k = H.shape[0]
+    return H.reshape(-1)[_lower_index(k)].contiguous()
 
 
 def unpack(v: torch.Tensor) -> torch.Tensor:
@@ -42,8 +53,9 @@ def unpack(v: torch.Tensor) -> torch.Tensor:
     k = (math.isqrt(8 * n + 1) - 1) // 2
     if k * (k + 1) // 2 != n:
         raise ValueError(f"packed triangle of {n} elements has no integer size")
-    out = torch.zeros(k, k, dtype=v.dtype)
-    out[_lower_mask(k)] = v
+    out = torch.zeros(k * k, dtype=v.dtype)
+    out[_lower_index(k)] = v
+    out = out.view(k, k)
     out = out + out.t()
     out.diagonal().mul_(0.5)
     return out

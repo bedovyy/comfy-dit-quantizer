@@ -415,10 +415,11 @@ End to end on the same 32 held-out prompts, final-step SNR:
 
 For once the layer objective and the sampler agree. The `ldlq + actorder` row was
 measured while the permutation was reversed — the loop walks last-to-first and
-the sort was descending, so the least important column was quantized first; the
-direction is fixed (ascending) and that row is therefore invalid and needs a
-re-measure. `actorder` stays an option rather than the default until it is.
-Pick the algorithm with `algorithm: ldlq` in the config.
+the sort was descending, so the least important column was quantized first — and
+is invalid. With the direction fixed, `actorder` was re-measured end to end on
+the cheap-calibration sweep (`benchmarks.md`): no gain at any prompt count
+(8 prompts 15.34 vs 15.75 dB; 16 and 32 prompts within 0.02 dB), so it stays an
+option, off by default. Pick the algorithm with `algorithm: ldlq` in the config.
 
 ## Prompts per block: more is worse
 
@@ -611,6 +612,10 @@ is the same selection and the same prompts.
 
 A row further up quotes a 16-prompt global GPTQ at 12.79 dB. That run predates
 the fixes below and is not comparable with the 16.17 here; do not cite it.
+
+Cheap-calibration follow-up (global at steps 4 with cumulative 8/16/32 prompts,
+`LDLQ actorder`, nvfp4, and sequential at steps 4): see `benchmarks.md`,
+"Cheap calibration".
 
 GPTAQ has the best median of the four and not the best mean: GPTQ wins the tail.
 None of the three calibrated arms beats plain rounding on a third of the prompts.

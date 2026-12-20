@@ -5,6 +5,11 @@ more data help? Both are answered on w4a4 at 32 prompts, because that is where t
 algorithm ranking is closest and therefore where a calibration artefact would do
 the most damage.
 
+> **The GPTQ rows are invalid.** They were measured before the dense-H⁻¹ bug was
+> fixed (`11-gptq-hessian-factor.md`): the loop divided by H⁻¹ instead of its
+> triangular factor `U`, and `carry` was off. The RTN and LDLQ rows are not
+> affected. Do not cite the GPTQ deltas until this is re-run.
+
 ## Setup
 
 `per_block` is how many prompts each block gets; with 26 blocks and `per_block=1`

@@ -31,6 +31,12 @@ rather than at the repo root so the decisions and the work left are read togethe
       (validate-only/dump/provenance see them), `rules[].options` key/type
       validation, `clip`/`vae`/`folders` validation, cross-platform host RAM
       probe, `NativeCapture` RAM cap, sequential single-source guard
+- [x] Cheap-calibration sweep (`benchmarks.md`): global at steps 4 with
+      cumulative 8/16/32 prompts beats RTN at every count (+1.0–1.2 dB at 8p,
+      +1.7 dB at 32p); LDLQ `actorder` re-measured end to end — no gain, stays
+      off; nvfp4 LDLQ +1.4 dB over RTN; sequential `per_block: 1` at steps 4
+      (15.81/15.93) sits below global 16p/32p; `hessian.pack/unpack` switched
+      to int64 `tril_indices` (a torch 2.15 bool-mask IndexError on 8192²)
 - [x] Test tooling: `check_matrix` moved to `tools/` and runs the pipeline
       defaults (`--no-carry`, `--actorder`, `--refit-channel`, `--alpha` for
       variants), H-rel in the original basis; merged metrics and
@@ -74,10 +80,6 @@ rather than at the repo root so the decisions and the work left are read togethe
 
 ## Open
 
-- [ ] **Re-measure LDLQ `actorder` end to end.** The permutation direction was
-      fixed (it was reversed) and the old 8-bit row (16.15 vs 16.57) is invalid.
-      The matrix rows are done: nvfp4 was re-measured after the
-      frozen-block-scale fix (`08`).
 - [ ] **Is the `refit_channel` gain worth keeping?** Its multipliers land within a
       couple of percent, so it may be inert. Compare with it off on 32 prompts.
 - [ ] **GPTAQ's `alpha`.** 0.25 is the reference default and 1.0 won the synthetic
