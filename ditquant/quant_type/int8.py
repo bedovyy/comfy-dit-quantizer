@@ -29,6 +29,7 @@ class Int8Tensorwise(QuantType):
     name = "int8_tensorwise"
     comfy_format = "int8_tensorwise"
     algorithms = frozenset({"rtn", "gptq"})
+    option_types = {"per_channel": bool, "convrot": bool, "convrot_groupsize": int}
 
     # Experimental knobs; the defaults are the measured configuration.
     def _per_channel(self, ctx: QuantContext) -> bool:

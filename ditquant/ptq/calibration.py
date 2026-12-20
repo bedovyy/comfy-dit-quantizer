@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import sys
 import time
 from collections import Counter
@@ -33,6 +34,14 @@ def _estimate_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
 
 
 def _available_bytes() -> int:
+    """Free host RAM in bytes, or 0 when the platform cannot say.
+
+    0 means "unknown": `_passes` then does not split for the host. It used to
+    mean "no RAM" -- `/proc/meminfo` does not exist on Windows, so every
+    calibration there fell through to the 512 MiB floor and split into many
+    passes. Windows is answered through `GlobalMemoryStatusEx`, other POSIX
+    systems through `sysconf`.
+    """
     try:
         with open("/proc/meminfo", encoding="ascii") as f:
             for line in f:
@@ -40,7 +49,34 @@ def _available_bytes() -> int:
                     return int(line.split()[1]) * 1024
     except OSError:
         pass
-    return 0
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemStatus()
+            st.dwLength = ctypes.sizeof(st)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.ullAvailPhys)
+        except Exception:
+            pass
+        return 0
+    try:
+        return int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except (AttributeError, ValueError, OSError):
+        return 0
 
 
 def _split(shapes: dict[str, tuple[int, ...]], n: int) -> list[dict[str, tuple[int, ...]]]:
@@ -69,8 +105,12 @@ def _passes(shapes, src, requested, log, reserve: int = 0) -> list[dict[str, tup
     need = _estimate_bytes(shapes)
     budget = gpu_budget(reserve)
     n_gpu = math.ceil(need * 4 / budget) if budget else 1
-    avail = _available_bytes() - Path(src).stat().st_size - (2 << 30)
-    n_host = math.ceil(need / max(avail * 0.8, 512 << 20))
+    avail = _available_bytes()
+    if avail:
+        avail = avail - Path(src).stat().st_size - (2 << 30)
+        n_host = math.ceil(need / max(avail * 0.8, 512 << 20))
+    else:
+        n_host = 1  # unknown host RAM: do not split for it
     n = max(n_gpu, n_host)
     if n <= 1:
         return [shapes]

@@ -260,8 +260,43 @@ def _check_calibration(cal) -> None:
     dtype = cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"])
     if dtype not in ("fp16", "fp32"):
         raise ConfigError(f"calibration.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']")
-    if "clip" in cal and not isinstance(cal["clip"], dict):
-        raise ConfigError("calibration.clip: expected a mapping with path/type")
+    clip = cal.get("clip")
+    if clip is not None:
+        if not isinstance(clip, dict):
+            raise ConfigError("calibration.clip: expected a mapping with path/type")
+        _unknown("calibration.clip", clip, {"path", "type"})
+        if clip and not isinstance(clip.get("path"), str):
+            raise ConfigError("calibration.clip.path: expected a file name")
+        if "type" in clip and not isinstance(clip["type"], str):
+            raise ConfigError("calibration.clip.type: expected a CLIP type name")
+    vae = cal.get("vae")
+    if vae is not None:
+        if not isinstance(vae, dict):
+            raise ConfigError("calibration.vae: expected a mapping with path")
+        _unknown("calibration.vae", vae, {"path"})
+        if vae and not isinstance(vae.get("path"), str):
+            raise ConfigError("calibration.vae.path: expected a file name")
+    folders = cal.get("folders")
+    if folders is not None:
+        if not isinstance(folders, dict):
+            raise ConfigError(
+                "calibration.folders: expected a mapping of kind -> folder name(s)"
+            )
+        from . import paths as pathsmod
+
+        for kind, names in folders.items():
+            if kind not in pathsmod.DEFAULT_FOLDERS:
+                raise ConfigError(
+                    f"calibration.folders: unknown kind {kind!r} "
+                    f"(known: {sorted(pathsmod.DEFAULT_FOLDERS)})"
+                )
+            ok = isinstance(names, str) or (
+                isinstance(names, list) and all(isinstance(v, str) for v in names)
+            )
+            if not ok:
+                raise ConfigError(
+                    f"calibration.folders.{kind}: expected a folder name or a list of names"
+                )
     for key in ("rtn_frozen", "actorder", "carry", "trust", "refit_channel"):
         if key in cal and not isinstance(cal[key], bool):
             raise ConfigError(f"calibration.{key}: expected true or false")

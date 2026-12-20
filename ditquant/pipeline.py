@@ -12,7 +12,7 @@ import torch
 
 from . import paths, provenance
 from .checkpoint import Writer
-from .config import Config, ConfigError, calibration_settings
+from .config import Config, ConfigError, Rule, calibration_settings
 from .metrics import compare, measure, storage_bits, summary
 from .policy import Plan
 from .quant_type import QuantContext, QuantType
@@ -50,6 +50,50 @@ def _downcast(t: torch.Tensor, cfg: Config) -> torch.Tensor:
     if cfg.downcast_fp32 is not None and t.dtype == torch.float32:
         return t.to(cfg.downcast_fp32)
     return t
+
+
+def algorithm_block(cfg: Config, qtype: QuantType, ctx: QuantContext) -> int:
+    """Column block for the algorithm: the config's, capped for block-local runs.
+
+    With `carry` on (the default) the cross-block term makes the loop exact
+    GPTQ, so the block size is a tiling parameter and the result is
+    block-invariant; capping it there only costs BLAS efficiency. With `carry`
+    off the block is the whole feedback horizon, and a format whose scale is
+    per group must not let it cross a group boundary.
+    """
+    block = int(cfg.calibration.get("block", 128))
+    limit = qtype.block_limit(ctx)
+    if limit and not bool(cfg.calibration.get("carry", True)):
+        block = min(block, limit)
+    return block
+
+
+def _limited_formats(cfg: Config) -> list[str]:
+    """Policies a block-local (carry off) loop has to cap, among the rules in use.
+
+    Only `gptq` and `gptaq` take `block`/`carry`: rtn has no loop and ldlq has
+    no block to cap, so `actorder` with `carry: false` is harmless for them.
+    """
+    from .quant_type import UnsupportedError
+    from .quant_type import get as get_type
+
+    rules = list(cfg.rules)
+    if cfg.default not in ("keep", "error"):
+        rules.append(Rule(("",), cfg.default))
+    out = set()
+    for rule in rules:
+        if rule.policy in ("keep", "error"):
+            continue
+        ctx = cfg.context(rule)
+        if ctx.algorithm not in ("gptq", "gptaq"):
+            continue
+        try:
+            qtype = get_type(rule.policy)
+        except UnsupportedError:
+            continue
+        if qtype.block_limit(ctx) is not None:
+            out.add(rule.policy)
+    return sorted(out)
 
 
 def _quantize(
@@ -92,13 +136,7 @@ def _quantize(
             # The activations went through the same rotation, so does the pair.
             af = a.float()
             extra = {**extra, "dXXT": af.T @ extra["dXXT"] @ af}
-    block = int(cfg.calibration.get("block", 128))
-    limit = qtype.block_limit(ctx)
-    if limit:
-        # A per-group scale was fitted before the loop; keep the feedback inside
-        # one group so a pushed column is never re-quantized against a scale
-        # that never saw it.
-        block = min(block, limit)
+    block = algorithm_block(cfg, qtype, ctx)
     algorithm = algo.get(
         ctx.algorithm,
         damp=float(cfg.calibration.get("damp", 0.01)),
@@ -247,13 +285,18 @@ def _delta_algorithms(cfg: Config) -> set[str]:
     return out
 
 
-def validate_plan(cfg: Config, mode: str | None = None) -> None:
+def validate_plan(
+    cfg: Config, mode: str | None = None, calibrate_only: bool = False, hessian_dir: str | None = None
+) -> None:
     """Reject what the pipeline cannot honor before any work starts.
 
     gptaq corrects against the input the partially quantized model produces, so
     its delta exists only block by block. A global run has no delta at all: it
     used to fail deep inside `prepare()` after the calibration had already been
     paid for, and before that it silently behaved as gptq.
+
+    The mode-key conflicts and the actorder/carry conflict live here rather than
+    only in `run()` so `--validate-only` reports them too.
     """
     cal = calibration_settings(cfg)
     mode = mode or str(cal["mode"])
@@ -266,6 +309,25 @@ def validate_plan(cfg: Config, mode: str | None = None) -> None:
             "sequential, and drop calibration.global.hessian_dir -- sequential measures "
             "its own Hessians and cannot reuse a bundle."
         )
+    if mode == "sequential":
+        if calibrate_only:
+            raise ConfigError(
+                "calibration.mode=sequential calibrates as it goes; drop --calibrate-only"
+            )
+        if cal.get("hessian_dir") or hessian_dir:
+            raise ConfigError(
+                "calibration.mode=sequential builds its own Hessians block by "
+                "block and never reuses a bundle; drop calibration.global.hessian_dir "
+                "or use mode: global"
+            )
+    if not cal.get("carry", True) and cal.get("actorder", False):
+        limited = _limited_formats(cfg)
+        if limited:
+            raise ConfigError(
+                f"calibration.actorder with carry: false on {', '.join(limited)}: the "
+                "column permutation mixes scale groups inside one block; set carry: true "
+                "(the default) or actorder: false"
+            )
 
 
 def _quantize_stage(stage, s, H, extra, cfg, device, quiet, writer, resolved, rows, metrics_mode, model):
@@ -273,7 +335,8 @@ def _quantize_stage(stage, s, H, extra, cfg, device, quiet, writer, resolved, ro
 
     modules = resolve_modules(model, {layer: shape for (layer, _, _, _, shape) in stage})
     for layer, key, qtype, ctx, _k in stage:
-        w = s.get(key).to(device, non_blocking=True)
+        w = s.dequantize(layer) if layer in s.conf else s.get(key)
+        w = w.to(device, non_blocking=True)
         # `extra` mirrors `H`: one entry per layer, selected here.
         layer_extra = {"dXXT": extra["dXXT"][layer]} if extra is not None else None
         qt = _quantize(w, qtype, ctx, layer, H, cfg, device, quiet, layer_extra)
@@ -511,16 +574,24 @@ def _run_sequential(
                 # input: upstream blocks are already quantized here. The delta
                 # therefore covers drift within the block only, which is the
                 # documented limitation of this implementation.
-                cap = NativeCapture(shapes)
+                cap = NativeCapture(shapes, max_bytes=max_bytes)
                 probe = StageProbe(shapes)
                 cap.attach(model)
                 probe.attach(model)
-                sample_block(gi)
+                try:
+                    sample_block(gi)
+                finally:
+                    # detach on the error path too (the RAM cap raises inside
+                    # the hook): a leaked hook would keep the model alive.
+                    cap.detach()
+                    probe.detach()
                 native = cap.finish()
-                order, inputs_seen = probe.finish()
+                # `order` is the block list this loop enumerates; the probe's
+                # execution order is a different list (layer names).
+                exec_order, inputs_seen = probe.finish()
 
                 stages_list, stage_source = split_stages(
-                    group, arch=arch, order=order, inputs=inputs_seen
+                    group, arch=arch, order=exec_order, inputs=inputs_seen
                 )
                 if len(stages_list) < 2:
                     log(
@@ -616,7 +687,7 @@ def run(
             quiet,
         )
 
-    validate_plan(cfg, mode)
+    validate_plan(cfg, mode, calibrate_only=calibrate_only, hessian_dir=hessian_dir)
     if mode == "sequential" and bool(cal.get("actorder")) and _delta_algorithms(cfg):
         # The correction is defined on the columns as they are; a permutation
         # would need P permuted with them, and GPTAQ does not take the option.
@@ -627,15 +698,10 @@ def run(
         )
 
     if mode == "sequential":
-        if calibrate_only:
+        if len(srcs) > 1:
             raise ConfigError(
-                "calibration.mode=sequential calibrates as it goes; drop --calibrate-only"
-            )
-        if hessian_dir:
-            raise ConfigError(
-                "calibration.mode=sequential builds its own Hessians block by "
-                "block and never reuses a bundle; drop calibration.global.hessian_dir "
-                "or use mode: global"
+                f"calibration.mode=sequential takes one SRC checkpoint, got {len(srcs)}: "
+                "merging multiple sources is only supported in mode: global"
             )
         return _run_sequential(
             cfg,

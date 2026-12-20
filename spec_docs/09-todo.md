@@ -24,6 +24,13 @@ rather than at the repo root so the decisions and the work left are read togethe
       are experimental rule options: `per_channel`, `convrot`,
       `convrot_groupsize` (int8, w4a8, convrot_w4a4) and `group_size` (w4a8) —
       defaults are the measured configuration, see `08-format-algorithm-matrix.md`
+- [x] Review fixes: LDLQ `actorder` direction (ascending; the loop walks
+      last-to-first), NVFP4 frozen block scales (`freeze` → `quantize_block` →
+      `quantize(prepared=True)`), block cap only for block-local (`carry: false`)
+      runs, GPTAQ single factorization, CLI overrides merged into the config
+      (validate-only/dump/provenance see them), `rules[].options` key/type
+      validation, `clip`/`vae`/`folders` validation, cross-platform host RAM
+      probe, `NativeCapture` RAM cap, sequential single-source guard
 - [x] Profiling (`tools/profile_quantize.py`) and golden fixtures
       (`tools/quant_fixtures.py`)
 - [x] Paper-vs-implementation audit (`spec_docs/05-paper-deltas.md`)
@@ -62,6 +69,10 @@ rather than at the repo root so the decisions and the work left are read togethe
 
 ## Open
 
+- [ ] **Re-measure LDLQ `actorder` and the nvfp4 algorithm rows.** The LDLQ
+      permutation direction was fixed (it was reversed) and nvfp4's GPTQ/LDLQ/
+      GPTAQ rows in `08` were measured before `freeze` fixed its block scales.
+      Both need a re-run before their numbers are cited.
 - [ ] **Is the `refit_channel` gain worth keeping?** Its multipliers land within a
       couple of percent, so it may be inert. Compare with it off on 32 prompts.
 - [ ] **GPTAQ's `alpha`.** 0.25 is the reference default and 1.0 won the synthetic

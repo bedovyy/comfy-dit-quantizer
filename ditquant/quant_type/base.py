@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -40,9 +41,13 @@ class QuantType:
     scales: frozenset[str] = frozenset({"amax", "mse", "percentile"})
     algorithms: frozenset[str] = frozenset({"rtn"})
     offline: bool = False
+    #: Policy option names (`rules[].options`) and the type each accepts. An
+    #: option outside this table is a config error, not a silent default.
+    option_types: dict[str, type] = {}
 
     # -- config time -------------------------------------------------------
     def check(self, ctx: QuantContext) -> None:
+        self.check_options(ctx)
         if ctx.scale not in self.scales:
             raise UnsupportedError(
                 f"{self.name}: scale={ctx.scale!r} unavailable (supported: {sorted(self.scales)})"
@@ -52,6 +57,22 @@ class QuantType:
                 f"{self.name}: algorithm={ctx.algorithm!r} unavailable "
                 f"(supported: {sorted(self.algorithms)})"
             )
+
+    def check_options(self, ctx: QuantContext) -> None:
+        unknown = sorted(set(ctx.options) - set(self.option_types))
+        if unknown:
+            raise UnsupportedError(
+                f"{self.name}: unknown option(s) {unknown} (allowed: {sorted(self.option_types)})"
+            )
+        for key, value in ctx.options.items():
+            kind = self.option_types[key]
+            ok = isinstance(value, bool) if kind is bool else (
+                isinstance(value, kind) and not isinstance(value, bool)
+            )
+            if not ok:
+                raise UnsupportedError(
+                    f"{self.name}: option {key!r} expects {kind.__name__}, got {value!r}"
+                )
 
     def supports_shape(self, n: int, k: int, ctx: QuantContext) -> bool:
         """Whether this format's kernel can take an (n, k) weight at all.
@@ -107,10 +128,13 @@ class QuantType:
             return float(grid.float().abs().mean())
         return None
 
-    #: Column block the algorithms should use. None means "whatever the config
-    #: says". A format whose scale is per group must not let the error feedback
-    #: cross a group boundary: the pushed column would be re-quantized against a
-    #: scale fitted before the push, which is how a 4-bit codebook saturates.
+    #: Column block the algorithms should use for block-local (`carry: false`)
+    #: runs. None means "whatever the config says". A format whose scale is per
+    #: group must not let a block-local loop cross a group boundary: the pushed
+    #: column would be re-quantized against a scale fitted before the push,
+    #: which is how a 4-bit codebook saturates. With `carry` on the loop is exact
+    #: GPTQ and the block is only a tiling parameter, so the cap does not apply
+    #: (`pipeline.algorithm_block`).
     algo_block: int | None = None
 
     def block_limit(self, ctx: QuantContext) -> int | None:
@@ -141,27 +165,29 @@ class QuantType:
 
 _REGISTRY: dict[str, QuantType] = {}
 _BY_FORMAT: dict[str, QuantType] = {}
-_CONVROT: dict[tuple[int, int], torch.Tensor] = {}
+
+
+@lru_cache(maxsize=64)
+def _convrot(k: int, group_size: int) -> torch.Tensor:
+    from comfy_kitchen.registry import registry
+
+    eye = torch.eye(k, dtype=torch.float32)
+    fn = registry.get_implementation(
+        "rotate_int8_convrot_weight",
+        backend="eager",
+        kwargs={"weight": eye, "group_size": group_size},
+    )
+    return fn(eye, group_size)
 
 
 def convrot_matrix(k: int, group_size: int = 256) -> torch.Tensor:
     """The ConvRot matrix, obtained by rotating an identity.
 
     It is symmetric and its own inverse, which is why the same call both
-    rotates a weight into the quantized basis and back out of it.
+    rotates a weight into the quantized basis and back out of it. Bounded
+    cache: one matrix per (k, group_size), 64 entries at most.
     """
-    key = (k, group_size)
-    if key not in _CONVROT:
-        from comfy_kitchen.registry import registry
-
-        eye = torch.eye(k, dtype=torch.float32)
-        fn = registry.get_implementation(
-            "rotate_int8_convrot_weight",
-            backend="eager",
-            kwargs={"weight": eye, "group_size": group_size},
-        )
-        _CONVROT[key] = fn(eye, group_size)
-    return _CONVROT[key]
+    return _convrot(k, group_size)
 
 
 def register(cls: type[QuantType]) -> type[QuantType]:

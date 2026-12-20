@@ -413,9 +413,12 @@ End to end on the same 32 held-out prompts, final-step SNR:
 | gptq (sequential) | 15.33 | 14.40 | 19/32 |
 | rtn | 14.55 | 14.31 | -- |
 
-For once the layer objective and the sampler agree. `actorder` does not help at
-8 bits, which is the usual report for it, so it stays an option rather than the
-default. Pick the algorithm with `algorithm: ldlq` in the config.
+For once the layer objective and the sampler agree. The `ldlq + actorder` row was
+measured while the permutation was reversed — the loop walks last-to-first and
+the sort was descending, so the least important column was quantized first; the
+direction is fixed (ascending) and that row is therefore invalid and needs a
+re-measure. `actorder` stays an option rather than the default until it is.
+Pick the algorithm with `algorithm: ldlq` in the config.
 
 ## Prompts per block: more is worse
 

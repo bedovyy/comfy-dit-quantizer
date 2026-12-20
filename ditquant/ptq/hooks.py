@@ -210,11 +210,16 @@ class NativeCapture:
     layer that sees it.
     """
 
-    def __init__(self, shapes: dict[str, tuple[int, ...]]):
+    def __init__(self, shapes: dict[str, tuple[int, ...]], max_bytes: int | None = None):
         self.shapes = dict(shapes)
         self.k = {n: s[-1] for n, s in shapes.items()}
         self.out: dict[str, list[torch.Tensor]] = {n: [] for n in self.k}
         self._handles = []
+        # Host-RAM guard: the buffer is per_block x steps fp32 inputs per layer,
+        # which is hundreds of GB at the default all-prompts per_block. Fail on
+        # the hook that crosses the cap instead of letting the OS OOM-kill it.
+        self.max_bytes = max_bytes
+        self.bytes = 0
 
     def attach(self, model) -> None:
         for name, module in resolve_modules(model, self.shapes).items():
@@ -227,7 +232,19 @@ class NativeCapture:
             x = args[0]
             if not isinstance(x, torch.Tensor) or x.shape[-1] != want:
                 return
-            self.out[name].append(_flatten(x.detach()).to("cpu", torch.float32))
+            t = _flatten(x.detach()).to("cpu", torch.float32)
+            self.bytes += t.numel() * 4
+            if self.max_bytes is not None and self.bytes > self.max_bytes:
+                from ..config import ConfigError
+
+                raise ConfigError(
+                    f"gptaq's native capture passed its host-RAM cap "
+                    f"({self.max_bytes / 2**30:.1f} GiB): it holds per_block x steps "
+                    f"fp32 inputs for every layer in the block. Lower "
+                    f"calibration.sequential.per_block (1 is the measured setting) "
+                    f"or raise calibration.max_gb."
+                )
+            self.out[name].append(t)
 
         return hook
 

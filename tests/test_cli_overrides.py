@@ -113,3 +113,55 @@ def test_a_missing_config_prints_only_the_error(tmp_path, capsys):
     assert rc == 2
     assert err.startswith("error: ")
     assert "Traceback" not in err
+
+
+def test_hessian_flags_are_merged_into_the_config(tmp_path):
+    cfg = _load(tmp_path, "--hessian-dir", "/tmp/h", "--hessian-dtype", "fp32",
+                "--calibration-groups", "3")
+    assert cfg.calibration["global"]["hessian_dir"] == "/tmp/h"
+    assert "hessian_dir" not in cfg.calibration
+    assert cfg.calibration["hessian_dtype"] == "fp32"
+    assert cfg.calibration["groups"] == 3
+
+
+def test_a_flat_hessian_dir_is_replaced_not_duplicated(tmp_path):
+    cfg = tmp_path / "flat.yaml"
+    cfg.write_text(
+        "calibration:\n  hessian_dir: /old\n"
+        "rules:\n  - {match: ['q_proj'], policy: int8_tensorwise}\n",
+        encoding="utf-8",
+    )
+    src = tmp_path / "base.safetensors"
+    src.write_bytes(b"")
+    dst = tmp_path / "out" / "q.safetensors"
+    args = cli.build_parser().parse_args([str(cfg), str(src), str(dst), "--hessian-dir", "/new"])
+    got = cli._load(args)[0]
+    assert got.calibration["global"]["hessian_dir"] == "/new"
+    assert "hessian_dir" not in got.calibration
+
+
+def test_validate_only_sees_the_hessian_dir_conflict(tmp_path, capsys):
+    cfg = tmp_path / "preset.yaml"
+    cfg.write_text("rules:\n  - {match: ['q_proj'], policy: int8_tensorwise}\n", encoding="utf-8")
+    rc = cli.main(
+        [str(cfg), "--mode", "sequential", "--hessian-dir", str(tmp_path / "h"), "--validate-only"]
+    )
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert '"ok": false' in out
+    assert "hessian_dir" in out
+
+
+def test_a_bad_fail_under_value_is_a_config_error():
+    from ditquant.config import ConfigError
+
+    with pytest.raises(ConfigError):
+        cli._fail_under("sqnr=abc")
+
+
+def test_a_bad_cli_calibration_value_is_rejected(tmp_path):
+    from ditquant.config import ConfigError
+
+    for flag in (("--calib-steps", "0"), ("--calib-resolution", "8"), ("--per-block", "0")):
+        with pytest.raises(ConfigError):
+            _load(tmp_path, *flag)

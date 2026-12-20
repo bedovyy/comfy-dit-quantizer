@@ -47,13 +47,14 @@ The config is YAML and the first matching rule wins:
 scope: [""]
 default: keep
 rules:
-  - {match: [""], policy: int8_tensorwise}                     # everything the rules allow
-  - {match: ["v_proj", ".mlp"], policy: float8_e4m3fn, scale: mse}
   - {match: ["adaln_modulation"], policy: keep}
+  - {match: ["v_proj", ".mlp"], policy: float8_e4m3fn, scale: mse}
+  - {match: [""], policy: int8_tensorwise}                     # everything the rules allow
 ```
 
 `match: []` is a validation error (a rule that can never fire); `match: [""]` matches
-every layer. A rule placed above a narrower one silently shadows it.
+every layer. A rule placed above a narrower one silently shadows it, so the
+catch-all goes last.
 
 ### Supported formats
 
@@ -63,7 +64,7 @@ every layer. A rule placed above a narrower one silently shadows it.
 `awq_w4a16` `mxfp4` `svdquant_w4a4` are unimplemented formats registered by name only (using one in a config
 raises a validation error with the reason). Per-format scales, algorithms, and ComfyUI loadability are
 in `docs/formats.md`. Adding a format takes a single file, `ditquant/quant_type/<name>.py`
-(auto-registered).
+(auto-registered), plus its name in `ditquant/catalog.py` for the CLI help.
 
 ### Hessian calibration
 
@@ -130,12 +131,13 @@ Only calls the CLI as a subprocess. Form → validation → run-log streaming.
 | `docs/cli.md` | all options, exit codes, examples |
 | `docs/config.md` | config schema, rule matching order, calibration keys |
 | `docs/calibration.md` | the two calibration modes, what they cost, what they measure |
-| `docs/formats.md` | the 15 formats with their scale & algorithm |
+| `docs/formats.md` | the ten formats, the three reserved names, scale & algorithm |
 | `docs/presets.md` | presets in `configs/` |
 | `spec_docs/01-decisions.md` | confirmed decisions + v2 TODO |
 | `spec_docs/02-architecture.md` | module structure, QuantType contract |
 | `spec_docs/04-ptq.md` | Hessian bundle, GPTQ, CLIP type, VRAM |
 | `spec_docs/05-testing.md` | validation procedure, measured results, pitfalls |
+| `spec_docs/README.md` | index: which docs are the current spec and which are studies |
 | `spec_docs/10`~`14` | calibration sensitivity, 3-way comparison, keep-list, speed gate |
 
 `spec_docs/` holds why things were built this way and the measurements that justify them.

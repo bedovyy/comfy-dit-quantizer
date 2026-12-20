@@ -189,3 +189,20 @@ def test_a_stage_measures_h_and_delta_on_the_same_quantized_input():
 
     assert torch.allclose(H["blocks.0.out"], out_in.T @ out_in, atol=1e-4)
     assert torch.allclose(dXXT["blocks.0.out"], (ref - out_in).T @ out_in, atol=1e-4)
+
+
+def test_native_capture_stops_at_its_ram_cap():
+    """The gptaq buffer is per_block x steps fp32 inputs; a cap stops it mid-pass."""
+    from ditquant.config import ConfigError
+    from ditquant.ptq.hooks import NativeCapture
+
+    block = _Block(8)
+    model = _Model(_Net(block))
+    cap = NativeCapture({"blocks.0.q": (8, 8)}, max_bytes=64)  # one 4x8 fp32 input is 128 B
+    cap.attach(model)
+    try:
+        block(torch.randn(4, 8))
+    except ConfigError as exc:
+        assert "per_block" in str(exc)
+    else:
+        raise AssertionError("the cap was not enforced")

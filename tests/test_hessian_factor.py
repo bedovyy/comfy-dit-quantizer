@@ -117,3 +117,21 @@ def test_act_order_lowers_the_objective_on_a_correlated_hessian():
     got = ao.run(W, grid, q, ao.prepare(W, H))
     assert _objective(W, got, H) < _objective(W, plain, H)
 
+
+
+def test_a_zero_hessian_gets_the_identity_factor_instead_of_raising():
+    """A dead layer has a flat objective; the loops must reduce to RTN."""
+    H = torch.zeros(8, 8, dtype=torch.float64)
+    U = hessian_factor(H, damp=0.01)
+    assert torch.allclose(U, torch.eye(8))
+    assert torch.allclose(hessian_inverse(H, damp=0.01), torch.eye(8))
+
+
+def test_a_non_finite_hessian_raises_instead_of_falling_back_to_rtn():
+    H = torch.full((4, 4), float("nan"), dtype=torch.float64)
+    try:
+        hessian_factor(H, damp=0.01)
+    except RuntimeError as exc:
+        assert "non-finite" in str(exc)
+    else:
+        raise AssertionError("a NaN Hessian was accepted")

@@ -52,13 +52,13 @@ def _pack_codes(codes: torch.Tensor, bits: int) -> torch.Tensor:
     return pack(codes, bits)
 
 
-def _params(scale, s_channel, correction, codebook, shape, group=GROUP, rot=ROT):
+def _params(scale, s_channel, correction, codebook, shape, group=GROUP, rot=ROT, dtype=torch.bfloat16):
     return AsymW4A8Int8Layout.Params(
         scale=scale,
         s_channel=s_channel,
         correction=correction,
         codebook=codebook,
-        orig_dtype=torch.bfloat16,
+        orig_dtype=dtype,
         orig_shape=tuple(shape),
         group_size=group,
         convrot_groupsize=rot,
@@ -69,6 +69,7 @@ class _W4A8(QuantType):
     bits: int = 4
     scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
+    option_types = {"group_size": int, "convrot_groupsize": int, "symmetric": bool}
 
     # Experimental knobs; the defaults are the measured configuration.
     def _group(self, ctx):
@@ -208,7 +209,7 @@ class _W4A8(QuantType):
             # code is the level index + 1.
             assert isinstance(scale, dict)
             codebook = None if self.uniform else scale["codebook"]
-            params = _params(scale["s_rel"], scale["s_channel"], None, codebook, w.shape, group, rot)
+            params = _params(scale["s_rel"], scale["s_channel"], None, codebook, w.shape, group, rot, w.dtype)
             codes = self._codes(w, scale)
             if self.uniform:
                 codes = codes + 1
@@ -219,7 +220,7 @@ class _W4A8(QuantType):
         return QuantizedTensor(
             qdata,
             "AsymW4A8Int8Layout",
-            _params(s_rel, s_channel, correction, codebook, w.shape, group, rot),
+            _params(s_rel, s_channel, correction, codebook, w.shape, group, rot, w.dtype),
         )
 
     def comfy_conf(self, qt):

@@ -209,3 +209,52 @@ def test_a_rule_that_names_gptaq_counts_even_when_the_default_does_not():
     validate_plan(Config(default="keep", algorithm="gptq",
                          rules=(Rule(match=("mlp",), policy="keep", algorithm="gptaq"),),
                          calibration={"mode": "global"}))
+
+
+def test_validate_plan_refuses_sequential_with_a_hessian_dir():
+    cfg = Config(
+        default="int8_tensorwise",
+        algorithm="gptq",
+        calibration={"mode": "sequential", "global": {"hessian_dir": "/h"}},
+    )
+    try:
+        validate_plan(cfg)
+    except ConfigError as exc:
+        assert "hessian_dir" in str(exc)
+    else:
+        raise AssertionError("sequential + hessian_dir was accepted")
+
+
+def test_validate_plan_refuses_actorder_with_carry_off_on_a_grouped_format():
+    bad = Config(
+        default="asym_w4a8_int8",
+        algorithm="gptq",
+        calibration={"mode": "global", "actorder": True, "carry": False},
+    )
+    try:
+        validate_plan(bad)
+    except ConfigError as exc:
+        assert "actorder" in str(exc)
+    else:
+        raise AssertionError("actorder + carry:false on a grouped format was accepted")
+    # ldlq has no block to cap and int8_tensorwise has no group limit.
+    validate_plan(Config(default="asym_w4a8_int8", algorithm="ldlq",
+                         calibration={"mode": "global", "actorder": True, "carry": False}))
+    validate_plan(Config(default="int8_tensorwise", algorithm="gptq",
+                         calibration={"mode": "global", "actorder": True, "carry": False}))
+
+
+def test_the_block_cap_only_applies_when_carry_is_off():
+    from ditquant.pipeline import algorithm_block
+    from ditquant.quant_type import get
+    from ditquant.quant_type.base import QuantContext
+
+    qtype = get("asym_w4a8_int8")
+    ctx = QuantContext(scale="amax", algorithm="gptq")
+
+    class _Cfg:
+        def __init__(self, **cal):
+            self.calibration = cal
+
+    assert algorithm_block(_Cfg(block=128, carry=True), qtype, ctx) == 128
+    assert algorithm_block(_Cfg(block=128, carry=False), qtype, ctx) == 16

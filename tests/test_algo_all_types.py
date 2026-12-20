@@ -97,14 +97,18 @@ def test_grid_step_is_a_real_step(name):
     assert step <= float(w.abs().max()) * 2.0, f"{name}: step {step} exceeds the weight range"
 
 
-@pytest.mark.parametrize("name", ["w3a8_int8", "asym_w4a8_int8", "w5a8_int8", "w6a8_int8"])
+@pytest.mark.parametrize(
+    "name",
+    ["w3a8_int8", "asym_w4a8_int8", "w5a8_int8", "w6a8_int8", "nvfp4", "mxfp8"],
+)
 def test_frozen_grid_reproduces_the_kernel(name):
     """Rounding on our frozen grid must agree with the kernel's own quantizer.
 
     5/6-bit storage has no stored codebook, so `freeze` supplies the uniform
-    level table the kernel decodes (`_uniform_table`). If that table were wrong
-    the loop would optimise against a grid the checkpoint does not use, and
-    every algorithm result would be fiction.
+    level table the kernel decodes (`_uniform_table`); nvfp4 freezes its per-16
+    block scales and packs on them; mxfp8 freezes E8M0 exponents. If any grid
+    were wrong the loop would optimise against a grid the checkpoint does not
+    use, and every algorithm result would be fiction.
     """
     if not torch.cuda.is_available():
         pytest.skip("needs cuda for comfy_kitchen")
@@ -120,3 +124,17 @@ def test_frozen_grid_reproduces_the_kernel(name):
 
     rel = float((got - ref).norm() / ref.norm())
     assert rel < 0.02, f"{name}: frozen grid disagrees with the kernel ({rel:.3f})"
+
+
+def test_nvfp4_zero_weight_stays_zero():
+    """An all-zero weight has scale 0; 0/0 must not leak a NaN into the codes."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs cuda for comfy_kitchen")
+    qtype = get_type("nvfp4")
+    ctx = QuantContext(scale="amax", algorithm="rtn")
+    w = torch.zeros(32, 256, dtype=torch.bfloat16, device="cuda")
+    plain = qtype.quantize(w, ctx).dequantize()
+    grid = qtype.freeze(w, ctx)
+    frozen = qtype.quantize(w, ctx, scale=grid, prepared=True).dequantize()
+    for got in (plain, frozen):
+        assert torch.isfinite(got).all() and float(got.abs().max()) == 0.0

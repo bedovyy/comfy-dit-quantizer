@@ -48,7 +48,7 @@ def attention() -> str | None:
     return _ATTENTION.get(name, name)
 
 
-def _hash12(path: str | Path | None) -> str | None:
+def _sha16(path: str | Path | None) -> str | None:
     if not path:
         return None
     p = Path(path)
@@ -68,7 +68,7 @@ def _file(path: str | Path | None) -> dict | None:
     record = {"name": p.name}
     if p.is_file():
         record["bytes"] = p.stat().st_size
-        record["sha256_16"] = _hash12(p)
+        record["sha256_16"] = _sha16(p)
     return record
 
 
@@ -119,6 +119,7 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                     "block": cal.get("block"),
                     "carry": cal.get("carry"),
                     "trust": cal.get("trust"),
+                    "hessian_dtype": cal.get("hessian_dtype"),
                     "alpha": cal.get("alpha"),
                 },
                 **({"extra": extra} if extra else {}),

@@ -16,18 +16,26 @@ ditquant/
   checkpoint.py        writer (comfy_quant | metadata), replace_names
   metrics.py           sqnr/cos/rel_err, w_err (activation-weighted), fp32 per chunk
   sample_input.py      load_prompts(); reference images for editing models go here too
+  selection.py         structural rules: block membership, denylist, shape gate
   data/prompts.txt     64 default calibration prompts
+  architectures/       anima.yaml: per-block dependency stage order (gptaq)
   scale/__init__.py    amax | percentile | mse (scalar/rowwise)
   quant_type/
-    base.py            QuantType contract + registry
+    base.py            QuantType contract + registry + option validation
     fp8.py int8.py nvfp4.py mxfp8.py convrot_w4a4.py w4a8.py
     offline.py         unimplemented format names (for validation errors)
   ptq/
-    __init__.py        calibrate(): load ComfyUI → hooks → save bundle
+    __init__.py        empty (config imports ptq.algo before anything else)
+    calibration.py     calibrate()/calibrate_extras()/prepare_bundle(): load
+                       ComfyUI → hooks → save bundle; pass splitting; verify
+    cumulative.py      cumulative bundle identity and prompt-subset merge
     comfy_env.py       sys.path insertion, args_parsing=False, load/unload
     inputs.py          empty_latent / sample / encode (via comfy.sample)
-    hooks.py           forward_pre_hook → H accumulation (GPU chunks → CPU)
+    hooks.py           forward_pre_hook → H accumulation (GPU when it fits,
+                       else host chunks); NativeCapture for gptaq's X_ref
     hessian.py         bundle save/load, cache key
+    stages.py          gptaq dependency-stage inference (arch yaml or probe)
+    progress.py        progress lines / tqdm bars
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
 webui/server.py        stdlib HTTP + SSE, invokes only the CLI
 webui/index.html       single-file UI
@@ -63,10 +71,13 @@ class QuantType:
     comfy_format: str              # comfy_quant "format"
     scales: frozenset[str]         # {"amax","mse","percentile"} / {"amax","none"}
     algorithms: frozenset[str]     # informational only: the real gate is family-based (see below)
-    algo_block: int | None         # algorithm column-block cap (block-scale formats)
+    option_types: dict[str, type]  # rules[].options: name -> bool/int; unknown keys fail
+    algo_block: int | None         # block cap for block-local (carry off) runs; block_limit(ctx) overrides
     offline: bool                  # offline calibration required → error
 
     def check(ctx)                          # config validation (with error messages)
+    def check_options(ctx)                  # unknown option key / wrong type → UnsupportedError
+    def block_limit(ctx) -> int | None      # algo_block, or the option-derived group size
     def make_scale(w, ctx) -> Tensor        # scalar or [N,1]
     def freeze(w, ctx) -> grid              # freeze the grid before the loop (default: make_scale)
     def quantize_block(w, grid, col=None) -> Tensor  # one column, fixed grid
@@ -91,8 +102,8 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 |---|---|---|---|---|
 | `float8_e4m3fn` / `float8_e5m2` | same | amax/mse/percentile | rtn/gptq family | scale injection possible |
 | `int8_tensorwise` | int8_tensorwise | ditto | rtn/gptq family | defaults: rowwise scale + 256 ConvRot; options `per_channel`, `convrot`, `convrot_groupsize` |
-| `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | block scale handled by the kernel, `algo_block=16` |
-| `mxfp8` | mxfp8 | amax/none | rtn/gptq family | E8M0, `algo_block=32` |
+| `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | per-16 block scales frozen by `freeze` (fp8), `algo_block=16` |
+| `mxfp8` | mxfp8 | amax/none | rtn/gptq family | E8M0 block scales frozen by `freeze`, `algo_block=32` |
 | `convrot_w4a4` | convrot_w4a4 | amax/none | rtn/gptq family | option `convrot_groupsize` (default 256) |
 | `w3a8_int8` / `asym_w4a8_int8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=group_size`; options `group_size` (16), `convrot_groupsize` (256) |
 | `w5a8_int8` / `w6a8_int8` | w5a8_int8 / w6a8_int8 | amax/none | rtn/gptq family | uniform storage: `freeze` builds the -L..L level table, no codebook stored |
@@ -111,6 +122,6 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 
 ## Adding a format
 
-1. Write `ditquant/quant_type/mxfp4.py`: `@register class MXFP4(QuantType)` + `name`, `comfy_format`, `scales`, `algorithms`, `quantize`, `comfy_conf`, `load`
-2. Add a rule in `configs/`. Done. (registry auto-discovery, no other files modified)
-3. Verify with synthetic tensors via `python quantize.py <cfg> --test` → verify loading via `tools/check_comfy_load.py`
+1. Write `ditquant/quant_type/mxfp4.py`: `@register class MXFP4(QuantType)` + `name`, `comfy_format`, `scales`, `algorithms`, `option_types`, `quantize`, `comfy_conf`, `load` (and `freeze`/`quantize_block`/`grid_step` if it joins the algorithm axis)
+2. Add the name to `ditquant/catalog.py` (`POLICIES`; the CLI help is torch-free and reads only that list). A rule in `configs/` is optional.
+3. Verify with synthetic tensors via `python quantize.py <cfg> --test` → `tests/check_matrix.py --type <name>` → loading via `tools/check_comfy_load.py`

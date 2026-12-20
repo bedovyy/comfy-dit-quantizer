@@ -43,9 +43,15 @@ written layer still has no `weight_codebook`, which ComfyUI rejects for 5/6-bit.
 `tests/test_algo_all_types.py` checks that rounding on the frozen grid
 reproduces the kernel's own quantizer for all four widths.
 
-Formats with a fixed group size (`mxfp8` 32, `nvfp4`/`w3a8_int8`–`w6a8_int8` 16) run GPTQ
-error feedback inside that group. `block` in the calibration section is a
-separate knob for the formats that do not fix one.
+Formats with a fixed group size (`mxfp8` 32, `nvfp4`/`w3a8_int8`–`w6a8_int8` 16) cap the
+GPTQ block at that size when `calibration.carry` is off, so block-local error
+feedback never crosses a scale group. With `carry` on (the default) the
+cross-block term makes the loop exact GPTQ and the block is only a tiling
+parameter; `block` in the calibration section is the knob for everything else.
+
+`nvfp4` fixes its per-16 block scales in `freeze()` as well: the GPTQ loop
+rounds onto the block scales the kernel would choose for the original weight,
+and `quantize(..., prepared=True)` packs on those same scales.
 
 ## Reserved names
 

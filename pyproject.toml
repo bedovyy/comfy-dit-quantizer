@@ -26,9 +26,10 @@ ditquant = "ditquant.cli:main"
 packages = ["ditquant", "ditquant.ptq", "ditquant.ptq.algo", "ditquant.quant_type", "ditquant.scale"]
 
 [tool.setuptools.package-data]
-# The default calibration prompts ship with the package; without this an
-# installed wheel has no fallback set and `--prompts` becomes mandatory.
-ditquant = ["data/*.txt"]
+# The default calibration prompts and the stage-order tables ship with the
+# package; without this an installed wheel has no fallback prompt set and
+# `stages.load_arch()` cannot find `ditquant/architectures/<family>.yaml`.
+ditquant = ["data/*.txt", "architectures/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

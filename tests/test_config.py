@@ -182,5 +182,45 @@ class LoadTest(unittest.TestCase):
                 load(p)
 
 
+class OptionValidationTest(unittest.TestCase):
+    def test_an_unknown_option_is_a_config_error(self):
+        # A typo used to be read as "unset" and silently run the default.
+        with self.assertRaises(UnsupportedError) as cm:
+            parse({"rules": [{"match": ["a"], "policy": "int8_tensorwise",
+                              "options": {"conv_rot": False}}]}, "t")
+        self.assertIn("conv_rot", str(cm.exception))
+
+    def test_option_types_are_checked(self):
+        for policy, opts in (("int8_tensorwise", {"convrot": "yes"}),
+                             ("int8_tensorwise", {"convrot_groupsize": True}),
+                             ("asym_w4a8_int8", {"group_size": True})):
+            with self.assertRaises(UnsupportedError) as cm:
+                parse({"rules": [{"match": ["a"], "policy": policy, "options": opts}]}, "t")
+            self.assertIn(next(iter(opts)), str(cm.exception))
+
+    def test_the_symmetric_option_keeps_its_own_message(self):
+        with self.assertRaises(UnsupportedError) as cm:
+            parse({"rules": [{"match": ["a"], "policy": "asym_w4a8_int8",
+                              "options": {"symmetric": False}}]}, "t")
+        self.assertIn("symmetric", str(cm.exception))
+
+
+class CalibrationBlockValidationTest(unittest.TestCase):
+    def test_clip_and_vae_keys_are_checked(self):
+        for cal in ({"clip": {"path": "c.safetensors", "tpye": "qwen_image"}},
+                    {"clip": {"type": "qwen_image"}},
+                    {"clip": {"path": "c.safetensors", "type": 3}},
+                    {"vae": {"path": 4}},
+                    {"vae": {"file": "v.safetensors"}}):
+            with self.assertRaises(ConfigError):
+                parse({"calibration": cal}, "t")
+
+    def test_folders_are_checked(self):
+        parse({"calibration": {"folders": {"diffusion": ["diffusion_models"]}}}, "t")
+        for folders in ({"video": ["video"]}, {"clip": 3}, ["clip"]):
+            with self.assertRaises(ConfigError):
+                parse({"calibration": {"folders": folders}}, "t")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -254,3 +254,14 @@ def test_gptaq_tail_uses_the_value_the_loop_saw():
     whole = _loop(w.clone().float(), U, P, _Biased(), grid, w.shape[1], True)
     blocked = _loop(w.clone().float(), U, P, _Biased(), grid, 4, True)
     assert float((whole - blocked).abs().max()) < 1e-4 * float(w.abs().max())
+
+
+def test_ldlq_actorder_puts_the_heaviest_column_last_in_the_permuted_order():
+    """The loop walks last-to-first, so ascending diag(H) quantizes it first."""
+    from ditquant.ptq.algo.ldlq import LDLQ
+
+    w, _ = _problem()
+    k = w.shape[1]
+    H = torch.diag(torch.arange(1, k + 1, dtype=torch.float32))
+    _, perm = LDLQ(actorder=True).prepare(w, H, None)
+    assert torch.equal(perm, torch.arange(k)), "actorder must be ascending for the reverse loop"

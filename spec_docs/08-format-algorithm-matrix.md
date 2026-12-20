@@ -64,7 +64,10 @@ family so GPTQ feedback stays inside one group.
   scale first.
 - **asym_w4a8_int8 / mxfp8 / nvfp4**: gained `algo_block` equal to their block size. A
   scale fitted before the loop must not see a column the loop pushed; crossing
-  the boundary is what made asym_w4a8_int8's GPTQ lose to RTN.
+  the boundary is what made asym_w4a8_int8's GPTQ lose to RTN. The cap only
+  applies with `carry: false` (block-local): with `carry` on the loop is exact
+  GPTQ and the block size is a tiling parameter, so the pipeline does not cap.
+  `validate_plan` refuses `actorder` + `carry: false` on these formats.
 
 ## How w5a8_int8 and w6a8_int8 joined the axis
 
@@ -100,7 +103,7 @@ silently skipped.
 error, the calibration-metric error and cosine, plus whether the packed form is
 describable. Unset dimensions mean all; `--help` lists what is supported.
 
-    python tests/check_matrix.py --type int8row        # algo/scale/rot all
+    python tests/check_matrix.py --type int8           # algo/scale/rot all
     python tests/check_matrix.py --scale amax --algo gptq,ldlq
 
 The `H-rel` column is the one that matters for the GPTQ family. Plain L2 error
@@ -118,6 +121,10 @@ when it is in fact doing its job.
 | 8-bit | int8_tensorwise (default: rowwise + ConvRot) | **gptq** (0.76% at amax vs rtn 0.83%; rtn edges it at mse, 0.75%) |
 | 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8, nvfp4 | **rtn** |
 | 5/6-bit | w5a8_int8, w6a8_int8 | rtn / gptq tie (4.02%, 2.05%); ldlq worse |
+
+The nvfp4 rows predate the frozen-block-scale fix (`quantize_block` used a
+per-column scale and `prepared=True` re-derived the block scales); re-run
+`check_matrix.py --type nvfp4` before citing them.
 
 The 4-bit row is the important one: at that width the grid is coarse enough that
 the loops stop paying. On asym_w4a8_int8 the GPTQ result is *identical* to RTN here — the

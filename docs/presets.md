@@ -23,7 +23,7 @@ preset can be re-run with a different scale or algorithm without editing it.
 | `z-image-turbo-nvfp4.yaml` | Z-Image Turbo: NVFP4 with the ends kept. |
 | `ltx2_3-mxfp8.yaml` | LTX-2.3 video: MXFP8, first two and last two blocks kept. |
 | `ernie-image-fp8.yaml` | Ernie Image: FP8, `adaLN` and the attention norms kept. |
-| `ernie-image-int8rowwise.yaml` | Ernie Image: int8 per row, same exemptions. |
+| `ernie-image-int8.yaml` | Ernie Image: int8 with rowwise scales and no rotation, same exemptions. |
 | `ernie-image-nvfp4.yaml` | Ernie Image: NVFP4 on the MLP and attention, FP8 elsewhere. |
 | `qwen-image-edit-2511-nvfp4mixed.yaml` | Qwen Image Edit: NVFP4 on attention and MLP, FP8 on the modulation layers. |
 | `qwen2.5-vl-7b-mixed.yaml` | Qwen2.5-VL 7B: NVFP4 on attention, FP8 on the MLP, the merger kept. |

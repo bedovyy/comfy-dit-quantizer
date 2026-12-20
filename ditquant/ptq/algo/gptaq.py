@@ -51,7 +51,7 @@ import os
 
 import torch
 
-from .base import Algorithm, hessian_pair
+from .base import Algorithm, hessian_factor
 
 # Per-build counters for the two decisions that sit between alpha and the
 # output: the objective guard (accept fixed vs plain) and the trust-region cap.
@@ -80,14 +80,18 @@ def stats_line() -> str | None:
     )
 
 
-def _sqrt_of_inverse(Hinv: torch.Tensor) -> torch.Tensor:
-    """L with Hinv = L Lᵀ, so that ΔXXᵀ L Lᵀ = ΔXXᵀ Hinv is dimensionless."""
-    return torch.linalg.cholesky(Hinv.double())
+def _sqrt_of_inverse(U: torch.Tensor) -> torch.Tensor:
+    """L with Hinv = L Lᵀ, from the loop's upper factor `UᵀU = H⁻¹`: `L = Uᵀ`.
+
+    The old version ran a second `cholesky(Hinv.double())` here; that is the
+    same matrix as `Uᵀ` and only cost another O(K³) factorization per layer.
+    """
+    return U.double().T
 
 
-def correction(dXXT: torch.Tensor, Hinv: torch.Tensor, alpha: float) -> torch.Tensor:
+def correction(dXXT: torch.Tensor, U: torch.Tensor, alpha: float) -> torch.Tensor:
     """P, the matrix the column loop adds on top of GPTQ's update."""
-    L = _sqrt_of_inverse(Hinv)
+    L = _sqrt_of_inverse(U)
     return (alpha * ((dXXT.double() @ L).triu(diagonal=1) @ L.T)).float()
 
 
@@ -159,10 +163,10 @@ class GPTAQ(Algorithm):
         dXXT = extra["dXXT"]
         if dXXT.shape != (k, k):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
-        # Two different objects: the loop indexes the triangular factor, the
-        # correction takes a square root of the symmetric inverse.
-        U, Hinv = hessian_pair(H.double(), self.damp)
-        P = correction(dXXT, Hinv, self.alpha)
+        # One factorization feeds both the loop's upper factor and the
+        # correction: U with UᵀU = H⁻¹, and its transpose is the L of the paper.
+        U = hessian_factor(H.double(), self.damp)
+        P = correction(dXXT, U, self.alpha)
         return U, self._trust_region(w, P, extra.get("grid_step")), H, dXXT
 
     def _trust_region(self, w, P, step):

@@ -167,6 +167,17 @@ def _calibration_overrides(cfg, args):
         cal.pop("per_block", None)
     if args.actorder is not None:
         cal["actorder"] = args.actorder
+    if args.hessian_dir:
+        # Same rule as per_block: write the canonical nested spelling, and drop
+        # a flat one so a config that spelled it flat does not hit "both".
+        glob = dict(cal.get("global") or {})
+        glob["hessian_dir"] = args.hessian_dir
+        cal["global"] = glob
+        cal.pop("hessian_dir", None)
+    if args.hessian_dtype:
+        cal["hessian_dtype"] = args.hessian_dtype
+    if args.calibration_groups is not None:
+        cal["groups"] = args.calibration_groups
     return cal if cal != before else None
 
 
@@ -186,6 +197,9 @@ def _overrides(cfg, args):
         changes["downcast_fp32"] = cfgmod.DTYPES[args.downcast]
     cal = _calibration_overrides(cfg, args)
     if cal is not None:
+        # CLI values go through the same schema check as the file's, so
+        # `--calib-steps 0` or `--per-block 0` fail before --validate-only says ok.
+        cfgmod._check_calibration(cal)
         changes["calibration"] = cal
     if not changes:
         return cfg
@@ -241,7 +255,10 @@ def _fail_under(text: str) -> tuple[str, float]:
     key, _, value = text.partition("=")
     if key not in ("sqnr", "cos", "rel_fro", "rel_max"):
         raise ConfigError(f"--fail-under: unknown metric {key!r}")
-    return key, float(value)
+    try:
+        return key, float(value)
+    except ValueError:
+        raise ConfigError(f"--fail-under: {text!r} is not KEY=NUMBER") from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -296,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
         from .pipeline import validate_plan
 
         try:
-            validate_plan(cfg)
+            validate_plan(cfg, calibrate_only=args.calibrate_only)
         except ConfigError as exc:
             print(json.dumps({"ok": False, "errors": [str(exc)]}))
             return 2
@@ -315,12 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             srcs,
             dst,
             requantize=args.requantize,
-            hessian_dir=args.hessian_dir,
-            hessian_dtype=args.hessian_dtype,
-            groups=args.calibration_groups,
             calibrate_only=args.calibrate_only,
-            mode=args.mode,
-            per_block=args.per_block,
             metrics_mode=metrics_mode,
             fail_under=fail_under,
             dump=args.dump_resolved_config,

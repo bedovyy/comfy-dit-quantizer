@@ -17,7 +17,7 @@ blocked columns, `Hinv = cholesky_inverse(cholesky(H + λI))`, then per column
 | 2 | fixed `λ` added to the diagonal | `damp · mean(diag H)`, ×10 per retry | a bf16-rounded `H` can be indefinite; a relative damp scales with the layer |
 | 3 | `pinv` as a fallback | no `pinv` | its off-diagonals blow up and the column updates diverge into garbage |
 | 4 | feedback limited to the block | `carry` on by default | without it the compensation stops at the block edge and the algorithm is block-local. It once measured worse (int8 39.5 → 33.8 dB) but that run divided by a dense inverse instead of the triangular factor, so the term steered the wrong way. With the factor: **+1.42 dB at asym_w4a8_int8** (25/32, p=0.002) and **+0.62 dB at w4a4** (22/32, p=0.05) |
-| 5 | one pass per block | sequential propagation by default | the reference implementation (`llama.py`) re-runs the layer per group and replaces weights in place, so later groups see the quantized prefix. Measured: 32-prompt mean 15.33 vs 14.46 for one-shot |
+| 5 | one pass per block | `calibration.mode: sequential` does that, `global` is the default | the reference implementation (`llama.py`) re-runs the layer per group and replaces weights in place, so later groups see the quantized prefix. Measured: 32-prompt mean 15.33 vs 14.46 for one-shot. Since the mode became an explicit config key the default is `global`; the measured arms are in 04-ptq |
 
 `--per-block` (prompts per calibration group) is ours; the reference uses 128
 sequences per block. More prompts measured worse here at w4a4 (1 → 4 → 8 prompts
@@ -39,7 +39,7 @@ cost 5 dB (documented in `04-ptq.md`). Differences:
 | # | Paper | Here | Why |
 |---|---|---|---|
 | 1 | block size = codebook size (4 for D4) | block size 1 | our `quantize_block` handles one column; int8 has no lattice codebook |
-| 2 | `actorder` via greedy coordinate descent inside the loop | static sort by descending `diag(H)` before the loop | the greedy variant was not implemented; the static sort is QuIP's LDLQ-RG first half. At 8 bits it measured slightly worse (16.15 vs 16.57), so it is off by default |
+| 2 | `actorder` via greedy coordinate descent inside the loop | static sort by ascending `diag(H)` before the loop (the loop walks last-to-first, so the heaviest column is quantized first) | the greedy variant was not implemented; the static sort is QuIP's LDLQ-RG first half. The first implementation sorted descending, which put the least important column first; the 8-bit comparison measured with that order (16.15 vs 16.57) is invalid and has to be re-run |
 | 3 | incoherence processing (random/Hadamard rotations) as part of QuIP | the format's own rotation (`int8_tensorwise`) | the rotation belongs to the format so the checkpoint can describe it; LDLQ sees only the rotated weight |
 
 ## GPTAQ — arXiv:2504.02692
@@ -58,6 +58,11 @@ linear in the error and lands in the column loop as one more matrix,
 | 5 | layer-by-layer propagation assumed | 6 dependency stages per block (qkv, out, qkv, out, mlp1, mlp2) | at block granularity `ΔX` is exactly 0 and GPTAQ reduces to GPTQ, byte-identical checkpoints |
 | 6 | dead-column neutralisation (gptqmodel rewrites the diagonal and zeroes the weight column) | not needed | a column of `X` that is zero in every sample zeroes that row of `H`, so the row of the triangular factor above the diagonal is zero too and `err * U[j, :]` is zero whatever `err` is. Measured: 591 dead columns in `blocks.3.mlp.layer2`, and neutralising the diagonal changed 0 of 280 layers -- in both modes. gptqmodel needs it because its loop indexes the dense inverse |
 | 7 | `H = X_qᵀX_q` from the quantized-side stage input, with `dXXT = (X_ref − X_q)ᵀX_q` in the same pass | same: per dependency stage, `H` and `dXXT` accumulated together on the quantized-side input | the objective needs both on the same `X_q`. An earlier build reused one `H` from the block-entry pass for every stage — a stabilized deviation, not the paper's `H` (it was there because per-stage `H` had gone near-singular; the GPU check in `04-ptq.md` did not reproduce that failure on z_image or Anima blocks 13-15, but end-to-end quality still needs re-measurement). `X_ref` is still the block-entry input, not the full-precision model's, so the delta covers within-block drift only |
+
+One implementation detail is not a paper difference: the correction's `L` is
+`Uᵀ` from the same factorization the loop indexes (`hessian_factor`), not a
+second `cholesky(H⁻¹)` — the earlier build paid another O(K³) per layer for the
+same matrix.
 
 ## The caveat that explains the end-to-end results
 

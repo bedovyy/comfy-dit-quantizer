@@ -113,7 +113,12 @@ inherited from quantized upstream layers — narrower than the paper, which
 measures against full-precision inputs, because keeping those for 280 layers
 would take tens of GB. The reference is kept in fp32, so the delta carries full
 single-precision digits. `calibration.actorder` does not apply to `gptaq`: the
-correction has no column permutation.
+correction has no column permutation. What it cannot recover is the error the
+block inherited from quantized upstream layers, and a block quantized in one
+stage has a zero delta (`gptaq` is then plain `gptq`); the pipeline warns in
+both cases. The capture holds `per_block x steps` fp32 inputs per layer of the
+block on the host, so `calibration.max_gb` caps it and the run stops with a
+clear error asking for a lower `per_block`.
 
 **Stages are inferred, not hardcoded.** A block is quantized stage by stage so
 each stage's delta is non-zero; a block quantized in one shot has a zero delta

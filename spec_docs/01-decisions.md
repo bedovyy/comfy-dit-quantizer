@@ -30,8 +30,8 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 |---|---|
 | 13 | `scale` and `algorithm` are orthogonal axes, both under a rule |
 | 14 | `scale` default = `amax` |
-| 15 | `algorithm` default = `rtn`. v1 GPTQ scope = fp8 + int8(tensorwise/rowwise/convrot) |
-| 16 | GPTQ for nvfp4/mxfp8/convrot_w4a4/asym_w4a8_int8 is deferred to v2 (no scale-injection API → fixed-scale quantizer needed) |
+| 15 | `algorithm` default = `rtn`. Every implemented format accepts the algorithm family (rtn / gptq / ldlq / gptaq; see `08`) |
+| 16 | ~~GPTQ for nvfp4/mxfp8/convrot_w4a4/asym_w4a8_int8 deferred~~ done: each format freezes its grid in `freeze()` and joins the family through `quantize_block` + `quantize(..., prepared=True)` |
 | 17 | Impossible combinations are a **config validation stage error**. No runtime fallback |
 
 ## config
@@ -57,7 +57,7 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 29 | CLIP path/type are specified in the config; a `--detect-clip` that only suggests was planned and never built |
 | 30 | Hessian bundles are format-independent → content-addressed cache, skip Phase 0 on a key hit (`--hessian-dir`) |
 | 31 | Hessian memory cap defaults to 8GB; abort when exceeded |
-| 32 | Sequential propagation (block mode) excluded from v1 |
+| 32 | ~~Sequential propagation (block mode) excluded from v1~~ done: `calibration.mode: sequential` (default stays `global`) |
 | 33 | `input_scale` dropped — ComfyUI handles it with online activation amax, and per-step differences are too large for a fixed gain |
 | 34 | Default prompts come from `ditquant/data/prompts.txt`; `load_prompts()` reads the file (no built-in constants) |
 | 35 | `tests/` holds unit tests that run without a model; `tools/` holds tools that need a model/GPU |
@@ -70,11 +70,12 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 
 ## v2 TODO
 
-1. nvfp4 / mxfp8 / convrot_w4a4 / asym_w4a8_int8 GPTQ — needs format-specific fixed-scale quantizers
+1. ~~nvfp4 / mxfp8 / convrot_w4a4 / asym_w4a8_int8 GPTQ~~ — done (every format freezes its grid; `08`)
 2. ~~`auto` section: auto-promote sensitive layers~~ — discarded (decision 41). `spec_docs/13`, `14`
-3. Sequential propagation (block mode) calibration
-4. T2 latent evaluation harness (`tools/compare_latents.py`) — compare against inference results
+3. ~~Sequential propagation (block mode) calibration~~ — done (`calibration.mode: sequential`, decision 32)
+4. ~~T2 latent evaluation harness (`tools/compare_latents.py`)~~ — done
 5. int8 K-blockwise scales — requires adding ComfyUI/ck formats first
+6. Re-measure after the review fixes: LDLQ `actorder` (permutation direction corrected) and the nvfp4 algorithm rows of `08`
 
 Done: 6 lower-triangular + fp16 (decision 36) · 7 group splitting (decision 38) · 8 lazy load (no measured gain, reverted)
 

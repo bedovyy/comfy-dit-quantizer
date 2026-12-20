@@ -13,6 +13,7 @@ in `needs` instead of being discovered mid-loop.
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -73,10 +74,20 @@ def _damped_cholesky(H: torch.Tensor, damp: float, tries: int) -> torch.Tensor:
     k = H.shape[0]
     eye = torch.eye(k, dtype=H.dtype, device=H.device)
     base = float(torch.diagonal(H).mean())
+    if not math.isfinite(base):
+        # NaN/Inf is a corrupt Hessian, not a dead layer: fail loudly rather
+        # than let the zero check below turn it into a silent RTN fallback.
+        raise RuntimeError("Hessian has non-finite entries; check the calibration bundle")
+    if base <= 0.0:
+        # An all-zero Hessian means the layer never saw a nonzero activation:
+        # the objective is flat, any quantization is optimal. The identity
+        # factor makes every loop reduce to plain rounding (RTN) instead of a
+        # damped Cholesky of a zero matrix, which cannot succeed.
+        return eye
     for i in range(tries):
         try:
             return torch.linalg.cholesky(H + eye * (damp * base * 10.0**i))
-        except Exception:
+        except torch.linalg.LinAlgError:
             continue
     raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
 

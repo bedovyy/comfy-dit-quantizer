@@ -25,6 +25,7 @@ class ConvRotW4A4(QuantType):
     comfy_format = "convrot_w4a4"
     scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
+    option_types = {"convrot_groupsize": int}
 
     def rotation(self, k, ctx):
         rot = self._rot(ctx)
@@ -60,7 +61,7 @@ class ConvRotW4A4(QuantType):
             q = (w.float() / s).round().clamp(LOW, HIGH).to(torch.int32)
             params = TensorCoreConvRotW4A4Layout.Params(
                 scale=scale,
-                orig_dtype=torch.bfloat16,
+                orig_dtype=w.dtype,
                 orig_shape=tuple(w.shape),
                 convrot_groupsize=rot,
                 quant_group_size=GROUP,
