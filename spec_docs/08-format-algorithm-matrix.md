@@ -23,7 +23,7 @@ after a 400-second build.
 | float8_e4m3fn | ✓ | ✓ | ✓ | ✓ | |
 | float8_e5m2 | ✓ | ✓ | ✓ | ✓ | |
 | mxfp8 | ✓ | ✓ | ✓ | ✓ | `algo_block = 32` |
-| nvfp4 | ✓ | ✓ | ✓ | ✓ | `algo_block = 16` |
+| nvfp4 | ✓ | ✓ | ✓ | ✓ | `algo_block = 16`; block scales frozen by `freeze` |
 | awq_w4a16, mxfp4, svdquant_w4a4 | — | — | — | — | offline-only: we can load but not produce them |
 
 Policy names are the `comfy_quant` format strings, so `policy` in a config can be
@@ -119,16 +119,18 @@ when it is in fact doing its job.
 |---|---|---|
 | 8-bit | float8_e4m3fn, float8_e5m2, mxfp8 | **ldlq** |
 | 8-bit | int8_tensorwise (default: rowwise + ConvRot) | **gptq** (0.76% at amax vs rtn 0.83%; rtn edges it at mse, 0.75%) |
-| 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8, nvfp4 | **rtn** |
+| 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8 | **rtn** |
+| 4-bit | nvfp4 | **ldlq** (8.93% vs rtn 9.51%; gptq/gptaq 9.48%) |
 | 5/6-bit | w5a8_int8, w6a8_int8 | rtn / gptq tie (4.02%, 2.05%); ldlq worse |
 
-The nvfp4 rows predate the frozen-block-scale fix (`quantize_block` used a
-per-column scale and `prepared=True` re-derived the block scales); re-run
-`check_matrix.py --type nvfp4` before citing them.
+nvfp4 was re-measured after `freeze` started fixing its per-16 block scales:
+the loops now beat RTN on H-rel (ldlq 8.93%), though plain rel and sqnr still
+favour rtn (19.86 vs 20.43 dB).
 
 The 4-bit row is the important one: at that width the grid is coarse enough that
 the loops stop paying. On asym_w4a8_int8 the GPTQ result is *identical* to RTN here — the
 column loop's compensation is re-rounded onto the same codes, so it has no effect
-at all — and on w4a4 and nvfp4 it is measurably worse. This reproduces on
-synthetic tensors what the model-level runs showed, which means it is a property
-of the width and not of the calibration.
+at all — and on w4a4 it is measurably worse. nvfp4 is the exception once its
+block scales are frozen: ldlq gains about 0.6 points of H-rel. This reproduces
+on synthetic tensors what the model-level runs showed, which means it is a
+property of the width and not of the calibration.
