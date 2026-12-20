@@ -17,6 +17,7 @@ ditquant/
   metrics.py           sqnr/cos/rel_err, w_err (activation-weighted), fp32 per chunk
   sample_input.py      load_prompts(); reference images for editing models go here too
   selection.py         structural rules: block membership, denylist, shape gate
+  memory.py            VRAM/RAM estimate, warnings, peak tracker (torch-free import)
   data/prompts.txt     64 default calibration prompts
   architectures/       anima.yaml: per-block dependency stage order (gptaq)
   scale/__init__.py    amax | percentile | mse (scalar/rowwise)

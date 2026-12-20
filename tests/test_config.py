@@ -222,3 +222,24 @@ def test_folders_are_checked():
     for folders in ({"video": ["video"]}, {"clip": 3}, ["clip"]):
         with pytest.raises(ConfigError):
             parse({"calibration": {"folders": folders}}, "t")
+
+
+# -- calibration.max_prompts --
+
+
+def test_max_prompts_must_be_a_positive_integer():
+    for bad in (0, -1, True, 1.5, "8"):
+        with pytest.raises(ConfigError, match="max_prompts"):
+            parse({"calibration": {"max_prompts": bad}}, "t")
+    cfg = parse({"calibration": {"max_prompts": 32}}, "t")
+    assert calibration_settings(cfg)["max_prompts"] == 32
+    assert calibration_settings(parse({}, "t"))["max_prompts"] is None
+
+
+def test_max_prompts_slices_the_prompt_file():
+    from ditquant.ptq import inputs
+
+    full = inputs.calibration_prompts({"prompts": None})
+    cut = inputs.calibration_prompts({"prompts": None, "max_prompts": 8})
+    assert len(full) > 8
+    assert cut == full[:8]

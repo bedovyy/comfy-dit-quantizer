@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import sys
 import time
 from collections import Counter
@@ -34,49 +33,16 @@ def _estimate_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
 
 
 def _available_bytes() -> int:
-    """Free host RAM in bytes, or 0 when the platform cannot say.
+    """Available host RAM in bytes, or 0 when the platform cannot say.
 
-    0 means "unknown": `_passes` then does not split for the host. It used to
-    mean "no RAM" -- `/proc/meminfo` does not exist on Windows, so every
-    calibration there fell through to the 512 MiB floor and split into many
-    passes. Windows is answered through `GlobalMemoryStatusEx`, other POSIX
-    systems through `sysconf`.
+    Delegates to `memory.probe_hardware()`, which reads /proc/meminfo first
+    (page cache counted as available), then Windows GlobalMemoryStatusEx, then
+    POSIX sysconf. 0 means "unknown": `_passes` then does not split for the
+    host.
     """
-    try:
-        with open("/proc/meminfo", encoding="ascii") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    if sys.platform == "win32":
-        try:
-            import ctypes
+    from .. import memory
 
-            class _MemStatus(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            st = _MemStatus()
-            st.dwLength = ctypes.sizeof(st)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-                return int(st.ullAvailPhys)
-        except Exception:
-            pass
-        return 0
-    try:
-        return int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
-    except (AttributeError, ValueError, OSError):
-        return 0
+    return int(memory.probe_hardware().ram_avail or 0)
 
 
 def _split(shapes: dict[str, tuple[int, ...]], n: int) -> list[dict[str, tuple[int, ...]]]:
@@ -246,7 +212,7 @@ def _key(parts: list[str], prompts_hash: str) -> str:
 def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]) -> dict:
     cal = calibration_settings(cfg)
     clip = _clip_identity(cfg, comfyui)
-    prompts = inputs.prompts(cal.get("prompts"))
+    prompts = inputs.calibration_prompts(cal)
     prompts_hash = cumulative.prompts_hash(prompts)
     source = {
         "name": Path(src).name,
@@ -427,7 +393,7 @@ def _collect(
     sampling = inputs.sampling(cal)
     max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
     if prompts is None:
-        prompts = inputs.prompts(cal.get("prompts"))
+        prompts = inputs.calibration_prompts(cal)
     log(
         f"  sampling: cfg {sampling['cfg']}, {sampling['steps']} step(s), "
         f"{sampling['sampler']}/{sampling['scheduler']} at "
@@ -709,7 +675,7 @@ def prepare_bundle(
     """
     cal = calibration_settings(cfg)
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
-    prompts = inputs.prompts(cal.get("prompts"))
+    prompts = inputs.calibration_prompts(cal)
     run_hashes = [cumulative.prompt_hash(p) for p in prompts]
     out_dtype = dtype or cal.get("hessian_dtype", "fp16")
     shapes = identity["shapes"]

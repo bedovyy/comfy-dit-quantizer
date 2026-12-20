@@ -15,7 +15,7 @@ preset can be re-run with a different scale or algorithm without editing it.
 | preset | what it does |
 |---|---|
 | `anima-base.yaml` | Anima base: int8 with the measured calibration settings, GPTQ block by block. |
-| `anima-turbo.yaml` | Anima Turbo: `int8_tensorwise` + LDLQ, `adaln_modulation` kept in bf16. 1.62x over bf16 at a final-step SNR of 16.72 dB on v1.2b, 8 steps, cfg 1.0. |
+| `anima-turbo.yaml` | Anima Turbo: `int8_tensorwise` + LDLQ, `adaln_modulation` kept in bf16. Global calibration, 4 steps, first 32 prompts (16.44 dB / LPIPS 0.0816 on the 32-sample eval); 1.62x over bf16, cfg 1.0. |
 | `flux2-klein-base.yaml` | Flux 2 Klein 4B: int8. |
 | `flux-2-klein-9b-nvfp4.yaml` | Flux 2 Klein 9B: NVFP4 with the first block's attention kept, FP8 elsewhere. |
 | `sdxl.yaml` | SDXL: FP8 on the transformer blocks, NVFP4 on attention. |

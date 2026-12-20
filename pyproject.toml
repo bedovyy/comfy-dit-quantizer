@@ -62,6 +62,7 @@ type = "layers"
 layers = [
     "ditquant.cli",
     "ditquant.pipeline",
+    "ditquant.memory",
     "ditquant.policy",
     "ditquant.checkpoint",
     "ditquant.metrics",

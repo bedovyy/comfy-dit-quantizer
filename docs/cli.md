@@ -67,7 +67,7 @@ quantizes the first source only.
 |---|---|
 | `--metrics {summary,layer,off}` | `summary` prints the worst layers, `layer` prints all of them, `off` prints the totals. Default `summary`. `-v` means `layer`. |
 | `--fail-under KEY=VALUE` | exit 3 if any layer misses it. Keys: `sqnr`, `cos`, `rel_fro`, `rel_max`. Example: `--fail-under sqnr=30`. |
-| `--metrics-json FILE` | per-layer metrics as JSON, for looking at a build after the fact. |
+| `--metrics-json FILE` | per-layer metrics as JSON (`{"layers": [...], "memory": {...}}`), for looking at a build after the fact; `memory` carries the estimate, the measured peak and per-phase peaks. |
 | `--dump-resolved-config FILE` | write the config with every layer's resolved policy, so a mixed build can be read back. |
 | `--verify` | re-read the output and check its structure before reporting success. |
 | `-q, --quiet` | errors and progress only. |
@@ -84,7 +84,7 @@ progress as one-line `PROGRESS {...}` JSON, which the WebUI follows.
 
 | option | meaning |
 |---|---|
-| `--validate-only` | parse and check the config, print the resolved JSON, quantize nothing. CLI flags are merged into the config first, so `--mode sequential --hessian-dir DIR --validate-only` reports the conflict. It still imports the model stack, so unlike `--help` it needs torch. |
+| `--validate-only` | parse and check the config, print the resolved JSON, quantize nothing. CLI flags are merged into the config first, so `--mode sequential --hessian-dir DIR --validate-only` reports the conflict. With a SRC checkpoint it also adds a `memory` block: the peak VRAM/RAM estimate, free hardware memory, and warnings. It still imports the model stack, so unlike `--help` it needs torch. |
 | `--dump-paths` | print every model ComfyUI resolves as JSON, with absolute paths, and exit. `extra_model_paths.yaml` is included, which is how you find the name to put in a config. Pass a CONFIG too and its `calibration.folders` are added, so the list matches what that build will see. |
 | `-t, --test` | quantize a synthetic tensor with every policy in the config, to check the code path on a new machine. |
 | `--version` | print the version. Also works without torch. |

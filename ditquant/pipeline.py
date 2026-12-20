@@ -13,6 +13,14 @@ import torch
 from . import paths, provenance
 from .checkpoint import Writer
 from .config import Config, ConfigError, Rule, calibration_settings
+from .memory import (
+    PeakTracker,
+    check_memory,
+    estimate_memory,
+    format_estimate,
+    format_peak,
+    probe_hardware,
+)
 from .metrics import compare, measure, storage_bits, summary
 from .policy import Plan
 from .quant_type import QuantContext, QuantType
@@ -227,8 +235,41 @@ def _gate(qtype, ctx, layer: str, w, named: tuple[str, ...]) -> str | None:
     return quantizable(qtype, ctx, layer, tuple(w.shape), named)
 
 
+def _announce_memory(cfg, srcs, plan, hessian_dir, quiet):
+    """Print the one-line memory estimate and any warnings; return the estimate."""
+    try:
+        est = estimate_memory(cfg, srcs, plan, hessian_dir=hessian_dir)
+    except Exception as exc:  # advisory only: never block a run on the estimate
+        log(f"memory estimate unavailable: {exc}", quiet)
+        return None
+    hw = probe_hardware()
+    log(format_estimate(est, hw), quiet)
+    for w in check_memory(est, hw):
+        print(f"warning: {w}", file=sys.stderr, flush=True)
+    return est
+
+
+def _peak_dict(est, vram, ram_peak) -> dict:
+    alloc, reserved = vram
+    return {
+        "vram_alloc": alloc,
+        "vram_reserved": reserved,
+        "ram_peak": ram_peak,
+        "est_vram": None if est is None else est.vram_est,
+        "est_ram": None if est is None else est.ram_est,
+    }
+
+
+def _memory_block(est, peak, phases=None) -> dict:
+    return {
+        "estimate": est.as_dict() if est is not None else None,
+        "peak": peak,
+        "phases": phases or {},
+    }
+
+
 def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-            src=None, metrics_json=None, cal_override=None) -> int:
+            src=None, metrics_json=None, cal_override=None, memory=None) -> int:
     if verify:
         problems = writer.verify()
         if problems:
@@ -236,6 +277,8 @@ def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_u
 
     writer.save(dst, provenance.build(cfg, src, calibration=cal_override))
     log(f"wrote {dst} in {time.time() - started:.1f}s ({len(writer.tensors)} tensors)", quiet)
+    if memory is not None:
+        log(format_peak(memory["peak"]), quiet)
 
     if dump:
         Path(dump).write_text(
@@ -243,12 +286,14 @@ def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_u
         )
         log(f"resolved config: {dump}", quiet)
 
-    if metrics_json and rows:
+    if metrics_json and (rows or memory is not None):
         # The per-layer table is what a keep-list gets derived from, so it has to
-        # survive the run in a form another program can read.
-        Path(metrics_json).write_text(
-            json.dumps([{"layer": n, **asdict(m)} for n, m in rows], indent=2), encoding="utf-8"
-        )
+        # survive the run in a form another program can read; the memory block
+        # puts the measured peak next to the estimate it came from.
+        payload = {"layers": [{"layer": n, **asdict(m)} for n, m in rows]}
+        if memory is not None:
+            payload["memory"] = memory
+        Path(metrics_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
         log(f"layer metrics: {metrics_json}", quiet)
 
     code = 0
@@ -395,6 +440,8 @@ def _run_sequential(
     verify: bool,
     quiet: bool,
     metrics_json: str | None = None,
+    estimate=None,
+    tracker=None,
 ) -> int:
     """Quantize block by block, calibrating each on the blocks already quantized.
 
@@ -414,7 +461,7 @@ def _run_sequential(
         comfyui = paths.comfyui_root()
     except FileNotFoundError as exc:
         raise ConfigError(str(exc)) from exc
-    prompts = inputs.prompts(cal.get("prompts"))
+    prompts = inputs.calibration_prompts(cal)
     sampling = inputs.sampling(cal)
     max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
     auto = per_block is None
@@ -649,8 +696,11 @@ def _run_sequential(
     line = gptaq_mod.stats_line()
     if line:
         log(line, quiet)
+    vram = tracker.vram() if tracker is not None else (None, None)
+    peak = _peak_dict(estimate, vram, tracker.ram() if tracker is not None else None)
+    memory = _memory_block(estimate, peak)
     return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-                   src, metrics_json, cal_override={"per_block": per_block})
+                   src, metrics_json, cal_override={"per_block": per_block}, memory=memory)
 
 
 def run(
@@ -697,6 +747,9 @@ def run(
             quiet,
         )
 
+    est = _announce_memory(cfg, srcs, plan, hessian_dir if mode == "global" else None, quiet)
+    tracker = PeakTracker()
+
     if mode == "sequential":
         if len(srcs) > 1:
             raise ConfigError(
@@ -715,6 +768,8 @@ def run(
             verify=verify,
             quiet=quiet,
             metrics_json=metrics_json,
+            estimate=est,
+            tracker=tracker,
         )
 
     nonlinear: set[str] = set()
@@ -789,6 +844,7 @@ def run(
                     overlay = load_bundle(extra_path)
                     verify_bundle(overlay.meta, extra, quiet=quiet)
                 if calibrate_only:
+                    log(format_peak(_peak_dict(est, tracker.vram(), tracker.ram())), quiet)
                     return 0
                 if base is not None:
                     hess = Overlay(base, overlay)
@@ -814,6 +870,9 @@ def run(
                     shutil.rmtree(tmp, ignore_errors=True)
     elif calibrate_only:
         raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")
+
+    cal_peak = tracker.vram() if needs_hessian(cfg) else None
+    tracker.reset()
 
     total = _count_weights(srcs, requantize)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -880,8 +939,20 @@ def run(
         detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))
         log(f"  keep bf16: {detail}", quiet)
 
+    quant_peak = tracker.vram()
+    peak = _peak_dict(est, quant_peak, tracker.ram())
+    phases = {}
+    if cal_peak is not None:
+        phases["calibration"] = {"vram_alloc": cal_peak[0], "vram_reserved": cal_peak[1]}
+    if quant_peak[0] is not None:
+        phases["quantize"] = {"vram_alloc": quant_peak[0], "vram_reserved": quant_peak[1]}
+    if cal_peak is not None and cal_peak[0] is not None and quant_peak[0] is not None:
+        # the CUDA peak counters were reset between the phases: take the max
+        peak["vram_alloc"] = max(cal_peak[0], quant_peak[0])
+        peak["vram_reserved"] = max(cal_peak[1], quant_peak[1])
+    memory = _memory_block(est, peak, phases)
     return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-                   srcs[0], metrics_json)
+                   srcs[0], metrics_json, memory=memory)
 
 
 def self_test(cfg: Config, quiet: bool = False) -> int:

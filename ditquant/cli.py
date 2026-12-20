@@ -240,8 +240,17 @@ def _load(args):
         src = pathsmod.resolve_model(paths[0], comfyui, "diffusion", folders)
         return cfg, [str(src)], None
     if len(paths) < 2:
-        if args.test or args.validate_only:
+        if args.test:
             return cfg, [], None
+        if args.validate_only:
+            # SRC is optional here and only feeds the memory estimate.
+            srcs = []
+            for p in paths:
+                try:
+                    srcs.append(str(pathsmod.resolve_model(p, comfyui, "diffusion", folders)))
+                except FileNotFoundError as exc:
+                    raise ConfigError(str(exc)) from None
+            return cfg, srcs, None
         raise ConfigError("need at least one SRC and one DST")
     # Only sources are looked up: the destination does not exist yet.
     srcs = [str(pathsmod.resolve_model(p, comfyui, "diffusion", folders))
@@ -317,7 +326,27 @@ def main(argv: list[str] | None = None) -> int:
         except ConfigError as exc:
             print(json.dumps({"ok": False, "errors": [str(exc)]}))
             return 2
-        print(json.dumps({"ok": True, "config": cfg.as_dict()}))
+        out: dict = {"ok": True, "config": cfg.as_dict()}
+        if srcs:
+            from .config import calibration_settings
+            from .memory import check_memory, estimate_memory, probe_hardware
+            from .policy import Plan
+
+            try:
+                est = estimate_memory(
+                    cfg, srcs, Plan(cfg),
+                    hessian_dir=calibration_settings(cfg).get("hessian_dir"),
+                )
+            except ValueError as exc:
+                print(json.dumps({"ok": False, "errors": [str(exc)]}))
+                return 2
+            hw = probe_hardware()
+            out["memory"] = {
+                "estimate": est.as_dict(),
+                "hardware": hw.as_dict(),
+                "warnings": check_memory(est, hw),
+            }
+        print(json.dumps(out))
         return 0
 
     try:

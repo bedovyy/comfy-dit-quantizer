@@ -48,6 +48,7 @@ CALIBRATION_KEYS = {
     "negative",
     "seed",
     "prompts",
+    "max_prompts",
     "clip",
     "vae",
     "folders",
@@ -90,6 +91,7 @@ CALIBRATION_DEFAULTS = {
     # not change the noise, so a prompt measured alone, appended or summed
     # from another bundle gets the same H as one run over the whole list.
     "seed": 39,
+    "max_prompts": None,
     "max_gb": 8,
     "damp": 0.01,
     "actorder": False,
@@ -232,6 +234,13 @@ def _check_calibration(cal) -> None:
         raise ConfigError(
             "calibration.per_block: expected an integer >= 1, or null for all "
             "prompts in the file (auto)"
+        )
+    max_prompts = cal.get("max_prompts")
+    if max_prompts is not None and (
+        not isinstance(max_prompts, int) or isinstance(max_prompts, bool) or max_prompts < 1
+    ):
+        raise ConfigError(
+            "calibration.max_prompts: expected an integer >= 1, or null for the whole file"
         )
     steps = cal.get("steps", CALIBRATION_DEFAULTS["steps"])
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:

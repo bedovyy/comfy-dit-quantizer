@@ -71,6 +71,15 @@ def prompts(path: str | None) -> list[str]:
     return load_prompts(path)
 
 
+def calibration_prompts(cal: dict) -> list[str]:
+    """The run's prompt list: the prompt file, sliced to `max_prompts` if set."""
+    out = load_prompts(cal.get("prompts"))
+    cap = cal.get("max_prompts")
+    if cap is not None:
+        out = out[: int(cap)]
+    return out
+
+
 def sampling(cal: dict) -> dict:
     """The sampling settings of a calibration run, as one small dict.
 

@@ -77,3 +77,18 @@ def test_global_gptq_uses_a_prebuilt_bundle(tmp_path, write_checkpoint):
         assert s.conf["blocks.0.mlp.layer1"]["format"] == "int8_tensorwise"
         payload = json.loads(s.meta["ditquant"])
         assert payload["settings"]["algorithm"] == "gptq"
+
+
+def test_metrics_json_carries_the_memory_block(tmp_path, write_checkpoint):
+    src = write_checkpoint(_tensors())
+    dst = tmp_path / "out.safetensors"
+    mj = tmp_path / "metrics.json"
+    rc = run(_cfg(), [str(src)], str(dst), metrics_json=str(mj), quiet=True)
+    assert rc == 0
+    payload = json.loads(mj.read_text())
+    assert isinstance(payload["layers"], list) and payload["layers"]
+    mem = payload["memory"]
+    assert mem["estimate"]["mode"] == "rtn"
+    assert mem["estimate"]["vram_est_bytes"] > 0
+    assert mem["peak"]["ram_peak"] is not None and mem["peak"]["ram_peak"] > 0
+    assert "phases" in mem

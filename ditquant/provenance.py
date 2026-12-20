@@ -104,6 +104,7 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                 },
                 "calibration": {
                     "prompts": _file(cal.get("prompts")),
+                    "max_prompts": cal.get("max_prompts"),
                     "clip": _file(clip.get("path")),
                     "clip_type": clip.get("type"),
                     "vae": _file((cal.get("vae") or {}).get("path")),

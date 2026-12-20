@@ -123,6 +123,7 @@ run costs, and what the measurements say; this is the schema.
 | `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type. |
 | `vae.path` | from the checkpoint | VAE, needed only when the comparison tools render images. |
 | `prompts` | bundled set | Text file, one prompt per line. A relative path is resolved next to the config first. |
+| `max_prompts` | unset (whole file) | Use only the first N prompts of the prompt file. |
 | `negative` | `worst quality, blurry, jittery, artifacts, distorted` | The unconditional prompt of the same run. Ignored at `cfg: 1.0`. |
 | `steps` | 30 | Sampling steps during calibration. |
 | `resolution` | 1024 | Calibration resolution in pixels. |
