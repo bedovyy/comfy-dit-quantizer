@@ -140,6 +140,7 @@ Everything below lives under `calibration:` and every key is optional.
 | `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type, e.g. `qwen_image` or `flux2`. |
 | `vae.path` | from the checkpoint | VAE, needed only by the comparison tools that render images. |
 | `prompts` | bundled 64 | Text file, one prompt per line. Blank lines and `#` comments are skipped. A relative path is resolved next to the config first. |
+| `max_prompts` | unset (whole file) | Use only the first N prompts of the prompt file. |
 | `cfg` | `5.0` | Classifier-free guidance the activations are collected at. Above 1 the sampler runs the unconditional pass too, so every step costs a second model evaluation: a distilled checkpoint that always runs at cfg 1 should set `cfg: 1.0`. |
 | `negative` | `worst quality, blurry, jittery, artifacts, distorted` | The unconditional prompt of the same run. Ignored at `cfg: 1.0`. |
 | `steps` | `30` | Sampling steps during calibration. |
