@@ -130,6 +130,13 @@ def _quantize_stage(
                 w = s.dequantize(layer).to(device, non_blocking=True)
             else:
                 w = s.get_on_device(key, device)
+            if H is not None and layer not in H:
+                from .pipeline import _downcast
+
+                log(f"  keep {layer}: never executed during sequential calibration", quiet)
+                writer.add_plain(key, _downcast(w.cpu(), cfg))
+                del w
+                continue
             if compute_dtype == "bf16" and w.dtype == torch.float32:
                 fp32_bf16_count += 1
             # `extra` mirrors `H`: one entry per layer, selected here.
@@ -414,7 +421,7 @@ def run_sequential(
                         )
                         collector.attach(model)
                         sample_block(gi)
-                        H = collector.finish_packed("fp32")
+                        H = collector.finish_packed("fp32", allow_unseen=True)
                         fp32_bf16_layers += _quantize_stage(
                             group, s, H, None, cfg, device, quiet, writer, resolved, rows, metrics_mode, model
                         )

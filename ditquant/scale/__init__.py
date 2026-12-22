@@ -2,13 +2,18 @@
 
 `quant_dequant(x, scale)` must map x to the dequantized values using a
 broadcastable scale (0-dim for tensorwise, [N, 1] for rowwise).
+When a calibration Hessian `H` is provided to `mse(..., H=H)`, candidates are
+scored by the layer output objective `tr((W - W_q) H (W - W_q)^T)` (the same
+proxy objective AWQ-clip minimizes) instead of unweighted weight L2.
 """
 from __future__ import annotations
 
 import torch
 
-# Grid around the amax scale. Coarse on purpose: the MSE curve is shallow.
-RATIOS = tuple(0.50 + 0.025 * i for i in range(21))  # 0.50 .. 1.00
+# Grid around the amax scale: 0.40..1.00 in 2.5% steps (extends below 0.50 so
+# 4-bit rowwise formats like convrot_w4a4 can clip heavy-outlier rows cleanly).
+RATIOS = tuple(0.40 + 0.025 * i for i in range(25))  # 0.40 .. 1.00
+_H_MSE_ROW_CHUNK = 4096
 
 
 def amax(w: torch.Tensor, maxval: float, dim: int | None = None) -> torch.Tensor:
@@ -35,25 +40,71 @@ def percentile(
     return (torch.quantile(a.float(), p, dim=dim) / maxval).float()
 
 
+def _hessian_row_errors(dW: torch.Tensor, Hf: torch.Tensor) -> torch.Tensor:
+    """Compute per-row `dW_i H dW_i^T` in row chunks to cap temporary VRAM."""
+    n = dW.shape[0]
+    if n <= _H_MSE_ROW_CHUNK:
+        return ((dW @ Hf) * dW).sum(dim=1)
+    out = torch.empty(n, dtype=torch.float32, device=dW.device)
+    for r0 in range(0, n, _H_MSE_ROW_CHUNK):
+        r1 = min(r0 + _H_MSE_ROW_CHUNK, n)
+        chunk = dW[r0:r1]
+        out[r0:r1] = ((chunk @ Hf) * chunk).sum(dim=1)
+    return out
+
+
 def mse(
     w: torch.Tensor,
     maxval: float,
     quant_dequant,
     dim: int | None = None,
+    H: torch.Tensor | None = None,
 ) -> torch.Tensor:
     base = amax(w, maxval, dim)
+    wf = w.float()
+    # Support both 1-D diagonal weights `[K]` (exact post-LDLQ/GPTQ compensated
+    # column weights D_jj, O(N*K) with zero GEMM) and full 2-D `[K, K]` Hessians
+    # (exact RTN / AWQ-clip output objective tr(dW H dW^T)).
+    d_vec = None
+    Hf = None
+    if H is not None and w.ndim == 2:
+        if H.ndim == 1 and H.shape[0] == w.shape[1]:
+            cand = H.to(device=w.device, dtype=torch.float32)
+            if bool(torch.isfinite(cand).all()) and float(cand.max()) > 0.0:
+                d_vec = cand.clamp_min(0.0).view(1, -1)
+        elif H.ndim == 2 and H.shape == (w.shape[1], w.shape[1]):
+            cand = H.to(device=w.device, dtype=torch.float32)
+            if bool(torch.isfinite(cand).all()) and float(cand.abs().max()) > 0.0:
+                Hf = cand
+
     if dim is None:
         best, best_err = base, float("inf")
         for r in RATIOS:
             s = base * r
-            err = (w - quant_dequant(w, s)).float().pow(2).mean().item()
+            dW = wf - quant_dequant(w, s).float()
+            if d_vec is not None:
+                err = float((dW.pow(2) * d_vec).sum().item())
+            elif Hf is not None:
+                err = float(_hessian_row_errors(dW, Hf).sum().item())
+            else:
+                err = float(dW.pow(2).mean().item())
             if err < best_err:
                 best, best_err = s, err
         return best
+
     errs = []
     for r in RATIOS:
         s = (base * r).unsqueeze(-1)
-        errs.append((w - quant_dequant(w, s)).float().pow(2).mean(dim=dim))
+        dW = wf - quant_dequant(w, s).float()
+        if d_vec is not None:
+            errs.append((dW.pow(2) * d_vec).sum(dim=dim))
+        elif Hf is not None:
+            e = _hessian_row_errors(dW, Hf)
+            if not bool(torch.isfinite(e).all()):
+                e = dW.pow(2).mean(dim=dim)
+            errs.append(e)
+        else:
+            errs.append(dW.pow(2).mean(dim=dim))
     idx = torch.stack(errs).argmin(0)
     ratios = torch.tensor(RATIOS, device=w.device, dtype=torch.float32)[idx]
     return (base * ratios).float()
@@ -66,6 +117,7 @@ def resolve(
     quant_dequant=None,
     dim: int | None = None,
     p: float = 0.99999,
+    H: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if method == "amax":
         return amax(w, maxval, dim)
@@ -74,5 +126,5 @@ def resolve(
     if method == "mse":
         if quant_dequant is None:
             raise ValueError("mse scale requires a quant_dequant callback")
-        return mse(w, maxval, quant_dequant, dim)
+        return mse(w, maxval, quant_dequant, dim, H=H)
     raise ValueError(f"unknown scale method {method!r}")

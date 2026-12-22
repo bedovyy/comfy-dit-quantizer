@@ -13,7 +13,8 @@ from __future__ import annotations
 import torch
 from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
 
-from .base import QuantType, UnsupportedError, convrot_matrix, register
+from ..ptq.kernels.w4a8_fit import w4a8_fit_group_triton
+from .base import QuantType, UnsupportedError, compute_channel_refit, convrot_matrix, register
 
 GROUP = 16
 ROT = 256
@@ -60,8 +61,9 @@ def _pick_group_s_rel_fp8(
     *,
     uniform: bool,
     lmax: int = 0,
+    col_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fit FP8 E4M3 `s_rel` via 2-step ALS + +-1 ULP E4M3 search.
+    """Fit FP8 E4M3 `s_rel` via 2-step (optionally `D_jj`-weighted) ALS + +-1 ULP E4M3 search.
 
     Accepts either a single group `[N, G]` (on-the-fly during PTQ) or batched
     groups `[N, M, G]` (initial freeze / `actorder` / `rtn_frozen`). Returns
@@ -75,6 +77,13 @@ def _pick_group_s_rel_fp8(
     else:
         w2 = group_w.float()
         sch = s_channel.float().reshape(-1)
+        g = w2.shape[-1]
+
+    d = (
+        col_weight.to(device=w2.device, dtype=torch.float32).reshape(1, g)
+        if col_weight is not None
+        else None
+    )
 
     amax = w2.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
     if uniform:
@@ -82,9 +91,11 @@ def _pick_group_s_rel_fp8(
         q = ((w2 / g_scale).round().clamp(-lmax, lmax) + lmax).to(torch.long)
         for _ in range(2):
             ql = level_table[q]
+            wd = w2 if d is None else (w2 * d)
+            qd = ql if d is None else (ql * d)
             g_scale = (
-                (w2 * ql).sum(-1, keepdim=True)
-                / (ql * ql).sum(-1, keepdim=True).clamp(min=1e-8)
+                (wd * ql).sum(-1, keepdim=True)
+                / (qd * ql).sum(-1, keepdim=True).clamp(min=1e-8)
             ).clamp(min=1e-8)
             q = ((w2 / g_scale).round().clamp(-lmax, lmax) + lmax).to(torch.long)
     else:
@@ -92,9 +103,11 @@ def _pick_group_s_rel_fp8(
         q = _nearest_sorted_idx(w2 / g_scale, level_table)
         for _ in range(2):
             ql = level_table[q]
+            wd = w2 if d is None else (w2 * d)
+            qd = ql if d is None else (ql * d)
             g_scale = (
-                (w2 * ql).sum(-1, keepdim=True)
-                / (ql * ql).sum(-1, keepdim=True).clamp(min=1e-8)
+                (wd * ql).sum(-1, keepdim=True)
+                / (qd * ql).sum(-1, keepdim=True).clamp(min=1e-8)
             ).clamp(min=1e-8)
             q = _nearest_sorted_idx(w2 / g_scale, level_table)
 
@@ -122,7 +135,8 @@ def _pick_group_s_rel_fp8(
         v_lo = torch.gather(lv, 1, lo)
         v_hi = torch.gather(lv, 1, hi)
         rec = torch.where((target - v_hi).abs() < (target - v_lo).abs(), v_hi, v_lo)
-        err = (rec - target).pow_(2).sum(dim=-1)
+        sq = (rec - target).pow_(2)
+        err = sq.sum(dim=-1) if d is None else (sq * d).sum(dim=-1)
         better = err < best_err
         best_err = torch.where(better, err, best_err)
         best_s = torch.where(better, c, best_s)
@@ -211,7 +225,7 @@ class _W4A8(QuantType):
     def supports_shape(self, n, k, ctx):
         return k % 16 == 0 and k % self._group(ctx) == 0 and k % self._rot(ctx) == 0
 
-    def freeze(self, w, ctx, *, rotated: bool = False):
+    def freeze(self, w, ctx, *, rotated: bool = False, H: torch.Tensor | None = None):
         """Initialize per-channel headroom scale, codebook, and FP8 E4M3 group scales.
 
         Operates directly on the FP32 rotated weight (no redundant upfront
@@ -251,14 +265,35 @@ class _W4A8(QuantType):
             return int(grid.get("group_size", GROUP))
         return None
 
-    def fit_group(self, w_group: torch.Tensor, grid, g: int) -> None:
+    def fit_group(
+        self,
+        w_group: torch.Tensor,
+        grid,
+        g: int,
+        col_weight: torch.Tensor | None = None,
+    ) -> None:
         lmax = (1 << (self.bits - 1)) - 1 if self.uniform else 0
+        if "s_rel_fp8" in grid and w4a8_fit_group_triton(
+            w_group,
+            grid["s_channel"],
+            grid["codebook"],
+            grid["s_rel"],
+            grid["s_rel_fp8"],
+            g,
+            uniform=self.uniform,
+            lmax=lmax,
+            col_weight=col_weight,
+        ):
+            grid.pop("_cache_g", None)
+            grid.pop("_cache_levels", None)
+            return
         s_fp8, s_f32 = _pick_group_s_rel_fp8(
             w_group,
             grid["s_channel"],
             grid["codebook"],
             uniform=self.uniform,
             lmax=lmax,
+            col_weight=col_weight,
         )
         grid["s_rel"][:, g] = s_f32
         if "s_rel_fp8" in grid:
@@ -289,25 +324,9 @@ class _W4A8(QuantType):
         spacing = float(c.diff().abs().mean()) if c.numel() > 1 else float(c.abs().mean())
         return spacing * float(s_rel.float().abs().mean()) * float(s_ch.float().abs().mean())
 
-    def refit_channel(self, w, wq, H):
-        """Least-squares gain per output row, under the calibration Gram.
-
-        `wq` is linear in `s_channel`, so the optimal rescale for row n is
-        `(g H w) / (g H g)` with `g` the unit-scale quantized row. It absorbs the
-        part of the error that is a per-row gain, and it is stored in fp32, so
-        unlike the fp8 group scale it loses nothing.
-        """
-        if not isinstance(wq, torch.Tensor) or wq.shape != w.shape:
-            return None
-        g = wq.float()
-        wf = w.float()
-        Hf = H.float()
-        num = (g * (Hf @ wf.T).T).sum(1)
-        den = (g * (Hf @ g.T).T).sum(1)
-        if not torch.isfinite(den).all() or bool((den <= 0).any()):
-            return None
-        mul = (num / den).clamp(0.5, 2.0)
-        return wq * mul.unsqueeze(1).to(wq.dtype), mul
+    def refit_channel(self, w, wq, H, *, mode: str = "ls"):
+        """Per-output-row rescale under the calibration Gram, absorbed into FP32 `s_channel`."""
+        return compute_channel_refit(w, wq, H, mode=mode)
 
     def quantize_block(self, w, grid, col=None):
         if col is None:

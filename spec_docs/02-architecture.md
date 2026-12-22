@@ -23,7 +23,7 @@ ditquant/
   memory.py            VRAM/RAM estimate, warnings, peak tracker (torch-free import)
   data/prompts.txt     64 default calibration prompts
   architectures/       anima.yaml: per-block dependency stage order (gptaq)
-  scale/__init__.py    amax | percentile | mse (scalar/rowwise)
+  scale/__init__.py    amax | percentile | mse (scalar/rowwise; 25-point 0.40..1.00 grid, optional 1-D D_jj or 2-D H weighting)
   quant_type/
     base.py            QuantType contract + registry + option validation
     fp8.py int8.py nvfp4.py mxfp8.py convrot_w4a4.py w4a8.py
@@ -39,7 +39,7 @@ ditquant/
                        dedup + ref-counted `comfy_force_forward`; NativeCapture
     hessian.py         bundle save/load with `aliases` dedup, PackedTriangle, GPU/CPU triangle pack/unpack
     dedup.py           Copy-on-Divergence shared-input Hessian deduplication (Q/K/V, gate/up)
-    kernels/           Triton kernels: syrk.py (packed SYRK & GPU pack/unpack), ptq_block.py (in-register deterministic GPTQ/LDLQ/GPTAQ)
+    kernels/           Triton kernels: syrk.py (packed SYRK & GPU pack/unpack), ptq_block.py (in-register deterministic GPTQ/LDLQ/GPTAQ), nvfp4_sweep.py (126-candidate FP8 E4M3 MSE/diag/Hessian sweep), w4a8_fit.py (fused 2-step D_jj ALS + ±1 ULP FP8 s_rel)
     stages.py          gptaq dependency-stage inference (arch yaml or probe)
     progress.py        progress lines / tqdm bars
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
@@ -85,14 +85,15 @@ class QuantType:
     def check(ctx)                          # config validation (with error messages)
     def check_options(ctx)                  # unknown option key / wrong type → UnsupportedError
     def block_limit(ctx) -> int | None      # algo_block, or the option-derived group size
-    def make_scale(w, ctx) -> Tensor        # scalar or [N,1]
-    def freeze(w, ctx, *, rotated=False) -> grid  # freeze the grid before the loop
-    def on_the_fly_group_size(grid) -> int | None # optional per-group refit width (e.g. w*a8 group=16)
-    def fit_group(w_group, grid, g) -> None       # refit group g's scale right before quantizing it
+    def make_scale(w, ctx, H=None) -> Tensor      # scalar or [N,1] (optional 1-D D_jj or 2-D H)
+    def freeze_needs_hessian(ctx) -> bool         # True when freeze() uses H (scale: mse or nvfp4 sweep)
+    def freeze(w, ctx, *, rotated=False, H=None) -> grid  # freeze the grid before the loop
+    def on_the_fly_group_size(grid) -> int | None # optional per-group refit width (w*a8 & nvfp4 = 16)
+    def fit_group(w_group, grid, g, col_weight=None) -> None  # refit group g right before quantizing (with exact D_jj)
     def quantize_block(w, grid, col=None) -> Tensor  # one column, fixed grid
     def quantize(w, ctx, *, scale=None, prepared=False, orig_dtype=None) -> QuantizedTensor
     def grid_step(grid) -> float | None     # actual step size used by the trust region
-    def refit_channel(w, wq, H) -> (Tensor, Tensor) | None  # absorb the fp32 channel scale
+    def refit_channel(w, wq, H, *, mode="ls") -> (Tensor, Tensor) | None  # absorb fp32 channel scale (ls|energy|unit_gain)
     def rotation_block_size(ctx) -> int | None  # block-diagonal ConvRot block size, or None
     def rotation(k, ctx) -> Tensor | None   # dense K x K matrix (compat / inspection)
     def rotate_weight(w, ctx) -> Tensor     # O(N*K*g) FP32 block-diagonal rotation
@@ -114,11 +115,11 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 |---|---|---|---|---|
 | `float8_e4m3fn` / `float8_e5m2` | same | amax/mse/percentile | rtn/gptq family | scale injection possible |
 | `int8_tensorwise` | int8_tensorwise | ditto | rtn/gptq family | defaults: rowwise scale + 256 ConvRot; options `per_channel`, `convrot`, `convrot_groupsize` |
-| `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | per-16 block scales frozen by `freeze` (fp8), `algo_block=16` |
+| `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | defaults: `four_over_six: true` (`E4M3_MAX_46=256`), `scale_sweep: true` (126-candidate FP8 Triton sweep: MSE for RTN, Local-Hessian in `freeze`, on-the-fly `D_jj` in `fit_group`), `algo_block=16`; 100% stock ComfyUI `TensorCoreNVFP4Layout` |
 | `mxfp8` | mxfp8 | amax/none | rtn/gptq family | E8M0 block scales frozen by `freeze`, `algo_block=32` |
-| `convrot_w4a4` | convrot_w4a4 | amax/none | rtn/gptq family | option `convrot_groupsize` (default 256) |
-| `w3a8_int8` / `asym_w4a8_int8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=group_size`; on-the-fly FP8 E4M3 `s_rel` (±1 ULP) + 1.02× `s_channel` headroom during PTQ (`actorder=False`); options `group_size` (16), `convrot_groupsize` (256) |
-| `w5a8_int8` / `w6a8_int8` | w5a8_int8 / w6a8_int8 | amax/none | rtn/gptq family | uniform storage: `freeze` builds the -L..L level table (no codebook stored), on-the-fly FP8 E4M3 `s_rel` during PTQ |
+| `convrot_w4a4` | convrot_w4a4 | amax/mse/percentile/none | rtn/gptq family | option `convrot_groupsize` (default 256); `scale: mse` uses exact `D_jj` weights under LDLQ/GPTQ; supports `refit_channel` |
+| `w3a8_int8` / `asym_w4a8_int8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=group_size`; Triton-fused on-the-fly `D_jj`-weighted FP8 E4M3 `s_rel` (±1 ULP) + 1.02× `s_channel` headroom during PTQ (`actorder=False`); options `group_size` (16), `convrot_groupsize` (256) |
+| `w5a8_int8` / `w6a8_int8` | w5a8_int8 / w6a8_int8 | amax/none | rtn/gptq family | uniform storage: `freeze` builds the -L..L level table (no codebook stored), Triton-fused on-the-fly `D_jj`-weighted FP8 E4M3 `s_rel` during PTQ |
 | `awq_w4a16` / `svdquant_w4a4` / `mxfp4` | — | — | — | **Not implemented**. Only the name is registered, so the config fails with a reason (`quant_type/offline.py`) |
 
 ## Error policy
@@ -131,6 +132,7 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 | K not divisible by the rotation group (256) | kept in original precision by `supports_shape` gate (`UnsupportedError` if invoked directly) |
 | 3D tensor / non-quantizable dtype | keep original + one warning |
 | already-quantized input (no `--requantize`) | error |
+| dormant branch with 0 tokens during calibration | omitted from `H`, recorded in `meta["unseen"]` with warning, preserved in original precision (all-dead calibration still raises `RuntimeError`) |
 
 ## Adding a format
 

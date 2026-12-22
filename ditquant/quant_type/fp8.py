@@ -18,8 +18,8 @@ class _FP8(QuantType):
         q = quantize_per_tensor_fp8(w, scale, self.dtype)
         return dequantize_per_tensor_fp8(q, scale, w.dtype)
 
-    def make_scale(self, w, ctx):
-        return resolve(w, ctx.scale, self.maxval, self._qd)
+    def make_scale(self, w, ctx, H: torch.Tensor | None = None):
+        return resolve(w, ctx.scale, self.maxval, self._qd, H=H)
 
     def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
         s = self.make_scale(w, ctx) if scale is None else scale

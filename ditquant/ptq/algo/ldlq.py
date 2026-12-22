@@ -30,6 +30,7 @@ def _unit_lower(H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: boo
     # Clone diagonal before in-place division: `torch.diagonal(L)` views `L`.
     diag = torch.diagonal(L).clone()
     L.div_(diag.unsqueeze(0))
+    L._ldlq_diag = diag.float()
     return L
 
 
@@ -50,7 +51,10 @@ def _loop(
     `T - Q`, matching QuIP's derivation.
     """
     n = W.shape[1]
+    diag = getattr(Lu, "_ldlq_diag", None)
     Lu = Lu.to(device=W.device, dtype=W.dtype)
+    if diag is not None:
+        diag = diag.to(device=W.device, dtype=torch.float32)
     otfg = (
         qtype.on_the_fly_group_size(grid)
         if (index is None and hasattr(qtype, "on_the_fly_group_size"))
@@ -61,9 +65,13 @@ def _loop(
 
     if otfg is not None:
         panel = max(otfg, (block // otfg) * otfg)
-        if isinstance(grid, dict) and "s_rel" in grid and torch.is_tensor(grid["s_rel"]):
-            grid["s_rel"] = grid["s_rel"].to(device=W.device, dtype=torch.float32).contiguous()
+        if isinstance(grid, dict):
+            for key in ("s_rel", "_total", "_inv"):
+                if key in grid and torch.is_tensor(grid[key]):
+                    grid[key] = grid[key].to(device=W.device, dtype=torch.float32).contiguous()
         desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if otfg <= 128 else None
+        # Exact scalar LDLQ (QuIP Theorem 1) per-column weight: D_jj = L_jj^2.
+        d_col = diag.pow(2).clamp_min(1e-12).contiguous() if diag is not None else None
         T = W.clone()
         Q = torch.empty_like(W)
         for i1 in range(n, 0, -panel):
@@ -77,10 +85,14 @@ def _loop(
             for g_end in range(m, 0, -otfg):
                 g_off = max(0, g_end - otfg)
                 g_idx = (i0 + g_off) // otfg
-                qtype.fit_group(T1[:, g_off:g_end], grid, g_idx)
+                cw = d_col[i0 + g_off : i0 + g_end] if d_col is not None else None
+                qtype.fit_group(T1[:, g_off:g_end], grid, g_idx, col_weight=cw)
                 if desc is not None:
                     if desc.get("kind") == "w4a8" and "s_rel" in grid:
                         desc["s_rel"] = grid["s_rel"]
+                    elif desc.get("qtype") == 1 and "_total" in grid and "_inv" in grid:
+                        desc["s1"] = grid["_total"]
+                        desc["s2"] = grid["_inv"]
                     Tg = T1[:, g_off:g_end].contiguous()
                     Wg = W1[:, g_off:g_end].contiguous()
                     Qg = torch.empty_like(Tg)
@@ -200,12 +212,20 @@ class LDLQ(Algorithm):
             perm = torch.argsort(torch.diagonal(H), descending=False)
             H = H[perm][:, perm]
         fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
-        return _unit_lower(H, self.damp, force_fp64=fp64).float(), perm
+        Lu = _unit_lower(H, self.damp, force_fp64=fp64)
+        diag = getattr(Lu, "_ldlq_diag", None)
+        Lu_f = Lu.float()
+        if diag is not None:
+            Lu_f._ldlq_diag = diag
+        return Lu_f, perm
 
     def run(self, w, grid, qtype, state):
         Lu, perm = state
+        diag = getattr(Lu, "_ldlq_diag", None)
         W = w.detach().float().clone()
         Lu = Lu.to(device=W.device, dtype=W.dtype)
+        if diag is not None:
+            Lu._ldlq_diag = diag
         if perm is not None:
             index = perm.to(W.device)
             W = W[:, index]

@@ -171,7 +171,7 @@ Everything below lives under `calibration:` and every key is optional.
 | `block` | `128` | Columns per group for GPTQ error feedback. |
 | `carry` | `true` | Carry the rounding error into the next group. |
 | `alpha` | `1.0` | GPTAQ correction strength; 1.0 is the exact solution of the proxy objective, the paper defines no default and the reference implementation ships 0.25. Ignored by other algorithms. |
-| `refit_channel` | `false` | Re-fit the per-channel scale after quantizing. |
+| `refit_channel` | `false` | Post-quantization per-channel FP32 scale refit under the calibration Gram `H`: `false` (default), `true`/`ls` (least-squares `(w H wqᵀ)/(wq H wqᵀ)`), `energy` (variance-preserving `√((w H wᵀ)/(wq H wqᵀ))`), or `unit_gain` (average of `ls` and `energy`). Supported on `w3a8~w6a8`, `convrot_w4a4`, and rowwise `int8_tensorwise`. Leave `false` unless a model shows variance collapse (`var_ratio < 0.95`). |
 | `trust` | `true` | Use the trust-region path when solving with the Hessian. |
 | `rtn_frozen` | `false` | Keep the round-to-nearest solution instead of letting the algorithm move it. |
 
@@ -315,10 +315,20 @@ rules all end up `rtn` or `keep` calibrates nothing, and an extras-only config
 measures its overlay without touching the base bundle. A layer in the base set
 that the loaded model runs as something other than a linear (an embedding or a
 table with a 2-D weight) is recorded as `nonlinear` in the bundle and stays at
-plain precision; it never costs a calibration pass. If every target is
+plain precision; it never costs a calibration pass. Likewise, if a conditional
+or dormant branch receives **0 tokens** during calibration while other layers
+capture activations normally, it is recorded under `unseen` in the bundle
+metadata with a warning and automatically preserved in original precision rather
+than aborting the run (if *every* hooked layer receives 0 tokens, calibration
+still fails fast). If every target is
 non-linear the bundle holds no Hessians, only that record. The check needs the
 loaded model: a plain `rtn` run loads no model and reads no bundle, so it does
 not filter non-linear layers.
+
+When a rule selects `scale: mse`, data-free `rtn` minimizes unweighted L2 error
+over 25 clipping ratios (`0.40..1.00`), while calibrated `ldlq`/`gptq` minimizes
+exact post-feedback diagonal-weighted MSE (`D_jj = L_jj²` for LDLQ, `1/U_jj²`
+for GPTQ) derived directly from the Cholesky state at zero extra `[K, K]` VRAM.
 
 Measuring without quantizing is the same command:
 
@@ -366,6 +376,7 @@ error.
 | `extras`, `base_key` | overlay only, both required: hash of the extra layer set and the base bundle it was measured for — **error** if either is missing or differs |
 | `layers` | every layer the config quantizes must be present — **error**, naming the first one missing |
 | `nonlinear` | base layers the model runs as something other than a linear; they stay plain and are not expected to have a Hessian |
+| `unseen` | optional list of hooked layers that received 0 tokens during calibration (dormant branches); they are omitted from `H` and automatically kept in original precision |
 | `clip` | name, size, hash and `type` of the text encoder — **error** if the config names another |
 | `steps`, `resolution`, `cfg`, `seed`, `sampler`, `scheduler`, `negative`, `prompts` | **note** only: they are part of the key, so a mismatch means the file was renamed or edited |
 | `compute_dtype` | non-`auto` values (`fp32`, `bf16`) are part of the key so FP32 vs BF16 calibration runs do not collide |

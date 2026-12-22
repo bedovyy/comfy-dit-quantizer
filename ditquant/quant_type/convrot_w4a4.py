@@ -1,29 +1,31 @@
-"""ConvRot W4A4: Hadamard-rotated 4-bit weights, per-64 group scales."""
+"""ConvRot W4A4: Hadamard-rotated signed 4-bit weights, per-row FP32 scales."""
 from __future__ import annotations
 
 import torch
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreConvRotW4A4Layout
 
-from .base import QuantType, UnsupportedError, convrot_matrix, register
+from ..scale import resolve
+from .base import QuantType, UnsupportedError, compute_channel_refit, convrot_matrix, register
 
 GROUP = 64
 ROT = 256
 LOW, HIGH = -8, 7  # signed int4 storage range
+MAXV = 7.0
+
+
+def _qd(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    return (w.float() / s.float()).round().clamp_(LOW, HIGH) * s.float()
 
 
 def _row_scales(weight_rot: torch.Tensor) -> torch.Tensor:
-    from comfy_kitchen.backends.eager.convrot_w4a4 import (
-        _quantize_signed_int4_rowwise_unpacked,
-    )
-
-    return _quantize_signed_int4_rowwise_unpacked(weight_rot)[1].float()
+    return (weight_rot.float().abs().amax(dim=-1) / MAXV).clamp(min=1e-10).float()
 
 
 @register
 class ConvRotW4A4(QuantType):
     name = "convrot_w4a4"
     comfy_format = "convrot_w4a4"
-    scales = frozenset({"amax", "none"})
+    scales = frozenset({"amax", "mse", "percentile", "none"})
     algorithms = frozenset({"rtn", "gptq"})
     option_types = {"convrot_groupsize": int}
 
@@ -44,36 +46,53 @@ class ConvRotW4A4(QuantType):
     def supports_shape(self, n, k, ctx):
         return k % self._rot(ctx) == 0
 
-    def freeze(self, w, ctx, *, rotated: bool = False):
+    def make_scale(self, w, ctx, H: torch.Tensor | None = None):
+        if ctx.scale in ("amax", "none"):
+            return _row_scales(w)
+        return resolve(w.float(), ctx.scale, MAXV, _qd, dim=1, p=0.99999, H=H).clamp(min=1e-10).float()
+
+    def freeze(self, w, ctx, *, rotated: bool = False, H: torch.Tensor | None = None):
         """Per-row scales of the rotated weight, which is all the grid needs."""
         w_rot = w.float() if rotated else self.rotate_weight(w.float(), ctx)
-        return _row_scales(w_rot)
+        return self.make_scale(w_rot, ctx, H=H)
 
     def quantize_block(self, w, grid, col=None):
         s = grid.reshape(-1)
         return (w.float() / s).round().clamp(LOW, HIGH) * s
 
+    def refit_channel(self, w, wq, H, *, mode: str = "ls"):
+        """Per-output-row rescale under the calibration Gram, absorbed into FP32 row scale."""
+        return compute_channel_refit(w, wq, H, mode=mode)
+
+    def _pack_rotated(self, w_rot: torch.Tensor, scale: torch.Tensor, rot: int, odt: torch.dtype) -> QuantizedTensor:
+        from comfy_kitchen.backends.eager.convrot_w4a4 import _pack_int4_row_major
+
+        s = scale.reshape(-1, 1).float()
+        q = (w_rot.float() / s).round().clamp(LOW, HIGH).to(torch.int32)
+        params = TensorCoreConvRotW4A4Layout.Params(
+            scale=scale.reshape(-1).float().contiguous(),
+            orig_dtype=odt,
+            orig_shape=tuple(w_rot.shape),
+            convrot_groupsize=rot,
+            quant_group_size=GROUP,
+            linear_dtype="int4",
+        )
+        return QuantizedTensor(
+            _pack_int4_row_major(q), "TensorCoreConvRotW4A4Layout", params
+        )
+
     def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
         rot = self._rot(ctx)
         odt = w.dtype if orig_dtype is None else orig_dtype
         if prepared:
-            from comfy_kitchen.backends.eager.convrot_w4a4 import _pack_int4_row_major
-
             # The pipeline already rotated w; pack it on the frozen grid so the
             # stored scale is the one GPTQ compensated against.
-            s = scale.reshape(-1, 1)
-            q = (w.float() / s).round().clamp(LOW, HIGH).to(torch.int32)
-            params = TensorCoreConvRotW4A4Layout.Params(
-                scale=scale,
-                orig_dtype=odt,
-                orig_shape=tuple(w.shape),
-                convrot_groupsize=rot,
-                quant_group_size=GROUP,
-                linear_dtype="int4",
-            )
-            return QuantizedTensor(
-                _pack_int4_row_major(q), "TensorCoreConvRotW4A4Layout", params
-            )
+            assert scale is not None
+            return self._pack_rotated(w, scale, rot, odt)
+        if scale is not None or ctx.scale in ("mse", "percentile"):
+            w_rot = self.rotate_weight(w, ctx)
+            s = self.make_scale(w_rot, ctx) if scale is None else scale
+            return self._pack_rotated(w_rot, s, rot, odt)
         q, params = TensorCoreConvRotW4A4Layout.quantize(
             w, convrot_groupsize=rot, quant_group_size=GROUP
         )

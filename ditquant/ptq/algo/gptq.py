@@ -36,9 +36,13 @@ def _loop(
         # (e.g. 128 cols) for Tensor Core cross-panel addmm_, while refitting
         # each `otfg`-wide group's FP8 scale right when the loop reaches it.
         panel = max(otfg, (block // otfg) * otfg)
-        if isinstance(grid, dict) and "s_rel" in grid and torch.is_tensor(grid["s_rel"]):
-            grid["s_rel"] = grid["s_rel"].to(device=W.device, dtype=torch.float32).contiguous()
+        if isinstance(grid, dict):
+            for key in ("s_rel", "_total", "_inv"):
+                if key in grid and torch.is_tensor(grid[key]):
+                    grid[key] = grid[key].to(device=W.device, dtype=torch.float32).contiguous()
         desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if otfg <= 128 else None
+        # Exact scalar GPTQ per-column compensated weight: D_jj = 1 / U_jj^2.
+        d_col = U.diagonal().float().clamp_min(1e-8).pow(-2).contiguous()
         for i0 in range(0, k, panel):
             i1 = min(i0 + panel, k)
             m = i1 - i0
@@ -49,10 +53,18 @@ def _loop(
             for g_off in range(0, m, otfg):
                 g_end = min(g_off + otfg, m)
                 g_idx = (i0 + g_off) // otfg
-                qtype.fit_group(W1[:, g_off:g_end], grid, g_idx)
+                qtype.fit_group(
+                    W1[:, g_off:g_end],
+                    grid,
+                    g_idx,
+                    col_weight=d_col[i0 + g_off : i0 + g_end],
+                )
                 if desc is not None:
                     if desc.get("kind") == "w4a8" and "s_rel" in grid:
                         desc["s_rel"] = grid["s_rel"]
+                    elif desc.get("qtype") == 1 and "_total" in grid and "_inv" in grid:
+                        desc["s1"] = grid["_total"]
+                        desc["s2"] = grid["_inv"]
                     Wg = W1[:, g_off:g_end].contiguous()
                     Eg = torch.empty_like(Wg)
                     Ug = U1[g_off:g_end, g_off:g_end].contiguous()

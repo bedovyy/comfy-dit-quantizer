@@ -139,11 +139,11 @@ def asymmetric_target_shift(
 
 
 def _clone_grid(grid):
-    """Shallow-clone mutable dict grids so candidate branches don't clobber `s_rel`."""
+    """Shallow-clone mutable dict grids so candidate branches don't clobber group scales."""
     if not isinstance(grid, dict):
         return grid
     out = dict(grid)
-    for k in ("s_rel", "s_rel_fp8"):
+    for k in ("s_rel", "s_rel_fp8", "block_scale", "_total", "_inv"):
         if k in out and torch.is_tensor(out[k]):
             out[k] = out[k].clone()
     out.pop("_cache_g", None)
@@ -154,7 +154,7 @@ def _clone_grid(grid):
 def _copy_grid_back(dst, src) -> None:
     if not isinstance(dst, dict) or not isinstance(src, dict):
         return
-    for k in ("s_rel", "s_rel_fp8"):
+    for k in ("s_rel", "s_rel_fp8", "block_scale", "_total", "_inv"):
         if k in dst and k in src and torch.is_tensor(dst[k]) and torch.is_tensor(src[k]):
             dst[k].copy_(src[k])
     dst.pop("_cache_g", None)

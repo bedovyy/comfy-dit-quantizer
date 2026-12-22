@@ -15,7 +15,7 @@ after a 400-second build.
 | format | rtn | gptq | ldlq | gptaq | notes |
 |---|---|---|---|---|---|
 | int8_tensorwise | ✓ | ✓ | ✓ | ✓ | rowwise scale + 256 ConvRot by default; options below |
-| convrot_w4a4 | ✓ | ✓ | ✓ | ✓ | |
+| convrot_w4a4 | ✓ | ✓ | ✓ | ✓ | `scale: mse` uses `D_jj`-weighted MSE under LDLQ/GPTQ; supports `refit_channel` |
 | w3a8_int8 | ✓ | ✓ | ✓ | ✓ | 3-bit codebook |
 | asym_w4a8_int8 | ✓ | ✓ | ✓ | ✓ | `algo_block = group_size` (16) |
 | w5a8_int8 | ✓ | ✓ | ✓ | ✓ | uniform levels -15..15, no stored codebook |
@@ -23,7 +23,7 @@ after a 400-second build.
 | float8_e4m3fn | ✓ | ✓ | ✓ | ✓ | |
 | float8_e5m2 | ✓ | ✓ | ✓ | ✓ | |
 | mxfp8 | ✓ | ✓ | ✓ | ✓ | `algo_block = 32` |
-| nvfp4 | ✓ | ✓ | ✓ | ✓ | `algo_block = 16`; block scales frozen by `freeze` |
+| nvfp4 | ✓ | ✓ | ✓ | ✓ | `algo_block = 16`; default 4/6 + 126-candidate FP8 sweep + OTF `D_jj` |
 | awq_w4a16, mxfp4, svdquant_w4a4 | — | — | — | — | offline-only: we can load but not produce them |
 
 Policy names are the `comfy_quant` format strings, so `policy` in a config can be
@@ -44,6 +44,8 @@ when the layer is quantized (a wrong size raises there).
 | `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `group_size` | 16 | ≥4 and divides 16 or multiple of 16; 3/5/6-bit: multiple of 16 |
 | same four | `convrot_groupsize` | 256 | power of 4, divides K; 3/5/6-bit also needs K%64 / K%32 |
 | `convrot_w4a4` | `convrot_groupsize` | 256 | power of 4, divides K (`quant_group_size` stays 64) |
+| `nvfp4` | `four_over_six` | `true` | `false` → legacy `E4M3_MAX = 448` tensor scale |
+| `nvfp4` | `scale_sweep` | `true` | `false` → legacy `amax_16 / 6 / s` block scales (no 126-candidate sweep or OTF refit) |
 
 Speed caveats from the kernels (cuda backend): the fused ConvRot kernels and the
 w4a8 decode GEMV are gated on `convrot_groupsize == 256`, `group_size >= 16` and
@@ -56,19 +58,26 @@ family so GPTQ feedback stays inside one group.
 - **float8**: `quantize_block` took `(w, scale)` and the loop passes a column
   index as the third argument, so the declared support was dead code — it would
   have raised `TypeError` on the first column.
-- **nvfp4**: had no `quantize_block` at all and declared `rtn` only. Also
-  `_pad` indexed dimension 1, so it crashed on the 1-D column the loop hands
-  over.
+- **nvfp4**: defaults to Four-Over-Six (`E4M3_MAX_46 = 256.0`) and a fused
+  126-candidate FP8 E4M3 Triton block-scale sweep (`nvfp4_sweep.py`): RTN
+  minimizes per-block MSE, `freeze()` initializes with Local-Hessian `H_b`, and
+  `gptq`/`ldlq`/`gptaq` refit each 16-column block on-the-fly under exact
+  post-feedback diagonal weights `D_jj` right before quantizing it (`actorder`
+  off), packing into stock `TensorCoreNVFP4Layout` via `_pack()`.
+- **convrot_w4a4**: supports `scale: mse` / `percentile` (25 clipping ratios
+  `0.40..1.00`, `D_jj`-weighted under LDLQ/GPTQ) and `refit_channel` (`ls`,
+  `energy`, `unit_gain`).
 - **mxfp8**: the grid is E8M0 exponents, so the inherited `grid_step` returned
   the mean *exponent* (~127) as if it were a step. Overridden to decode the
   scale first.
-- **w3a8_int8 / asym_w4a8_int8 / w5a8_int8 / w6a8_int8 (on-the-fly FP8 `s_rel`)**:
-  `freeze()` adds 2% `s_channel` headroom and fits FP8 E4M3 `s_rel` via 2-step
-  ALS + ±1 ULP E4M3 search directly on the FP32 rotated weight; when `actorder`
-  is off, `gptq`/`ldlq`/`gptaq` keep a wide outer panel (`128`) for BLAS-3
-  `addmm_` while calling `fit_group()` per 16-column group right before
-  quantizing it, and `quantize(..., prepared=True)` stores `weight_s_rel` as
-  `float8_e4m3fn` (preserving ComfyUI's fast W4A8 decode GEMV path).
+- **w3a8_int8 / asym_w4a8_int8 / w5a8_int8 / w6a8_int8 (Triton on-the-fly FP8 `s_rel`)**:
+  `freeze()` adds 2% `s_channel` headroom and fits FP8 E4M3 `s_rel` via a single
+  fused Triton kernel (`w4a8_fit.py`: 2-step `D_jj`-weighted ALS + ±1 ULP E4M3
+  search) directly on the FP32 rotated weight; when `actorder` is off,
+  `gptq`/`ldlq`/`gptaq` keep a wide outer panel (`128`) for BLAS-3 `addmm_`
+  while calling `fit_group(..., col_weight=D_jj)` per 16-column group right
+  before quantizing it, and `quantize(..., prepared=True)` stores `weight_s_rel`
+  as `float8_e4m3fn` (preserving ComfyUI's fast W4A8 decode GEMV path).
 - **asym_w4a8_int8 / mxfp8 / nvfp4**: gained `algo_block` equal to their block size. A
   scale fitted before the loop must not see a column the loop pushed; crossing
   the boundary is what made asym_w4a8_int8's GPTQ lose to RTN. The cap only
@@ -120,7 +129,7 @@ when it is in fact doing its job.
 
 ### What it says about the current tree
 
-72 combinations ran, 0 refused, 0 errors, with the pipeline's own defaults
+80 combinations ran, 0 refused, 0 errors, with the pipeline's own defaults
 (`carry: true`, `alpha: 1.0`, `refit_channel: false`, `actorder: false`; the
 `--no-carry`, `--actorder`, `--refit-channel` and `--alpha` flags measure the
 variants). Best algorithm by `H-rel`:
@@ -128,8 +137,8 @@ variants). Best algorithm by `H-rel`:
 | width | formats | best |
 |---|---|---|
 | 8-bit | float8_e4m3fn, float8_e5m2, mxfp8, int8_tensorwise | **gptq / ldlq** (int8: 0.69% at amax vs rtn 0.83%; rtn keeps 0.74% at mse) |
-| 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8, nvfp4 | **gptq / ldlq** (asym_w4a8_int8 6.70% vs rtn 7.28%; w4a4 12.19% vs 13.05%; w3a8 13.78% vs 14.91%; nvfp4 8.93% vs 9.51%) |
-| 5/6-bit | w5a8_int8, w6a8_int8 | **gptq / ldlq** (3.77%, 1.91% vs rtn 4.03%, 2.05%) |
+| 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8, nvfp4 | **gptq / ldlq** (asym_w4a8_int8 6.71% vs rtn 7.28%; nvfp4 7.59% vs rtn 8.12% [legacy 8.93%/9.51%]; w4a4 9.82–9.86% at mse vs 12.19% amax / rtn 10.48% mse; w3a8 13.76% vs rtn 14.91%) |
+| 5/6-bit | w5a8_int8, w6a8_int8 | **gptq / ldlq** (3.77%, 1.91% vs rtn 4.04%, 2.05%) |
 
 With `carry` on — the default — the loop is exact GPTQ and beats RTN on H-rel
 at every width here; gptq and ldlq land at the same value to two decimals (one

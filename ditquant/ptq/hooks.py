@@ -314,6 +314,7 @@ class NativeCapture:
         self.out: dict[str, list[torch.Tensor]] = {n: [] for n in self.k}
         self._handles = []
         self._forced_modules = []
+        self.unseen_layers: list[str] = []
         # Host-RAM guard: counts unique host bytes actually allocated. Fail on
         # the hook that crosses the cap instead of letting the OS OOM-kill it.
         self.max_bytes = max_bytes
@@ -482,6 +483,7 @@ class HessianCollector:
         self._calls = {n: 0 for n in self.k}
         self._handles = []
         self._forced_modules = []
+        self.unseen_layers: list[str] = []
 
     def _alloc_h(self, name: str) -> torch.Tensor:
         k = self.k[name]
@@ -640,20 +642,34 @@ class HessianCollector:
         self.dXXT = None
         return out
 
-    def _validate_captured(self) -> None:
-        empty = [n for n, t in self.tokens.items() if t == 0]
-        if empty:
+    def _validate_captured(self, *, allow_unseen: bool = False) -> list[str]:
+        empty = sorted(n for n, t in self.tokens.items() if t == 0)
+        if not empty:
+            self.unseen_layers = []
+            return []
+        if not allow_unseen or len(empty) == len(self.tokens):
             raise RuntimeError(
                 f"no activations captured for {len(empty)} layer(s): {empty[:5]} "
                 "-- the sampler never ran them; they cannot be calibrated"
             )
+        # Partial unexercised branches (e.g. dormant conditioning layers): drop
+        # from accumulators so the pipeline keeps them at original precision
+        # instead of aborting calibration or writing zero Hessians.
+        for name in empty:
+            self.H.pop(name, None)
+            if self.dXXT is not None:
+                self.dXXT.pop(name, None)
+            if self._tracker is not None:
+                self._tracker.alias_of.pop(name, None)
+        self.unseen_layers = empty
+        return empty
 
-    def finish(self) -> dict[str, torch.Tensor]:
+    def finish(self, *, allow_unseen: bool = False) -> dict[str, torch.Tensor]:
         """Return dense CPU FP32 Hessians `[K, K]` and release GPU buffers."""
         if self._tracker is not None:
             self._tracker.flush_all(self.H, self.tokens, self._accum_h)
         self.detach()
-        self._validate_captured()
+        self._validate_captured(allow_unseen=allow_unseen)
         out: dict[str, torch.Tensor] = {}
         # Convert owner layers smallest-K first so GPU memory shrinks before
         # large layers allocate their dense temporary.
@@ -666,14 +682,14 @@ class HessianCollector:
             del buf
         if self._tracker is not None:
             for name, owner in self._tracker.alias_of.items():
-                if owner is not None:
+                if owner is not None and owner in out:
                     out[name] = out[owner].clone()
             self._tracker.clear_all()
         self.H = {}
         self.dXXT = None
         return out
 
-    def finish_packed(self, dtype: str = "fp16"):
+    def finish_packed(self, dtype: str = "fp16", *, allow_unseen: bool = False):
         """Return 1-D packed lower triangles (`PackedTriangle`) directly on CPU.
 
         Converts each GPU layer straight to a compact 1-D lower triangle
@@ -685,7 +701,7 @@ class HessianCollector:
         if self._tracker is not None:
             self._tracker.flush_all(self.H, self.tokens, self._accum_h)
         self.detach()
-        self._validate_captured()
+        self._validate_captured(allow_unseen=allow_unseen)
         half = dtype == "fp16"
         out: dict[str, PackedTriangle] = {}
         for name in sorted(self.H, key=lambda n: self.k[n]):
@@ -711,7 +727,7 @@ class HessianCollector:
             del v
         if self._tracker is not None:
             for name, owner in self._tracker.alias_of.items():
-                if owner is not None:
+                if owner is not None and owner in out:
                     ref = out[owner]
                     out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k)
             self._tracker.clear_all()

@@ -12,7 +12,7 @@ import torch
 
 from . import provenance
 from .checkpoint import Writer
-from .config import Config, ConfigError, Rule, calibration_settings
+from .config import Config, ConfigError, Rule, calibration_settings, normalize_refit_channel
 from .memory import (
     PeakTracker,
     check_memory,
@@ -185,13 +185,12 @@ def _quantize(
             return qtype.quantize(wr, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
         from .ptq import algo
         from .ptq.algo.base import use_fp64_factor
+        from .ptq.kernels.nvfp4_sweep import extract_diag_blocks
 
         if qtype.freeze_needs_unrotated:
-            grid = qtype.freeze(w, ctx)
             w_work = qtype.rotate_weight(w, ctx)
         else:
             w_work = qtype.rotate_weight(w, ctx)
-            grid = qtype.freeze(w_work, ctx, rotated=True)
         # Keep the working weight in FP32 through the algorithm loop and into
         # `qtype.quantize(..., prepared=True)` so BF16 round-trip rounding never
         # flips quantized codes after error feedback.
@@ -212,7 +211,21 @@ def _quantize(
         )
         algorithm.layer = layer
 
-        refit = bool(cfg.calibration.get("refit_channel", False))
+        refit_mode = normalize_refit_channel(cfg.calibration.get("refit_channel", False))
+        refit = refit_mode is not None
+        needs_h_freeze = qtype.freeze_needs_hessian(ctx)
+        # Compact Hessian summaries for `freeze(..., H=...)` keep peak VRAM flat:
+        # - NVFP4 needs `[K/16, 16, 16]` (~0.5 MiB) for Local-Hessian sweep (+ its diagonal for mse).
+        # - Other formats with `scale: mse` under LDLQ/GPTQ use exact 1-D compensated
+        #   diagonal weights `D_jj` (`[K]`, ~32 KiB) derived directly from `state`,
+        #   avoiding full `[K, K]` GEMMs and matching post-feedback column errors.
+        cache_diag16_only = needs_h_freeze and qtype.name == "nvfp4"
+        use_state_diag_mse = (
+            needs_h_freeze
+            and ctx.scale == "mse"
+            and qtype.name != "nvfp4"
+            and ctx.algorithm in ("ldlq", "gptq")
+        )
         can_cache = (
             state_cache is not None
             and extra is None
@@ -231,11 +244,33 @@ def _quantize(
                 bool(getattr(algorithm, "actorder", False)),
                 use_fp64_factor(orig_dtype, compute_dtype),
                 rot_sig,
+                bool(cache_diag16_only),
             )
 
+        def _state_diag_weights(algo_name: str, st, target_device) -> torch.Tensor | None:
+            if algo_name == "ldlq":
+                lu, perm = st
+                diag = getattr(lu, "_ldlq_diag", None)
+                if diag is None:
+                    return None
+                d = diag.to(device=target_device, dtype=torch.float32).pow(2).clamp_min(1e-12)
+            elif algo_name == "gptq":
+                u, perm = st
+                d = u.diagonal().to(device=target_device, dtype=torch.float32).clamp_min(1e-8).pow(-2)
+            else:
+                return None
+            if perm is not None:
+                inv_d = torch.empty_like(d)
+                inv_d[perm.to(target_device)] = d
+                return inv_d
+            return d
+
         H = None
-        if cache_key is not None and state_cache.get("key") == cache_key:
+        H_for_freeze = None
+        cache_hit = cache_key is not None and state_cache.get("key") == cache_key
+        if cache_hit:
             state = state_cache["state"]
+            H_for_freeze = state_cache.get("H_freeze")
         else:
             if state_cache is not None:
                 state_cache.clear()
@@ -258,22 +293,51 @@ def _quantize(
                 if extra and "dXXT" in extra:
                     # The activations went through the same rotation, so does the pair.
                     extra = {**extra, "dXXT": qtype.rotate_matrix(extra["dXXT"], ctx)}
-            if extra and "dXXT" in extra:
-                # The trust region bounds the correction against the grid it lands on.
-                extra = {**extra, "grid_step": qtype.grid_step(grid)}
-            state = algorithm.prepare(w_work, H, extra)
-            if cache_key is not None and cache_state:
-                state_cache["key"] = cache_key
-                state_cache["state"] = state
+            if cache_diag16_only:
+                H_for_freeze = extract_diag_blocks(H, 16)
+            elif needs_h_freeze and not use_state_diag_mse:
+                H_for_freeze = H.diagonal().clamp_min(1e-12)
+
+        if use_state_diag_mse:
+            if not cache_hit:
+                state = algorithm.prepare(w_work, H, extra)
+                if cache_key is not None and cache_state:
+                    state_cache["key"] = cache_key
+                    state_cache["state"] = state
+            H_for_freeze = _state_diag_weights(ctx.algorithm, state, w_work.device)
+            freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
+            if qtype.freeze_needs_unrotated:
+                grid = qtype.freeze(w, ctx, **freeze_kw)
+            else:
+                grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
+        else:
+            freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
+            if qtype.freeze_needs_unrotated:
+                grid = qtype.freeze(w, ctx, **freeze_kw)
+            else:
+                grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
+            if not cache_hit:
+                if extra and "dXXT" in extra:
+                    # The trust region bounds the correction against the grid it lands on.
+                    extra = {**extra, "grid_step": qtype.grid_step(grid)}
+                state = algorithm.prepare(w_work, H, extra)
+                if cache_key is not None and cache_state:
+                    state_cache["key"] = cache_key
+                    state_cache["state"] = state
+                    if cache_diag16_only:
+                        state_cache["H_freeze"] = H_for_freeze
 
         wq = algorithm.run(w_work, grid, qtype, state)
-        if refit:
-            got = qtype.refit_channel(w_work, wq, H)
+        if refit_mode:
+            got = qtype.refit_channel(w_work, wq, H, mode=refit_mode)
             if got is not None:
                 # The stored per-channel scale carries the gain, so the codes that
                 # get packed are unchanged — only their dequantisation moves.
                 wq, mul = got
-                grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
+                if isinstance(grid, dict) and "s_channel" in grid:
+                    grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
+                elif torch.is_tensor(grid) and grid.numel() == mul.numel():
+                    grid = grid * mul.reshape(grid.shape).to(grid.dtype)
         return qtype.quantize(wq, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
 
 
@@ -523,6 +587,7 @@ def run(
         )
 
     nonlinear: set[str] = set()
+    unseen: set[str] = set()
     if needs_hessian(cfg):
         from .ptq.calibration import (
             bundle_identity,
@@ -607,8 +672,10 @@ def run(
                     )
                 if base is not None:
                     nonlinear.update(base.meta.get("nonlinear") or [])
+                    unseen.update(base.meta.get("unseen") or [])
                 if overlay is not None:
                     nonlinear.update(overlay.meta.get("nonlinear") or [])
+                    unseen.update(overlay.meta.get("unseen") or [])
                 loaded = [
                     p.name
                     for p, bundle in ((base_path, base), (extra_path, overlay))
@@ -681,8 +748,9 @@ def run(
                                 canon_seen[canon] = canon_seen.get(canon, 0) + 1
                                 has_more_sibs = canon_seen[canon] < canon_counts.get(canon, 1)
                             qtype, ctx, named = plan.resolve(layer)
-                            if layer in nonlinear:
-                                kept["not-a-linear"] = kept.get("not-a-linear", 0) + 1
+                            if layer in nonlinear or layer in unseen:
+                                reason = "not-a-linear" if layer in nonlinear else "unseen"
+                                kept[reason] = kept.get(reason, 0) + 1
                                 w_plain = s.dequantize(layer) if layer in s.conf else s.get(key)
                                 writer.add_plain(key, _downcast(w_plain, cfg))
                                 del w_plain

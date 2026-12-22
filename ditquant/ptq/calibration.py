@@ -347,7 +347,11 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
 
     stored_layers = meta.get("layers")
     if stored_layers is not None:
-        known = set(stored_layers) | set(meta.get("nonlinear") or [])
+        known = (
+            set(stored_layers)
+            | set(meta.get("nonlinear") or [])
+            | set(meta.get("unseen") or [])
+        )
         missing = sorted(set(identity["shapes"]) - known)
         if missing:
             wrong.append(
@@ -422,6 +426,7 @@ def _collect(
     H: dict[str, PackedTriangle] = {}
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     packed_dtype = str(cal.get("hessian_dtype", "fp16"))
+    unseen: list[str] = []
     with ComfyEnv(comfyui, cal.get("folders")) as env:
         model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
         from .hooks import linear_shapes
@@ -502,7 +507,9 @@ def _collect(
                         if not bars.enabled and len(passes) == 1:
                             log(f"  prompt {n + 1}/{len(prompts)}")
                     aliased = collector.aliased_layers
-                    H.update(collector.finish_packed(dtype=packed_dtype))
+                    H.update(collector.finish_packed(dtype=packed_dtype, allow_unseen=True))
+                    if collector.unseen_layers:
+                        unseen.extend(collector.unseen_layers)
                     del collector
                     if len(passes) > 1 and torch.cuda.is_available():
                         torch.cuda.empty_cache()
@@ -517,7 +524,10 @@ def _collect(
         del model
         env.unload()
 
-    return H, _manifest(cfg, identity, H, nonlinear, len(prompts), extra=extra)
+    if unseen:
+        unseen = sorted(set(unseen))
+        log(f"  keep {len(unseen)} layer(s): never executed during calibration (e.g. {unseen[0]})")
+    return H, _manifest(cfg, identity, H, nonlinear, len(prompts), extra=extra, unseen=unseen)
 
 
 def _manifest(
@@ -528,6 +538,7 @@ def _manifest(
     n_prompts: int,
     *,
     extra: bool = False,
+    unseen=None,
 ) -> dict:
     """The record a bundle carries for these matrices and settings."""
     cal = calibration_settings(cfg)
@@ -555,6 +566,8 @@ def _manifest(
     }
     if nonlinear:
         meta["nonlinear"] = list(nonlinear)
+    if unseen:
+        meta["unseen"] = sorted(set(unseen))
     if extra:
         meta["base_key"] = identity["key"]
         meta["extras"] = identity["extras"]
@@ -811,11 +824,13 @@ def prepare_bundle(
     else:
         assert base_H is not None
         H = base_H
-        nonlinear = sorted({
-            n for path, _ in picked
-            for n in (read_manifest(path).get("nonlinear") or [])
-        })
-        meta = _manifest(cfg, identity, H, nonlinear, len(run_hashes), extra=extra)
+        metas = [read_manifest(path) for path, _ in picked]
+        nonlinear = sorted({n for m in metas for n in (m.get("nonlinear") or [])})
+        unseen_sets = [set(m.get("unseen") or []) for m in metas]
+        unseen_merged = sorted(set.intersection(*unseen_sets)) if unseen_sets else []
+        meta = _manifest(
+            cfg, identity, H, nonlinear, len(run_hashes), extra=extra, unseen=unseen_merged
+        )
     meta = dict(meta)
     meta["prompts"] = cumulative.hashes_hash(run_hashes)
     meta["prompt_hashes"] = run_hashes

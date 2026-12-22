@@ -11,7 +11,7 @@ import torch
 from comfy_kitchen.tensor import QuantizedTensor, TensorWiseINT8Layout
 
 from ..scale import resolve
-from .base import QuantContext, QuantType, UnsupportedError, convrot_matrix, register
+from .base import QuantContext, QuantType, UnsupportedError, compute_channel_refit, convrot_matrix, register
 
 MAXV = 127.0
 
@@ -87,9 +87,9 @@ class Int8Tensorwise(QuantType):
         )
         return QuantizedTensor(q, "TensorWiseINT8Layout", params).dequantize()
 
-    def make_scale(self, w, ctx):
+    def make_scale(self, w, ctx, H: torch.Tensor | None = None):
         dim = 1 if self._per_channel(ctx) else None
-        s = resolve(w, ctx.scale, MAXV, _qd, dim=dim, p=self._p(ctx))
+        s = resolve(w, ctx.scale, MAXV, _qd, dim=dim, p=self._p(ctx), H=H)
         return s.unsqueeze(1) if dim is not None else s
 
     def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
@@ -120,6 +120,10 @@ class Int8Tensorwise(QuantType):
 
     def quantize_block(self, w, scale, col=None):
         return _qd(w, _flat(scale))
+
+    def refit_channel(self, w, wq, H, *, mode: str = "ls"):
+        """Per-output-row rescale under `H` (applied by pipeline when scale is rowwise)."""
+        return compute_channel_refit(w, wq, H, mode=mode)
 
     def comfy_conf(self, qt):
         p = getattr(qt, "_params", None)

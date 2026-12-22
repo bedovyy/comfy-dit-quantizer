@@ -84,7 +84,9 @@ class QuantType:
         return True
 
     # -- runtime -----------------------------------------------------------
-    def make_scale(self, w: torch.Tensor, ctx: QuantContext) -> torch.Tensor:
+    def make_scale(
+        self, w: torch.Tensor, ctx: QuantContext, H: torch.Tensor | None = None
+    ) -> torch.Tensor:
         raise NotImplementedError
 
     def quantize(
@@ -106,11 +108,28 @@ class QuantType:
         """Group width when this format refits per-group scales on-the-fly during PTQ, or None."""
         return None
 
-    def fit_group(self, w_group: torch.Tensor, grid: Any, g: int) -> None:
-        """Refit group `g`'s scale in `grid` from the currently shifted `[N, group_size]` weights."""
+    def fit_group(
+        self,
+        w_group: torch.Tensor,
+        grid: Any,
+        g: int,
+        col_weight: torch.Tensor | None = None,
+    ) -> None:
+        """Refit group `g`'s scale in `grid` from shifted `[N, group_size]` weights and optional `D_jj` weights."""
         return None
 
-    def freeze(self, w: torch.Tensor, ctx: QuantContext, *, rotated: bool = False) -> Any:
+    def freeze_needs_hessian(self, ctx: QuantContext) -> bool:
+        """True when `freeze(..., H=H)` can use the layer Hessian to select better scales."""
+        return ctx.scale == "mse"
+
+    def freeze(
+        self,
+        w: torch.Tensor,
+        ctx: QuantContext,
+        *,
+        rotated: bool = False,
+        H: torch.Tensor | None = None,
+    ) -> Any:
         """Decide the quantization grid up front so GPTQ can stay on it.
 
         When `rotated=False` (default), rotates `w` into the format's quantized
@@ -120,6 +139,8 @@ class QuantType:
         """
         if not rotated:
             w = self.rotate_weight(w, ctx)
+        if H is not None and ctx.scale == "mse":
+            return self.make_scale(w, ctx, H=H)
         return self.make_scale(w, ctx)
 
     #: True when `freeze()` delegates to an external quantizer that rotates
@@ -185,12 +206,17 @@ class QuantType:
         """The block for this context; formats with a configurable group override."""
         return self.algo_block
 
-    def refit_channel(self, w, wq, H):
+    def refit_channel(self, w, wq, H, *, mode: str = "ls"):
         """Absorb a per-output-row gain into the stored channel scale.
 
         `wq` is the quantized weight in the algorithm's space and `H` the
-        matching Gram. Returns `(wq, mul)` where `mul` must also be applied to
-        the stored per-channel scale, or None when the format has no such scale.
+        matching Gram. `mode` selects the post-PTQ gain rule:
+        - `"ls"`: least-squares `<q, w>_H / <q, q>_H` (minimizes layer MSE)
+        - `"energy"`: Hessian energy matching `sqrt(<w, w>_H / <q, q>_H)`
+          (preserves layer output variance without least-squares shrinkage)
+        - `"unit_gain"`: `<w, w>_H / <q, w>_H` (preserves signal projection on `w`)
+        Returns `(wq, mul)` where `mul` must also be applied to the stored
+        per-channel scale, or None when the format has no such scale.
         """
         return None
 
@@ -290,6 +316,48 @@ def convrot_matrix(k: int, group_size: int = 256) -> torch.Tensor:
     matrix.
     """
     return _convrot(k, group_size)
+
+
+def compute_channel_refit(
+    w: torch.Tensor,
+    wq: torch.Tensor,
+    H: torch.Tensor,
+    *,
+    mode: str = "ls",
+    clamp_lo: float = 0.5,
+    clamp_hi: float = 2.0,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Compute per-output-row post-PTQ rescaling under Gram matrix `H`.
+
+    Supports `"ls"` (`<q,w>_H / <q,q>_H`), `"energy"` (`sqrt(<w,w>_H / <q,q>_H)`),
+    and `"unit_gain"` (`<w,w>_H / <q,w>_H`). Rows with zero/non-positive
+    denominators stay at multiplier 1.0.
+    """
+    if not isinstance(wq, torch.Tensor) or wq.shape != w.shape or H is None:
+        return None
+    wf = w.float()
+    qf = wq.float()
+    Hf = H.to(device=wf.device, dtype=torch.float32)
+    qH = (Hf @ qf.T).T
+    qq = (qf * qH).sum(1)
+    if mode == "ls":
+        qw = (wf * qH).sum(1)
+        valid = torch.isfinite(qq) & torch.isfinite(qw) & (qq > 0) & (qw > 0)
+        mul = torch.where(valid, qw / qq.clamp_min(1e-30), torch.ones_like(qq))
+    elif mode == "energy":
+        ww = (wf * (Hf @ wf.T).T).sum(1)
+        valid = torch.isfinite(qq) & torch.isfinite(ww) & (qq > 0) & (ww > 0)
+        mul = torch.where(valid, (ww.clamp_min(0.0) / qq.clamp_min(1e-30)).sqrt(), torch.ones_like(qq))
+    elif mode == "unit_gain":
+        ww = (wf * (Hf @ wf.T).T).sum(1)
+        qw = (wf * qH).sum(1)
+        valid = torch.isfinite(qw) & torch.isfinite(ww) & (qw > 0) & (ww > 0)
+        mul = torch.where(valid, ww / qw.clamp_min(1e-30), torch.ones_like(qw))
+    else:
+        raise ValueError(f"unknown refit_channel mode {mode!r} (expected 'ls', 'energy', or 'unit_gain')")
+    mul = mul.clamp(clamp_lo, clamp_hi)
+    mul = torch.where(torch.isfinite(mul), mul, torch.ones_like(mul))
+    return wq * mul.unsqueeze(1).to(wq.dtype), mul
 
 
 def register(cls: type[QuantType]) -> type[QuantType]:

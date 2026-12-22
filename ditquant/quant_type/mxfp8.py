@@ -39,7 +39,7 @@ class MXFP8(QuantType):
     # pushed column meets a scale that never saw it.
     algo_block = BLOCK
 
-    def freeze(self, w, ctx, *, rotated: bool = False):
+    def freeze(self, w, ctx, *, rotated: bool = False, H: torch.Tensor | None = None):
         """Block scales from the untouched weight, precomputing float scale and reciprocal."""
         k = w.shape[1]
         if k % BLOCK:

@@ -68,6 +68,20 @@ CALIBRATION_KEYS = {
 }
 CALIBRATION_MODES = ("sequential", "global")
 COMPUTE_DTYPES = ("auto", "fp32", "bf16")
+REFIT_CHANNEL_MODES = ("ls", "energy", "unit_gain")
+
+
+def normalize_refit_channel(value) -> str | None:
+    """Resolve `calibration.refit_channel` (bool or mode string) to `'ls'|'energy'|'unit_gain'|None`."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        return "ls"
+    if isinstance(value, str) and value in REFIT_CHANNEL_MODES:
+        return value
+    raise ConfigError(
+        f"calibration.refit_channel: expected true, false, or one of {list(REFIT_CHANNEL_MODES)}, got {value!r}"
+    )
 
 # Two keys belong to one mode only: `sequential` measures its own Hessians block
 # by block so it has no bundle directory, and `global` runs one pass so it has
@@ -314,9 +328,11 @@ def _check_calibration(cal) -> None:
                 raise ConfigError(
                     f"calibration.folders.{kind}: expected a folder name or a list of names"
                 )
-    for key in ("rtn_frozen", "actorder", "carry", "trust", "refit_channel"):
+    for key in ("rtn_frozen", "actorder", "carry", "trust"):
         if key in cal and not isinstance(cal[key], bool):
             raise ConfigError(f"calibration.{key}: expected true or false")
+    if "refit_channel" in cal:
+        normalize_refit_channel(cal["refit_channel"])
 
 
 def _mode_value(cal: dict, key: str):

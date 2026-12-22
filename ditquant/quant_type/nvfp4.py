@@ -1,11 +1,18 @@
-"""NVFP4: 4-bit codes, per-16 block scales, one per-tensor scale.
+"""NVFP4: 4-bit E2M1 codes, per-16 FP8 E4M3 block scales, one per-tensor FP32 scale.
 
-The kernel derives the per-16 block scales from the weight, so `freeze` fixes
-them from the untouched weight and the GPTQ loop rounds onto that frozen grid
-(`quantize_block`); `quantize(..., prepared=True)` packs the codes the loop
-chose on the same scales. Without that the loop would round each column against
-a scale derived from the column alone (a per-element scale), and the packed
-checkpoint would use a different grid than the loop compensated against.
+By default (`four_over_six=True`, `scale_sweep=True`), normalizes the global
+tensor scale with `E4M3_MAX_46 = 256.0` (Four-Over-Six headroom so even the
+hottest block can select E2M1 max=4 at 1.5× scale = 384 <= 448) and sweeps all
+126 valid positive FP8 E4M3 block scales in a single fused Triton kernel:
+- RTN / no Hessian: minimizes per-block MSE (`nvfp4_sweep_mse`).
+- PTQ (`ldlq` / `gptq` / `gptaq`): initializes with Local-Hessian `dw^T H_b dw`
+  (`nvfp4_sweep_hessian`) and refits each 16-column block on-the-fly under exact
+  diagonal post-feedback weights `D_jj` (`nvfp4_sweep_diag`, `L_jj^2` for LDLQ
+  or `1/U_jj^2` for GPTQ) right before quantizing it (when `actorder` is off).
+
+Produces 100% stock `TensorCoreNVFP4Layout` checkpoints with zero ComfyUI /
+`comfy_kitchen` runtime changes. Set rule options `four_over_six: false` and
+`scale_sweep: false` to reproduce the legacy naive `amax_16 / 6 / s` baseline.
 """
 from __future__ import annotations
 
@@ -22,10 +29,17 @@ from comfy_kitchen.float_utils import (
 )
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreNVFP4Layout
 
+from ..ptq.kernels.nvfp4_sweep import (
+    extract_diag_blocks,
+    nvfp4_sweep_diag,
+    nvfp4_sweep_hessian,
+    nvfp4_sweep_mse,
+)
 from ..scale import resolve
 from .base import QuantType, UnsupportedError, register
 
 F8_MAX = 448.0
+F8_MAX_46 = 256.0
 F4_MAX = 6.0
 BLOCK = 16
 
@@ -51,19 +65,25 @@ def _padded(w: torch.Tensor) -> tuple[torch.Tensor, int, int]:
     return F.pad(w, (0, k_pad - k, 0, n_pad - n)), n_pad, k_pad
 
 
-def _block_scales(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    """The kernel's per-16 fp8 block scales of `w` under tensor scale `s`.
+def _block_scales(
+    w: torch.Tensor,
+    s: torch.Tensor,
+    *,
+    scale_sweep: bool = False,
+    H_blocks: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Per-16 FP8 E4M3 block scales of `w` under tensor scale `s`.
 
-    Mirrors `comfy_kitchen.backends.eager.quantization.quantize_nvfp4`:
-    block scale = amax_16 / 6 / s, clamped to fp8 e4m3; a zero block gets 0.
-    Shape `[n_pad, k_pad // 16]`, float8_e4m3fn.
+    Shape `[n_pad, k_pad // 16]`, `float8_e4m3fn`.
     """
     wp, n_pad, k_pad = _padded(w)
     shape = (n_pad, k_pad // BLOCK)
     if float(s.float()) == 0.0:
-        # An all-zero weight gives scale 0; 0/0 below would be NaN and the
-        # `total == 0` masks would not catch it (NaN == 0 is False).
         return torch.zeros(shape, dtype=torch.float8_e4m3fn, device=w.device)
+    if scale_sweep:
+        if H_blocks is not None:
+            return nvfp4_sweep_hessian(wp, s, H_blocks, block_size=BLOCK)
+        return nvfp4_sweep_mse(wp, s, block_size=BLOCK)
     amax = wp.reshape(n_pad, k_pad // BLOCK, BLOCK).abs().amax(-1).float()
     raw = (amax / F4_E2M1_MAX) / s.float()
     return torch.clamp(raw, max=F8_E4M3_MAX).to(torch.float8_e4m3fn)
@@ -97,9 +117,19 @@ class NVFP4(QuantType):
     name = "nvfp4"
     comfy_format = "nvfp4"
     algorithms = frozenset({"rtn", "gptq"})
+    option_types = {"four_over_six": bool, "scale_sweep": bool}
     # Block scales are per 16 columns; a block-local (carry off) loop must stay
     # inside one block or a pushed column meets a scale that never saw it.
     algo_block = BLOCK
+
+    def _four_over_six(self, ctx) -> bool:
+        return bool(ctx.opt("four_over_six", True))
+
+    def _scale_sweep(self, ctx) -> bool:
+        return bool(ctx.opt("scale_sweep", True))
+
+    def _maxval(self, ctx) -> float:
+        return (F8_MAX_46 if self._four_over_six(ctx) else F8_MAX) * F4_MAX
 
     def _qd(self, w, scale):
         wp, pad = _pad(w)
@@ -107,16 +137,61 @@ class NVFP4(QuantType):
         out = dequantize_nvfp4(q, scale, block_scale, w.dtype)
         return out[:, : w.shape[1]] if pad else out
 
-    def make_scale(self, w, ctx):
-        return resolve(w, ctx.scale, F8_MAX * F4_MAX, self._qd)
+    def make_scale(self, w, ctx, H: torch.Tensor | None = None):
+        return resolve(w, ctx.scale, self._maxval(ctx), self._qd, H=H)
 
-    def freeze(self, w, ctx, *, rotated: bool = False):
-        """Tensor scale and per-16 fp8 block scales from the untouched weight."""
-        s = self.make_scale(w, ctx).float()
-        bs = _block_scales(w, s)
-        total = s * bs[: w.shape[0]].float()
-        inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal())
-        return {"scale": s, "block_scale": bs, "_total": total, "_inv": inv}
+    def freeze_needs_hessian(self, ctx) -> bool:
+        return self._scale_sweep(ctx) or ctx.scale == "mse"
+
+    def freeze(self, w, ctx, *, rotated: bool = False, H: torch.Tensor | None = None):
+        """Tensor scale and per-16 FP8 block scales (126-candidate MSE / Local-Hessian sweep)."""
+        sweep = self._scale_sweep(ctx)
+        H_blocks = extract_diag_blocks(H, BLOCK) if (H is not None and sweep) else None
+        h_for_scale = None
+        if ctx.scale == "mse" and H is not None:
+            if H.ndim == 3:
+                h_for_scale = H.diagonal(dim1=1, dim2=2).reshape(-1)[: w.shape[1]]
+            elif H.ndim == 2:
+                h_for_scale = H.diagonal().clamp_min(1e-12)
+            elif H.ndim == 1:
+                h_for_scale = H
+        s = self.make_scale(w, ctx, H=h_for_scale).float()
+        bs = _block_scales(w, s, scale_sweep=sweep, H_blocks=H_blocks)
+        total = (s * bs[: w.shape[0]].float()).contiguous()
+        inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal()).contiguous()
+        return {
+            "scale": s,
+            "block_scale": bs.contiguous(),
+            "_total": total,
+            "_inv": inv,
+            "_on_the_fly": sweep,
+        }
+
+    def on_the_fly_group_size(self, grid) -> int | None:
+        if isinstance(grid, dict) and grid.get("_on_the_fly"):
+            return BLOCK
+        return None
+
+    def fit_group(
+        self,
+        w_group: torch.Tensor,
+        grid,
+        g: int,
+        col_weight: torch.Tensor | None = None,
+    ) -> None:
+        s = grid["scale"]
+        if float(s.float()) == 0.0:
+            return
+        n = w_group.shape[0]
+        if col_weight is not None:
+            bs_g = nvfp4_sweep_diag(w_group, s, col_weight)
+        else:
+            bs_g = nvfp4_sweep_mse(w_group, s, block_size=BLOCK).squeeze(1)
+        tot_g = s.float() * bs_g.float()
+        inv_g = torch.where(tot_g == 0, torch.zeros_like(tot_g), tot_g.reciprocal())
+        grid["block_scale"][:n, g] = bs_g
+        grid["_total"][:, g] = tot_g
+        grid["_inv"][:, g] = inv_g
 
     def grid_step(self, grid):
         # The grid is a dict now: without this the trust region would silently
@@ -167,10 +242,14 @@ class NVFP4(QuantType):
         s = self.make_scale(w, ctx) if scale is None else scale
         if not torch.is_tensor(s):
             s = torch.tensor(s, dtype=torch.float32, device=w.device)
-        if float(s.float()) == 0.0:
+        s = s.to(device=w.device, dtype=torch.float32)
+        if float(s) == 0.0:
             # All-zero weight: the kernel would divide 0/0 (scale 0); pack the
             # zero codes on zero block scales instead.
-            return self._pack(w, s.float(), _block_scales(w, s), orig_dtype=odt)
+            return self._pack(w, s, _block_scales(w, s, scale_sweep=False), orig_dtype=odt)
+        if self._scale_sweep(ctx):
+            bs = _block_scales(w, s, scale_sweep=True)
+            return self._pack(w, s, bs, orig_dtype=odt)
         q, params = TensorCoreNVFP4Layout.quantize(w, scale=s)
         if orig_dtype is not None and params.orig_dtype != orig_dtype:
             from dataclasses import replace

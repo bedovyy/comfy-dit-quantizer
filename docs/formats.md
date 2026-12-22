@@ -9,12 +9,12 @@ activation width is what the kernel does with them.
 
 | policy | written as | W/A | scales | algorithms | notes |
 |---|---|---|---|---|---|
-| `convrot_w4a4` | `convrot_w4a4` | 4/4 | amax, none | rtn, gptq | Rotation before 4-bit quantization. Runs on the INT8 compute path — see below. |
+| `convrot_w4a4` | `convrot_w4a4` | 4/4 | amax, mse, percentile, none | rtn, gptq | Rotation before 4-bit quantization. Use `scale: mse` (strongly beats `amax` at 4-bit). Runs on the INT8 compute path — see below. |
 | `float8_e4m3fn` | `float8_e4m3fn` | 8/8 | amax, mse, percentile | rtn, gptq | FP8 with 3 mantissa bits; the safer of the two FP8s. |
 | `float8_e5m2` | `float8_e5m2` | 8/8 | amax, mse, percentile | rtn, gptq | FP8 with 2 mantissa bits; more range, less precision. |
 | `int8_tensorwise` | `int8_tensorwise` | 8/8 | amax, mse, percentile | rtn, gptq | Rowwise scale plus a 256-wide ConvRot: the fastest thing measured on Anima. |
 | `mxfp8` | `mxfp8` | 8/8 | amax, none | rtn, gptq | MXFP8: 8-bit with a shared exponent per 32 values. |
-| `nvfp4` | `nvfp4` | 4/4 | amax, mse, percentile | rtn, gptq | NVFP4: 4-bit with an FP8 scale per 16 values. |
+| `nvfp4` | `nvfp4` | 4/4 | amax, mse, percentile | rtn, gptq | NVFP4: 4-bit E2M1 with FP8 scale per 16 values. Defaults to Four-Over-Six (`E4M3_MAX_46=256`) + 126-candidate FP8 Triton scale sweep (100% stock ComfyUI compatible). |
 | `w3a8_int8` | `w3a8_int8` | 3/8 | amax, none | rtn, gptq | 3-bit codes on an 8-level Lloyd-Max codebook, int8 activations. |
 | `asym_w4a8_int8` | `asym_w4a8_int8` | 4/8 | amax, none | rtn, gptq | 4-bit codes on a 16-level codebook, int8 activations. |
 | `w5a8_int8` | `w5a8_int8` | 5/8 | amax, none | rtn, gptq | Uniform 5-bit storage: codes decode to the integers -15..15, no codebook. |
@@ -49,9 +49,20 @@ feedback never crosses a scale group. With `carry` on (the default) the
 cross-block term makes the loop exact GPTQ and the block is only a tiling
 parameter; `block` in the calibration section is the knob for everything else.
 
-`nvfp4` fixes its per-16 block scales in `freeze()` as well: the GPTQ loop
-rounds onto the block scales the kernel would choose for the original weight,
-and `quantize(..., prepared=True)` packs on those same scales.
+`nvfp4` enables Four-Over-Six (`E4M3_MAX_46 = 256.0`) and a fused 126-candidate
+FP8 E4M3 block-scale Triton sweep by default (`four_over_six: true`,
+`scale_sweep: true`): RTN minimizes per-block MSE, `freeze()` initializes with
+Local-Hessian `dwᵀ H_b dw`, and `gptq`/`ldlq`/`gptaq` refit each 16-column
+block on-the-fly under exact post-feedback diagonal weights `D_jj` right before
+quantizing it (`actorder: false`). `quantize(..., prepared=True)` packs straight
+into stock `TensorCoreNVFP4Layout` with zero ComfyUI or `comfy_kitchen` runtime
+changes; set `options: {four_over_six: false, scale_sweep: false}` to reproduce
+the legacy naive `amax_16 / 6 / s` baseline.
+
+`convrot_w4a4` accepts `scale: mse` and `percentile` in addition to `amax`/`none`.
+Under `rtn`, `scale: mse` searches 25 clipping ratios (`0.40..1.00`) in L2 space;
+under `ldlq`/`gptq`, it minimizes exact `D_jj`-weighted MSE at zero extra VRAM,
+substantially improving 4-bit fidelity (`+1.09 dB` SNR, `-0.0503` LPIPS on Anima).
 
 ## Reserved names
 
@@ -81,28 +92,39 @@ name-driven, so it needs `register_layout_class(...)`, a `QUANT_ALGOS[...]` entr
 and a branch in the per-format loader in `comfy/ops.py` that pops the format's
 tensors. That gap is on ComfyUI, not here. `mxfp4` has no kernel on either side.
 
-## 4-bit weights are not 4-bit math
+## 4-bit weights and measured speed
 
-`convrot_w4a4` is supported, and it is in ComfyUI's `_INT8_COMPUTE_FORMATS`
-alongside `int8_tensorwise`. So a 4-bit weight still runs through the INT8 GEMM:
-there is no 4-bit kernel to reach. What the format changes is the weight
-representation, and unpacking plus the rotation costs more than the bandwidth it
-saves at these sizes. Measured 5.05 s against int8's 4.68 s on Anima
-(`spec_docs/13-mixed-speed-gate.md`) — the same prompt, the same 254 layers, both
-formats dispatching with no full-precision fallback.
+`convrot_w4a4` is in ComfyUI's `_INT8_COMPUTE_FORMATS` alongside `int8_tensorwise`,
+and `asym_w4a8_int8`/`w6a8_int8` use fused INT8 decode GEMV kernels on CUDA.
+Measured on `anima-turbo-v1.2b` (RTX 5090, 8 steps, 1024 px, median of 3,
+`tools/time_inference.py`, `spec_docs/benchmarks.md`):
 
-4-bit weights buy **file size** (1.88 GB against 2.65 GB), not time. That is a
-real reason to use them; it is not a speed argument.
+- `bf16` original: **0.98 s** (1.00×)
+- `int8_tensorwise` (2.26 GiB): **0.64 s** (**1.52×**)
+- `w6a8_int8` (1.95 GiB): **0.68 s** (**1.43×**)
+- `asym_w4a8_int8` (1.54 GiB): **0.69 s** (**1.42×**)
+- `convrot_w4a4` (`scale: mse`, 1.44 GiB): **0.73 s** (**1.35×**)
+- `nvfp4` (`4/6 + sweep`, 1.54 GiB): **1.02 s** (0.96× — on a 1.2B model, online
+  FP4 activation quantization/blocking outweighs bandwidth savings at batch 1;
+  larger models benefit more from Blackwell FP4 Tensor Cores)
+
+4-bit formats primarily buy **VRAM / file size** (1.44–1.54 GiB vs 2.26 GiB for
+int8), while `asym_w4a8_int8` and `convrot_w4a4` still run **1.35×–1.42× faster
+than bf16** on RTX 5090 (and work on non-Blackwell GPUs where `nvfp4` hardware
+kernels are unavailable).
 
 ## Picking one
 
 - **int8** — `int8_tensorwise`. Rowwise scale plus a 256-wide rotation: the
-  fastest thing measured on Anima (1.51x over bf16), 8-bit weights.
-- **4-bit weights, 8-bit activations** — `asym_w4a8_int8`. The safest step below 8 bits;
-  activations keep their width.
-- **4-bit activations** — `convrot_w4a4` or `nvfp4`. Smaller files, and measured
-  slower than int8 on this hardware, so check the speed gate before trading
-  quality for them.
+  fastest and highest-fidelity quantized option measured on Anima (1.52× over
+  bf16, 16.79 dB SNR / 0.0841 LPIPS).
+- **6-bit weights, 8-bit activations** — `w6a8_int8`. Near-int8 quality (13.78 dB
+  SNR / 0.1275 LPIPS), 1.43× faster than bf16, 1.95 GiB.
+- **4-bit weights, 8-bit activations** — `asym_w4a8_int8`. The best 4-bit quality
+  (9.26–9.58 dB SNR / 0.23–0.24 LPIPS) and 1.42× faster than bf16, 1.54 GiB.
+- **4-bit weights and activations** — `convrot_w4a4` with `scale: mse` (smallest
+  at 1.44 GiB, 1.35× faster than bf16, works on non-RTX 50xx GPUs) or `nvfp4`
+  (Blackwell FP4 native format, default 4/6 + 126-sweep).
 - **keep a layer out** — `keep` in a rule, not a format.
 
 Quality and speed for each of these on Anima and Anime-Turbo are in
