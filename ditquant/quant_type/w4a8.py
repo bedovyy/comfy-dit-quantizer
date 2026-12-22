@@ -18,6 +18,8 @@ from .base import QuantType, UnsupportedError, convrot_matrix, register
 GROUP = 16
 ROT = 256
 FORMATS = {3: "w3a8_int8", 4: "asym_w4a8_int8", 5: "w5a8_int8", 6: "w6a8_int8"}
+_E4M3_MAX_FINITE_BITS = 0x7E
+_CHANNEL_HEADROOM = 1.02
 
 
 def _uniform_table(bits: int, device) -> torch.Tensor:
@@ -28,6 +30,108 @@ def _uniform_table(bits: int, device) -> torch.Tensor:
     """
     lmax = (1 << (bits - 1)) - 1
     return torch.arange(-lmax, lmax + 1, dtype=torch.float32, device=device)
+
+
+def _default_codebook(bits: int, device) -> torch.Tensor:
+    """Level table in ascending order: Lloyd-Max codebook for 3/4-bit, uniform -L..L for 5/6-bit."""
+    if bits in (3, 4):
+        from comfy_kitchen.tensor.w4a8_packed import default_w4a8_codebook
+
+        return default_w4a8_codebook(1 << bits, device=device).float().contiguous()
+    return _uniform_table(bits, device)
+
+
+def _nearest_sorted_idx(x: torch.Tensor, levels_1d: torch.Tensor) -> torch.Tensor:
+    """Nearest index into ascending 1-D `levels_1d` for every element of `x`."""
+    pos = torch.searchsorted(levels_1d, x.contiguous())
+    last = levels_1d.numel() - 1
+    lo = (pos - 1).clamp(0, last)
+    hi = pos.clamp(0, last)
+    d_lo = (x - levels_1d[lo]).abs()
+    d_hi = (x - levels_1d[hi]).abs()
+    return torch.where(d_hi < d_lo, hi, lo).to(torch.long)
+
+
+@torch.no_grad()
+def _pick_group_s_rel_fp8(
+    group_w: torch.Tensor,
+    s_channel: torch.Tensor,
+    level_table: torch.Tensor,
+    *,
+    uniform: bool,
+    lmax: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fit FP8 E4M3 `s_rel` via 2-step ALS + +-1 ULP E4M3 search.
+
+    Accepts either a single group `[N, G]` (on-the-fly during PTQ) or batched
+    groups `[N, M, G]` (initial freeze / `actorder` / `rtn_frozen`). Returns
+    `(s_rel_fp8, s_rel_f32)` with shape `[N]` or `[N, M]`.
+    """
+    batched = group_w.ndim == 3
+    if batched:
+        n, m, g = group_w.shape
+        w2 = group_w.float().reshape(n * m, g)
+        sch = s_channel.float().reshape(n, 1).expand(n, m).reshape(n * m)
+    else:
+        w2 = group_w.float()
+        sch = s_channel.float().reshape(-1)
+
+    amax = w2.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    if uniform:
+        g_scale = (amax / float(lmax)).clamp(min=1e-8)
+        q = ((w2 / g_scale).round().clamp(-lmax, lmax) + lmax).to(torch.long)
+        for _ in range(2):
+            ql = level_table[q]
+            g_scale = (
+                (w2 * ql).sum(-1, keepdim=True)
+                / (ql * ql).sum(-1, keepdim=True).clamp(min=1e-8)
+            ).clamp(min=1e-8)
+            q = ((w2 / g_scale).round().clamp(-lmax, lmax) + lmax).to(torch.long)
+    else:
+        g_scale = amax
+        q = _nearest_sorted_idx(w2 / g_scale, level_table)
+        for _ in range(2):
+            ql = level_table[q]
+            g_scale = (
+                (w2 * ql).sum(-1, keepdim=True)
+                / (ql * ql).sum(-1, keepdim=True).clamp(min=1e-8)
+            ).clamp(min=1e-8)
+            q = _nearest_sorted_idx(w2 / g_scale, level_table)
+
+    # Zero groups map cleanly to 0 scale without uint8 underflow.
+    is_zero = w2.abs().amax(dim=-1) == 0
+    s_rel_f32 = (g_scale.squeeze(-1) / sch.clamp(min=1e-12)).clamp(min=0.0, max=448.0)
+    s_rel_f32 = torch.where(is_zero, torch.zeros_like(s_rel_f32), s_rel_f32)
+    s_rel_fp8 = s_rel_f32.to(torch.float8_e4m3fn)
+    raw_i = s_rel_fp8.view(torch.uint8).to(torch.int16)
+    cands = [
+        s_rel_fp8.float(),
+        (raw_i - 1).clamp(min=0, max=_E4M3_MAX_FINITE_BITS).to(torch.uint8).view(torch.float8_e4m3fn).float(),
+        (raw_i + 1).clamp(min=0, max=_E4M3_MAX_FINITE_BITS).to(torch.uint8).view(torch.float8_e4m3fn).float(),
+    ]
+
+    target = (w2 / sch.clamp(min=1e-12).unsqueeze(-1)).contiguous()
+    best_s = cands[0]
+    best_err = torch.full((w2.shape[0],), float("inf"), device=w2.device, dtype=torch.float32)
+    last = level_table.numel() - 1
+    for c in cands:
+        lv = (level_table.view(1, -1) * c.unsqueeze(-1)).round_().clamp_(-127.0, 127.0).contiguous()
+        pos = torch.searchsorted(lv, target)
+        lo = (pos - 1).clamp(0, last)
+        hi = pos.clamp(0, last)
+        v_lo = torch.gather(lv, 1, lo)
+        v_hi = torch.gather(lv, 1, hi)
+        rec = torch.where((target - v_hi).abs() < (target - v_lo).abs(), v_hi, v_lo)
+        err = (rec - target).pow_(2).sum(dim=-1)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_s = torch.where(better, c, best_s)
+
+    best_fp8 = best_s.to(torch.float8_e4m3fn)
+    best_f32 = best_fp8.float()
+    if batched:
+        return best_fp8.reshape(n, m), best_f32.reshape(n, m)
+    return best_fp8, best_f32
 
 
 def _quantize_weight(w, bits, group=GROUP, rot=ROT):
@@ -70,7 +174,7 @@ class _W4A8(QuantType):
     scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
     option_types = {"group_size": int, "convrot_groupsize": int, "symmetric": bool}
-    freeze_needs_unrotated = True
+    freeze_needs_unrotated = False
 
     # Experimental knobs; the defaults are the measured configuration.
     def _group(self, ctx):
@@ -108,32 +212,59 @@ class _W4A8(QuantType):
         return k % 16 == 0 and k % self._group(ctx) == 0 and k % self._rot(ctx) == 0
 
     def freeze(self, w, ctx, *, rotated: bool = False):
-        """Scales and level table from the untouched weight.
+        """Initialize per-channel headroom scale, codebook, and FP8 E4M3 group scales.
 
-        comfy_kitchen rotates internally, so this runs on the unrotated weight
-        and the returned scales already describe the rotated space that GPTQ
-        works in. The packer refits the group scale with ALS after it picks
-        codes, so the codes we store have to be chosen here as well.
-
-        For 5/6-bit storage the kernel returns no codebook; the level table is
-        the uniform integers `-L..L` that its decoder reads (`_uniform_table`).
+        Operates directly on the FP32 rotated weight (no redundant upfront
+        comfy_kitchen RTN quantization). Adds 2% `s_channel` headroom so
+        LDLQ/GPTQ-shifted weights stay inside [-127, 127], and enables
+        on-the-fly per-group `s_rel` FP8 +-1 ULP refitting (`fit_group`) when
+        the column loop runs without `actorder`.
         """
-        group, rot = self._group(ctx), self._rot(ctx)
-        _, s_rel, s_channel, correction, codebook = _quantize_weight(w, self.bits, group, rot)
-        if correction is not None:
-            raise UnsupportedError(f"{self.name}: GPTQ does not carry the correction term")
-        if codebook is None:
-            codebook = _uniform_table(self.bits, w.device)
-        s_ch = s_channel.float()
-        inv_s_ch = torch.where(s_ch == 0, torch.zeros_like(s_ch), s_ch.reciprocal())
+        group = self._group(ctx)
+        w_rot = w if rotated else self.rotate_weight(w, ctx)
+        wf = w_rot.float()
+        n, k = wf.shape
+        codebook = _default_codebook(self.bits, wf.device)
+        s_ch = (wf.abs().amax(dim=1) * _CHANNEL_HEADROOM / 127.0).clamp(min=1e-8)
+        inv_s_ch = s_ch.reciprocal()
+        lmax = (1 << (self.bits - 1)) - 1 if self.uniform else 0
+        s_rel_fp8, s_rel_f32 = _pick_group_s_rel_fp8(
+            wf.reshape(n, k // group, group),
+            s_ch,
+            codebook,
+            uniform=self.uniform,
+            lmax=lmax,
+        )
         return {
-            "s_rel": s_rel.float(),
-            "s_channel": s_ch,
-            "codebook": codebook.float(),
+            "s_rel": s_rel_f32.contiguous(),
+            "s_rel_fp8": s_rel_fp8.contiguous(),
+            "s_channel": s_ch.contiguous(),
+            "codebook": codebook,
             "correction": None,
             "group_size": group,
-            "_inv_s_channel": inv_s_ch,
+            "_inv_s_channel": inv_s_ch.contiguous(),
+            "_on_the_fly": True,
         }
+
+    def on_the_fly_group_size(self, grid) -> int | None:
+        if isinstance(grid, dict) and grid.get("_on_the_fly"):
+            return int(grid.get("group_size", GROUP))
+        return None
+
+    def fit_group(self, w_group: torch.Tensor, grid, g: int) -> None:
+        lmax = (1 << (self.bits - 1)) - 1 if self.uniform else 0
+        s_fp8, s_f32 = _pick_group_s_rel_fp8(
+            w_group,
+            grid["s_channel"],
+            grid["codebook"],
+            uniform=self.uniform,
+            lmax=lmax,
+        )
+        grid["s_rel"][:, g] = s_f32
+        if "s_rel_fp8" in grid:
+            grid["s_rel_fp8"][:, g] = s_fp8
+        grid.pop("_cache_g", None)
+        grid.pop("_cache_levels", None)
 
     @staticmethod
     def _levels(grid, g):
@@ -240,7 +371,14 @@ class _W4A8(QuantType):
             # code is the level index + 1.
             assert isinstance(scale, dict)
             codebook = None if self.uniform else scale["codebook"]
-            params = _params(scale["s_rel"], scale["s_channel"], None, codebook, w.shape, group, rot, odt)
+            # Store s_rel as float8_e4m3fn so ComfyUI's fast W4A8 decode GEMV
+            # kernel activates (float32 s_rel falls back to slow generic path).
+            s_rel_out = (
+                scale["s_rel_fp8"]
+                if "s_rel_fp8" in scale
+                else scale["s_rel"].to(torch.float8_e4m3fn)
+            )
+            params = _params(s_rel_out, scale["s_channel"], None, codebook, w.shape, group, rot, odt)
             codes = self._codes(w, scale)
             if self.uniform:
                 codes = codes + 1

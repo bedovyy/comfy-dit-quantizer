@@ -102,6 +102,14 @@ class QuantType:
         """Quantize+dequantize one [N] column onto a fixed grid (GPTQ inner loop)."""
         raise UnsupportedError(f"{self.name} cannot quantize with a fixed block scale")
 
+    def on_the_fly_group_size(self, grid: Any) -> int | None:
+        """Group width when this format refits per-group scales on-the-fly during PTQ, or None."""
+        return None
+
+    def fit_group(self, w_group: torch.Tensor, grid: Any, g: int) -> None:
+        """Refit group `g`'s scale in `grid` from the currently shifted `[N, group_size]` weights."""
+        return None
+
     def freeze(self, w: torch.Tensor, ctx: QuantContext, *, rotated: bool = False) -> Any:
         """Decide the quantization grid up front so GPTQ can stay on it.
 

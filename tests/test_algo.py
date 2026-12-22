@@ -231,15 +231,15 @@ def test_gptaq_carries_the_correction_past_the_block_edge():
     assert float((a - one.run(w, grid, _Passthrough(), none)).abs().max()) > 1e-3
 
 
-def test_gptaq_tail_uses_the_value_the_loop_saw():
-    """The tail operand is the column before quantization, not its grid point.
+def test_gptaq_target_shift_is_exact_and_block_invariant():
+    """Target-shifted GPTAQ matches `W* = W + W C H^-1` and stays block-invariant.
 
-    The identity quantizer above cannot tell those apart -- it leaves the value
-    unchanged. This one adds a constant, so every column moves off its input and
-    nothing sits on a rounding boundary: block invariance must still hold, and
-    using the grid points for the tail would shift it by `bias * P` per column.
+    With a constant-bias quantizer, every column moves off its shifted input and
+    nothing sits on a rounding boundary; changing the block size must still
+    produce the exact same output.
     """
-    from ditquant.ptq.algo.gptaq import _loop
+    from ditquant.ptq.algo.gptaq import asymmetric_target_shift
+    from ditquant.ptq.algo.gptq import _loop as gptq_loop
 
     class _Biased:
         bias = 0.1
@@ -249,10 +249,16 @@ def test_gptaq_tail_uses_the_value_the_loop_saw():
 
     w, _x, _xt, H, dXXT = _perturbed(n=8, k=16, tokens=256)
     grid = 0.05
-    algo = GPTAQ(block=4)
-    U, P, _h, _d = algo.prepare(w, H, {"dXXT": dXXT})
-    whole = _loop(w.clone().float(), U, P, _Biased(), grid, w.shape[1], True)
-    blocked = _loop(w.clone().float(), U, P, _Biased(), grid, 4, True)
+    algo = GPTAQ(block=4, trust=False)
+    U, _perm, _h, _d, _dbl, _step = algo.prepare(w, H, {"dXXT": dXXT})
+    w_star, capped = asymmetric_target_shift(w, U, dXXT, alpha=1.0, max_rel_shift=None)
+    assert not capped
+    # Exact unconstrained minimizer: W + W @ dXXT @ (U^T U).
+    expected = w.float() + w.float() @ dXXT.float() @ (U.float().T @ U.float())
+    assert torch.allclose(w_star, expected, atol=1e-5, rtol=1e-5)
+
+    whole = gptq_loop(w_star.clone(), U, _Biased(), grid, w.shape[1], True)
+    blocked = gptq_loop(w_star.clone(), U, _Biased(), grid, 4, True)
     assert float((whole - blocked).abs().max()) < 1e-4 * float(w.abs().max())
 
 

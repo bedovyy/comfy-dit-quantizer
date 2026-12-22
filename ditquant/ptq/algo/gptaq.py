@@ -1,64 +1,42 @@
-"""GPTAQ (arXiv 2504.02692): GPTQ calibrated against the input it will really see.
+"""GPTAQ (arXiv 2504.02692) via exact Target-Shifted Asymmetric PTQ.
 
-GPTQ fits `‖ŴX̃ − WX̃‖` — it compares the quantized layer to itself on the
-perturbed input. GPTAQ fits `‖ŴX̃ − WX‖` instead: same input, but the target is
-what the full-precision layer would have produced. The extra term is linear in
-the error, so the column loop needs one more matrix:
+GPTQ fits `‖ŴX̃ − WX̃‖` — comparing the quantized layer to itself on the
+perturbed input. GPTAQ fits `‖ŴX̃ − WX‖` instead: same quantized-side input `X̃`,
+but the target is the full-precision output `WX`.
 
-    E = Ŵ − W,  Δ = X̃ − X
-    ‖ŴX̃ − WX‖² = tr(E X̃X̃ᵀ Eᵀ) + 2 tr(E X̃Δᵀ Wᵀ) + const
+Writing `H = X̃X̃ᵀ` and `C = ΔXXᵀ = (X − X̃)ᵀX̃`, completing the square gives:
 
-`X̃X̃ᵀ` is the usual Hessian. The cross term turns into a correction matrix,
-using `L` with `H⁻¹ = L Lᵀ`:
+    ‖ŴX̃ − WX‖² = tr((Ŵ − W*) H (Ŵ − W*)ᵀ) + const,   W* = W + α · W C H⁻¹
 
-    P = alpha · triu(ΔXXᵀ L) Lᵀ,   ΔXXᵀ = (X − X̃)ᵀ X̃
+Because `UᵀU = H⁻¹` is already factored once for GPTQ, shifting `W → W*` runs
+with zero extra Cholesky factorization and zero `[K, K]` correction matrix `P`:
+- For `N < K` (e.g. MLP down-proj), `((W @ C) @ Uᵀ) @ U` avoids allocating any
+  `[K, K]` shift buffer (`-256 MiB` at `K=8192`) and runs 2-4x faster.
+- For `N >= K`, `W @ ((C @ Uᵀ) @ U)` keeps the inner product on the smaller dim.
+- Per-row L2 norm capping (`max_rel_shift=0.35` when `trust=True`) prevents
+  over-shifting on badly conditioned rows without crushing well-conditioned rows.
+- Works seamlessly with `actorder=True` (since orthogonal column permutations
+  commute with `W C H⁻¹`) and with on-the-fly group-scale formats (`w4a8`).
 
-and the update gains `+ w · P[i, i:]` next to `− err · Hinv[i, i:]`.
-
-Two things this needs that GPTQ does not:
-
-* the input to correct from, captured at the block's entry
-  (`hooks.NativeCapture`) -- not the full-precision input, see below;
-* a non-zero `Δ`, which means earlier layers must already be quantized. At
-  block granularity Δ is exactly zero and GPTAQ collapses into GPTQ, so the
-  block has to be quantized in dependency stages.
-
-The correction is applied twice per block: once inside the block, column by
-column, and once to the columns after it -- `+ cols @ P[i0:i1, i1:]` next to
-GPTQ's `- Err @ U[i0:i1, i1:]`. Only the second term is GPTQ; dropping the first
-stops the correction at every block edge.
-
-What `X` means here: this implementation measures `X~ - X` between the block's
-entry and each stage's input, so upstream quantization is already baked into
-both and the correction covers drift within the block. The paper measures it
-against the full-precision input, which would need every layer's activations
-kept for the whole model -- tens of GB at 280 layers. `hooks.NativeCapture`
-documents the trade.
-
-`alpha` scales the correction. The paper does not define it; the reference
-implementation (GPTAQ repo, `fasterquant(..., alpha=0.25)`) and gptqmodel
-(`GPTAQConfig.alpha = 0.25`) both default to 0.25, an empirical choice rather
-than a solution of the objective. The normal equations give `E* = W C H⁻¹`, so
-1.0 is the exact correction and the default here. On a synthetic problem with
-the input noise scaled like real quantization error, 1.0 lowered the true
-objective to 0.986x of plain GPTQ while 0.25 made it *worse* (1.005x); end to
-end at w4a4, 1.0 beat 0.25 by +0.36 dB. On anima int8 the best value was 0.5,
-so treat it as a model-dependent knob: `calibration.alpha` overrides it.
+Compared to the paper's `P = α · triu(C L, diag=1) Lᵀ` loop, shifting `W → W*`
+includes column 0 and diagonal terms too — solving the exact unconstrained
+minimizer of the paper's own objective `‖ŴX̃ − WX‖²` — and keeps the objective
+guard (`fixed_obj < plain_obj`) so poorly conditioned layers safely fall back.
 """
 from __future__ import annotations
 
+import math
 import os
 
 import torch
 
-from .base import Algorithm, hessian_factor, use_fp64_factor
-from ..kernels.ptq_block import launch_ptq_block, prepare_triton_format
+from .base import Algorithm, hessian_factor, no_tf32, use_fp64_factor
+from .gptq import _loop as _gptq_loop
 
 # Per-build counters for the two decisions that sit between alpha and the
 # output: the objective guard (accept fixed vs plain) and the trust-region cap.
-# Read by the pipeline at the end of a sequential build; without them an alpha
-# sweep cannot tell an alpha effect from a guard or cap effect.
 STATS = {"skipped": 0, "accepted": 0, "rejected": 0, "capped": 0, "candidates": 0}
+DEFAULT_MAX_REL_SHIFT = 0.35
 
 
 def reset_stats() -> None:
@@ -81,90 +59,106 @@ def stats_line() -> str | None:
     )
 
 
-def _sqrt_of_inverse(U: torch.Tensor, *, double: bool = True) -> torch.Tensor:
-    """L with Hinv = L Lᵀ, from the loop's upper factor `UᵀU = H⁻¹`: `L = Uᵀ`.
+def asymmetric_target_shift(
+    w: torch.Tensor,
+    U: torch.Tensor,
+    dXXT: torch.Tensor,
+    *,
+    alpha: float = 1.0,
+    max_rel_shift: float | None = DEFAULT_MAX_REL_SHIFT,
+    grid_step: float | None = None,
+    grid_step_mult: float = 0.5,
+    double: bool = False,
+) -> tuple[torch.Tensor, bool]:
+    """Compute `W* = W + alpha * W @ dXXT @ (UᵀU)` with optional per-row L2 cap.
 
-    The old version ran a second `cholesky(Hinv.double())` here; that is the
-    same matrix as `Uᵀ` and only cost another O(K³) factorization per layer.
+    Reuses GPTQ's factored `U` (`UᵀU = H⁻¹`) directly: zero second Cholesky and
+    zero `[K, K]` shift matrix when `N < K`. When `grid_step` is provided, each
+    row's RMS shift is also bounded by `grid_step_mult * grid_step` so high-bit
+    formats (`int8`, `w6a8`) stay near the quantization grid without overfitting
+    small calibration sets. Returns `(W_star_fp32, any_capped)`.
     """
-    return U.double().T if double else U.float().T
+    wf = w.detach().float()
+    if alpha == 0.0 or not bool(dXXT.abs().any()):
+        return wf.clone(), False
+
+    n, k = wf.shape
+    solve_dtype = torch.float64 if double else torch.float32
+    ctx = no_tf32(wf.device) if solve_dtype == torch.float32 else no_tf32("cpu")
+    with ctx:
+        U_d = U.to(device=wf.device, dtype=solve_dtype)
+        C_d = dXXT.to(device=wf.device, dtype=solve_dtype)
+        W_d = wf.to(dtype=solve_dtype)
+        if n < k:
+            # Avoid [K, K] shift buffer: ((W @ C) @ U^T) @ U keeps only [N, K].
+            delta = ((W_d @ C_d) @ U_d.T) @ U_d
+        else:
+            shift_mat = (C_d @ U_d.T) @ U_d
+            delta = W_d @ shift_mat
+            del shift_mat
+        del U_d, C_d, W_d
+
+    if not bool(torch.isfinite(delta).all()):
+        if not double:
+            return asymmetric_target_shift(
+                w,
+                U,
+                dXXT,
+                alpha=alpha,
+                max_rel_shift=max_rel_shift,
+                grid_step=grid_step,
+                grid_step_mult=grid_step_mult,
+                double=True,
+            )
+        return wf.clone(), False
+
+    delta_f = delta.float()
+    if alpha != 1.0:
+        delta_f.mul_(alpha)
+
+    capped = False
+    cap_t = None
+    if max_rel_shift is not None and max_rel_shift > 0.0:
+        w_norm = torch.linalg.vector_norm(wf, dim=1, keepdim=True)
+        cap_t = w_norm * float(max_rel_shift)
+    if grid_step is not None and grid_step > 0.0 and grid_step_mult > 0.0:
+        g_cap = float(grid_step) * float(grid_step_mult) * math.sqrt(k)
+        if cap_t is None:
+            cap_t = torch.full((n, 1), g_cap, device=wf.device, dtype=torch.float32)
+        else:
+            cap_t = cap_t.clamp_max(g_cap)
+    if cap_t is not None:
+        d_norm = torch.linalg.vector_norm(delta_f, dim=1, keepdim=True)
+        over = d_norm > cap_t
+        if bool(over.any()):
+            capped = True
+            scale = torch.where(over, cap_t / d_norm.clamp_min(1e-12), torch.ones_like(d_norm))
+            delta_f.mul_(scale)
+
+    return wf + delta_f, capped
 
 
-def correction(
-    dXXT: torch.Tensor, U: torch.Tensor, alpha: float, *, double: bool = False
-) -> torch.Tensor:
-    """P, the matrix the column loop adds on top of GPTQ's update."""
-    if not double:
-        L = _sqrt_of_inverse(U, double=False)
-        P = alpha * ((dXXT.float() @ L).triu(diagonal=1) @ L.T)
-        if bool(torch.isfinite(P).all()):
-            return P
-    L = _sqrt_of_inverse(U, double=True)
-    return (alpha * ((dXXT.double() @ L).triu(diagonal=1) @ L.T)).float()
+def _clone_grid(grid):
+    """Shallow-clone mutable dict grids so candidate branches don't clobber `s_rel`."""
+    if not isinstance(grid, dict):
+        return grid
+    out = dict(grid)
+    for k in ("s_rel", "s_rel_fp8"):
+        if k in out and torch.is_tensor(out[k]):
+            out[k] = out[k].clone()
+    out.pop("_cache_g", None)
+    out.pop("_cache_levels", None)
+    return out
 
 
-def _loop(W, U, P, qtype, grid, block: int, carry: bool = False) -> torch.Tensor:
-    """GPTQ's block loop plus GPTAQ's correction; `P=None` is plain GPTQ."""
-    k = W.shape[1]
-    desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if block <= 128 else None
-    if desc is not None:
-        for i0 in range(0, k, block):
-            i1 = min(i0 + block, k)
-            W1 = W[:, i0:i1].contiguous()
-            Err1 = torch.empty_like(W1)
-            U1 = U[i0:i1, i0:i1].contiguous()
-            if P is None:
-                launch_ptq_block(desc, mode=0, W1=W1, Err1=Err1, U1=U1, i0=i0)
-                Cols1 = None
-            else:
-                Cols1 = torch.empty_like(W1)
-                P1 = P[i0:i1, i0:i1].contiguous()
-                launch_ptq_block(
-                    desc, mode=2, W1=W1, Err1=Err1, Cols1=Cols1, U1=U1, P1=P1, i0=i0
-                )
-            W[:, i0:i1] = W1
-            if carry and i1 < k:
-                W[:, i1:].addmm_(Err1, U[i0:i1, i1:], alpha=-1.0)
-                if Cols1 is not None:
-                    W[:, i1:].addmm_(Cols1, P[i0:i1, i1:])
-        return W
-
-    for i0 in range(0, k, block):
-        i1 = min(i0 + block, k)
-        m = i1 - i0
-        W1 = W[:, i0:i1].clone()
-        Err1 = torch.empty_like(W1)
-        # The value each column had when the loop reached it -- the same operand
-        # the in-block update uses, and the one gptqmodel captures for its tail.
-        # `W1` no longer holds it once a column has been replaced by its grid
-        # point, and using those grid points instead changes the answer.
-        cols = torch.empty_like(W1) if P is not None else None
-        U1 = U[i0:i1, i0:i1]
-        U1_diag = U1.diagonal().clamp_min(1e-8)
-        P1 = None if P is None else P[i0:i1, i0:i1]
-        for j in range(m):
-            col = W1[:, j]
-            if cols is not None:
-                cols[:, j] = col
-            q = qtype.quantize_block(col, grid, i0 + j)
-            err = (col - q) / U1_diag[j]
-            Err1[:, j] = err
-            if j + 1 < m:
-                # GPTQ's feedback, then GPTAQ's push back toward the FP output.
-                W1[:, j + 1 :].addmm_(err.unsqueeze(1), U1[j : j + 1, j + 1 :], alpha=-1.0)
-                if P1 is not None:
-                    W1[:, j + 1 :].addmm_(col.unsqueeze(1), P1[j : j + 1, j + 1 :])
-            W1[:, j] = q
-        W[:, i0:i1] = W1
-        if carry and i1 < k:
-            # Both halves of the in-block update belong to every column after the
-            # block: the error it propagates and the correction it applies. With
-            # only the first, P stops at every block edge -- and `carry` is on by
-            # default, so that was the default path.
-            W[:, i1:].addmm_(Err1, U[i0:i1, i1:], alpha=-1.0)
-            if P is not None:
-                W[:, i1:].addmm_(cols, P[i0:i1, i1:])
-    return W
+def _copy_grid_back(dst, src) -> None:
+    if not isinstance(dst, dict) or not isinstance(src, dict):
+        return
+    for k in ("s_rel", "s_rel_fp8"):
+        if k in dst and k in src and torch.is_tensor(dst[k]) and torch.is_tensor(src[k]):
+            dst[k].copy_(src[k])
+    dst.pop("_cache_g", None)
+    dst.pop("_cache_levels", None)
 
 
 class GPTAQ(Algorithm):
@@ -180,6 +174,8 @@ class GPTAQ(Algorithm):
         alpha: float = 1.0,
         trust: bool = True,
         carry: bool = True,
+        actorder: bool = False,
+        max_rel_shift: float = DEFAULT_MAX_REL_SHIFT,
         compute_dtype: str = "auto",
         weight_dtype: torch.dtype | None = None,
     ):
@@ -188,6 +184,8 @@ class GPTAQ(Algorithm):
         self.alpha = alpha
         self.trust = trust
         self.carry = carry
+        self.actorder = actorder
+        self.max_rel_shift = max_rel_shift
         self.compute_dtype = compute_dtype
         self.weight_dtype = weight_dtype
 
@@ -200,50 +198,68 @@ class GPTAQ(Algorithm):
         dXXT = extra["dXXT"]
         if dXXT.shape != (k, k):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
-        # One factorization feeds both the loop's upper factor and the
-        # correction: U with UᵀU = H⁻¹, and its transpose is the L of the paper.
+        perm = None
+        H_work = H
+        if self.actorder:
+            perm = torch.argsort(torch.diagonal(H), descending=True)
+            H_work = H[perm][:, perm]
         use_double = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
-        U = hessian_factor(H, self.damp, force_fp64=use_double)
-        P = correction(dXXT, U, self.alpha, double=use_double)
-        return U, self._trust_region(w, P, extra.get("grid_step")), H, dXXT
+        U = hessian_factor(H_work, self.damp, force_fp64=use_double)
+        return U, perm, H, dXXT, use_double, extra.get("grid_step")
 
-    def _trust_region(self, w, P, step):
-        """Cap the correction at half a quantization step.
-
-        The correction is meant to change which grid point a weight lands on, not
-        to move the weight. When the upstream shift is large enough that `X~` is
-        badly conditioned, the objective's minimiser sits far outside the grid
-        and the column loop diverges — measured as -12 dB sqnr on block 15
-        before this cap existed. Scaling P down keeps the direction and bounds
-        the damage to the order of the error it is trying to fix.
-        """
-        if step is None or not self.trust:
-            return P
-        STATS["candidates"] += 1
-        push = float(w.float().abs().max()) * float(P.abs().max())
-        limit = 0.5 * step
-        if push > limit > 0:
-            STATS["capped"] += 1
-            return P * (limit / push)
-        return P
+    def _run_branch(self, W_in, U, perm, qtype, grid):
+        if perm is None:
+            return _gptq_loop(W_in, U, qtype, grid, self.block, self.carry)
+        permuted = _gptq_loop(W_in, U, qtype, grid, self.block, self.carry, perm)
+        full = torch.empty_like(permuted)
+        full[:, perm] = permuted
+        return full
 
     def run(self, w, grid, qtype, state):
-        U, P, H, dXXT = state
-        base = w.detach().float().clone()
-        if not bool(P.abs().any()):
+        U, perm, H, dXXT, use_double, grid_step = state
+        base = w.detach().float()
+        if self.alpha == 0.0 or not bool(dXXT.abs().any()):
             STATS["skipped"] += 1
-            return _loop(base, U, None, qtype, grid, self.block, self.carry).to(w.dtype)
-        plain = _loop(base.clone(), U, None, qtype, grid, self.block, self.carry)
-        fixed = _loop(base.clone(), U, P, qtype, grid, self.block, self.carry)
-        # Accept the correction only if it lowers the objective it came from.
-        # The derivation assumes `Δ` is small and `H` is well conditioned; where
-        # that fails the correction is not an improvement but a different error,
-        # and the only honest test is the objective itself.
+            W_in = base[:, perm].clone() if perm is not None else base.clone()
+            return self._run_branch(W_in, U, perm, qtype, grid).to(w.dtype)
+
+        if perm is not None:
+            idx = perm.to(base.device)
+            base_work = base[:, idx].clone()
+            dXXT_work = dXXT.to(base.device)[idx][:, idx]
+        else:
+            base_work = base.clone()
+            dXXT_work = dXXT
+
+        cap = self.max_rel_shift if self.trust else None
+        step = grid_step if self.trust else None
+        if self.trust:
+            STATS["candidates"] += 1
+        shifted, capped = asymmetric_target_shift(
+            base_work,
+            U,
+            dXXT_work,
+            alpha=self.alpha,
+            max_rel_shift=cap,
+            grid_step=step,
+            double=use_double,
+        )
+        if capped:
+            STATS["capped"] += 1
+
+        on_the_fly = (
+            perm is None
+            and hasattr(qtype, "on_the_fly_group_size")
+            and qtype.on_the_fly_group_size(grid) is not None
+        )
+        grid_plain = _clone_grid(grid) if on_the_fly else grid
+        grid_fixed = _clone_grid(grid) if on_the_fly else grid
+
+        plain = self._run_branch(base_work, U, perm, qtype, grid_plain)
+        fixed = self._run_branch(shifted, U, perm, qtype, grid_fixed)
+
         plain_obj = objective(w, plain, H, dXXT)
         fixed_obj = objective(w, fixed, H, dXXT)
-        # Only the comparison is meaningful: `objective` drops the constant
-        # `‖WΔ‖²`, which every candidate shares, so the absolute value can be
-        # negative and is not a sign of a broken estimate.
         accept = fixed_obj < plain_obj
         trace = os.environ.get("DITQUANT_TRACE", "")
         if trace and trace in self.layer:
@@ -254,8 +270,12 @@ class GPTAQ(Algorithm):
             )
         if accept:
             STATS["accepted"] += 1
+            if on_the_fly:
+                _copy_grid_back(grid, grid_fixed)
             return fixed.to(w.dtype)
         STATS["rejected"] += 1
+        if on_the_fly:
+            _copy_grid_back(grid, grid_plain)
         return plain.to(w.dtype)
 
 

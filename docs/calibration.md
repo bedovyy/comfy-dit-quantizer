@@ -103,8 +103,8 @@ pairs and the prompt-count difference is gone.
   bundle is verified before `--calibrate-only` returns. See "The bundle cache".
 - `sequential` refuses both `--calibrate-only` and
   `calibration.global.hessian_dir`.
-- `gptaq` ignores `calibration.actorder` — the correction has no column
-  permutation.
+- `gptaq` now supports `calibration.actorder` via Target-Shifted Asymmetric PTQ
+  (`W* = W + alpha * W C H⁻¹`).
 
 **`gptaq` runs only in `sequential`.** Its correction is fitted against the input
 the partially quantized model produces, which exists block by block; a global
@@ -120,8 +120,12 @@ would take tens of GB. The reference is stored on the host in its native activat
 dtype (BF16/FP16 stays 2 B/elem, FP32 stays 4 B/elem; shared inputs like Q/K/V
 and gate/up share one host copy via weakrefs) and upcast to FP32 on the GPU when
 forming `dXXT`, so the delta carries full single-precision digits at ~65–70% less
-host RAM. `calibration.actorder` does not apply to `gptaq`: the
-correction has no column permutation. What it cannot recover is the error the
+host RAM. Because `gptaq` solves the exact unconstrained target shift
+`W* = W + alpha * W C H⁻¹` reusing GPTQ's single `U` factor (`UᵀU = H⁻¹`, zero
+second Cholesky and zero `[K, K]` shift buffer when `N < K`) with per-row L2
+trust capping (`min(0.35 ‖wᵢ‖₂, 0.5 · grid_step · √K)`), it supports
+`calibration.actorder` and runs on the standard GPTQ loop (including on-the-fly
+`w*a8` group scales). What it cannot recover is the error the
 block inherited from quantized upstream layers, and a block quantized in one
 stage has a zero delta (`gptaq` is then plain `gptq`); the pipeline warns in
 both cases. The capture holds `per_block x steps` unique activations per block

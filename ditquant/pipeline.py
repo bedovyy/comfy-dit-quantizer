@@ -493,14 +493,6 @@ def run(
         )
 
     validate_plan(cfg, mode, calibrate_only=calibrate_only, hessian_dir=hessian_dir)
-    if mode == "sequential" and bool(cal.get("actorder")) and _delta_algorithms(cfg):
-        # The correction is defined on the columns as they are; a permutation
-        # would need P permuted with them, and GPTAQ does not take the option.
-        log(
-            "  note: calibration.actorder does not apply to gptaq; its "
-            "correction has no column permutation",
-            quiet,
-        )
 
     est = _announce_memory(
         cfg, srcs, plan, hessian_dir if mode == "global" else None, quiet,

@@ -62,6 +62,13 @@ family so GPTQ feedback stays inside one group.
 - **mxfp8**: the grid is E8M0 exponents, so the inherited `grid_step` returned
   the mean *exponent* (~127) as if it were a step. Overridden to decode the
   scale first.
+- **w3a8_int8 / asym_w4a8_int8 / w5a8_int8 / w6a8_int8 (on-the-fly FP8 `s_rel`)**:
+  `freeze()` adds 2% `s_channel` headroom and fits FP8 E4M3 `s_rel` via 2-step
+  ALS + ±1 ULP E4M3 search directly on the FP32 rotated weight; when `actorder`
+  is off, `gptq`/`ldlq`/`gptaq` keep a wide outer panel (`128`) for BLAS-3
+  `addmm_` while calling `fit_group()` per 16-column group right before
+  quantizing it, and `quantize(..., prepared=True)` stores `weight_s_rel` as
+  `float8_e4m3fn` (preserving ComfyUI's fast W4A8 decode GEMV path).
 - **asym_w4a8_int8 / mxfp8 / nvfp4**: gained `algo_block` equal to their block size. A
   scale fitted before the loop must not see a column the loop pushed; crossing
   the boundary is what made asym_w4a8_int8's GPTQ lose to RTN. The cap only
@@ -120,9 +127,9 @@ variants). Best algorithm by `H-rel`:
 
 | width | formats | best |
 |---|---|---|
-| 8-bit | float8_e4m3fn, float8_e5m2, mxfp8, int8_tensorwise | **gptq / ldlq** (int8: 0.71% at amax vs rtn 0.83%; rtn keeps 0.75% at mse) |
-| 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8, nvfp4 | **gptq / ldlq** (asym_w4a8_int8 6.90% vs rtn 7.28%; w4a4 12.19% vs 13.05%; w3a8 14.16% vs 14.91%; nvfp4 8.93% vs 9.51%) |
-| 5/6-bit | w5a8_int8, w6a8_int8 | **gptq / ldlq** (3.84%, 1.95% vs rtn 4.04%, 2.05%) |
+| 8-bit | float8_e4m3fn, float8_e5m2, mxfp8, int8_tensorwise | **gptq / ldlq** (int8: 0.69% at amax vs rtn 0.83%; rtn keeps 0.74% at mse) |
+| 4-bit | convrot_w4a4, w3a8_int8, asym_w4a8_int8, nvfp4 | **gptq / ldlq** (asym_w4a8_int8 6.70% vs rtn 7.28%; w4a4 12.19% vs 13.05%; w3a8 13.78% vs 14.91%; nvfp4 8.93% vs 9.51%) |
+| 5/6-bit | w5a8_int8, w6a8_int8 | **gptq / ldlq** (3.77%, 1.91% vs rtn 4.03%, 2.05%) |
 
 With `carry` on — the default — the loop is exact GPTQ and beats RTN on H-rel
 at every width here; gptq and ldlq land at the same value to two decimals (one

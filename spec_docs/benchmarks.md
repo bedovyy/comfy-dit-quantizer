@@ -428,3 +428,35 @@ Post-fix `ditquant_ldlq_m16_p0p1` beats `fitq_matched16` across all T1 NMSE stat
 and ties statistically on 32-sample T2 quality (SNR 17/32 +0.15 dB, PSNR 16/32 +0.05 dB, MS-SSIM
 17/32) while running **4.1× faster in Phase 1** (12.45 s vs 50.7 s) and **6.4× faster end-to-end**.
 Default FP16 bundles (`2.3 GB`, `4.58 GiB` host RAM) match FP32 bundles within 0.02 dB final SNR.
+
+### P2-a (W4A8 On-the-Fly FP8 `s_rel`) & P2-b-1 (Target-Shifted GPTAQ) Validation (2026-12-22)
+
+Measured on `anima-turbo-v1.2b.safetensors` (RTX 5090, 280 quantizable layers, reusing the 16p×4s
+FP32 Hessian bundle `h_dq_m16_p0p1` for W4A8/W6A8; `anima-eval32.json`, 32 samples, `--pixels final`):
+
+1. **P2-a (`w3a8~w6a8` on-the-fly FP8 E4M3 `s_rel` ±1 ULP + 1.02× `s_channel` headroom + `F8_E4M3` storage fix)**:
+   Fixed PTQ storing `weight_s_rel` as `float32` instead of `float8_e4m3fn` (restoring ComfyUI's fast
+   W4A8 decode GEMV at `0.7 s/img` and exact RTN file size `1.541 GiB` / `1.951 GiB`), and added
+   per-16-group on-the-fly scale refitting inside the panel-blocked `128`-col GPTQ/LDLQ/GPTAQ loops.
+2. **P2-b-1 (Target-Shifted Asymmetric PTQ in `gptaq.py`)**:
+   Replaced `P = α triu(C L, 1) Lᵀ` + `Cols1` with the exact normal-equation shift
+   `W* = W + α W C H⁻¹` reusing GPTQ's single `U` factor (`-256 MiB` at `K=8192`, zero `[K,K]`
+   shift buffer when `N < K`, per-row L2 cap `min(0.35 ‖wᵢ‖₂, 0.5 · grid_step · √K)`), unlocking
+   `actorder=True` and achieving **140/140 (100%)** guard acceptance on sequential Anima.
+
+| model | build time / peak VRAM (`nvidia-smi`) | size (`s_rel`) | T1 NMSE↓ | Final SNR↑ (`p10`) | PSNR↑ | MS-SSIM↑ | LPIPS↓ (`max`) | DISTS↓ |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `anima_w4a8_rtn` | 7.4 s / 1.11 GiB | 1.54 GiB (`F8_E4M3`) | 2.161e-03 | 7.72 (4.37) | 14.57 | 0.6769 | 0.3061 (0.4881) | 0.1136 |
+| `anima_w4a8_ldlq_frozen` (ablation) | 14.2 s / 3.85 GiB | 1.54 GiB (`F8_E4M3`) | 4.151e-04 | 9.04 (6.17) | 15.76 | 0.7357 | 0.2468 (0.4834) | 0.0891 |
+| **`anima_w4a8_ldlq_p2a`** | 52.6 s / **2.68 GiB** | 1.54 GiB (`F8_E4M3`) | **3.508e-04 (-15.5%)** | **9.58 (6.78)** | **16.16** | **0.7530** | **0.2320** (0.5586) | **0.0870** |
+| `anima_w4a8_gptq_p2a` | 52.3 s / 2.68 GiB | 1.54 GiB (`F8_E4M3`) | 3.472e-04 | 8.60 (5.28) | 15.40 | 0.7169 | 0.2654 (0.4561) | 0.0931 |
+| `anima_w6a8_rtn` | 7.7 s / 1.20 GiB | 1.95 GiB (`F8_E4M3`) | 1.734e-04 | 11.42 (6.97) | 17.92 | 0.8111 | 0.1823 (0.4100) | 0.0688 |
+| **`anima_w6a8_ldlq_p2a`** | 47.7 s / **2.86 GiB** | 1.95 GiB (`F8_E4M3`) | **3.017e-05 (5.75×↓)** | **13.73 (9.03)** | **19.81** | **0.8633** | **0.1325** (0.3778) | **0.0531** |
+| `anima_int8_seq_gptaq_p2b1` (`per_block=1`, 4s) | 142.9 s / 7.40 GiB (PyTorch 2.5 GiB) | 2.26 GiB | 2.891e-05 | 14.54 (7.95) | 20.49 | 0.8715 | 0.1228 (0.3126) | 0.0509 |
+| **`anima_int8_seq_gptaq_ao_p2b1`** (`actorder=true`) | 142.4 s / 7.65 GiB (PyTorch 2.8 GiB) | 2.26 GiB | 2.899e-05 | **14.74 (9.89)** | **20.53** | **0.8885** | **0.1082 (0.2341)** | **0.0473** |
+
+Paired 32-sample head-to-head results:
+- `anima_w4a8_ldlq_p2a` vs frozen ablation: **+0.55 dB SNR (20/32)**, **-0.0147 LPIPS (19/32)**, **-15.5% T1 NMSE**, **-1.17 GiB peak VRAM**; vs RTN: **+1.87 dB SNR (24/32)**, **-0.0741 LPIPS (25/32)**, **-0.0266 DISTS (27/32)**.
+- `anima_w4a8_ldlq_p2a` vs `anima_w4a8_gptq_p2a`: **+0.98 dB SNR (22/32)**, **-0.0334 LPIPS (22/32)** (LDLQ unit-lower feedback avoids 4-bit push saturation).
+- `anima_w6a8_ldlq_p2a` vs `anima_w6a8_rtn`: **+2.31 dB SNR (27/32)**, **-0.0498 LPIPS (28/32)**, **-0.0157 DISTS (27/32)**.
+- `anima_int8_seq_gptaq_ao_p2b1` (`actorder=true`) vs `actorder=false`: **+0.20 dB SNR (19/32)**, `snr_p10` **7.95 → 9.89 dB**, `snr_min` **6.46 → 8.17 dB**, `lpips_max` **0.3126 → 0.2341**.

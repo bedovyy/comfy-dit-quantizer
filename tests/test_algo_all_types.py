@@ -124,12 +124,37 @@ def test_frozen_grid_reproduces_the_kernel(name, make_case):
     ref = qtype.quantize(w.cuda(), ctx).dequantize().float().cpu()
 
     grid = qtype.freeze(w.cuda(), ctx)
-    a = qtype.rotation(w.shape[1], ctx)
-    wr = w.cuda() if a is None else w.cuda() @ a.to("cuda", w.dtype)
-    got = qtype.quantize(wr, ctx, scale=grid, prepared=True).dequantize().float().cpu()
+    wr = qtype.rotate_weight(w.cuda(), ctx)
+    qt = qtype.quantize(wr, ctx, scale=grid, prepared=True)
+    got = qt.dequantize().float().cpu()
 
-    rel = float((got - ref).norm() / ref.norm())
-    assert rel < 0.02, f"{name}: frozen grid disagrees with the kernel ({rel:.3f})"
+    # Exact loop-to-checkpoint consistency: column-by-column `quantize_block`
+    # on the frozen grid must decode to the same rotated weight the packed
+    # checkpoint stores (within BF16 output rounding of dequantize).
+    sim = torch.stack(
+        [qtype.quantize_block(wr[:, j], grid, j) for j in range(wr.shape[1])], dim=1
+    )
+    a = qtype.rotation(w.shape[1], ctx)
+    sim_unrot = sim if a is None else sim @ a.to(sim.device, sim.dtype).T
+    sim_rel = float((got - sim_unrot.float().cpu()).norm() / sim_unrot.float().cpu().norm())
+    assert sim_rel < 0.01, f"{name}: quantize_block disagrees with packed checkpoint ({sim_rel:.4f})"
+
+    if name in ("nvfp4", "mxfp8"):
+        rel = float((got - ref).norm() / ref.norm())
+        assert rel < 0.02, f"{name}: frozen grid disagrees with the kernel ({rel:.3f})"
+    else:
+        # W*A8 freeze runs +-1 ULP FP8 E4M3 group-scale search on all bit widths
+        # (including 3/4-bit where comfy_kitchen's RTN does not), so its FP8 bin
+        # choices differ from RTN while matching or beating RTN's reconstruction.
+        wf = w.float()
+        err_got = float((got - wf).norm() / wf.norm())
+        err_ref = float((ref - wf).norm() / wf.norm())
+        assert err_got <= err_ref * 1.02, (
+            f"{name}: frozen grid error {err_got:.4f} exceeds kernel RTN {err_ref:.4f}"
+        )
+        assert qt._params.scale.dtype == torch.float8_e4m3fn, (
+            f"{name}: prepared s_rel must be float8_e4m3fn, got {qt._params.scale.dtype}"
+        )
 
 
 def test_nvfp4_zero_weight_stays_zero():

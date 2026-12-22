@@ -87,6 +87,8 @@ class QuantType:
     def block_limit(ctx) -> int | None      # algo_block, or the option-derived group size
     def make_scale(w, ctx) -> Tensor        # scalar or [N,1]
     def freeze(w, ctx, *, rotated=False) -> grid  # freeze the grid before the loop
+    def on_the_fly_group_size(grid) -> int | None # optional per-group refit width (e.g. w*a8 group=16)
+    def fit_group(w_group, grid, g) -> None       # refit group g's scale right before quantizing it
     def quantize_block(w, grid, col=None) -> Tensor  # one column, fixed grid
     def quantize(w, ctx, *, scale=None, prepared=False, orig_dtype=None) -> QuantizedTensor
     def grid_step(grid) -> float | None     # actual step size used by the trust region
@@ -115,8 +117,8 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 | `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | per-16 block scales frozen by `freeze` (fp8), `algo_block=16` |
 | `mxfp8` | mxfp8 | amax/none | rtn/gptq family | E8M0 block scales frozen by `freeze`, `algo_block=32` |
 | `convrot_w4a4` | convrot_w4a4 | amax/none | rtn/gptq family | option `convrot_groupsize` (default 256) |
-| `w3a8_int8` / `asym_w4a8_int8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=group_size`; options `group_size` (16), `convrot_groupsize` (256) |
-| `w5a8_int8` / `w6a8_int8` | w5a8_int8 / w6a8_int8 | amax/none | rtn/gptq family | uniform storage: `freeze` builds the -L..L level table, no codebook stored |
+| `w3a8_int8` / `asym_w4a8_int8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=group_size`; on-the-fly FP8 E4M3 `s_rel` (±1 ULP) + 1.02× `s_channel` headroom during PTQ (`actorder=False`); options `group_size` (16), `convrot_groupsize` (256) |
+| `w5a8_int8` / `w6a8_int8` | w5a8_int8 / w6a8_int8 | amax/none | rtn/gptq family | uniform storage: `freeze` builds the -L..L level table (no codebook stored), on-the-fly FP8 E4M3 `s_rel` during PTQ |
 | `awq_w4a16` / `svdquant_w4a4` / `mxfp4` | — | — | — | **Not implemented**. Only the name is registered, so the config fails with a reason (`quant_type/offline.py`) |
 
 ## Error policy

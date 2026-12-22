@@ -51,6 +51,68 @@ def _loop(
     """
     n = W.shape[1]
     Lu = Lu.to(device=W.device, dtype=W.dtype)
+    otfg = (
+        qtype.on_the_fly_group_size(grid)
+        if (index is None and hasattr(qtype, "on_the_fly_group_size"))
+        else None
+    )
+    if otfg is not None and (otfg <= 0 or n % otfg != 0):
+        otfg = None
+
+    if otfg is not None:
+        panel = max(otfg, (block // otfg) * otfg)
+        if isinstance(grid, dict) and "s_rel" in grid and torch.is_tensor(grid["s_rel"]):
+            grid["s_rel"] = grid["s_rel"].to(device=W.device, dtype=torch.float32).contiguous()
+        desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if otfg <= 128 else None
+        T = W.clone()
+        Q = torch.empty_like(W)
+        for i1 in range(n, 0, -panel):
+            i0 = max(0, i1 - panel)
+            m = i1 - i0
+            T1 = T[:, i0:i1].contiguous()
+            W1 = W[:, i0:i1].contiguous()
+            Q1 = torch.empty_like(T1)
+            E1 = torch.empty_like(T1)
+            Lu1 = Lu[i0:i1, i0:i1].contiguous()
+            for g_end in range(m, 0, -otfg):
+                g_off = max(0, g_end - otfg)
+                g_idx = (i0 + g_off) // otfg
+                qtype.fit_group(T1[:, g_off:g_end], grid, g_idx)
+                if desc is not None:
+                    if desc.get("kind") == "w4a8" and "s_rel" in grid:
+                        desc["s_rel"] = grid["s_rel"]
+                    Tg = T1[:, g_off:g_end].contiguous()
+                    Wg = W1[:, g_off:g_end].contiguous()
+                    Qg = torch.empty_like(Tg)
+                    Eg = torch.empty_like(Tg)
+                    Lug = Lu1[g_off:g_end, g_off:g_end].contiguous()
+                    launch_ptq_block(
+                        desc,
+                        mode=1,
+                        W1=Tg,
+                        Worig1=Wg,
+                        Q1=Qg,
+                        Err1=Eg,
+                        U1=Lug,
+                        i0=i0 + g_off,
+                    )
+                    Q1[:, g_off:g_end] = Qg
+                    E1[:, g_off:g_end] = Eg
+                else:
+                    for j in range(g_end - 1, g_off - 1, -1):
+                        q = qtype.quantize_block(T1[:, j], grid, i0 + j)
+                        Q1[:, j] = q
+                        err = W1[:, j] - q
+                        E1[:, j] = err
+                        if j > g_off:
+                            T1[:, g_off:j].addmm_(err.unsqueeze(1), Lu1[j : j + 1, g_off:j])
+                if g_off > 0:
+                    T1[:, :g_off].addmm_(E1[:, g_off:g_end], Lu1[g_off:g_end, :g_off])
+            Q[:, i0:i1] = Q1
+            if i0 > 0:
+                T[:, :i0].addmm_(E1, Lu[i0:i1, :i0])
+        return Q
+
     desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if block <= 128 else None
     if desc is not None:
         perm_i32 = perm_to_int32(index, W.device)
