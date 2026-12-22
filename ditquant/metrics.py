@@ -34,22 +34,33 @@ class Metrics:
 
 
 def compare(orig: torch.Tensor, deq: torch.Tensor, bits: float) -> Metrics:
-    err = sig = max_err = max_abs = dot = norm_a = norm_b = 0.0
+    err = sig = max_err = max_abs = dot = norm_b = 0.0
     for i in range(0, orig.shape[0], CHUNK):
         a = orig[i : i + CHUNK].float()
         b = deq[i : i + CHUNK].float()
         d = a - b
-        err += d.pow(2).sum().item()
-        sig += a.pow(2).sum().item()
-        max_err = max(max_err, d.abs().max().item())
-        max_abs = max(max_abs, a.abs().max().item())
-        dot += (a * b).sum().item()
-        norm_a += a.pow(2).sum().item()
-        norm_b += b.pow(2).sum().item()
+        # Batch all 6 scalar reductions into one device->host sync per chunk
+        # instead of 7 separate `.item()` stalls, and compute a^2 once.
+        c_err, c_sig, c_max_err, c_max_abs, c_dot, c_norm_b = torch.stack((
+            d.pow(2).sum(),
+            a.pow(2).sum(),
+            d.abs().max(),
+            a.abs().max(),
+            (a * b).sum(),
+            b.pow(2).sum(),
+        )).tolist()
+        err += c_err
+        sig += c_sig
+        if c_max_err > max_err:
+            max_err = c_max_err
+        if c_max_abs > max_abs:
+            max_abs = c_max_abs
+        dot += c_dot
+        norm_b += c_norm_b
     n = orig.numel()
     mse = err / n
     sqnr = 10.0 * math.log10(sig / err) if err > 0 and sig > 0 else float("inf")
-    cos = dot / math.sqrt(norm_a * norm_b) if norm_a > 0 and norm_b > 0 else 1.0
+    cos = dot / math.sqrt(sig * norm_b) if sig > 0 and norm_b > 0 else 1.0
     return Metrics(
         mse=mse,
         rmse=math.sqrt(mse),
@@ -74,9 +85,11 @@ def weighted(orig: torch.Tensor, deq: torch.Tensor, H: torch.Tensor) -> float:
     """
     w = orig.float()
     d = w - deq.float()
-    hf = H.to(w.device).float()
-    num = torch.sum((d @ hf) * d).item()
-    den = torch.sum((w @ hf) * w).item()
+    hf = H if (H.device == w.device and H.dtype == torch.float32) else H.to(w.device, torch.float32)
+    num, den = torch.stack((
+        torch.sum((d @ hf) * d),
+        torch.sum((w @ hf) * w),
+    )).tolist()
     return math.sqrt(num / den) if den > 0 else 0.0
 
 

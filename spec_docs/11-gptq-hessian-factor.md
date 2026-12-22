@@ -22,6 +22,12 @@ Hinv = torch.cholesky_inverse(L)
 U    = torch.linalg.cholesky(Hinv, upper=True)   # <- this step
 ```
 
+(The implementation now computes the mathematically identical `U` via
+flip-Cholesky + in-place `solve_triangular`: with reversal matrix `J`,
+`L_rev L_revᵀ = J (H + damp) J` gives `U = J L_rev⁻¹ J`, upper triangular with
+`UᵀU = (H + damp)⁻¹`, avoiding the dense `H⁻¹` allocation and cutting peak
+factorization VRAM by 2–4×.)
+
 We stopped at step two and handed the loop the dense symmetric inverse.
 
 Both reference implementations agree on the chain:

@@ -161,3 +161,50 @@ def test_ldlq_actorder_improves_the_objective_on_a_correlated_hessian():
     off, got, worse = run(), run(asc), run(desc)
     assert _objective(W, got, H) < _objective(W, off, H)
     assert _objective(W, got, H) < _objective(W, worse, H)
+
+
+def test_fp32_first_factor_matches_fp64_and_falls_back_on_indefinite():
+    from ditquant.ptq.algo.base import factor_hessian_input
+
+    _, H, _ = _problem()
+    U64 = hessian_factor(H.double(), damp=0.01)
+    U32 = hessian_factor(H.float(), damp=0.01)
+    rel = float((U32 - U64).abs().max() / U64.abs().max())
+    assert rel < 1e-3
+
+    # Slightly indefinite matrix at base damping: fp32 i=0 fails, fp64 damping
+    # escalation rescues it without crashing.
+    H_bad = H.float().clone()
+    H_bad[0, 1] += float(H_bad.diagonal().mean()) * 0.5
+    H_bad[1, 0] = H_bad[0, 1]
+    U_rescued = hessian_factor(H_bad, damp=0.01, tries=5)
+    assert torch.isfinite(U_rescued).all()
+    assert torch.allclose(torch.triu(U_rescued), U_rescued, atol=1e-6)
+
+    # Precision policy helper preserves FP64 for FP32 weights under auto.
+    assert factor_hessian_input(H.float(), torch.bfloat16, "auto").dtype == torch.float32
+    assert factor_hessian_input(H.float(), torch.float32, "auto").dtype == torch.float64
+    assert factor_hessian_input(H.float(), torch.bfloat16, "fp32").dtype == torch.float64
+    assert factor_hessian_input(H.float(), torch.float32, "bf16").dtype == torch.float32
+
+
+def test_blocked_ldlq_matches_unblocked_reference():
+    from ditquant.ptq.algo.ldlq import _loop as ldlq_loop, _unit_lower
+
+    W, H, grid = _problem(k=64)
+    q = Uniform4Bit()
+    Lu = _unit_lower(H, 0.01).float()
+    idx = torch.arange(W.shape[1])
+
+    # Unblocked reference (exact formula from QuIP)
+    ref = torch.empty_like(W)
+    for k in range(W.shape[1] - 1, -1, -1):
+        target = W[:, k].clone()
+        if k + 1 < W.shape[1]:
+            target += (W[:, k + 1 :] - ref[:, k + 1 :]) @ Lu[k + 1 :, k]
+        ref[:, k] = q.quantize_block(target, grid, k)
+
+    b16 = ldlq_loop(W.clone(), Lu, idx, q, grid, block=16)
+    b4 = ldlq_loop(W.clone(), Lu, idx, q, grid, block=4)
+    assert torch.allclose(b16, ref, atol=1e-5)
+    assert torch.allclose(b4, ref, atol=1e-5)

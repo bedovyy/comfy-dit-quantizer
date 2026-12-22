@@ -19,52 +19,156 @@ from typing import Any
 import torch
 
 
-def hessian_factor(H: torch.Tensor, damp: float, tries: int = 5) -> torch.Tensor:
+def use_fp64_factor(weight_dtype: torch.dtype, compute_dtype: str = "auto") -> bool:
+    """Whether Hessian factorization should run directly in float64."""
+    return compute_dtype == "fp32" or (
+        compute_dtype == "auto" and weight_dtype == torch.float32
+    )
+
+
+def factor_hessian_input(
+    H: torch.Tensor, weight_dtype: torch.dtype, compute_dtype: str = "auto"
+) -> torch.Tensor:
+    """Choose the working dtype handed to Hessian factorization (compat helper)."""
+    return H.double() if use_fp64_factor(weight_dtype, compute_dtype) else H.float()
+
+
+def _diag_base(H: torch.Tensor) -> float:
+    base = float(H.diagonal().double().mean())
+    if not math.isfinite(base):
+        # NaN/Inf is a corrupt Hessian, not a dead layer: fail loudly rather
+        # than let the zero check turn it into a silent RTN fallback.
+        raise RuntimeError("Hessian has non-finite entries; check the calibration bundle")
+    return base
+
+
+def _try_cholesky(
+    H: torch.Tensor, damp: float, base: float, tries: int, dtype: torch.dtype
+) -> torch.Tensor | None:
+    """In-place damped Cholesky in `dtype`, returning None if non-SPD/non-finite."""
+    A = H.to(dtype=dtype, copy=True)
+    diag = A.diagonal().clone()
+    for i in range(tries):
+        if i > 0:
+            A.diagonal().copy_(diag)
+        A.diagonal().add_(damp * base * (10.0**i))
+        L, info = torch.linalg.cholesky_ex(A)
+        if int(info) == 0 and bool(torch.isfinite(L).all()):
+            del A, diag
+            return L
+    del A, diag
+    return None
+
+
+def _try_upper_factor(
+    H: torch.Tensor, damp: float, base: float, tries: int, dtype: torch.dtype
+) -> torch.Tensor | None:
+    """Compute upper-triangular `U` with `UᵀU = (H + λI)⁻¹` via flip-Cholesky.
+
+    Let J be row/col reversal (`flip(0, 1)`). If `L_rev L_revᵀ = J H J`, then
+    `U = J L_rev⁻¹ J` is upper triangular with positive diagonal and satisfies
+    `UᵀU = J (L_rev⁻¹)ᵀ L_rev⁻¹ J = J (J H J)⁻¹ J = H⁻¹`.
+
+    Compared to the classic 3-step `cholesky -> cholesky_inverse -> cholesky`
+    chain, this replaces two Cholesky factorizations + dense inverse with one
+    Cholesky + one in-place `solve_triangular`, cutting peak VRAM from ~51*K²
+    to ~13*K² (fp32) or ~24*K² (fp64) while producing the mathematically
+    identical factor.
+    """
+    k = H.shape[0]
+    A = H.flip(0, 1).to(dtype=dtype, copy=True)
+    diag = A.diagonal().clone()
+    L = None
+    for i in range(tries):
+        if i > 0:
+            A.diagonal().copy_(diag)
+        A.diagonal().add_(damp * base * (10.0**i))
+        L_try, info = torch.linalg.cholesky_ex(A)
+        if int(info) == 0:
+            L = L_try
+            break
+    del A, diag
+    if L is None:
+        return None
+    B = torch.eye(k, dtype=dtype, device=H.device)
+    torch.linalg.solve_triangular(L, B, upper=False, out=B)
+    del L
+    U = B.flip(0, 1)
+    del B
+    if not bool(torch.isfinite(U).all()):
+        return None
+    return U
+
+
+def _upper_inverse_factor(
+    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False
+) -> torch.Tensor:
+    """Upper-triangular `U` with `UᵀU = H⁻¹` in working precision (fp32 or fp64)."""
+    k = H.shape[0]
+    base = _diag_base(H)
+    if base <= 0.0:
+        return torch.eye(k, dtype=torch.float64 if force_fp64 else H.dtype, device=H.device)
+    if not force_fp64 and H.dtype != torch.float64:
+        # Try fp32 at the base damping only: if fp32 loses SPD on a near-singular
+        # layer, fall back to fp64 at the same base damping instead of raising
+        # damping 10x prematurely.
+        U = _try_upper_factor(H, damp, base, 1, torch.float32)
+        if U is not None:
+            return U
+    U = _try_upper_factor(H, damp, base, tries, torch.float64)
+    if U is None:
+        raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
+    return U
+
+
+def hessian_factor(
+    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False
+) -> torch.Tensor:
     """The object GPTQ's column loop indexes: `U` upper triangular, `UᵀU = H⁻¹`.
 
-    The reference chain is three steps, and stopping at the second one is not a
-    detail. `cholesky_inverse` returns the dense symmetric `H⁻¹`; GPTQ needs its
-    upper Cholesky factor, because the loop reads `U[j, j]` as the pivot and
-    `U[j, j+1:]` as the coefficients that spread column `j`'s error forward.
-    Those are conditional coefficients along a triangular system, not the
-    entries of `H⁻¹`, and the two disagree by more than a rounding error: with
-    the dense inverse the update is not the least-squares step at all.
+    The reference chain is three steps (`cholesky(H) -> cholesky_inverse ->
+    cholesky(upper=True)`), and stopping at the second one is not a detail:
+    `cholesky_inverse` returns the dense symmetric `H⁻¹`, whereas GPTQ needs
+    its upper Cholesky factor `U` (`U[j, j]` as pivot, `U[j, j+1:]` as forward
+    conditional coefficients). We compute the mathematically identical `U` via
+    flip-Cholesky + in-place `solve_triangular`, avoiding the dense inverse and
+    cutting both runtime and peak VRAM.
 
-    The official implementation is
-    ``cholesky(H) -> cholesky_inverse -> cholesky(upper=True)`` and GPTQModel
-    documents the result as "the GPT-QModel Hessian factor U with U^T U = H^-1"
-    (`utils/mlx_linalg.py:inverse_cholesky_factor`). The same three steps appear
-    in llm-compressor (`modifiers/gptq/helpers.py:factorize_hessian`).
-
-    Using the dense inverse is nearly invisible at 8-bit, where the compensation
-    is small next to the step, and destroys accuracy at 4-bit, where it is not.
+    When `H` is float64 or `force_fp64=True`, factorization runs directly in
+    float64 (without pre-allocating a separate float64 copy of `H`); otherwise
+    it tries float32 at base damping first and falls back to float64 with
+    damping escalation on failure.
 
     Damping escalates because H can be near singular: a perturbation as small as
     bf16 rounding is enough to make the damped matrix indefinite. pinv is not a
     fallback, its off-diagonals blow up and the updates diverge into garbage.
     """
-    L = _damped_cholesky(H, damp, tries)
-    return torch.linalg.cholesky(torch.cholesky_inverse(L), upper=True).float()
+    return _upper_inverse_factor(H, damp, tries, force_fp64=force_fp64).float()
 
 
-def hessian_inverse(H: torch.Tensor, damp: float, tries: int = 5) -> torch.Tensor:
-    """`H⁻¹` itself, for callers that need a square root rather than a factor.
+def hessian_inverse(
+    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False
+) -> torch.Tensor:
+    """`H⁻¹` itself, for callers that need the symmetric inverse rather than `U`.
 
-    GPTAQ builds its correction from `L` with `H⁻¹ = L Lᵀ`, which only makes
-    sense for the symmetric inverse; its column loop still needs
-    `hessian_factor`. Ask for both through `hessian_pair` to factorize once.
+    Derived as `UᵀU` from the same single factorization as `hessian_factor` so
+    `hessian_pair` agrees with both helpers bit-for-bit.
     """
-    return torch.cholesky_inverse(_damped_cholesky(H, damp, tries)).float()
+    U = _upper_inverse_factor(H, damp, tries, force_fp64=force_fp64)
+    return (U.T @ U).float()
 
 
-def hessian_pair(H: torch.Tensor, damp: float, tries: int = 5):
+def hessian_pair(
+    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False
+):
     """`(U, H⁻¹)` from a single damped factorization."""
-    L = _damped_cholesky(H, damp, tries)
-    Hinv = torch.cholesky_inverse(L)
-    return torch.linalg.cholesky(Hinv, upper=True).float(), Hinv.float()
+    U = _upper_inverse_factor(H, damp, tries, force_fp64=force_fp64)
+    return U.float(), (U.T @ U).float()
 
 
-def _damped_cholesky(H: torch.Tensor, damp: float, tries: int) -> torch.Tensor:
+def _damped_cholesky(
+    H: torch.Tensor, damp: float, tries: int, *, force_fp64: bool = False
+) -> torch.Tensor:
     # No dead-column handling here, deliberately: a column of X that is zero in
     # every sample zeroes that row of H, so the row of the triangular factor
     # above the diagonal is zero as well and the loop's `err * U[j, :]` is zero
@@ -72,24 +176,21 @@ def _damped_cholesky(H: torch.Tensor, damp: float, tries: int) -> torch.Tensor:
     # moved 0 of 280 layers. gptqmodel zeroes those weights because its loop
     # indexes the dense inverse, where a zero row still couples.
     k = H.shape[0]
-    eye = torch.eye(k, dtype=H.dtype, device=H.device)
-    base = float(torch.diagonal(H).mean())
-    if not math.isfinite(base):
-        # NaN/Inf is a corrupt Hessian, not a dead layer: fail loudly rather
-        # than let the zero check below turn it into a silent RTN fallback.
-        raise RuntimeError("Hessian has non-finite entries; check the calibration bundle")
+    base = _diag_base(H)
     if base <= 0.0:
         # An all-zero Hessian means the layer never saw a nonzero activation:
         # the objective is flat, any quantization is optimal. The identity
         # factor makes every loop reduce to plain rounding (RTN) instead of a
         # damped Cholesky of a zero matrix, which cannot succeed.
-        return eye
-    for i in range(tries):
-        try:
-            return torch.linalg.cholesky(H + eye * (damp * base * 10.0**i))
-        except torch.linalg.LinAlgError:
-            continue
-    raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
+        return torch.eye(k, dtype=torch.float64 if force_fp64 else H.dtype, device=H.device)
+    if not force_fp64 and H.dtype != torch.float64:
+        L = _try_cholesky(H, damp, base, 1, torch.float32)
+        if L is not None:
+            return L
+    L = _try_cholesky(H, damp, base, tries, torch.float64)
+    if L is None:
+        raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
+    return L
 
 
 class Algorithm:

@@ -149,8 +149,7 @@ def main() -> int:
     print(f"gpu at start: {gpu_util()}")
 
     ctx = QuantContext(scale=scale, algorithm=algo, options=options)
-    rot = qt.rotation(in_dim, ctx)
-    a = None if rot is None else rot.to(device)
+    has_rot = qt.rotation_block_size(ctx) is not None or qt.rotation(in_dim, ctx) is not None
 
     totals = {"freeze": 0.0, "rotation": 0.0, "inverse": 0.0, "loop": 0.0}
     bar = Bar(args.layers, desc="layers")
@@ -165,17 +164,28 @@ def main() -> int:
             # makes the profile slower than the real build.
             H = x.T.float() @ x.float()
 
-            # One freeze per layer, as in `_quantize`: the grid is fitted once
-            # and handed to the algorithm, not fitted a second time inside the
-            # timed loop.
-            dt, grid = timeit(lambda w=w: qt.freeze(w, ctx))
-            totals["freeze"] += dt
-
-            dt, _ = timeit(lambda: qt.rotation(in_dim, ctx))
-            totals["rotation"] += dt
-
-            wr = w if a is None else w @ a.to(w.dtype)
-            Hr = H if a is None else (a.T.float() @ H @ a.float())
+            if qt.freeze_needs_unrotated:
+                dt, grid = timeit(lambda w=w: qt.freeze(w, ctx))
+                totals["freeze"] += dt
+                dt, (wr, Hr) = timeit(
+                    lambda w=w, H=H: (
+                        (qt.rotate_weight(w, ctx), qt.rotate_matrix(H, ctx))
+                        if has_rot
+                        else (w, H)
+                    )
+                )
+                totals["rotation"] += dt
+            else:
+                dt, (wr, Hr) = timeit(
+                    lambda w=w, H=H: (
+                        (qt.rotate_weight(w, ctx), qt.rotate_matrix(H, ctx))
+                        if has_rot
+                        else (w, H)
+                    )
+                )
+                totals["rotation"] += dt
+                dt, grid = timeit(lambda wr=wr: qt.freeze(wr, ctx, rotated=True))
+                totals["freeze"] += dt
 
             algorithm = algos.get(algo, **knobs)
             dt, state = timeit(lambda algorithm=algorithm, wr=wr, Hr=Hr: algorithm.prepare(wr, Hr))

@@ -74,6 +74,24 @@ def _codes(x: torch.Tensor) -> torch.Tensor:
     return _f32_to_floatx_unpacked(x.clamp(-F4_E2M1_MAX, F4_E2M1_MAX), 2, 1)
 
 
+def _e2m1_deq(x: torch.Tensor) -> torch.Tensor:
+    """Bit-exact branchless GPU FP4 E2M1 round-to-nearest-even (dequantized value).
+
+    Matches `_E2M1[_codes(x).long()]` across all 7 midpoints (ties to even:
+    0.25->0.0, 0.75->1.0, 1.25->1.0, 1.75->2.0, 2.5->2.0, 3.5->4.0, 5.0->4.0)
+    without host-to-device LUT copies or `_f32_to_floatx_unpacked`'s ~25 kernels.
+    """
+    ax = x.abs()
+    q = torch.where(ax > 0.25, 0.5, 0.0)
+    q = torch.where(ax >= 0.75, 1.0, q)
+    q = torch.where(ax > 1.25, 1.5, q)
+    q = torch.where(ax >= 1.75, 2.0, q)
+    q = torch.where(ax > 2.50, 3.0, q)
+    q = torch.where(ax >= 3.50, 4.0, q)
+    q = torch.where(ax > 5.00, 6.0, q)
+    return torch.copysign(q, x)
+
+
 @register
 class NVFP4(QuantType):
     name = "nvfp4"
@@ -92,29 +110,36 @@ class NVFP4(QuantType):
     def make_scale(self, w, ctx):
         return resolve(w, ctx.scale, F8_MAX * F4_MAX, self._qd)
 
-    def freeze(self, w, ctx):
+    def freeze(self, w, ctx, *, rotated: bool = False):
         """Tensor scale and per-16 fp8 block scales from the untouched weight."""
         s = self.make_scale(w, ctx).float()
-        return {"scale": s, "block_scale": _block_scales(w, s)}
+        bs = _block_scales(w, s)
+        total = s * bs[: w.shape[0]].float()
+        inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal())
+        return {"scale": s, "block_scale": bs, "_total": total, "_inv": inv}
 
     def grid_step(self, grid):
         # The grid is a dict now: without this the trust region would silently
         # turn off (base returns None for non-tensor grids).
         if not isinstance(grid, dict):
             return None
+        if "_total" in grid:
+            return float(grid["_total"].abs().mean())
         return float((grid["scale"].float() * grid["block_scale"].float()).abs().mean())
 
     def quantize_block(self, w, grid, col=None):
         if col is None:
             raise UnsupportedError("nvfp4: GPTQ needs the column index for its block")
-        # The block scales are stored padded to 16 rows; the column is not.
-        bs = grid["block_scale"][: w.shape[0], col // BLOCK].float()
+        b = col // BLOCK
+        if "_total" in grid and "_inv" in grid:
+            total = grid["_total"][:, b]
+            inv = grid["_inv"][:, b]
+            return _e2m1_deq(w.float() * inv) * total
+        # Fallback when a caller constructs the grid dict manually without cached reciprocals.
+        bs = grid["block_scale"][: w.shape[0], b].float()
         total = grid["scale"].float() * bs
-        zero = total == 0
-        safe = torch.where(zero, torch.ones_like(total), total)
-        x = torch.where(zero, torch.zeros_like(total), w.float() / safe)
-        lut = _E2M1.to(device=w.device, dtype=torch.float32)
-        return lut[_codes(x).long()] * total
+        inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal())
+        return _e2m1_deq(w.float() * inv) * total
 
     def _pack(self, w, s, block_scale) -> QuantizedTensor:
         """Pack the codes for values already on the frozen block grid."""

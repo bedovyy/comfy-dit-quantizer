@@ -4,20 +4,21 @@
 
 ```
 Phase 0  calibrate()
-  ComfyEnv: sys.path insertion, comfy.options.args_parsing=False
-  load_diffusion_model(src, model_options={"dtype": bf16})
+  cuda_env: set PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync before torch import
+  ComfyEnv: sys.path insertion, comfy.options.args_parsing=False, aimdo DynamicVRAM init
+  load_diffusion_model(src, dtype=compute_dtype)  # auto: fp32 ckpt -> fp32, bf16/quant -> bf16
   load_clip(path, CLIPType.<type>)
-  encode the negative and every prompt, then unload_clip()  # its VRAM is free for sampling
+  encode unique negative and prompts, then unload_clip()  # its VRAM is free for sampling
   HessianCollector.attach(model)          # forward_pre_hook
   for prompt in prompts:
       latent = empty_latent(model, resolution)
-      sample(model, positive, negative, latent, steps, seed,   # comfy.sample.sample
+      sample(model, positive, negative, latent, steps, seed,   # comfy.sample.sample (inference_mode)
              cfg, sampler, scheduler)
   H = collector.finish()                  # keep the accumulation device as-is → copy to CPU fp32
-  unload_all_models() + soft_empty_cache()
+  del model; env.unload()                 # aimdo prefetch/cast/VBAR cleanup + unload_all_models + soft_empty_cache
 
 Phase 1  quantize()
-  H is read layer by layer from the disk bundle onto the GPU
+  H is read once per layer from the disk bundle onto the GPU (reused for metrics)
 ```
 
 The accumulator **lives on the GPU when it fits `hooks.gpu_budget`**, otherwise it
@@ -114,19 +115,23 @@ This bug could also silently apply to ill-conditioned layers even in fp32.
 ## GPTQ
 
 ```python
-H += damp * mean(diag(H)) * I
-Hinv = cholesky_inverse(cholesky(H))
+# Upper-triangular factor U with U^T U = (H + damp * mean(diag(H)) * I)^-1,
+# computed via flip-Cholesky + in-place solve_triangular (fp32 first with fp64
+# fallback for bf16/fp16 weights; fp64 for fp32 weights or compute_dtype=fp32).
+U = hessian_factor(H, damp)
 for block of 128 columns:
     for j in block:
-        q  = qtype.quantize_block(col, scale)      # fixed scale
-        err = (col - q) / Hinv[j, j]
-        W1[:, j+1:] -= err ⊗ Hinv[j, j+1:]
+        q  = qtype.quantize_block(col, grid, at)   # fixed grid
+        err = (col - q) / U[j, j]
+        W1[:, j+1:] -= err ⊗ U[j, j+1:]
         W1[:, j] = q
+    if carry:
+        W[:, i1:] -= Err1 @ U[i0:i1, i1:]
 ```
 
-- The scale is fixed **before** the loop (`make_scale`). GPTQ only changes the codes.
-- Re-quantize via `quantize(..., scale=scale, prepared=True)` → idempotent.
-- convrot: `W ← W A`, `H ← Aᵀ H A`, then the same loop. `A = rotate_int8_convrot_weight(I)` (a ck public op; the rotation matrix is extracted by applying it to the identity — no Hadamard reimplementation).
+- The grid is fixed **before** the loop (`freeze`). GPTQ only changes the codes.
+- Re-quantize via `quantize(..., scale=grid, prepared=True)` → idempotent.
+- convrot: `W ← W A`, `H ← Aᵀ H A`, then the same loop. Because ConvRot is block-diagonal (`I_G ⊗ B` with `g=256`), `convrot_block(g)` caches only the single `g × g` block (256 KB) obtained by rotating an identity through `rotate_int8_convrot_weight` and applies `rotate_weight` / `rotate_matrix` in `O(K² g)` instead of materializing a dense `K × K` matrix.
 - ck 0.2.43 has `quantize_int8_convrot_weight` via the `TensorWiseINT8Layout(convrot=True)` path. There is no top-level export.
 
 ## Measured (Anima Turbo 1.2B, all 515 layers, 20 prompts × 4 steps, 384px)
@@ -488,13 +493,10 @@ The loop is not doing 159 ms of arithmetic. One column's quantize step costs
 dispatch. Multiply by 2048 columns and the layer spends most of its time telling
 the GPU what to do rather than doing it.
 
-Two easy wins, both measurable in isolation:
+Two easy wins (now implemented in Phase 1):
 
-- `cholesky_inverse` runs 12x slower in float64 than float32 (17.5 vs 1.5 ms),
-  and the inverse is only done in double for stability. Keeping a float32
-  attempt with a float64 retry on failure keeps the guard and drops most of it.
-- gptaq's `correction` builds two 2048-cubed products in float64: 23 ms, against
-  0.61 ms in float32.
+- **Flip-Cholesky + FP32-first with FP64 fallback**: `hessian_factor` computes `U = J L_rev⁻¹ J` (`L_rev L_revᵀ = J H J`) via one `cholesky_ex` + in-place `solve_triangular` instead of three dense steps, running in FP32 at base damping first for BF16/FP16 weights with automatic FP64 fallback (FP32 weights and `compute_dtype: fp32` stay on FP64 directly). Peak factorization VRAM drops from `~51 × K²` to `~13 × K²` (FP32) or `~24 × K²` (FP64).
+- **GPTAQ `correction` in FP32** (with FP64 for FP32 weights, `compute_dtype: fp32`, or non-finite fallback), plus **block-diagonal ConvRot** (`256×256` block, single weight rotation), **blocked LDLQ** (`block=128` BLAS-3 `addmm_`, host permutation list), and **precomputed block scales / branchless GPU E2M1** for NVFP4/MXFP8/W4A8.
 
 The big one is the loop itself: a kernel that walks the columns inside one
 launch, parallel over output rows, would replace ~16k launches with one. That is

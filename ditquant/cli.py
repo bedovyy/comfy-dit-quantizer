@@ -90,6 +90,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="bundle storage dtype (overrides calibration.hessian_dtype)",
     )
     p.add_argument(
+        "--compute-dtype",
+        choices=["auto", "fp32", "bf16"],
+        help="compute precision for FP32 layers and Hessian math (auto | fp32 | bf16; "
+             "auto keeps FP32 layers in FP32/FP64 and uses fast FP32 Cholesky for BF16/FP16)",
+    )
+    p.add_argument(
         "--hessian-dir",
         metavar="DIR",
         help="directory of calibration bundles: reuse the one this run's settings "
@@ -176,6 +182,8 @@ def _calibration_overrides(cfg, args):
         cal.pop("hessian_dir", None)
     if args.hessian_dtype:
         cal["hessian_dtype"] = args.hessian_dtype
+    if args.compute_dtype:
+        cal["compute_dtype"] = args.compute_dtype
     if args.calibration_groups is not None:
         cal["groups"] = args.calibration_groups
     return cal if cal != before else None
@@ -286,6 +294,9 @@ def _fail_under(text: str) -> tuple[str, float]:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    from .cuda_env import configure_cuda_allocator
+
+    configure_cuda_allocator()
     from .config import ConfigError
     from .quant_type import UnsupportedError
 

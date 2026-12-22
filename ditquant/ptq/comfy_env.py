@@ -2,13 +2,49 @@
 from __future__ import annotations
 
 import atexit
+import gc
 import importlib
 import sys
 from pathlib import Path
 
 import torch
 
-from .. import paths
+from .. import memory, paths
+
+
+def _checkpoint_dominant_dtype(path: str | Path) -> str | None:
+    """Return 'fp32', 'fp16', 'bf16', or None from a safetensors header.
+
+    Quantized checkpoints (carrying `.comfy_quant` or `_quantization_metadata`)
+    return None so they stay on ComfyUI's default bf16 compute path.
+    """
+    p = Path(path)
+    if p.suffix.lower() != ".safetensors" or not p.is_file():
+        return None
+    try:
+        raw_header = memory._read_json_header(p)
+    except (OSError, ValueError):
+        return None
+    meta = raw_header.get("__metadata__")
+    if isinstance(meta, dict) and "_quantization_metadata" in meta:
+        return None
+    counts = {"F32": 0, "BF16": 0, "F16": 0}
+    for name, info in raw_header.items():
+        if name == "__metadata__" or not isinstance(info, dict):
+            continue
+        if name.endswith(".comfy_quant"):
+            return None
+        dt = str(info.get("dtype", ""))
+        if dt in counts and len(info.get("shape", ())) >= 2:
+            start, end = info.get("data_offsets", (0, 0))
+            counts[dt] += max(0, int(end) - int(start))
+    total = sum(counts.values())
+    if total == 0:
+        return None
+    best = max(counts, key=counts.__getitem__)
+    if counts[best] * 2 <= total:
+        return None
+    return {"F32": "fp32", "BF16": "bf16", "F16": "fp16"}[best]
 
 
 def _mute_aimdo_log() -> None:
@@ -125,6 +161,13 @@ class ComfyEnv:
 
     def __exit__(self, *exc):
         self.unload()
+        try:
+            import comfy_aimdo.host_buffer as hb
+
+            if getattr(hb, "lib", None) is not None:
+                hb.cleanup_file_reader()
+        except Exception:
+            pass
         if str(self.path) in sys.path:
             sys.path.remove(str(self.path))
         return False
@@ -151,12 +194,36 @@ class ComfyEnv:
         return paths.resolve_model(value, self.path, kind, folders)
 
     # -- loading -----------------------------------------------------------
-    def load_diffusion_model(self, path: str | Path, dtype=torch.bfloat16):
+    def load_diffusion_model(
+        self,
+        path: str | Path,
+        dtype: torch.dtype | str | None = "auto",
+        *,
+        quiet: bool = False,
+    ):
         import comfy.sd
 
-        return comfy.sd.load_diffusion_model(
-            str(self.resolve("diffusion", path)), model_options={"dtype": dtype}
-        )
+        resolved = self.resolve("diffusion", path)
+        if isinstance(dtype, str):
+            dom = _checkpoint_dominant_dtype(resolved)
+            if dtype == "bf16":
+                if dom == "fp32" and not quiet:
+                    print(
+                        f"warning: {resolved.name} is an FP32 checkpoint; loading in bf16 "
+                        "(compute_dtype=bf16) may introduce precision loss",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                load_dtype: torch.dtype | None = torch.bfloat16
+            elif dtype in ("auto", "fp32"):
+                load_dtype = torch.float32 if dom == "fp32" else torch.bfloat16
+            else:
+                raise ValueError(f"unknown compute dtype {dtype!r}")
+        else:
+            load_dtype = dtype
+
+        opts = {"dtype": load_dtype} if load_dtype is not None else {}
+        return comfy.sd.load_diffusion_model(str(resolved), model_options=opts)
 
     def load_clip(self, path: str | Path, clip_type: str):
         import comfy.sd
@@ -180,7 +247,50 @@ class ComfyEnv:
         return self._cm.get_torch_device()
 
     def unload(self) -> None:
+        # Mirror ComfyUI execution.py post-node cleanup so comfy-aimdo cast
+        # buffers, prefetch queues, dynamic pin flags and VBAR watermark limits
+        # are released instead of lingering until interpreter exit.
+        try:
+            import comfy.memory_management as mm
+
+            aimdo_on = bool(getattr(mm, "aimdo_enabled", False))
+        except Exception:
+            aimdo_on = False
+        if aimdo_on:
+            try:
+                import comfy.model_prefetch as mp_pref
+
+                mp_pref.cleanup_prefetch_queues()
+            except Exception:
+                pass
+            if hasattr(self._cm, "reset_cast_buffers"):
+                try:
+                    self._cm.reset_cast_buffers()
+                except Exception:
+                    pass
+            if hasattr(self._cm, "loaded_models"):
+                try:
+                    for m in self._cm.loaded_models():
+                        if m is not None and getattr(m, "is_dynamic", lambda: False)():
+                            pins = getattr(getattr(m, "model", None), "dynamic_pins", None)
+                            if isinstance(pins, dict) and m.load_device in pins:
+                                pins[m.load_device]["active"] = False
+                except Exception:
+                    pass
+            try:
+                import comfy_aimdo.model_vbar as mv
+
+                if getattr(mv, "lib", None) is not None:
+                    mv.vbars_reset_watermark_limits()
+            except Exception:
+                pass
+        if hasattr(self._cm, "cleanup_ephemeral_models"):
+            try:
+                self._cm.cleanup_ephemeral_models()
+            except Exception:
+                pass
         self._cm.unload_all_models()
+        gc.collect()
         self._cm.soft_empty_cache()
 
     def unload_clip(self, clip) -> None:

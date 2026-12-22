@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import torch
 
-from .base import Algorithm, hessian_factor
+from .base import Algorithm, hessian_factor, use_fp64_factor
 
 
 def _loop(
@@ -18,24 +18,31 @@ def _loop(
     grid,
     block: int,
     carry: bool,
-    index: torch.Tensor | None = None,
+    index: torch.Tensor | list[int] | None = None,
 ) -> torch.Tensor:
     k = W.shape[1]
+    # Convert permutation to a Python list once on the host so `index[i]` does
+    # not force a GPU-CPU synchronization on every column.
+    idx = None if index is None else (index.tolist() if torch.is_tensor(index) else list(index))
+    U = U.to(device=W.device, dtype=W.dtype)
     for i0 in range(0, k, block):
         i1 = min(i0 + block, k)
+        m = i1 - i0
         W1 = W[:, i0:i1].clone()
-        Err1 = torch.zeros_like(W1)
+        Err1 = torch.empty_like(W1)
         U1 = U[i0:i1, i0:i1]
-        for j in range(i1 - i0):
+        U1_diag = U1.diagonal().clamp_min(1e-8)
+        for j in range(m):
             col = W1[:, j]
             # With act-order the loop runs in a permuted column space, so the
             # index handed to the format has to be the original column: a
             # per-column scale must not move with the permutation.
-            at = (i0 + j) if index is None else int(index[i0 + j])
+            at = (i0 + j) if idx is None else idx[i0 + j]
             q = qtype.quantize_block(col, grid, at)
-            Err1[:, j] = (col - q) / U1[j, j].clamp_min(1e-8)
-            if j + 1 < i1 - i0:
-                W1[:, j + 1 :] -= Err1[:, j].unsqueeze(1) * U1[j, j + 1 :].unsqueeze(0)
+            err = (col - q) / U1_diag[j]
+            Err1[:, j] = err
+            if j + 1 < m:
+                W1[:, j + 1 :].addmm_(err.unsqueeze(1), U1[j : j + 1, j + 1 :], alpha=-1.0)
             W1[:, j] = q
         W[:, i0:i1] = W1
         # The block's error also belongs to every column after it; without this
@@ -46,7 +53,7 @@ def _loop(
         # factor it is worth +1.42 dB at asym_w4a8_int8 (25/32 prompts, p=0.002) and
         # +0.62 dB at w4a4, and it is what llm-compressor's `bmm` term does.
         if carry and i1 < k:
-            W[:, i1:] -= Err1 @ U[i0:i1, i1:]
+            W[:, i1:].addmm_(Err1, U[i0:i1, i1:], alpha=-1.0)
     return W
 
 
@@ -55,12 +62,19 @@ class GPTQ(Algorithm):
     family = "gptq"
 
     def __init__(
-        self, *, block: int = 128, damp: float = 0.01, carry: bool = True, actorder: bool = False
+        self,
+        *,
+        block: int = 128,
+        damp: float = 0.01,
+        carry: bool = True,
+        actorder: bool = False,
+        compute_dtype: str = "auto",
     ):
         self.block = block
         self.damp = damp
         self.carry = carry
         self.actorder = actorder
+        self.compute_dtype = compute_dtype
 
     def prepare(self, w, H, extra=None):
         k = w.shape[1]
@@ -74,7 +88,8 @@ class GPTQ(Algorithm):
             # this on by default; GPTQModel keeps it off.
             perm = torch.argsort(torch.diagonal(H), descending=True)
             H = H[perm][:, perm]
-        return hessian_factor(H.double(), self.damp), perm
+        fp64 = use_fp64_factor(w.dtype, self.compute_dtype)
+        return hessian_factor(H, self.damp, force_fp64=fp64), perm
 
     def run(self, w, grid, qtype, state):
         U, perm = state
@@ -98,11 +113,12 @@ def gptq(
     damp: float = 0.01,
     carry: bool = True,
     quiet: bool = False,
+    compute_dtype: str = "auto",
 ) -> torch.Tensor:
     """One-shot GPTQ: the class above, prepare and run in one call."""
     W = w.detach().float().clone()
     k = W.shape[1]
     if H.shape != (k, k):
         raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
-    U = hessian_factor(H.double(), damp)
+    U = hessian_factor(H, damp, force_fp64=use_fp64_factor(w.dtype, compute_dtype))
     return _loop(W, U, qtype, grid, block, carry).to(w.dtype)

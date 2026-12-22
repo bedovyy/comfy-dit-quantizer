@@ -43,6 +43,7 @@ model on real prompts and records the second moment of each linear layer's input
 | `--per-block N` | Prompts per block in sequential mode. Overrides `calibration.sequential.per_block`; default: all prompts in the resolved prompt file (auto). |
 | `--calibrate-only` | collect the Hessians, write nothing but the bundle: the base bundle when the config needs it and it is missing, the extras overlay when the config names layers past the base set; a bundle that already exists is verified. Takes `CONFIG SRC` and no DST, and needs `--hessian-dir`. |
 | `--hessian-dtype {fp16,fp32}` | bundle storage. Overrides `calibration.hessian_dtype`; `fp32` doubles the file. |
+| `--compute-dtype {auto,fp32,bf16}` | compute precision for FP32 layers/models and Hessian math (overrides `calibration.compute_dtype`). `auto` (default) preserves FP32 checkpoints and layers while using fast FP32 Cholesky with FP64 fallback for BF16/FP16 layers; `bf16` downcasts FP32 models/layers with a warning. |
 | `--hessian-dir DIR` | directory of bundles: reuse the base bundle this run's calibration settings name (and its overlay for layers the config names past the base set), measure what is missing. Overrides `calibration.global.hessian_dir`. |
 | `-g, --calibration-groups N` | split calibration into N passes. Default is automatic when the Hessians fit in neither VRAM nor RAM. |
 | `--prompts FILE` | calibration prompts: a text file, one per line. Blank lines and `#` comments are skipped. |

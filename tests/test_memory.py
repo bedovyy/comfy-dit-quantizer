@@ -128,10 +128,40 @@ def test_a_larger_k_raises_the_estimate(tmp_path):
     est_big = memory.estimate_memory(cfg, [str(big)], Plan(cfg))
     assert est_big.k_max == 8192
     assert est_small.k_max == 64
-    # phase-1 float64 buffers: 48 * k^2 dominate once k is large
-    assert est_big.vram_est >= 48 * 8192 * 8192
+    # phase-1 buffers scale with k^2 (`PHASE1_BYTES_PER_K2 * k^2` for bf16/fp16)
+    assert est_big.vram_est >= memory.PHASE1_BYTES_PER_K2 * 8192 * 8192
     assert est_big.ram_est > est_small.ram_est
     assert est_big.vram_est > est_small.vram_est
+
+
+def test_fp32_layers_or_compute_dtype_fp32_use_fp64_phase1_bound(tmp_path):
+    fp32_src = _model(tmp_path, "fp32.safetensors", tensors={
+        "blocks.0.mlp.layer1.weight": torch.zeros(16, 64, dtype=torch.float32),
+    })
+    bf16_src = _model(tmp_path, "bf16.safetensors")
+    hdir = tmp_path / "hess"
+    hdir.mkdir()
+    from ditquant.ptq import calibration
+
+    cfg_auto = _cfg(algorithm="gptq")
+    for src, want_mult in ((bf16_src, memory.PHASE1_BYTES_PER_K2),
+                           (fp32_src, memory.PHASE1_FP64_BYTES_PER_K2)):
+        ident = calibration.bundle_identity(cfg_auto, str(src))
+        calibration.bundle_path(hdir, ident).write_bytes(b"")
+        est = memory.estimate_memory(cfg_auto, [str(src)], Plan(cfg_auto), hessian_dir=str(hdir))
+        assert est.vram_est == want_mult * 64 * 64
+
+    cfg_fp32 = _cfg(algorithm="gptq", calibration={"compute_dtype": "fp32"})
+    ident_fp32 = calibration.bundle_identity(cfg_fp32, str(bf16_src))
+    calibration.bundle_path(hdir, ident_fp32).write_bytes(b"")
+    est_fp32 = memory.estimate_memory(cfg_fp32, [str(bf16_src)], Plan(cfg_fp32), hessian_dir=str(hdir))
+    assert est_fp32.vram_est == memory.PHASE1_FP64_BYTES_PER_K2 * 64 * 64
+
+    cfg_bf16 = _cfg(algorithm="gptq", calibration={"compute_dtype": "bf16"})
+    ident_bf16 = calibration.bundle_identity(cfg_bf16, str(fp32_src))
+    calibration.bundle_path(hdir, ident_bf16).write_bytes(b"")
+    est_bf16 = memory.estimate_memory(cfg_bf16, [str(fp32_src)], Plan(cfg_bf16), hessian_dir=str(hdir))
+    assert est_bf16.vram_est == memory.PHASE1_BYTES_PER_K2 * 64 * 64
 
 
 def test_a_cached_bundle_skips_the_calibration_terms(tmp_path):
@@ -148,7 +178,7 @@ def test_a_cached_bundle_skips_the_calibration_terms(tmp_path):
     uncached = memory.estimate_memory(cfg, [str(src)], plan)
     cached = memory.estimate_memory(cfg, [str(src)], plan, hessian_dir=str(hdir))
     assert cached.n_passes == 0
-    assert cached.vram_est == 48 * 64 * 64
+    assert cached.vram_est == memory.PHASE1_BYTES_PER_K2 * 64 * 64
     assert cached.ram_est == 3616 + 4 * 64 * 64
     assert cached.vram_est < uncached.vram_est
     assert cached.ram_est < uncached.ram_est

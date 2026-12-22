@@ -107,21 +107,23 @@ def _run(w, H, *, policy, algo, scale, block, damp, alpha, carry, actorder, trus
     if qtype.algo_block:
         # Keep the error feedback inside one scale group, as the pipeline does.
         block = min(block, qtype.algo_block)
-    grid = qtype.freeze(w, ctx)
-    a = qtype.rotation(w.shape[1], ctx)
-    wr, Hr = w, H.float()
-    if a is not None:
-        a = a.to(w.device)
-        wr = w @ a.to(w.dtype)
-        Hr = a.T.float() @ Hr @ a.float()
+    has_rot = qtype.rotation_block_size(ctx) is not None or qtype.rotation(w.shape[1], ctx) is not None
+    if qtype.freeze_needs_unrotated:
+        grid = qtype.freeze(w, ctx)
+        wr = qtype.rotate_weight(w, ctx) if has_rot else w
+    else:
+        wr = qtype.rotate_weight(w, ctx) if has_rot else w
+        grid = qtype.freeze(wr, ctx, rotated=True)
+    Hr = qtype.rotate_matrix(H.float(), ctx) if has_rot else H.float()
     algorithm = algos.get(
         algo, block=block, damp=damp, alpha=alpha,
         carry=carry, actorder=actorder, trust=trust,
     )
     state = algorithm.prepare(wr, Hr, None)
     out = algorithm.run(wr, grid, qtype, state)
-    if a is not None:
-        out = (out.float() @ a.T.float()).to(w.dtype)
+    if has_rot:
+        # ConvRot is symmetric orthogonal (A = A^T = A^-1), so rotate_weight maps back.
+        out = qtype.rotate_weight(out.float(), ctx).to(w.dtype)
     return out
 
 

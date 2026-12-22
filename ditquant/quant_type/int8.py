@@ -45,6 +45,9 @@ class Int8Tensorwise(QuantType):
         # The rotation already flattens the outliers, so clip almost nothing.
         return 0.999995 if self._convrot(ctx) else 0.99999
 
+    def rotation_block_size(self, ctx):
+        return self._gs(ctx) if self._convrot(ctx) else None
+
     def rotation(self, k, ctx):
         if not self._convrot(ctx):
             return None
@@ -106,8 +109,7 @@ class Int8Tensorwise(QuantType):
                 q, params = TensorWiseINT8Layout.quantize(w, scale=self.make_scale(w, ctx))
             return QuantizedTensor(q, "TensorWiseINT8Layout", params)
         if self._convrot(ctx):
-            a = self.rotation(w.shape[1], ctx)
-            w = w @ a.to(w.device, w.dtype)
+            w = self.rotate_weight(w, ctx)
         s = self.make_scale(w, ctx) if scale is None else scale
         return self._local(w, s, ctx)
 

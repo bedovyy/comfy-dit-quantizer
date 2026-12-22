@@ -7,7 +7,6 @@ up paired with a manifest from a different run.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import struct
@@ -17,6 +16,8 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
+
+from ..provenance import file_sha16  # noqa: F401 (re-exported for callers)
 
 MANIFEST_KEY = "ditquant"
 SUFFIX = ".safetensors"
@@ -195,12 +196,3 @@ class Overlay:
         if self.extra is not None:
             out.update(self.extra.keys())
         return sorted(out)
-
-
-def file_sha16(path: str | Path) -> str:
-    """Content identity of a checkpoint: a name can be changed, its bytes cannot."""
-    h = hashlib.sha256()
-    with Path(path).open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()[:16]

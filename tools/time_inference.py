@@ -20,9 +20,13 @@ import sys
 import time
 from pathlib import Path
 
-import torch
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ditquant.cuda_env import configure_cuda_allocator  # noqa: E402
+
+configure_cuda_allocator()
+
+import torch  # noqa: E402
 
 from tools.compare_latents import inherited_model_facts, load_spec  # noqa: E402
 from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
@@ -37,15 +41,16 @@ def _sync() -> None:
 
 
 def timed_sample(model, positive, negative, s: dict, callback=None) -> float:
-    latent = inputs.empty_latent(model, (s["width"], s["height"]))
-    _sync()
-    started = time.perf_counter()
-    inputs.sample(
-        model, positive, negative, latent, s["steps"], s["seed"],
-        cfg=s["cfg"], sampler=s["sampler"], callback=callback, disable_pbar=True,
-    )
-    _sync()
-    return time.perf_counter() - started
+    with torch.inference_mode():
+        latent = inputs.empty_latent(model, (s["width"], s["height"]))
+        _sync()
+        started = time.perf_counter()
+        inputs.sample(
+            model, positive, negative, latent, s["steps"], s["seed"],
+            cfg=s["cfg"], sampler=s["sampler"], callback=callback, disable_pbar=True,
+        )
+        _sync()
+        return time.perf_counter() - started
 
 
 def main(argv=None) -> int:

@@ -64,8 +64,10 @@ CALIBRATION_KEYS = {
     "trust",
     "rtn_frozen",
     "hessian_dtype",
+    "compute_dtype",
 }
 CALIBRATION_MODES = ("sequential", "global")
+COMPUTE_DTYPES = ("auto", "fp32", "bf16")
 
 # Two keys belong to one mode only: `sequential` measures its own Hessians block
 # by block so it has no bundle directory, and `global` runs one pass so it has
@@ -102,6 +104,7 @@ CALIBRATION_DEFAULTS = {
     "trust": True,
     "rtn_frozen": False,
     "hessian_dtype": "fp16",
+    "compute_dtype": "auto",
 }
 
 # Embedding tables are not Linear: ComfyUI keeps them out of the quantized path,
@@ -269,6 +272,11 @@ def _check_calibration(cal) -> None:
     dtype = cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"])
     if dtype not in ("fp16", "fp32"):
         raise ConfigError(f"calibration.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']")
+    compute_dtype = cal.get("compute_dtype", CALIBRATION_DEFAULTS["compute_dtype"])
+    if compute_dtype not in COMPUTE_DTYPES:
+        raise ConfigError(
+            f"calibration.compute_dtype: {compute_dtype!r} not in {list(COMPUTE_DTYPES)}"
+        )
     clip = cal.get("clip")
     if clip is not None:
         if not isinstance(clip, dict):

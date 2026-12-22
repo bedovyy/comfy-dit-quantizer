@@ -6,6 +6,7 @@
 quantize.py            entry point (repo root, backward compatible)
 ditquant/
   cli.py               argparse → config → pipeline (--help works without torch)
+  cuda_env.py          pre-torch `backend:cudaMallocAsync` configuration (torch-free)
   catalog.py           policy/algorithm/scale/dtype names only (torch-free)
   config.py            YAML/JSON loading, schema validation, Config/Rule
   policy.py            layer name → (QuantType, QuantContext). first match
@@ -34,7 +35,7 @@ ditquant/
     inputs.py          empty_latent / sample / encode (via comfy.sample)
     hooks.py           forward_pre_hook → H accumulation (GPU when it fits,
                        else host chunks); NativeCapture for gptaq's X_ref
-    hessian.py         bundle save/load, cache key
+    hessian.py         bundle save/load, triangle pack/unpack (Overlay, Bundle)
     stages.py          gptaq dependency-stage inference (arch yaml or probe)
     progress.py        progress lines / tqdm bars
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
@@ -81,12 +82,15 @@ class QuantType:
     def check_options(ctx)                  # unknown option key / wrong type → UnsupportedError
     def block_limit(ctx) -> int | None      # algo_block, or the option-derived group size
     def make_scale(w, ctx) -> Tensor        # scalar or [N,1]
-    def freeze(w, ctx) -> grid              # freeze the grid before the loop (default: make_scale)
+    def freeze(w, ctx, *, rotated=False) -> grid  # freeze the grid before the loop
     def quantize_block(w, grid, col=None) -> Tensor  # one column, fixed grid
     def quantize(w, ctx, *, scale=None, prepared=False) -> QuantizedTensor
     def grid_step(grid) -> float | None     # actual step size used by the trust region
     def refit_channel(w, wq, H) -> (Tensor, Tensor) | None  # absorb the fp32 channel scale
-    def rotation(k, ctx) -> Tensor | None   # convrot family only
+    def rotation_block_size(ctx) -> int | None  # block-diagonal ConvRot block size, or None
+    def rotation(k, ctx) -> Tensor | None   # dense K x K matrix (compat / inspection)
+    def rotate_weight(w, ctx) -> Tensor     # O(N*K*g) block-diagonal rotation
+    def rotate_matrix(m, ctx) -> Tensor     # O(K^2*g) block-diagonal A^T M A
     def comfy_conf(qt) -> dict
     def state_dict(qt, prefix) -> dict      # key convention owned by ck
     @classmethod load(prefix, get, conf) -> Tensor   # --requantize
@@ -118,7 +122,7 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 | `mxfp8` + `scale: mse` | validation error ("block scale is decided by the kernel") |
 | offline format | validation error (with reason) |
 | `asym_w4a8_int8` + `options.symmetric: false` | validation error (ComfyUI does not use correction) |
-| K not divisible by the rotation group (256) | runtime error (includes layer name) |
+| K not divisible by the rotation group (256) | kept in original precision by `supports_shape` gate (`UnsupportedError` if invoked directly) |
 | 3D tensor / non-quantizable dtype | keep original + one warning |
 | already-quantized input (no `--requantize`) | error |
 

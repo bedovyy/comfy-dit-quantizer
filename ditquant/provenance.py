@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from . import __version__
@@ -48,17 +50,29 @@ def attention() -> str | None:
     return _ATTENTION.get(name, name)
 
 
+@lru_cache(maxsize=256)
+def _sha16_cached(realpath: str, size: int, mtime_ns: int) -> str:
+    h = hashlib.sha256()
+    with open(realpath, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def file_sha16(path: str | Path) -> str:
+    """Content identity of a file (first 16 hex chars of SHA-256), cached by stat."""
+    p = Path(path)
+    st = p.stat()
+    return _sha16_cached(os.path.realpath(p), st.st_size, st.st_mtime_ns)
+
+
 def _sha16(path: str | Path | None) -> str | None:
     if not path:
         return None
     p = Path(path)
     if not p.is_file():
         return None
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()[:16]
+    return file_sha16(p)
 
 
 def _file(path: str | Path | None) -> dict | None:
@@ -121,6 +135,7 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                     "carry": cal.get("carry"),
                     "trust": cal.get("trust"),
                     "hessian_dtype": cal.get("hessian_dtype"),
+                    "compute_dtype": cal.get("compute_dtype"),
                     "alpha": cal.get("alpha"),
                 },
                 **({"extra": extra} if extra else {}),

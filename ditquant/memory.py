@@ -22,6 +22,13 @@ GIB = 1 << 30
 #: safetensors dtypes the pipeline quantizes (QUANT_DTYPES: bf16/fp16/fp32)
 _QUANT_DTYPES = frozenset({"BF16", "F16", "F32"})
 
+#: Conservative phase-1 Hessian factorization VRAM per K^2 element:
+#: flip-Cholesky + in-place solve_triangular measures ~13*K^2 in fp32 (default
+#: for bf16/fp16 weights) and ~24*K^2 in fp64 (for fp32 weights or
+#: compute_dtype=fp32), plus H/Hr headroom.
+PHASE1_BYTES_PER_K2 = 20
+PHASE1_FP64_BYTES_PER_K2 = 28
+
 
 def _gib(v: int | None) -> float | None:
     return None if v is None else round(v / GIB, 2)
@@ -343,10 +350,12 @@ def estimate_memory(
 
     Deterministic parts: tensor bytes from the safetensors header, the Hessian
     accumulators (4 * sum k^2 per pass, split like `calibration._passes`), the
-    phase-1 float64 Cholesky buffers (48 * k_max^2), the triangle index cache
-    (4 * k_max^2) and the output assembly buffer. The sampling pass gets a
-    fixed activation margin by resolution; DynamicVRAM cannot be detected before
-    ComfyUI loads, so weights are assumed resident (conservative).
+    phase-1 Cholesky buffers (`PHASE1_BYTES_PER_K2 * k_max^2` for fp32 or
+    `PHASE1_FP64_BYTES_PER_K2 * k_max^2` when fp64 factorization is selected),
+    the triangle index cache (4 * k_max^2) and the output assembly buffer. The
+    sampling pass gets a fixed activation margin by resolution; DynamicVRAM
+    cannot be detected before ComfyUI loads, so weights are assumed resident
+    (conservative).
     """
     from .config import calibration_settings
     from .selection import quantizable, rejected
@@ -414,6 +423,14 @@ def estimate_memory(
     margin = _activation_margin(resolution)
     notes.append(f"activation margin {margin / GIB:.1f} GiB at {resolution} px")
 
+    compute_dtype = str(cal.get("compute_dtype", "auto"))
+    has_fp32_cal = any(layers[layer][1] == "F32" for layer in calibrated)
+    phase1_mult = (
+        PHASE1_FP64_BYTES_PER_K2
+        if (compute_dtype == "fp32" or (compute_dtype == "auto" and has_fp32_cal))
+        else PHASE1_BYTES_PER_K2
+    )
+
     if mode == "sequential":
         group_sum: dict[str, int] = {}
         group_k: dict[str, int] = {}
@@ -423,7 +440,7 @@ def estimate_memory(
             group_k[key] = group_k.get(key, 0) + shape[-1]
         max_group = max(group_sum.values(), default=0)
         sum_k2 = sum(group_sum.values())
-        phase1 = 48 * k_max * k_max
+        phase1 = phase1_mult * k_max * k_max
         vram = max((0 if dynamic else model_bytes) + 4 * max_group + margin, phase1)
         ram = model_bytes + 4 * max_group
         if needs_delta:
@@ -466,7 +483,7 @@ def estimate_memory(
     extras = {layer: shape for layer, shape in calibrated.items() if layer not in base}
     sum_k2 = sum(s[-1] * s[-1] for s in base.values()) + sum(s[-1] * s[-1] for s in extras.values())
     k_max = max([k_max] + [s[-1] for s in base.values()] + [s[-1] for s in extras.values()])
-    phase1 = 48 * k_max * k_max
+    phase1 = phase1_mult * k_max * k_max
     index_cache = 4 * k_max * k_max
 
     cached = _bundle_hit(cfg, srcs[0], hessian_dir) if hessian_dir else False
@@ -503,7 +520,7 @@ def estimate_memory(
         )
     vram = max(calib_vram, phase1)
     ram = model_bytes + hess_host + index_cache
-    notes.append(f"phase-1 buffers 48*k_max^2 = {phase1 / GIB:.1f} GiB (k_max={k_max})")
+    notes.append(f"phase-1 buffers {phase1_mult}*k_max^2 = {phase1 / GIB:.1f} GiB (k_max={k_max})")
     return MemoryEstimate(
         mode="global",
         vram_est=vram,

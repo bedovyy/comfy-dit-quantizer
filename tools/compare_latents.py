@@ -35,9 +35,13 @@ import sys
 import time
 from pathlib import Path
 
-import torch
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ditquant.cuda_env import configure_cuda_allocator  # noqa: E402
+
+configure_cuda_allocator()
+
+import torch  # noqa: E402
 
 from ditquant.ptq import inputs, progress  # noqa: E402
 from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
@@ -227,44 +231,70 @@ def _decode(vae, latent: torch.Tensor, device) -> torch.Tensor:
     with nothing else loaded. ComfyUI's own tiled retry inside VAE.decode()
     fails there because the failed attempt's tensors are still alive inside the
     exception; let the frame go first, then decode in tiles.
+
+    Once a given `(vae, latent.shape)` hits OOM, tiled mode is latched on the
+    VAE instance so subsequent images skip the doomed untiled attempt.
     """
-    lat = latent.to(device)
-    try:
-        pixels = vae.decode(lat)
-    except torch.OutOfMemoryError:
-        pixels = None
-    if pixels is None:
-        gc.collect()
-        torch.cuda.empty_cache()
-        pixels = vae.decode_tiled(lat, tile_x=64, tile_y=64, overlap=16)
-    return pixels
+    shape = tuple(latent.shape)
+    tiled_shapes = getattr(vae, "_ditquant_tiled_shapes", None)
+    if tiled_shapes is None:
+        tiled_shapes = set()
+        try:
+            setattr(vae, "_ditquant_tiled_shapes", tiled_shapes)
+        except Exception:
+            pass
+    with torch.inference_mode():
+        lat = latent.to(device)
+        if shape in tiled_shapes:
+            return vae.decode_tiled(lat, tile_x=64, tile_y=64, overlap=16)
+        try:
+            pixels = vae.decode(lat)
+        except torch.OutOfMemoryError:
+            pixels = None
+        if pixels is None:
+            tiled_shapes.add(shape)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            pixels = vae.decode_tiled(lat, tile_x=64, tile_y=64, overlap=16)
+        return pixels
 
 
-def save_png(vae, latent: torch.Tensor, path: Path, device) -> None:
+def _save_pixels_png(pixels: torch.Tensor, path: Path) -> None:
+    """Write a decoded [1, 3, H, W] (or BHWC) float tensor in [0, 1] to PNG."""
     from PIL import Image
 
-    pixels = _decode(vae, latent, device)
-    array = (pixels.clamp(0, 1).cpu() * 255.0).round().to(torch.uint8).numpy()
+    t = pixels.detach().clamp(0, 1)
+    if t.ndim == 4 and t.shape[1] in (3, 4) and t.shape[-1] not in (3, 4):
+        t = t.permute(0, 2, 3, 1)
+    array = (t.cpu() * 255.0).round().to(torch.uint8).numpy()
     while array.ndim > 3:  # video latents decode to [B, T, H, W, C]; keep the first frame
         array = array[0]
     Image.fromarray(array).save(path)
 
 
-def decode_pixels(vae, latent: torch.Tensor, device) -> torch.Tensor:
-    """VAE-decode one latent to [1, 3, H, W] in [0, 1].
-
-    ComfyUI's VAE decodes to channels-last, which is what save_png hands to PIL;
-    the metrics below want channels-first, and a silent [1, 1024, 1024, 3] reads
-    as 1024 channels of three pixels.
-    """
+def save_png(vae, latent: torch.Tensor, path: Path, device) -> None:
     pixels = _decode(vae, latent, device)
-    if pixels.ndim == 5:  # [B, T, H, W, C]: the first frame, as save_png keeps
-        pixels = pixels[:, 0]
-    if pixels.ndim == 3:  # [H, W, C]
-        pixels = pixels[None]
-    if pixels.shape[-1] in (3, 4) and pixels.shape[1] not in (3, 4):
-        pixels = pixels[..., :3].permute(0, 3, 1, 2)
-    return pixels.clamp(0, 1).float()
+    _save_pixels_png(pixels, path)
+
+
+def decode_pixels(vae, latent: torch.Tensor, device) -> torch.Tensor:
+    """VAE-decode one latent to [1, 3, H, W] in [0, 1] on *device*.
+
+    ComfyUI's VAE decodes to channels-last on `vae.output_device` (CPU), which
+    is what save_png hands to PIL; the metrics below want channels-first on
+    *device* (GPU when available), and a silent [1, 1024, 1024, 3] reads as
+    1024 channels of three pixels.
+    """
+    with torch.inference_mode():
+        pixels = _decode(vae, latent, device)
+        if pixels.ndim == 5:  # [B, T, H, W, C]: the first frame, as save_png keeps
+            pixels = pixels[:, 0]
+        if pixels.ndim == 3:  # [H, W, C]
+            pixels = pixels[None]
+        if pixels.shape[-1] in (3, 4) and pixels.shape[1] not in (3, 4):
+            pixels = pixels[..., :3].permute(0, 3, 1, 2)
+        return pixels.to(device=device, dtype=torch.float32, non_blocking=True).clamp_(0, 1)
 
 
 def perceptual_available() -> tuple[bool, str]:
@@ -325,16 +355,44 @@ def build_pixel_metrics(keys, device) -> dict:
     return fns
 
 
+def _build_pixel_metrics_with_fallback(
+    keys: list[str], device
+) -> tuple[list[str], dict]:
+    """Build pixel metrics once on *device*, dropping lpips/dists if unavailable.
+
+    Avoids loading AlexNet/VGG twice (once on CPU in a probe and again on GPU).
+    """
+    active = list(keys)
+    perceptual = [k for k in active if k in ("px_lpips", "px_dists")]
+    base_keys = [k for k in active if k not in ("px_lpips", "px_dists")]
+    fns = build_pixel_metrics(base_keys, device)
+    if perceptual:
+        try:
+            perc_fns = build_pixel_metrics(perceptual, device)
+            probe = torch.zeros(1, 3, 128, 128, device=device)
+            with torch.inference_mode():
+                for fn in perc_fns.values():
+                    fn.update(probe, probe)
+                    fn.compute()
+                    fn.reset()
+            fns.update(perc_fns)
+        except Exception as exc:  # noqa: BLE001 - anything here means "not usable"
+            active = base_keys
+            print(f"note: skipping lpips and dists: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return active, fns
+
+
 def pixel_metrics(a: torch.Tensor, b: torch.Tensor, fns: dict) -> dict:
     """Pixel error of *b* against *a*, both [1, 3, H, W] in [0, 1]."""
     out: dict[str, float] = {}
-    for key, fn in fns.items():
-        fn.update(b, a)
-        out[key] = float(fn.compute())
-        fn.reset()
-    if "px_cos" in PIXEL_METRICS:
-        fa, fb = a.double().flatten(), b.double().flatten()
-        out["px_cos"] = float(torch.dot(fa, fb) / (fa.norm() * fb.norm() + 1e-30))
+    with torch.inference_mode():
+        for key, fn in fns.items():
+            fn.update(b, a)
+            out[key] = float(fn.compute())
+            fn.reset()
+        if "px_cos" in PIXEL_METRICS:
+            fa, fb = a.double().flatten(), b.double().flatten()
+            out["px_cos"] = float(torch.dot(fa, fb) / (fa.norm() * fb.norm() + 1e-30))
     return out
 
 
@@ -461,12 +519,21 @@ def main(argv=None) -> int:
                 clip_spec["path"], clip_spec.get("type", "stable_diffusion")
             )
             log(f"[clip] {clip_spec['path']} ({clip_spec.get('type')})")
-            # Encode every prompt up front, then let the text encoder go: it is
-            # several GiB of VRAM the diffusion models can use while sampling.
+            # Encode every unique prompt up front, then let the text encoder go:
+            # it is several GiB of VRAM the diffusion models can use while
+            # sampling. Caching by text avoids re-encoding identical negative
+            # prompts (usually "") for every sample.
+            encoded_cache: dict[str, object] = {}
+
+            def _encode_cached(text: str):
+                if text not in encoded_cache:
+                    encoded_cache[text] = inputs.encode(clip, text)
+                return encoded_cache[text]
+
             for s in samples:
                 if s["name"] in needed:
-                    positive[s["name"]] = inputs.encode(clip, s["prompt"])
-                    negative[s["name"]] = inputs.encode(clip, s["negative"])
+                    positive[s["name"]] = _encode_cached(s["prompt"])
+                    negative[s["name"]] = _encode_cached(s["negative"])
             env.unload_clip(clip)
             clip = None
         # ComfyUI's own per-call bar is off: one bar over sample runs, one over
@@ -557,73 +624,90 @@ def main(argv=None) -> int:
             env.unload()
             vae = env.load_vae(vae_spec["path"])
 
+        images_out = Path(args.images) if args.images else None
+        if images_out is not None:
+            images_out.mkdir(parents=True, exist_ok=True)
+        saved_images: set[tuple[str, str, int]] = set()
+
         if args.pixels != "none":
-            pixel_keys = list(PIXEL_METRICS)
-            ok, why = perceptual_available()
-            if not ok:
-                pixel_keys = [k for k in pixel_keys if k not in ("px_lpips", "px_dists")]
-                print(f"note: skipping lpips and dists: {why}", file=sys.stderr)
-            # Built on the first decoded pair's device, not env.device(): the
-            # VAE decides where its output lands, and a metric on another device
-            # fails on the first call with "found at least two devices".
-            plans = []
+            # Build pixel metrics once directly on `pixel_device` (CUDA when
+            # available) rather than probing on CPU and reloading a second copy.
+            pixel_keys, fns = _build_pixel_metrics_with_fallback(list(PIXEL_METRICS), pixel_device)
+            # Group by (sample, step) so each reference frame is decoded once
+            # across all models and at most two decoded frames stay resident.
+            sample_plans: list[tuple[dict, list[tuple[int, list[str]]]]] = []
+            total_pixel_pairs = 0
             for s in samples:
                 ref_steps = captured[(ref, s["name"])]
+                step_models: dict[int, list[str]] = {}
                 for name in names[1:]:
                     mine = captured[(name, s["name"])]
                     steps = sorted(set(ref_steps) & set(mine))
                     if args.pixels == "final":
                         steps = steps[-1:]  # the step that decides the image
-                    plans.append((s, name, steps))
-            fns = None
-            pbar = Bar(sum(len(steps) for _, _, steps in plans), desc="pixels")
-            try:
-                for s, name, steps in plans:
-                    ref_steps = captured[(ref, s["name"])]
-                    # The reference latent is the same for every model: decode
-                    # it once per sample instead of once per comparison.
-                    ref_pix: dict[int, torch.Tensor] = {}
                     for step in steps:
-                        pbar.set_desc(f"{name}/{s['name']} s{step}")
-                        if step not in ref_pix:
-                            ref_pix[step] = decode_pixels(vae, ref_steps[step], pixel_device)
-                        a = ref_pix[step]
-                        b = decode_pixels(vae, captured[(name, s["name"])][step], pixel_device)
-                        if torch.equal(a, b):
-                            pbar.step()
-                            continue
-                        if fns is None:
-                            fns = build_pixel_metrics(pixel_keys, a.device)
-                        with torch.no_grad():
+                        step_models.setdefault(step, []).append(name)
+                ordered = sorted(step_models.items())
+                total_pixel_pairs += sum(len(ms) for _, ms in ordered)
+                sample_plans.append((s, ordered))
+
+            pbar = Bar(total_pixel_pairs, desc="pixels")
+            try:
+                for s, ordered in sample_plans:
+                    sname = s["name"]
+                    ref_steps = captured[(ref, sname)]
+                    for step, model_names in ordered:
+                        a = decode_pixels(vae, ref_steps[step], pixel_device)
+                        if images_out is not None and (ref, sname, step) not in saved_images:
+                            fn = f"{safe(ref)}__{safe(sname)}__s{step:03d}.png"
+                            _save_pixels_png(a, images_out / fn)
+                            saved_images.add((ref, sname, step))
+                        for name in model_names:
+                            pbar.set_desc(f"{name}/{sname} s{step}")
+                            b = decode_pixels(vae, captured[(name, sname)][step], pixel_device)
+                            if images_out is not None and (name, sname, step) not in saved_images:
+                                fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
+                                _save_pixels_png(b, images_out / fn)
+                                saved_images.add((name, sname, step))
+                            if torch.equal(a, b):
+                                del b
+                                pbar.step()
+                                continue
                             row = pixel_metrics(a, b, fns)
-                        pixel_rows.append(
-                            {"model": name, "sample": s["name"], "step": step, **row}
-                        )
-                        del b
-                        if not pbar.enabled:
-                            print("PIXELS " + json.dumps({
-                                "done": len(pixel_rows), "sample": s["name"], "model": name,
-                            }), flush=True)
-                        pbar.step()
-                    ref_pix.clear()
+                            pixel_rows.append(
+                                {"model": name, "sample": sname, "step": step, **row}
+                            )
+                            del b
+                            if not pbar.enabled:
+                                print("PIXELS " + json.dumps({
+                                    "done": len(pixel_rows), "sample": sname, "model": name,
+                                }), flush=True)
+                            pbar.step()
+                        del a
             finally:
                 pbar.close()
+                del fns
             pixel_summary = aggregate_pixels(pixel_rows, names, pixel_keys)
 
         images: dict[str, dict[str, list[str]]] = {}
-        if args.images:
-            out = Path(args.images)
-            out.mkdir(parents=True, exist_ok=True)
-            ibar = Bar(sum(len(steps) for steps in captured.values()), desc="images")
+        if images_out is not None:
+            remaining = sum(
+                1
+                for (name, sname), steps in captured.items()
+                for step in steps
+                if (name, sname, step) not in saved_images
+            )
+            ibar = Bar(remaining, desc="images")
             try:
                 for (name, sname), steps in captured.items():
                     files = images.setdefault(name, {}).setdefault(sname, [])
                     for step in sorted(steps):
-                        ibar.set_desc(f"{name}/{sname} s{step}")
                         fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
-                        save_png(vae, steps[step], out / fn, pixel_device)
+                        if (name, sname, step) not in saved_images:
+                            ibar.set_desc(f"{name}/{sname} s{step}")
+                            save_png(vae, steps[step], images_out / fn, pixel_device)
+                            ibar.step()
                         files.append(fn)
-                        ibar.step()
             finally:
                 ibar.close()
         if vae is not None:

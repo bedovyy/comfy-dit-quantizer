@@ -23,6 +23,11 @@ def _scale_of(exp: torch.Tensor) -> torch.Tensor:
     return torch.pow(2.0, (exp.to(torch.int32) - 127).float())
 
 
+def _inv_scale_of(exp: torch.Tensor) -> torch.Tensor:
+    # Exact in IEEE-754 float32 for every exponent in 0..254 (2^127 is finite).
+    return torch.pow(2.0, (127 - exp.to(torch.int32)).float())
+
+
 @register
 class MXFP8(QuantType):
     name = "mxfp8"
@@ -34,19 +39,22 @@ class MXFP8(QuantType):
     # pushed column meets a scale that never saw it.
     algo_block = BLOCK
 
-    def freeze(self, w, ctx):
-        """Block scales from the untouched weight, as E8M0 exponents [N, K/32]."""
+    def freeze(self, w, ctx, *, rotated: bool = False):
+        """Block scales from the untouched weight, precomputing float scale and reciprocal."""
         k = w.shape[1]
         if k % BLOCK:
             raise UnsupportedError(f"mxfp8: in_features {k} not divisible by {BLOCK}")
         amax = w.reshape(w.shape[0], k // BLOCK, BLOCK).abs().amax(-1)
-        return _exponents(amax)
+        exp = _exponents(amax)
+        return {"exp": exp, "scale": _scale_of(exp), "inv": _inv_scale_of(exp)}
 
     def supports_shape(self, n, k, ctx):
         return k % BLOCK == 0
 
     def grid_step(self, grid):
-        # The grid is exponents, so the step is the scale they decode to.
+        # The grid carries precomputed float scales (or raw uint8 exponents).
+        if isinstance(grid, dict) and "scale" in grid:
+            return float(grid["scale"].abs().mean())
         if not torch.is_tensor(grid):
             return None
         return float(_scale_of(grid).abs().mean())
@@ -54,12 +62,21 @@ class MXFP8(QuantType):
     def quantize_block(self, w, grid, col=None):
         if col is None:
             raise UnsupportedError("mxfp8: GPTQ needs the column index for its block")
-        s = _scale_of(grid[:, col // BLOCK])
-        return (w.float() / s).clamp(-MAXV, MAXV).to(torch.float8_e4m3fn).float() * s
+        b = col // BLOCK
+        if isinstance(grid, dict):
+            s = grid["scale"][:, b]
+            inv = grid["inv"][:, b]
+            return (w.float() * inv).clamp_(-MAXV, MAXV).to(torch.float8_e4m3fn).float() * s
+        s = _scale_of(grid[:, b])
+        return (w.float() / s).clamp_(-MAXV, MAXV).to(torch.float8_e4m3fn).float() * s
 
     def quantize(self, w, ctx, *, scale=None, prepared=False):
         # Re-quantizing the GPTQ result with ck is exact: its values already sit on
         # the frozen block grid, so the kernel lands on the same scales and codes.
+        # comfy_kitchen's CUDA MXFP8 kernel only accepts fp16/bf16; bf16's 7-bit
+        # mantissa exceeds E4M3's 3-bit mantissa without overflowing fp32 range.
+        if w.dtype == torch.float32:
+            w = w.bfloat16()
         q, params = TensorCoreMXFP8Layout.quantize(w)
         return QuantizedTensor(q, "TensorCoreMXFP8Layout", params)
 

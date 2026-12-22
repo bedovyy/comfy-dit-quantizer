@@ -60,6 +60,19 @@ rather than at the repo root so the decisions and the work left are read togethe
       on the same two rules. `_ROOT_ALIASES` is gone -- names resolve by suffix
       plus weight shape against the loaded model, which is what Anima's
       `llm_adapter.blocks.N` twin names needed
+- [x] Phase 1 speed/memory optimizations (targeting ≥16 GB VRAM / 32 GB RAM):
+      pre-torch `backend:cudaMallocAsync` (`ditquant/cuda_env.py`), full
+      ComfyUI/aimdo cleanup in `ComfyEnv.unload()`/`__exit__()` and
+      `torch.inference_mode()`; `compare_latents` GPU pixel metrics fix,
+      single-decode reference framing, tiled-VAE OOM latch, single-load
+      perceptual metrics, and CLIP prompt deduplication; flip-Cholesky +
+      in-place `solve_triangular` (FP32-first with FP64 fallback; FP64
+      preserved for FP32 layers via `calibration.compute_dtype`); block-diagonal
+      ConvRot (`O(K² g)` with 256 KB cached block, single weight rotation);
+      blocked LDLQ (`addmm_`) and host index lists; branchless bit-exact GPU
+      E2M1 for NVFP4, cached scales/levels for MXFP8/W4A8; single `hess.get()`
+      per layer in `pipeline.py`, batched `metrics.compare`/`weighted` syncs,
+      and stat-cached `file_sha16`.
 - [x] Attention backend recorded in provenance. Measured on Anima: `sage` is
       1.12x and `ck_int8` 1.11x on an 8-step sample, `flash` is 1.01x (SDPA
       already dispatches a flash-class kernel). Calibration gains nothing —

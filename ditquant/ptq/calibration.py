@@ -190,7 +190,7 @@ def _differs(a: dict, b: dict) -> bool:
 def _settings_parts(identity: dict) -> list[str]:
     """Everything in the bundle key except the prompts."""
     clip = identity.get("clip") or {}
-    return [
+    parts = [
         identity["source"]["sha256_16"],
         identity["arch"],
         clip.get("sha256_16") or clip.get("name") or "-",
@@ -203,6 +203,10 @@ def _settings_parts(identity: dict) -> list[str]:
         identity["scheduler"],
         identity["negative"],
     ]
+    compute_dtype = identity.get("compute_dtype")
+    if compute_dtype and compute_dtype != "auto":
+        parts.append(f"compute={compute_dtype}")
+    return parts
 
 
 def _key(parts: list[str], prompts_hash: str) -> str:
@@ -221,14 +225,20 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
     }
     arch = _arch(_base_targets(src))
     sampling = inputs.sampling(cal)
+    compute_dtype = str(cal.get("compute_dtype", "auto"))
     parts = _settings_parts({
-        "source": source, "arch": arch, "clip": clip, **sampling,
+        "source": source,
+        "arch": arch,
+        "clip": clip,
+        "compute_dtype": compute_dtype,
+        **sampling,
     })
     return {
         "key": _key(parts, prompts_hash),
         "settings_key": hashlib.sha256("|".join(parts).encode()).hexdigest()[:12],
         "source": source,
         "clip": clip,
+        "compute_dtype": compute_dtype,
         **sampling,
         "prompts": prompts_hash,
         "prompt_hashes": [cumulative.prompt_hash(p) for p in prompts],
@@ -401,8 +411,9 @@ def _collect(
     )
 
     H: dict[str, torch.Tensor] = {}
+    compute_dtype = str(cal.get("compute_dtype", "auto"))
     with ComfyEnv(comfyui, cal.get("folders")) as env:
-        model = env.load_diffusion_model(src)
+        model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
         from .hooks import linear_shapes
 
         # A 2-D weight in a block can still be an embedding or a table: no
@@ -428,11 +439,21 @@ def _collect(
             # negative is encoded even at cfg 1: the sampler never evaluates it
             # there, but ComfyUI's guider walks both conds when the patcher is
             # dynamic (`cond_has_hooks`), and None is not iterable.
-            negative = inputs.encode(clip, sampling["negative"]) if clip else None
-            positives = [inputs.encode(clip, prompt) for prompt in prompts] if clip else None
             if clip is not None:
+                encoded_cache: dict[str, object] = {}
+
+                def _enc(text: str):
+                    if text not in encoded_cache:
+                        encoded_cache[text] = inputs.encode(clip, text)
+                    return encoded_cache[text]
+
+                negative = _enc(sampling["negative"])
+                positives = [_enc(prompt) for prompt in prompts]
                 env.unload_clip(clip)
                 clip = None
+            else:
+                negative = None
+                positives = None
             from .progress import Bars
 
             # ComfyUI's own per-call bar is off: one bar over prompts, one over
@@ -471,8 +492,10 @@ def _collect(
                         log(f"  pass {i + 1}/{len(passes)}: {len(group)} layers")
             finally:
                 bars.close()
-        env.unload()
+        # Drop the model reference before unloading so Python and aimdo can
+        # release its weights and VBAR mappings immediately.
         del model
+        env.unload()
 
     return H, _manifest(cfg, identity, H, nonlinear, len(prompts), extra=extra)
 
@@ -506,6 +529,7 @@ def _manifest(
         "sampler": sampling["sampler"],
         "scheduler": sampling["scheduler"],
         "negative": sampling["negative"],
+        "compute_dtype": str(cal.get("compute_dtype", "auto")),
         "damp": float(cal.get("damp", 0.01)),
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }

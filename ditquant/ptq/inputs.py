@@ -46,25 +46,27 @@ def sample(
     """
     import comfy.sample
 
-    noise = comfy.sample.prepare_noise(latent, seed)
-    return comfy.sample.sample(
-        model,
-        noise,
-        steps,
-        cfg,
-        sampler,
-        scheduler,
-        positive,
-        negative,
-        latent,
-        denoise=1.0,
-        callback=callback,
-        disable_pbar=disable_pbar,
-    )
+    with torch.inference_mode():
+        noise = comfy.sample.prepare_noise(latent, seed)
+        return comfy.sample.sample(
+            model,
+            noise,
+            steps,
+            cfg,
+            sampler,
+            scheduler,
+            positive,
+            negative,
+            latent,
+            denoise=1.0,
+            callback=callback,
+            disable_pbar=disable_pbar,
+        )
 
 
 def encode(clip, prompt: str):
-    return clip.encode_from_tokens_scheduled(clip.tokenize(prompt))
+    with torch.inference_mode():
+        return clip.encode_from_tokens_scheduled(clip.tokenize(prompt))
 
 
 def prompts(path: str | None) -> list[str]:

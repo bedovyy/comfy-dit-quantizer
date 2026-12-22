@@ -114,60 +114,72 @@ def _quantize(
     device,
     quiet: bool,
     extra: dict | None = None,
+    *,
+    H_preloaded: torch.Tensor | None = None,
 ):
-    if ctx.algorithm == "rtn":
-        if not bool(cfg.calibration.get("rtn_frozen", False)):
-            return qtype.quantize(w, ctx)
-        # Round on the same grid the algorithms would use, with no ALS refit, so
-        # an rtn-vs-gptq comparison isolates the feedback and nothing else.
-        grid = qtype.freeze(w, ctx)
-        a = qtype.rotation(w.shape[1], ctx)
-        wr = w if a is None else w @ a.to(w.device, w.dtype)
-        return qtype.quantize(wr, ctx, scale=grid, prepared=True)
-    from .ptq import algo
+    compute_dtype = str(cfg.calibration.get("compute_dtype", "auto"))
+    with torch.no_grad():
+        if compute_dtype == "bf16" and w.dtype == torch.float32:
+            w = w.to(torch.bfloat16)
+        if ctx.algorithm == "rtn":
+            if not bool(cfg.calibration.get("rtn_frozen", False)):
+                return qtype.quantize(w, ctx)
+            # Round on the same grid the algorithms would use, with no ALS refit, so
+            # an rtn-vs-gptq comparison isolates the feedback and nothing else.
+            if qtype.freeze_needs_unrotated:
+                grid = qtype.freeze(w, ctx)
+                wr = qtype.rotate_weight(w, ctx)
+            else:
+                wr = qtype.rotate_weight(w, ctx)
+                grid = qtype.freeze(wr, ctx, rotated=True)
+            return qtype.quantize(wr, ctx, scale=grid, prepared=True)
+        from .ptq import algo
 
-    H = hess.get(layer)
-    if H is None:
-        raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
-    H = H.to(device)
-    grid = qtype.freeze(w, ctx)
-    if extra and "dXXT" in extra:
-        # The cross product follows the weight to the device, and later through
-        # the rotation; a format without a rotation still needs the first step.
-        extra = {**extra, "dXXT": extra["dXXT"].to(w.device).float()}
-    a = qtype.rotation(w.shape[1], ctx)
-    if a is not None:
-        a = a.to(w.device)
-        w = w @ a.to(w.dtype)
-        H = a.T.float() @ H.float() @ a.float()
+        H = H_preloaded if H_preloaded is not None else hess.get(layer)
+        if H is None:
+            raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
+        if H.device != device:
+            H = H.to(device, non_blocking=True)
         if extra and "dXXT" in extra:
-            # The activations went through the same rotation, so does the pair.
-            af = a.float()
-            extra = {**extra, "dXXT": af.T @ extra["dXXT"] @ af}
-    block = algorithm_block(cfg, qtype, ctx)
-    algorithm = algo.get(
-        ctx.algorithm,
-        damp=float(cfg.calibration.get("damp", 0.01)),
-        block=block,
-        carry=bool(cfg.calibration.get("carry", True)),
-        actorder=bool(cfg.calibration.get("actorder", False)),
-        alpha=float(cfg.calibration.get("alpha", 1.0)),
-        trust=bool(cfg.calibration.get("trust", True)),
-    )
-    algorithm.layer = layer
-    if extra and "dXXT" in extra:
-        # The trust region bounds the correction against the grid it lands on.
-        extra = {**extra, "grid_step": qtype.grid_step(grid)}
-    state = algorithm.prepare(w, H, extra)
-    wq = algorithm.run(w, grid, qtype, state)
-    if bool(cfg.calibration.get("refit_channel", False)):
-        got = qtype.refit_channel(w, wq, H)
-        if got is not None:
-            # The stored per-channel scale carries the gain, so the codes that
-            # get packed are unchanged — only their dequantisation moves.
-            wq, mul = got
-            grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
-    return qtype.quantize(wq, ctx, scale=grid, prepared=True)
+            # The cross product follows the weight to the device, and later through
+            # the rotation; a format without a rotation still needs the first step.
+            extra = {**extra, "dXXT": extra["dXXT"].to(w.device, non_blocking=True).float()}
+        if qtype.freeze_needs_unrotated:
+            grid = qtype.freeze(w, ctx)
+            w = qtype.rotate_weight(w, ctx)
+        else:
+            w = qtype.rotate_weight(w, ctx)
+            grid = qtype.freeze(w, ctx, rotated=True)
+        if qtype.rotation_block_size(ctx) is not None or qtype.rotation(w.shape[1], ctx) is not None:
+            H = qtype.rotate_matrix(H, ctx)
+            if extra and "dXXT" in extra:
+                # The activations went through the same rotation, so does the pair.
+                extra = {**extra, "dXXT": qtype.rotate_matrix(extra["dXXT"], ctx)}
+        block = algorithm_block(cfg, qtype, ctx)
+        algorithm = algo.get(
+            ctx.algorithm,
+            damp=float(cfg.calibration.get("damp", 0.01)),
+            block=block,
+            carry=bool(cfg.calibration.get("carry", True)),
+            actorder=bool(cfg.calibration.get("actorder", False)),
+            alpha=float(cfg.calibration.get("alpha", 1.0)),
+            trust=bool(cfg.calibration.get("trust", True)),
+            compute_dtype=compute_dtype,
+        )
+        algorithm.layer = layer
+        if extra and "dXXT" in extra:
+            # The trust region bounds the correction against the grid it lands on.
+            extra = {**extra, "grid_step": qtype.grid_step(grid)}
+        state = algorithm.prepare(w, H, extra)
+        wq = algorithm.run(w, grid, qtype, state)
+        if bool(cfg.calibration.get("refit_channel", False)):
+            got = qtype.refit_channel(w, wq, H)
+            if got is not None:
+                # The stored per-channel scale carries the gain, so the codes that
+                # get packed are unchanged — only their dequantisation moves.
+                wq, mul = got
+                grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
+        return qtype.quantize(wq, ctx, scale=grid, prepared=True)
 
 
 def _count_weights(srcs, requantize: bool) -> int:
@@ -381,28 +393,40 @@ def _quantize_stage(stage, s, H, extra, cfg, device, quiet, writer, resolved, ro
     from .ptq.hooks import resolve_modules
 
     modules = resolve_modules(model, {layer: shape for (layer, _, _, _, shape) in stage})
-    for layer, key, qtype, ctx, _k in stage:
-        w = s.dequantize(layer) if layer in s.conf else s.get(key)
-        w = w.to(device, non_blocking=True)
-        # `extra` mirrors `H`: one entry per layer, selected here.
-        layer_extra = {"dXXT": extra["dXXT"][layer]} if extra is not None else None
-        qt = _quantize(w, qtype, ctx, layer, H, cfg, device, quiet, layer_extra)
-        writer.add_quantized(layer, qt, qtype)
-        resolved[layer] = {
-            "policy": qtype.name,
-            "scale": ctx.scale,
-            "algorithm": ctx.algorithm,
-        }
-        if metrics_mode != "off":
+    compute_dtype = str(cfg.calibration.get("compute_dtype", "auto"))
+    fp32_bf16_count = 0
+    with torch.no_grad():
+        for layer, key, qtype, ctx, _k in stage:
+            w = s.dequantize(layer) if layer in s.conf else s.get(key)
+            if compute_dtype == "bf16" and w.dtype == torch.float32:
+                fp32_bf16_count += 1
+            w = w.to(device, non_blocking=True)
+            # `extra` mirrors `H`: one entry per layer, selected here.
+            layer_extra = {"dXXT": extra["dXXT"][layer]} if extra is not None else None
+            H_gpu = None
+            if metrics_mode != "off" and H and layer in H:
+                H_gpu = H[layer].to(device, non_blocking=True)
+            qt = _quantize(
+                w, qtype, ctx, layer, H, cfg, device, quiet, layer_extra, H_preloaded=H_gpu
+            )
+            writer.add_quantized(layer, qt, qtype)
+            resolved[layer] = {
+                "policy": qtype.name,
+                "scale": ctx.scale,
+                "algorithm": ctx.algorithm,
+            }
+            # Dequantize once: both metrics and the in-place model update read it.
             deq = qt.dequantize()
-            m = measure(w, deq, storage_bits(qt, w.numel()), H.get(layer) if H else None)
-            rows.append((layer, m))
-            if metrics_mode == "layer":
-                log(f"  {layer}: {m.row()}", quiet)
-        # The next stage calibrates against this weight, so install it.
-        module = modules[layer]
-        module.weight.data.copy_(qt.dequantize().to(module.weight.dtype))
-        del w, qt
+            if metrics_mode != "off":
+                m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
+                rows.append((layer, m))
+                if metrics_mode == "layer":
+                    log(f"  {layer}: {m.row()}", quiet)
+            # The next stage calibrates against this weight, so install it.
+            module = modules[layer]
+            module.weight.data.copy_(deq.to(module.weight.dtype))
+            del w, qt, deq, H_gpu
+    return fp32_bf16_count
 
 
 def _drop_nonlinear(groups, model, source, writer, cfg, quiet) -> dict[str, list]:
@@ -524,7 +548,8 @@ def _run_sequential(
         # segfaults. The per-block Hessians are small, so the extra VRAM
         # DynamicVRAM frees buys nothing here.
         with ComfyEnv(comfyui, cal.get("folders"), dynamic=False) as env:
-            model = env.load_diffusion_model(src)
+            compute_dtype = str(cal.get("compute_dtype", "auto"))
+            model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
             # Only the calibration path has a live model, so only here can a
             # layer be checked for being a GEMM at all: a 2-D weight inside a
             # block can still be an embedding or a table, and quantizing one
@@ -536,15 +561,25 @@ def _run_sequential(
                 clip = env.load_clip(
                     cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
                 )
-            # Encode every prompt (and the negative, even at cfg 1: the guider
+            # Encode every unique prompt (and the negative, even at cfg 1: the guider
             # walks both conds when the patcher is dynamic, and None is not
             # iterable), then let the text encoder go: its VRAM is free while
             # blocks are calibrated instead of sitting next to the activations.
-            negative = inputs.encode(clip, sampling["negative"]) if clip else None
-            positives = [inputs.encode(clip, prompt) for prompt in prompts] if clip else None
             if clip is not None:
+                encoded_cache: dict[str, object] = {}
+
+                def _enc(text: str):
+                    if text not in encoded_cache:
+                        encoded_cache[text] = inputs.encode(clip, text)
+                    return encoded_cache[text]
+
+                negative = _enc(sampling["negative"])
+                positives = [_enc(prompt) for prompt in prompts]
                 env.unload_clip(clip)
                 clip = None
+            else:
+                negative = None
+                positives = None
             from .ptq import algo as algos
             from .ptq.hooks import NativeCapture
             from .ptq.progress import Bars
@@ -581,6 +616,7 @@ def _run_sequential(
                     )
                     bars.end()
 
+            fp32_bf16_layers = 0
             for gi, name in enumerate(order):
                 bars.set_desc(name)
                 group = groups[name]
@@ -596,7 +632,7 @@ def _run_sequential(
                     collector.attach(model)
                     sample_block(gi)
                     H = collector.finish()
-                    _quantize_stage(
+                    fp32_bf16_layers += _quantize_stage(
                         group, s, H, None, cfg, device, quiet, writer, resolved, rows, metrics_mode, model
                     )
                     del H, collector
@@ -655,7 +691,7 @@ def _run_sequential(
                     )
                     if not any_delta and any(bool(v.abs().any()) for v in dXXT.values()):
                         any_delta = True
-                    _quantize_stage(
+                    fp32_bf16_layers += _quantize_stage(
                         stage,
                         s,
                         H,
@@ -690,10 +726,19 @@ def _run_sequential(
                     progress(gi + 1, len(order), name)
                 end_block()
             bars.close()
-            env.unload()
-            # Drop the reference so the allocator can have the weights back;
-            # `del` here makes pyflakes treat the closure's use as undefined.
+            # Drop the reference before unloading so the allocator can reclaim
+            # the weights immediately; `del` here makes pyflakes treat the
+            # closure's use as undefined.
             model = None
+            env.unload()
+
+    if fp32_bf16_layers and not quiet:
+        print(
+            f"warning: {fp32_bf16_layers} FP32 layer(s) quantized with compute_dtype=bf16; "
+            "precision loss may occur (use compute_dtype=auto or fp32 to preserve FP32)",
+            file=sys.stderr,
+            flush=True,
+        )
 
     line = gptaq_mod.stats_line()
     if line:
@@ -892,53 +937,78 @@ def run(
     from .ptq.progress import Bar
 
     bar = Bar(total, desc="quantize")
-    for src in srcs:
-        with Source(src) as s:
-            for key in s.weights():
-                if not key.endswith(".weight"):
-                    writer.add_plain(key, _downcast(s.get(key), cfg))
-                    continue
-                done += 1
-                bar.step()
-                layer = key[: -len(".weight")]
-                qtype, ctx, named = plan.resolve(layer)
-                w = s.dequantize(layer) if layer in s.conf else s.get(key)
-                if layer in nonlinear:
-                    # The loaded model runs this 2-D weight as something other
-                    # than a linear: no GEMM, so no Hessian and no quantization.
-                    kept["not-a-linear"] = kept.get("not-a-linear", 0) + 1
-                    writer.add_plain(key, _downcast(w, cfg))
-                    continue
-                why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
-                if qtype is None or why:
-                    if why:
-                        kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
-                    writer.add_plain(key, _downcast(w, cfg))
-                    continue
+    compute_dtype = str(cal.get("compute_dtype", "auto"))
+    fp32_bf16_layers = 0
+    with torch.inference_mode():
+        for src in srcs:
+            with Source(src) as s:
+                for key in s.weights():
+                    if not key.endswith(".weight"):
+                        writer.add_plain(key, _downcast(s.get(key), cfg))
+                        continue
+                    done += 1
+                    bar.step()
+                    layer = key[: -len(".weight")]
+                    qtype, ctx, named = plan.resolve(layer)
+                    w = s.dequantize(layer) if layer in s.conf else s.get(key)
+                    if layer in nonlinear:
+                        # The loaded model runs this 2-D weight as something other
+                        # than a linear: no GEMM, so no Hessian and no quantization.
+                        kept["not-a-linear"] = kept.get("not-a-linear", 0) + 1
+                        writer.add_plain(key, _downcast(w, cfg))
+                        continue
+                    why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
+                    if qtype is None or why:
+                        if why:
+                            kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
+                        writer.add_plain(key, _downcast(w, cfg))
+                        continue
 
-                if named:
-                    _warn_named_denied(layer, tuple(w.shape), quiet)
-                bar.set_desc(layer)
-                w = w.to(device, non_blocking=True)
-                qt = _quantize(w, qtype, ctx, layer, hess, cfg, device, quiet)
-                writer.add_quantized(layer, qt, qtype)
-                resolved[layer] = {
-                    "policy": qtype.name,
-                    "scale": ctx.scale,
-                    "algorithm": ctx.algorithm,
-                }
-                if metrics_mode != "off":
-                    deq = qt.dequantize()
-                    m = measure(w, deq, storage_bits(qt, w.numel()), hess.get(layer))
-                    rows.append((layer, m))
-                    if metrics_mode == "layer":
-                        log(f"  {layer}: {m.row()}", quiet)
-                if not bar.enabled and done % PROGRESS_EVERY == 0:
-                    progress(done, total, layer)
-                del w, qt
-                if device.type == "cuda" and done % 64 == 0:
-                    torch.cuda.empty_cache()
+                    if named:
+                        _warn_named_denied(layer, tuple(w.shape), quiet)
+                    if compute_dtype == "bf16" and w.dtype == torch.float32:
+                        fp32_bf16_layers += 1
+                    bar.set_desc(layer)
+                    w = w.to(device, non_blocking=True)
+                    # When metrics are enabled, load H once onto the device and
+                    # reuse it for both `_quantize` and `measure` instead of
+                    # unpacking the triangle from disk twice per layer.
+                    H_gpu = None
+                    if metrics_mode != "off" and hess:
+                        H_raw = hess.get(layer)
+                        if H_raw is not None:
+                            H_gpu = H_raw.to(device, non_blocking=True)
+                            del H_raw
+                    qt = _quantize(
+                        w, qtype, ctx, layer, hess, cfg, device, quiet, H_preloaded=H_gpu
+                    )
+                    writer.add_quantized(layer, qt, qtype)
+                    resolved[layer] = {
+                        "policy": qtype.name,
+                        "scale": ctx.scale,
+                        "algorithm": ctx.algorithm,
+                    }
+                    if metrics_mode != "off":
+                        deq = qt.dequantize()
+                        m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
+                        rows.append((layer, m))
+                        if metrics_mode == "layer":
+                            log(f"  {layer}: {m.row()}", quiet)
+                        del deq
+                    if not bar.enabled and done % PROGRESS_EVERY == 0:
+                        progress(done, total, layer)
+                    del w, qt, H_gpu
+                    if device.type == "cuda" and done % 64 == 0:
+                        torch.cuda.empty_cache()
     bar.close()
+
+    if fp32_bf16_layers and not quiet:
+        print(
+            f"warning: {fp32_bf16_layers} FP32 layer(s) quantized with compute_dtype=bf16; "
+            "precision loss may occur (use compute_dtype=auto or fp32 to preserve FP32)",
+            file=sys.stderr,
+            flush=True,
+        )
 
     if kept:
         detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))

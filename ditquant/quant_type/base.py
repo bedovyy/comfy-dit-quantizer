@@ -101,21 +101,56 @@ class QuantType:
         """Quantize+dequantize one [N] column onto a fixed grid (GPTQ inner loop)."""
         raise UnsupportedError(f"{self.name} cannot quantize with a fixed block scale")
 
-    def freeze(self, w: torch.Tensor, ctx: QuantContext) -> Any:
+    def freeze(self, w: torch.Tensor, ctx: QuantContext, *, rotated: bool = False) -> Any:
         """Decide the quantization grid up front so GPTQ can stay on it.
 
-        Called on the original weight, before the pipeline rotates: the grid has
-        to describe the space GPTQ works in, so the rotation happens here for
-        formats whose quantizer does not rotate on its own.
+        When `rotated=False` (default), rotates `w` into the format's quantized
+        basis first so callers handing in an original weight get the right grid.
+        The pipeline can rotate once and pass `rotated=True` to avoid repeating
+        the rotation.
         """
-        a = self.rotation(w.shape[1], ctx)
-        if a is not None:
-            w = w @ a.to(device=w.device, dtype=w.dtype)
+        if not rotated:
+            w = self.rotate_weight(w, ctx)
         return self.make_scale(w, ctx)
+
+    #: True when `freeze()` delegates to an external quantizer that rotates
+    #: internally and therefore requires the unrotated weight (e.g. w4a8).
+    freeze_needs_unrotated: bool = False
+
+    def rotation_block_size(self, ctx: QuantContext) -> int | None:
+        """Block size of a block-diagonal ConvRot rotation, or None."""
+        return None
 
     def rotation(self, k: int, ctx: QuantContext) -> torch.Tensor | None:
         """K x K orthogonal matrix applied to the input dim, or None."""
         return None
+
+    def rotate_weight(self, w: torch.Tensor, ctx: QuantContext) -> torch.Tensor:
+        """Apply this format's input rotation to weight `w`, or return `w`."""
+        gs = self.rotation_block_size(ctx)
+        if gs is not None:
+            k = w.shape[1]
+            if k % gs:
+                raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {gs}")
+            return rotate_weight(w, gs)
+        a = self.rotation(w.shape[1], ctx)
+        if a is None:
+            return w
+        return w @ a.to(device=w.device, dtype=w.dtype)
+
+    def rotate_matrix(self, m: torch.Tensor, ctx: QuantContext) -> torch.Tensor:
+        """Conjugate a K x K matrix (`Aᵀ M A`) into the format's rotated basis."""
+        gs = self.rotation_block_size(ctx)
+        if gs is not None:
+            k = m.shape[0]
+            if k % gs:
+                raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {gs}")
+            return rotate_matrix(m, gs)
+        a = self.rotation(m.shape[0], ctx)
+        if a is None:
+            return m.float()
+        af = a.to(device=m.device, dtype=torch.float32)
+        return af.T @ m.float() @ af
 
     def grid_step(self, grid) -> float | None:
         """A representative quantization step, for callers that need a scale.
@@ -167,25 +202,74 @@ _REGISTRY: dict[str, QuantType] = {}
 _BY_FORMAT: dict[str, QuantType] = {}
 
 
-@lru_cache(maxsize=64)
-def _convrot(k: int, group_size: int) -> torch.Tensor:
+@lru_cache(maxsize=16)
+def _convrot_block_cpu(group_size: int) -> torch.Tensor:
     from comfy_kitchen.registry import registry
 
-    eye = torch.eye(k, dtype=torch.float32)
+    eye = torch.eye(group_size, dtype=torch.float32)
     fn = registry.get_implementation(
         "rotate_int8_convrot_weight",
         backend="eager",
         kwargs={"weight": eye, "group_size": group_size},
     )
-    return fn(eye, group_size)
+    return fn(eye, group_size).contiguous()
+
+
+@lru_cache(maxsize=32)
+def _convrot_block_cached(group_size: int, device_str: str, dtype: torch.dtype) -> torch.Tensor:
+    return _convrot_block_cpu(group_size).to(device=device_str, dtype=dtype).contiguous()
+
+
+def convrot_block(
+    group_size: int = 256,
+    *,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """The single `group_size x group_size` ConvRot block (256 KB at g=256).
+
+    ConvRot is block-diagonal (`I_G ⊗ B`), so applying `B` across reshaped
+    groups is mathematically identical to multiplying by the dense `K x K`
+    matrix while reducing work from O(K³) to O(K² g) and memory from O(K²)
+    to O(g²).
+    """
+    dev = "cpu" if device is None else str(torch.device(device))
+    return _convrot_block_cached(group_size, dev, dtype)
+
+
+def rotate_weight(w: torch.Tensor, group_size: int = 256) -> torch.Tensor:
+    """Apply block-diagonal ConvRot to `[N, K]` weight `w` without a dense K x K matrix."""
+    n, k = w.shape
+    blk = convrot_block(group_size, device=w.device, dtype=w.dtype)
+    return (w.reshape(n, k // group_size, group_size) @ blk).reshape(n, k)
+
+
+def rotate_matrix(m: torch.Tensor, group_size: int = 256) -> torch.Tensor:
+    """Compute `Aᵀ M A` for block-diagonal ConvRot `A = I_G ⊗ B` in O(K² g)."""
+    k = m.shape[0]
+    g = group_size
+    groups = k // g
+    blk = convrot_block(g, device=m.device, dtype=torch.float32)
+    tmp = (m.float().reshape(k, groups, g) @ blk).reshape(groups, g, k)
+    return (blk.T @ tmp).reshape(k, k)
+
+
+@lru_cache(maxsize=64)
+def _convrot(k: int, group_size: int) -> torch.Tensor:
+    blk = _convrot_block_cpu(group_size)
+    if k == group_size:
+        return blk
+    if k % group_size:
+        raise UnsupportedError(f"in_features {k} must be divisible by {group_size}")
+    return torch.block_diag(*([blk] * (k // group_size)))
 
 
 def convrot_matrix(k: int, group_size: int = 256) -> torch.Tensor:
-    """The ConvRot matrix, obtained by rotating an identity.
+    """The dense K x K ConvRot matrix, kept for callers/tests that inspect it directly.
 
-    It is symmetric and its own inverse, which is why the same call both
-    rotates a weight into the quantized basis and back out of it. Bounded
-    cache: one matrix per (k, group_size), 64 entries at most.
+    Prefer `rotate_weight` / `rotate_matrix` for runtime math: they apply the
+    exact same block-diagonal transform in O(K² g) without allocating a K x K
+    matrix.
     """
     return _convrot(k, group_size)
 

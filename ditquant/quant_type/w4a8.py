@@ -70,6 +70,7 @@ class _W4A8(QuantType):
     scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
     option_types = {"group_size": int, "convrot_groupsize": int, "symmetric": bool}
+    freeze_needs_unrotated = True
 
     # Experimental knobs; the defaults are the measured configuration.
     def _group(self, ctx):
@@ -94,6 +95,9 @@ class _W4A8(QuantType):
         """5/6-bit storage has no codebook: the codes decode to uniform integers."""
         return self.bits not in (3, 4)
 
+    def rotation_block_size(self, ctx):
+        return self._rot(ctx)
+
     def rotation(self, k, ctx):
         rot = self._rot(ctx)
         if k % rot:
@@ -103,7 +107,7 @@ class _W4A8(QuantType):
     def supports_shape(self, n, k, ctx):
         return k % 16 == 0 and k % self._group(ctx) == 0 and k % self._rot(ctx) == 0
 
-    def freeze(self, w, ctx):
+    def freeze(self, w, ctx, *, rotated: bool = False):
         """Scales and level table from the untouched weight.
 
         comfy_kitchen rotates internally, so this runs on the unrotated weight
@@ -120,12 +124,15 @@ class _W4A8(QuantType):
             raise UnsupportedError(f"{self.name}: GPTQ does not carry the correction term")
         if codebook is None:
             codebook = _uniform_table(self.bits, w.device)
+        s_ch = s_channel.float()
+        inv_s_ch = torch.where(s_ch == 0, torch.zeros_like(s_ch), s_ch.reciprocal())
         return {
             "s_rel": s_rel.float(),
-            "s_channel": s_channel.float(),
+            "s_channel": s_ch,
             "codebook": codebook.float(),
             "correction": None,
             "group_size": group,
+            "_inv_s_channel": inv_s_ch,
         }
 
     @staticmethod
@@ -175,9 +182,20 @@ class _W4A8(QuantType):
         if col is None:
             raise UnsupportedError(f"{self.name}: GPTQ needs the column index for its group")
         group = int(grid.get("group_size", GROUP))
-        levels = self._levels(grid, col // group)
+        g = col // group
+        if grid.get("_cache_g") == g:
+            levels = grid["_cache_levels"]
+        else:
+            levels = self._levels(grid, g)
+            grid["_cache_g"] = g
+            grid["_cache_levels"] = levels
         s_ch = grid["s_channel"]
-        code = (w.float().unsqueeze(1) / s_ch.unsqueeze(1) - levels).abs().argmin(1)
+        inv_s_ch = grid.get("_inv_s_channel")
+        if inv_s_ch is None:
+            scaled = w.float() / s_ch
+        else:
+            scaled = w.float() * inv_s_ch
+        code = (scaled.unsqueeze(1) - levels).abs().argmin(1)
         return levels.gather(1, code.unsqueeze(1)).squeeze(1) * s_ch
 
     def _codes(self, w, grid):
@@ -188,12 +206,24 @@ class _W4A8(QuantType):
         """
         n, k = w.shape
         group = int(grid.get("group_size", GROUP))
-        s_ch = grid["s_channel"].view(n, 1)
+        groups = k // group
+        s_ch = grid["s_channel"].float().view(n, 1)
+        inv_s_ch = torch.where(s_ch == 0, torch.zeros_like(s_ch), s_ch.reciprocal())
+        cb = grid["codebook"].float().view(1, 1, -1)
+        s_rel = grid["s_rel"].float()
+        n_levels = cb.shape[-1]
+        # Vectorize across groups while capping temporary `[n, cg, group, L]` at ~64 MiB.
+        cg = max(1, min(groups, (64 << 20) // max(1, n * group * n_levels * 4)))
         out = []
-        for g in range(k // group):
-            levels = self._levels(grid, g)
-            target = w[:, g * group : (g + 1) * group].float() / s_ch
-            out.append((target.unsqueeze(-1) - levels.unsqueeze(1)).abs().argmin(-1))
+        for g0 in range(0, groups, cg):
+            g1 = min(g0 + cg, groups)
+            span = g1 - g0
+            levels = (cb * s_rel[:, g0:g1].unsqueeze(-1)).round().clamp_(-127, 127)
+            target = (
+                w[:, g0 * group : g1 * group].float() * inv_s_ch
+            ).reshape(n, span, group, 1)
+            codes = (target - levels.unsqueeze(2)).abs().argmin(-1).reshape(n, span * group)
+            out.append(codes)
         return torch.cat(out, dim=1).to(torch.int32)
 
     def quantize(self, w, ctx, *, scale=None, prepared=False):

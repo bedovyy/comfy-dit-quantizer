@@ -125,6 +125,7 @@ run costs, and what the measurements say; this is the schema.
 | `prompts` | bundled set | Text file, one prompt per line. A relative path is resolved next to the config first. |
 | `max_prompts` | unset (whole file) | Use only the first N prompts of the prompt file. |
 | `negative` | `worst quality, blurry, jittery, artifacts, distorted` | The unconditional prompt of the same run. Ignored at `cfg: 1.0`. |
+| `seed` | 39 | Noise seed for every calibration prompt (the same seed for each prompt). Part of the bundle key. |
 | `steps` | 30 | Sampling steps during calibration. |
 | `resolution` | 1024 | Calibration resolution in pixels. |
 | `sampler` | `euler` | ComfyUI sampler name. A name ComfyUI does not have fails when the sampler is built. |
@@ -134,6 +135,7 @@ run costs, and what the measurements say; this is the schema.
 | `max_gb` | 8 | RAM cap for the Hessians; above it calibration splits into passes. Only applies when the accumulators cannot stay on the GPU. |
 | `groups` | auto | Number of passes, overriding the automatic split. |
 | `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |
+| `compute_dtype` | `auto` | Compute precision for FP32 layers/models and Hessian math: `auto` keeps FP32 checkpoints and FP32 layers in FP32/FP64 while using fast FP32 Cholesky (with automatic FP64 fallback) for BF16/FP16 layers; `fp32` forces FP64 Hessian factorization everywhere; `bf16` loads/computes FP32 checkpoints and layers in BF16 with a warning for lower VRAM/RAM. |
 | `damp` | 0.01 | Damping added to the Hessian diagonal. Raised automatically if the Cholesky fails. |
 | `actorder` | `false` | Quantize columns in Hessian order rather than left to right. |
 | `block` | 128 | Columns per group for GPTQ error feedback. |
@@ -166,7 +168,7 @@ Every written checkpoint carries a `ditquant` entry in `__metadata__`: version,
 UTC timestamp, source file name (never a path), the scale and algorithm, the
 attention backend ComfyUI ran, the rules, and the calibration inputs (prompt
 file name, CLIP type, steps, resolution, cfg, sampler, scheduler, negative
-prompt, mode, per_block, damp, block, carry, trust, alpha). It is enough to
+prompt, mode, per_block, damp, block, carry, trust, hessian_dtype, compute_dtype, alpha). It is enough to
 reproduce a build without recording where the machine kept its files.
 `per_block` in that record is the integer actually used: with `per_block`
 omitted (`null`, auto) the sequential run writes the resolved prompt count N,

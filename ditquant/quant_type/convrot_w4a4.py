@@ -27,6 +27,9 @@ class ConvRotW4A4(QuantType):
     algorithms = frozenset({"rtn", "gptq"})
     option_types = {"convrot_groupsize": int}
 
+    def rotation_block_size(self, ctx):
+        return self._rot(ctx)
+
     def rotation(self, k, ctx):
         rot = self._rot(ctx)
         if k % rot:
@@ -41,10 +44,10 @@ class ConvRotW4A4(QuantType):
     def supports_shape(self, n, k, ctx):
         return k % self._rot(ctx) == 0
 
-    def freeze(self, w, ctx):
+    def freeze(self, w, ctx, *, rotated: bool = False):
         """Per-row scales of the rotated weight, which is all the grid needs."""
-        a = self.rotation(w.shape[1], ctx)
-        return _row_scales(w.float() @ a.to(device=w.device, dtype=torch.float32))
+        w_rot = w.float() if rotated else self.rotate_weight(w.float(), ctx)
+        return _row_scales(w_rot)
 
     def quantize_block(self, w, grid, col=None):
         s = grid.reshape(-1)

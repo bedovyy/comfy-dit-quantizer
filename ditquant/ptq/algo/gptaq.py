@@ -51,7 +51,7 @@ import os
 
 import torch
 
-from .base import Algorithm, hessian_factor
+from .base import Algorithm, hessian_factor, use_fp64_factor
 
 # Per-build counters for the two decisions that sit between alpha and the
 # output: the objective guard (accept fixed vs plain) and the trust-region cap.
@@ -80,18 +80,25 @@ def stats_line() -> str | None:
     )
 
 
-def _sqrt_of_inverse(U: torch.Tensor) -> torch.Tensor:
+def _sqrt_of_inverse(U: torch.Tensor, *, double: bool = True) -> torch.Tensor:
     """L with Hinv = L Lᵀ, from the loop's upper factor `UᵀU = H⁻¹`: `L = Uᵀ`.
 
     The old version ran a second `cholesky(Hinv.double())` here; that is the
     same matrix as `Uᵀ` and only cost another O(K³) factorization per layer.
     """
-    return U.double().T
+    return U.double().T if double else U.float().T
 
 
-def correction(dXXT: torch.Tensor, U: torch.Tensor, alpha: float) -> torch.Tensor:
+def correction(
+    dXXT: torch.Tensor, U: torch.Tensor, alpha: float, *, double: bool = False
+) -> torch.Tensor:
     """P, the matrix the column loop adds on top of GPTQ's update."""
-    L = _sqrt_of_inverse(U)
+    if not double:
+        L = _sqrt_of_inverse(U, double=False)
+        P = alpha * ((dXXT.float() @ L).triu(diagonal=1) @ L.T)
+        if bool(torch.isfinite(P).all()):
+            return P
+    L = _sqrt_of_inverse(U, double=True)
     return (alpha * ((dXXT.double() @ L).triu(diagonal=1) @ L.T)).float()
 
 
@@ -100,27 +107,29 @@ def _loop(W, U, P, qtype, grid, block: int, carry: bool = False) -> torch.Tensor
     k = W.shape[1]
     for i0 in range(0, k, block):
         i1 = min(i0 + block, k)
+        m = i1 - i0
         W1 = W[:, i0:i1].clone()
-        Err1 = torch.zeros_like(W1)
+        Err1 = torch.empty_like(W1)
         # The value each column had when the loop reached it -- the same operand
         # the in-block update uses, and the one gptqmodel captures for its tail.
         # `W1` no longer holds it once a column has been replaced by its grid
         # point, and using those grid points instead changes the answer.
         cols = torch.empty_like(W1) if P is not None else None
         U1 = U[i0:i1, i0:i1]
+        U1_diag = U1.diagonal().clamp_min(1e-8)
         P1 = None if P is None else P[i0:i1, i0:i1]
-        for j in range(i1 - i0):
+        for j in range(m):
             col = W1[:, j]
             if cols is not None:
                 cols[:, j] = col
             q = qtype.quantize_block(col, grid, i0 + j)
-            Err1[:, j] = (col - q) / U1[j, j].clamp_min(1e-8)
-            if j + 1 < i1 - i0:
+            err = (col - q) / U1_diag[j]
+            Err1[:, j] = err
+            if j + 1 < m:
                 # GPTQ's feedback, then GPTAQ's push back toward the FP output.
-                step = Err1[:, j].unsqueeze(1) * U1[j, j + 1 :].unsqueeze(0)
+                W1[:, j + 1 :].addmm_(err.unsqueeze(1), U1[j : j + 1, j + 1 :], alpha=-1.0)
                 if P1 is not None:
-                    step = step - col.unsqueeze(1) * P1[j, j + 1 :].unsqueeze(0)
-                W1[:, j + 1 :] -= step
+                    W1[:, j + 1 :].addmm_(col.unsqueeze(1), P1[j : j + 1, j + 1 :])
             W1[:, j] = q
         W[:, i0:i1] = W1
         if carry and i1 < k:
@@ -128,9 +137,9 @@ def _loop(W, U, P, qtype, grid, block: int, carry: bool = False) -> torch.Tensor
             # block: the error it propagates and the correction it applies. With
             # only the first, P stops at every block edge -- and `carry` is on by
             # default, so that was the default path.
-            W[:, i1:] -= Err1 @ U[i0:i1, i1:]
+            W[:, i1:].addmm_(Err1, U[i0:i1, i1:], alpha=-1.0)
             if P is not None:
-                W[:, i1:] += cols @ P[i0:i1, i1:]
+                W[:, i1:].addmm_(cols, P[i0:i1, i1:])
     return W
 
 
@@ -147,12 +156,14 @@ class GPTAQ(Algorithm):
         alpha: float = 1.0,
         trust: bool = True,
         carry: bool = True,
+        compute_dtype: str = "auto",
     ):
         self.block = block
         self.damp = damp
         self.alpha = alpha
         self.trust = trust
         self.carry = carry
+        self.compute_dtype = compute_dtype
 
     def prepare(self, w, H, extra=None):
         k = w.shape[1]
@@ -165,8 +176,9 @@ class GPTAQ(Algorithm):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
         # One factorization feeds both the loop's upper factor and the
         # correction: U with UᵀU = H⁻¹, and its transpose is the L of the paper.
-        U = hessian_factor(H.double(), self.damp)
-        P = correction(dXXT, U, self.alpha)
+        use_double = use_fp64_factor(w.dtype, self.compute_dtype)
+        U = hessian_factor(H, self.damp, force_fp64=use_double)
+        P = correction(dXXT, U, self.alpha, double=use_double)
         return U, self._trust_region(w, P, extra.get("grid_step")), H, dXXT
 
     def _trust_region(self, w, P, step):

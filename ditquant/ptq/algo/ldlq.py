@@ -20,30 +20,59 @@ from __future__ import annotations
 
 import torch
 
-from .base import Algorithm, _damped_cholesky
+from .base import Algorithm, _damped_cholesky, use_fp64_factor
 
 
-def _unit_lower(H: torch.Tensor, damp: float, tries: int = 5):
+def _unit_lower(H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False):
     """Unit lower-triangular factor of H = L D L^T (damped like GPTQ's factor)."""
-    L = _damped_cholesky(H, damp, tries)
-    return L / torch.diagonal(L).unsqueeze(0)
+    L = _damped_cholesky(H, damp, tries, force_fp64=force_fp64)
+    # Clone diagonal before in-place division: `torch.diagonal(L)` views `L`.
+    diag = torch.diagonal(L).clone()
+    L.div_(diag.unsqueeze(0))
+    return L
 
 
-def _loop(W: torch.Tensor, Lu: torch.Tensor, index: torch.Tensor, qtype, grid) -> torch.Tensor:
-    """QuIP's LDLQ loop: quantize last column first, feed (W - hatW) back.
+def _loop(
+    W: torch.Tensor,
+    Lu: torch.Tensor,
+    index: torch.Tensor | list[int] | None,
+    qtype,
+    grid,
+    block: int = 128,
+) -> torch.Tensor:
+    """Blocked QuIP LDLQ loop: quantize last column first, feed (W - hatW) back.
 
-    `W` stays the original throughout; the error that is propagated is the
-    original weight minus what was stored, not the corrected target. That is
-    what the reference implementation does and it is what its derivation
-    assumes.
+    Mathematically identical to the unblocked loop: `T` accumulates
+    `sum_{j > k} (W_j - Q_j) * Lu[j, k]` block by block via BLAS-3 `addmm_`,
+    while within each block columns update their predecessors in-block.
+    `W` stays the original throughout; the error propagated is `W - Q`, not
+    `T - Q`, matching QuIP's derivation.
     """
     n = W.shape[1]
+    idx = (
+        list(range(n))
+        if index is None
+        else (index.tolist() if torch.is_tensor(index) else list(index))
+    )
+    Lu = Lu.to(device=W.device, dtype=W.dtype)
+    T = W.clone()
     Q = torch.empty_like(W)
-    for k in range(n - 1, -1, -1):
-        target = W[:, k].clone()
-        if k + 1 < n:
-            target += (W[:, k + 1 :] - Q[:, k + 1 :]) @ Lu[k + 1 :, k]
-        Q[:, k] = qtype.quantize_block(target, grid, int(index[k]))
+    for i1 in range(n, 0, -block):
+        i0 = max(0, i1 - block)
+        m = i1 - i0
+        T1 = T[:, i0:i1]
+        W1 = W[:, i0:i1]
+        Lu1 = Lu[i0:i1, i0:i1]
+        E1 = torch.empty_like(T1)
+        for j in range(m - 1, -1, -1):
+            q = qtype.quantize_block(T1[:, j], grid, idx[i0 + j])
+            Q[:, i0 + j] = q
+            err = W1[:, j] - q
+            E1[:, j] = err
+            if j > 0:
+                T1[:, :j].addmm_(err.unsqueeze(1), Lu1[j : j + 1, :j])
+        if i0 > 0:
+            T[:, :i0].addmm_(E1, Lu[i0:i1, :i0])
     return Q
 
 
@@ -51,17 +80,23 @@ class LDLQ(Algorithm):
     name = "ldlq"
     family = "gptq"
 
-    def __init__(self, *, damp: float = 0.01, actorder: bool = False):
-        # No `block`: the loop is one column at a time by construction, and
-        # accepting a block size it never reads only looked like an option.
+    def __init__(
+        self,
+        *,
+        block: int = 128,
+        damp: float = 0.01,
+        actorder: bool = False,
+        compute_dtype: str = "auto",
+    ):
+        self.block = block
         self.damp = damp
         self.actorder = actorder
+        self.compute_dtype = compute_dtype
 
     def prepare(self, w, H, extra=None):
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
-        H = H.double()
         perm = None
         if self.actorder:
             # The loop walks last-to-first, so the heaviest columns go last in
@@ -70,19 +105,20 @@ class LDLQ(Algorithm):
             # here puts the least important column first and is backwards.)
             perm = torch.argsort(torch.diagonal(H), descending=False)
             H = H[perm][:, perm]
-        return _unit_lower(H, self.damp), perm
+        fp64 = use_fp64_factor(w.dtype, self.compute_dtype)
+        return _unit_lower(H, self.damp, force_fp64=fp64).float(), perm
 
     def run(self, w, grid, qtype, state):
         Lu, perm = state
         W = w.detach().float().clone()
-        Lu = Lu.to(W.dtype)
-        n = W.shape[1]
-        index = torch.arange(n, device=W.device) if perm is None else perm.to(W.device)
+        Lu = Lu.to(device=W.device, dtype=W.dtype)
         if perm is not None:
+            index = perm.to(W.device)
             W = W[:, index]
-        Q = _loop(W, Lu, index, qtype, grid)
-        if perm is not None:
+            Q = _loop(W, Lu, index, qtype, grid, block=self.block)
             out = torch.empty_like(Q)
             out[:, index] = Q
             Q = out
+        else:
+            Q = _loop(W, Lu, None, qtype, grid, block=self.block)
         return Q.to(w.dtype)
