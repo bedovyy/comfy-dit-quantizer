@@ -2,8 +2,21 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import sys
 
 import torch
+
+from .dedup import SharedInputTracker
+from .kernels import (
+    MIN_PACKED_K,
+    SYRK_TILE,
+    packed_tile_bytes,
+    packed_tile_count,
+    syrk_packed_tiles,
+    tiles_to_dense,
+    tiles_to_tril_1d,
+    triton_available,
+)
 
 
 def linear_like(module) -> bool:
@@ -285,29 +298,55 @@ class HessianCollector:
         native: dict[str, list[torch.Tensor]] | None = None,
         delta_only: bool = False,
         device: str | None = None,
+        compute_dtype: str = "auto",
+        dedup: bool = True,
     ):
-        total = sum(s[-1] * s[-1] * 4 for s in shapes.values())
-        # dXXT is a second k x k accumulator for every layer that needs one.
-        factor = 2 if native else 1
-        need = total * factor
-        if device is None:
-            device = "cuda" if _fits_vram(need) else "cpu"
-        self.device = torch.device(device)
-        if self.device.type == "cpu" and need > max_bytes:
-            raise RuntimeError(
-                f"hessians need {need / 2**30:.1f} GiB > limit {max_bytes / 2**30:.1f} GiB; "
-                "raise calibration.max_gb or set calibration.groups to split the passes"
-            )
+        self.compute_dtype = compute_dtype
+        self._warned_fp32_bf16 = False
         self.shapes = dict(shapes)
         self.k = {n: s[-1] for n, s in shapes.items()}
         self.delta_only = delta_only
-        self.H = {
-            n: torch.zeros(k, k, dtype=torch.float32, device=self.device)
-            for n, k in self.k.items()
+        self.native = native
+
+        # Packed lower-triangle Triton SYRK cuts GPU accumulator VRAM in half
+        # (~2*K^2 vs 4*K^2) and eliminates the temporary fp32 activation cast.
+        can_triton_cuda = (not delta_only) and triton_available("cuda")
+        gpu_total = sum(
+            packed_tile_bytes(k) if can_triton_cuda else k * k * 4
+            for k in self.k.values()
+        )
+        host_total = sum(k * k * 4 for k in self.k.values())
+        factor = 2 if native else 1
+        if device is None:
+            device = "cuda" if _fits_vram(gpu_total * factor) else "cpu"
+        self.device = torch.device(device)
+        if self.device.type == "cpu" and host_total * factor > max_bytes:
+            raise RuntimeError(
+                f"hessians need {host_total * factor / 2**30:.1f} GiB > limit "
+                f"{max_bytes / 2**30:.1f} GiB; raise calibration.max_gb or set "
+                "calibration.groups to split the passes"
+            )
+
+        self._use_packed = (
+            self.device.type == "cuda" and not delta_only and triton_available(self.device)
+        )
+        self._is_packed: dict[str, bool] = {
+            n: bool(self._use_packed and k >= MIN_PACKED_K) for n, k in self.k.items()
         }
+        # Shared-input deduplication via Copy-on-Divergence (dedup.py).
+        # Disabled when native delta capture is active or with a single layer.
+        self._tracker: SharedInputTracker | None = (
+            SharedInputTracker(self.k)
+            if (dedup and native is None and not delta_only and len(self.k) > 1)
+            else None
+        )
+
+        if self._tracker is not None:
+            self.H: dict[str, torch.Tensor] = {}
+        else:
+            self.H = {n: self._alloc_h(n) for n in self.k}
         self.tokens = {n: 0 for n in self.k}
         self.chunk_bytes = chunk_bytes
-        self.native = native
         self.dXXT = (
             {
                 n: torch.zeros(k, k, dtype=torch.float32, device=self.device)
@@ -319,6 +358,66 @@ class HessianCollector:
         self._calls = {n: 0 for n in self.k}
         self._handles = []
 
+    def _alloc_h(self, name: str) -> torch.Tensor:
+        k = self.k[name]
+        if self._is_packed[name]:
+            nt = packed_tile_count(k, SYRK_TILE)
+            return torch.zeros((nt, SYRK_TILE, SYRK_TILE), dtype=torch.float32, device=self.device)
+        return torch.zeros((k, k), dtype=torch.float32, device=self.device)
+
+    @property
+    def aliased_layers(self) -> int:
+        return 0 if self._tracker is None else self._tracker.aliased_layers
+
+    @property
+    def dedup_hits(self) -> int:
+        return 0 if self._tracker is None else self._tracker.hits
+
+    @property
+    def pending_rewinds(self) -> int:
+        return 0 if self._tracker is None else self._tracker.pending_rewinds
+
+    def _warn_fp32_to_bf16(self) -> None:
+        if not self._warned_fp32_bf16:
+            self._warned_fp32_bf16 = True
+            print(
+                "warning: FP32 activations cast to bf16 during Hessian SYRK "
+                "(compute_dtype=bf16); precision loss may occur",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _accum_h(self, name: str, x: torch.Tensor, alpha: float = 1.0) -> None:
+        buf = self.H[name]
+        want = self.k[name]
+        if self._is_packed[name]:
+            xin = x
+            if xin.dtype == torch.float32 and self.compute_dtype == "bf16":
+                self._warn_fp32_to_bf16()
+                xin = xin.to(torch.bfloat16)
+            elif xin.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                xin = xin.float()
+            ieee_fp32 = self.compute_dtype != "bf16"
+            syrk_packed_tiles(xin, buf, alpha=alpha, tile=SYRK_TILE, ieee_fp32=ieee_fp32)
+            return
+
+        host = self.device.type == "cpu"
+        step = max(1, self.chunk_bytes // (4 * want))
+        use_tf32 = (not host) and (x.dtype != torch.float32 or self.compute_dtype == "bf16")
+        ctx = _tf32(self.device) if use_tf32 else _tf32(torch.device("cpu"))
+        with ctx:
+            for a in range(0, x.shape[0], step):
+                part = x[a : a + step]
+                if part.dtype == torch.float32 and self.compute_dtype == "bf16":
+                    self._warn_fp32_to_bf16()
+                    part = part.to(torch.bfloat16).float()
+                else:
+                    part = part.float()
+                if host:
+                    buf.add_((part.T @ part).cpu(), alpha=alpha)
+                else:
+                    buf.addmm_(part.T, part, alpha=alpha)
+
     def attach(self, model) -> None:
         resolved = resolve_modules(model, self.shapes)
         for name, module in resolved.items():
@@ -326,17 +425,37 @@ class HessianCollector:
 
     def _hook(self, name: str):
         want = self.k[name]
-        H = self.H[name]
         D = self.dXXT[name] if self.dXXT is not None else None
         host = self.device.type == "cpu"
-        # Rows per fp32 cast; a k x k product does not shrink with the chunk.
         step = max(1, self.chunk_bytes // (4 * want))
 
         def hook(_module, args):
-            x = args[0]
-            if not isinstance(x, torch.Tensor) or x.shape[-1] != want:
+            raw_x = args[0]
+            if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want:
                 return
-            x = _flatten(x.detach())
+            x = _flatten(raw_x.detach())
+
+            # Fast path: shared-input dedup + packed-tile SYRK (when no native delta)
+            if D is None and not self.delta_only:
+                tracker = self._tracker
+                if tracker is not None:
+                    deduped, sig = tracker.try_dedup(
+                        name, raw_x, x, self.H, self.tokens, self._accum_h
+                    )
+                    if deduped:
+                        return
+                    if name not in self.H:
+                        self.H[name] = self._alloc_h(name)
+                    self._accum_h(name, x, alpha=1.0)
+                    self.tokens[name] += x.shape[0]
+                    tracker.record_owner(name, raw_x, x, sig, x.shape[0], self.tokens[name])
+                    return
+
+                self._accum_h(name, x, alpha=1.0)
+                self.tokens[name] += x.shape[0]
+                return
+
+            # GPTAQ path (with native reference inputs for dXXT)
             nat = None
             if D is not None:
                 captured = self.native.get(name) or []
@@ -346,10 +465,15 @@ class HessianCollector:
                     nat = captured[idx].to(x.device, torch.float32)
                     if nat.shape != x.shape:
                         nat = None  # token counts differ; skip the correction
-            with _tf32(self.device):
+            if not self.delta_only and self._is_packed[name]:
+                self._accum_h(name, x, alpha=1.0)
+            use_tf32 = (not host) and (x.dtype != torch.float32 or self.compute_dtype == "bf16")
+            ctx = _tf32(self.device) if use_tf32 else _tf32(torch.device("cpu"))
+            H = self.H[name]
+            with ctx:
                 for a in range(0, x.shape[0], step):
                     part = x[a : a + step].float()
-                    if not self.delta_only:
+                    if not self.delta_only and not self._is_packed[name]:
                         if host:
                             H.add_((part.T @ part).cpu())
                         else:
@@ -370,6 +494,8 @@ class HessianCollector:
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+        if self._tracker is not None:
+            self._tracker.clear_ephemeral()
 
     def take_delta(self) -> dict[str, torch.Tensor]:
         """The `(X - X~)ᵀX~` cross product, on the host, released on read.
@@ -383,17 +509,81 @@ class HessianCollector:
         self.dXXT = None
         return out
 
-    def finish(self) -> dict[str, torch.Tensor]:
-        self.detach()
+    def _validate_captured(self) -> None:
         empty = [n for n, t in self.tokens.items() if t == 0]
         if empty:
             raise RuntimeError(
                 f"no activations captured for {len(empty)} layer(s): {empty[:5]} "
                 "-- the sampler never ran them; they cannot be calibrated"
             )
-        # The caller works on the host, and holding the GPU copies past this
-        # point would keep a whole pass's accumulators resident for nothing.
-        out = {n: t.cpu() for n, t in self.H.items()}
+
+    def finish(self) -> dict[str, torch.Tensor]:
+        """Return dense CPU FP32 Hessians `[K, K]` and release GPU buffers."""
+        if self._tracker is not None:
+            self._tracker.flush_all(self.H, self.tokens, self._accum_h)
+        self.detach()
+        self._validate_captured()
+        out: dict[str, torch.Tensor] = {}
+        # Convert owner layers smallest-K first so GPU memory shrinks before
+        # large layers allocate their dense temporary.
+        for name in sorted(self.H, key=lambda n: self.k[n]):
+            buf = self.H.pop(name)
+            if self._is_packed[name]:
+                out[name] = tiles_to_dense(buf, self.k[name], SYRK_TILE).cpu()
+            else:
+                out[name] = buf.cpu()
+            del buf
+        if self._tracker is not None:
+            for name, owner in self._tracker.alias_of.items():
+                if owner is not None:
+                    out[name] = out[owner].clone()
+            self._tracker.clear_all()
+        self.H = {}
+        self.dXXT = None
+        return out
+
+    def finish_packed(self, dtype: str = "fp16"):
+        """Return 1-D packed lower triangles (`PackedTriangle`) directly on CPU.
+
+        Converts each GPU layer straight to a compact 1-D lower triangle
+        (`~1*K^2` bytes for fp16, `~2*K^2` for fp32) without ever materializing
+        a dense `K x K` matrix or the int64 `_lower_index` cache on the host.
+        """
+        from .hessian import PackedTriangle, pack
+
+        if self._tracker is not None:
+            self._tracker.flush_all(self.H, self.tokens, self._accum_h)
+        self.detach()
+        self._validate_captured()
+        half = dtype == "fp16"
+        out: dict[str, PackedTriangle] = {}
+        for name in sorted(self.H, key=lambda n: self.k[n]):
+            buf = self.H.pop(name)
+            k = self.k[name]
+            if self._is_packed[name]:
+                v = tiles_to_tril_1d(buf, k, SYRK_TILE)
+                del buf
+            else:
+                v = pack(buf.cpu())
+                del buf
+            if half:
+                scale = v.abs().max()
+                if float(scale) > 0:
+                    v.div_(scale)
+                out[name] = PackedTriangle(
+                    data=v.to(torch.float16).cpu(),
+                    scale=scale.float().reshape(1).cpu(),
+                    k=k,
+                )
+            else:
+                out[name] = PackedTriangle(data=v.float().cpu(), scale=None, k=k)
+            del v
+        if self._tracker is not None:
+            for name, owner in self._tracker.alias_of.items():
+                if owner is not None:
+                    ref = out[owner]
+                    out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k)
+            self._tracker.clear_all()
         self.H = {}
         self.dXXT = None
         return out

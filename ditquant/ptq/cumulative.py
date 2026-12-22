@@ -76,16 +76,43 @@ def cumulative_path(hessian_dir: str | Path, identity: dict) -> Path:
     return Path(hessian_dir) / f"{name}-cum.safetensors"
 
 
-def merge(base: dict[str, torch.Tensor], new: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def _as_fp32_tril(val) -> tuple[torch.Tensor, int]:
+    from .hessian import PackedTriangle, pack
+
+    if isinstance(val, PackedTriangle):
+        v = val.to_fp32_tril()
+        k = val.k or (int((8 * v.numel() + 1) ** 0.5) - 1) // 2
+        return v, k
+    if val.ndim == 1:
+        v = val.float()
+        k = (int((8 * v.numel() + 1) ** 0.5) - 1) // 2
+        return v, k
+    return pack(val).float(), val.shape[0]
+
+
+def merge(base: dict, new: dict) -> dict:
     """H_base + H_new in fp32, in place on `base`.
 
-    The base matrices come from a bundle (dense fp32 after unpack/scale) and
-    the new ones from the collector (fp32), so the sum is exact up to fp32
-    addition order.
+    Supports both dense 2-D tensors (legacy callers/tests) and 1-D
+    `PackedTriangle` entries (staying in 1-D packed form to cut host RAM in
+    half and avoid `unpack`/`pack` overhead).
     """
+    from .hessian import PackedTriangle
+
+    seen_ptrs: set[int] = set()
     for layer, h in new.items():
-        if layer in base:
-            base[layer].add_(h.to(base[layer].dtype))
-        else:
+        if layer not in base:
             base[layer] = h
+            continue
+        cur = base[layer]
+        if isinstance(cur, PackedTriangle) or isinstance(h, PackedTriangle) or cur.ndim == 1 or h.ndim == 1:
+            v_cur, k = _as_fp32_tril(cur)
+            v_new, _ = _as_fp32_tril(h)
+            if v_cur.data_ptr() in seen_ptrs:
+                v_cur = v_cur.clone()
+            v_cur = v_cur.add_(v_new)
+            seen_ptrs.add(v_cur.data_ptr())
+            base[layer] = PackedTriangle(data=v_cur, scale=None, k=k)
+        else:
+            cur.add_(h.to(cur.dtype))
     return base

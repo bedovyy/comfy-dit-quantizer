@@ -23,13 +23,21 @@ from ..selection import quantizable, rejected
 from ..source import Source
 from . import cumulative, inputs
 from .comfy_env import ComfyEnv
-from .hessian import file_sha16, load_bundle, read_manifest, save_bundle
+from .hessian import PackedTriangle, file_sha16, load_bundle, read_manifest, save_bundle
 from .hooks import HessianCollector, gpu_budget, model_reserve
+from .kernels import packed_tile_bytes, triton_available
 
 
 def _estimate_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
     """fp16 lower triangle is about K^2 bytes per layer."""
     return sum(shape[-1] * shape[-1] for shape in shapes.values())
+
+
+def _estimate_gpu_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
+    """GPU FP32 accumulator bytes: packed lower-triangle tiles (~2*K^2) with Triton, else 4*K^2."""
+    if triton_available("cuda"):
+        return sum(packed_tile_bytes(shape[-1]) for shape in shapes.values())
+    return sum(shape[-1] * shape[-1] * 4 for shape in shapes.values())
 
 
 def _available_bytes() -> int:
@@ -69,8 +77,9 @@ def _passes(shapes, src, requested, log, reserve: int = 0) -> list[dict[str, tup
         log(f"calibration: {len(groups)} passes over {len(shapes)} layers (requested)")
         return groups
     need = _estimate_bytes(shapes)
+    gpu_need = _estimate_gpu_bytes(shapes)
     budget = gpu_budget(reserve)
-    n_gpu = math.ceil(need * 4 / budget) if budget else 1
+    n_gpu = math.ceil(gpu_need / budget) if budget else 1
     avail = _available_bytes()
     if avail:
         avail = avail - Path(src).stat().st_size - (2 << 30)
@@ -83,7 +92,7 @@ def _passes(shapes, src, requested, log, reserve: int = 0) -> list[dict[str, tup
     groups = _split(shapes, n)
     log(
         f"calibration: {len(groups)} passes "
-        f"({need * 4 / 2**30:.1f} GiB of fp32 accumulators, "
+        f"({gpu_need / 2**30:.1f} GiB of fp32 accumulators, "
         f"{(budget or 0) / 2**30:.1f} GiB GPU budget)"
     )
     return groups
@@ -410,8 +419,9 @@ def _collect(
         f"{sampling['resolution']}px, seed {sampling['seed']}, {len(prompts)} prompt(s)"
     )
 
-    H: dict[str, torch.Tensor] = {}
+    H: dict[str, PackedTriangle] = {}
     compute_dtype = str(cal.get("compute_dtype", "auto"))
+    packed_dtype = str(cal.get("hessian_dtype", "fp16"))
     with ComfyEnv(comfyui, cal.get("folders")) as env:
         model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
         from .hooks import linear_shapes
@@ -461,7 +471,9 @@ def _collect(
             bars = Bars(len(passes) * len(prompts), sampling["steps"], desc="prompts")
             try:
                 for i, group in enumerate(passes):
-                    collector = HessianCollector(group, max_bytes=max_bytes)
+                    collector = HessianCollector(
+                        group, max_bytes=max_bytes, compute_dtype=compute_dtype
+                    )
                     if i == 0:
                         log(f"  hessians on {collector.device.type}")
                     collector.attach(model)
@@ -487,7 +499,10 @@ def _collect(
                         bars.reset_inner()
                         if not bars.enabled and len(passes) == 1:
                             log(f"  prompt {n + 1}/{len(prompts)}")
-                    H.update(collector.finish())
+                    aliased = collector.aliased_layers
+                    H.update(collector.finish_packed(dtype=packed_dtype))
+                    if aliased and i == 0:
+                        log(f"  shared-input dedup: {aliased}/{len(group)} layers aliased")
                     if len(passes) > 1:
                         log(f"  pass {i + 1}/{len(passes)}: {len(group)} layers")
             finally:
@@ -541,21 +556,22 @@ def _manifest(
     return meta
 
 
-def _sum_bundles(paths: list[Path]) -> dict[str, torch.Tensor]:
-    """H of several bundles added together, one layer at a time (fp32).
+def _sum_bundles(paths: list[Path]) -> dict[str, PackedTriangle]:
+    """H of several bundles added together as 1-D packed FP32 triangles.
 
-    Loading each bundle whole would hold two dense copies at once; summing
-    layer by layer keeps one full H plus one layer in RAM.
+    Keeps the sum strictly in 1-D lower-triangular form (`2 * sum K^2` bytes
+    instead of `4 * sum K^2` dense) without unpacking or building `_lower_index`.
     """
-    H: dict[str, torch.Tensor] = {}
+    H: dict[str, PackedTriangle] = {}
     for path in paths:
         bundle = load_bundle(path)
         for layer in bundle.keys():
-            h = bundle[layer]
+            v = bundle.get_tril_fp32(layer)
             if layer in H:
-                H[layer].add_(h)
+                H[layer].data.add_(v)
             else:
-                H[layer] = h
+                k = (math.isqrt(8 * v.numel() + 1) - 1) // 2
+                H[layer] = PackedTriangle(data=v, scale=None, k=k)
     return H
 
 
@@ -750,8 +766,15 @@ def prepare_bundle(
         if missing:
             log(f"calibration: {len(shapes)} layers, source={src}")
     if missing:
+        collect_cfg = cfg
+        if out_dtype != cal.get("hessian_dtype", "fp16"):
+            import dataclasses
+
+            collect_cfg = dataclasses.replace(
+                cfg, calibration={**(cfg.calibration or {}), "hessian_dtype": out_dtype}
+            )
         new_H, meta = _collect(
-            cfg, src, shapes, identity, quiet=quiet, groups=groups, extra=extra,
+            collect_cfg, src, shapes, identity, quiet=quiet, groups=groups, extra=extra,
             prompts=[prompts[i] for i in missing],
         )
         H = cumulative.merge(base_H, new_H) if base_H is not None else new_H
@@ -797,8 +820,16 @@ def calibrate(
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
     log(f"calibration: {len(shapes)} layers, source={src}")
     started = time.time()
-    H, meta = _collect(cfg, src, shapes, identity, quiet=quiet, groups=groups)
-    save_bundle(out_path, H, meta, dtype=dtype or calibration_settings(cfg).get("hessian_dtype", "fp16"))
+    out_dtype = dtype or calibration_settings(cfg).get("hessian_dtype", "fp16")
+    collect_cfg = cfg
+    if out_dtype != calibration_settings(cfg).get("hessian_dtype", "fp16"):
+        import dataclasses
+
+        collect_cfg = dataclasses.replace(
+            cfg, calibration={**(cfg.calibration or {}), "hessian_dtype": out_dtype}
+        )
+    H, meta = _collect(collect_cfg, src, shapes, identity, quiet=quiet, groups=groups)
+    save_bundle(out_path, H, meta, dtype=out_dtype)
     log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
     return identity
 
@@ -825,7 +856,15 @@ def calibrate_extras(
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
     log(f"calibration: {len(extras)} extra layers, source={src}")
     started = time.time()
-    H, meta = _collect(cfg, src, extras, identity, quiet=quiet, groups=groups, extra=True)
-    save_bundle(out_path, H, meta, dtype=dtype or calibration_settings(cfg).get("hessian_dtype", "fp16"))
+    out_dtype = dtype or calibration_settings(cfg).get("hessian_dtype", "fp16")
+    collect_cfg = cfg
+    if out_dtype != calibration_settings(cfg).get("hessian_dtype", "fp16"):
+        import dataclasses
+
+        collect_cfg = dataclasses.replace(
+            cfg, calibration={**(cfg.calibration or {}), "hessian_dtype": out_dtype}
+        )
+    H, meta = _collect(collect_cfg, src, extras, identity, quiet=quiet, groups=groups, extra=True)
+    save_bundle(out_path, H, meta, dtype=out_dtype)
     log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
     return identity

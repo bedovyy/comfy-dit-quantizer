@@ -135,7 +135,12 @@ def _quantize(
             return qtype.quantize(wr, ctx, scale=grid, prepared=True)
         from .ptq import algo
 
-        H = H_preloaded if H_preloaded is not None else hess.get(layer)
+        H = H_preloaded
+        if H is None:
+            if hasattr(hess, "get_on_device"):
+                H = hess.get_on_device(layer, device)
+            else:
+                H = hess.get(layer)
         if H is None:
             raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
         if H.device != device:
@@ -202,7 +207,9 @@ def resolve_per_block(per_block: int | None, prompts: list) -> int:
     return len(prompts) if per_block is None else max(1, int(per_block))
 
 
-def _stage_hessian(stage, model, native, sample, max_bytes: int, device=None):
+def _stage_hessian(
+    stage, model, native, sample, max_bytes: int, device=None, compute_dtype: str = "auto"
+):
     """GPTAQ's per-stage pair, measured in one pass on the quantized-side input.
 
     H = X_q^T X_q and dXXT = (X_ref - X_q)^T X_q, from the same pass and the
@@ -217,6 +224,7 @@ def _stage_hessian(stage, model, native, sample, max_bytes: int, device=None):
         native=native,
         delta_only=False,
         device=device,
+        compute_dtype=compute_dtype,
     )
     collector.attach(model)
     sample()
@@ -628,7 +636,9 @@ def _run_sequential(
                 if not needs_delta:
                     # Block at a time: one pass, one Hessian, ten layers. This is
                     # the path every algorithm but gptaq takes.
-                    collector = HessianCollector(shapes, max_bytes=max_bytes)
+                    collector = HessianCollector(
+                        shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
+                    )
                     collector.attach(model)
                     sample_block(gi)
                     H = collector.finish()
@@ -687,7 +697,12 @@ def _run_sequential(
                 any_delta = False
                 for stage in stages_list:
                     H, dXXT = _stage_hessian(
-                        stage, model, native, lambda: sample_block(gi), max_bytes
+                        stage,
+                        model,
+                        native,
+                        lambda: sample_block(gi),
+                        max_bytes,
+                        compute_dtype=compute_dtype,
                     )
                     if not any_delta and any(bool(v.abs().any()) for v in dXXT.values()):
                         any_delta = True
@@ -975,10 +990,13 @@ def run(
                     # unpacking the triangle from disk twice per layer.
                     H_gpu = None
                     if metrics_mode != "off" and hess:
-                        H_raw = hess.get(layer)
-                        if H_raw is not None:
-                            H_gpu = H_raw.to(device, non_blocking=True)
-                            del H_raw
+                        if hasattr(hess, "get_on_device"):
+                            H_gpu = hess.get_on_device(layer, device)
+                        else:
+                            H_raw = hess.get(layer)
+                            if H_raw is not None:
+                                H_gpu = H_raw.to(device, non_blocking=True)
+                                del H_raw
                     qt = _quantize(
                         w, qtype, ctx, layer, hess, cfg, device, quiet, H_preloaded=H_gpu
                     )

@@ -21,6 +21,7 @@ from __future__ import annotations
 import torch
 
 from .base import Algorithm, _damped_cholesky, use_fp64_factor
+from ..kernels.ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format
 
 
 def _unit_lower(H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False):
@@ -49,12 +50,41 @@ def _loop(
     `T - Q`, matching QuIP's derivation.
     """
     n = W.shape[1]
+    Lu = Lu.to(device=W.device, dtype=W.dtype)
+    desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if block <= 128 else None
+    if desc is not None:
+        perm_i32 = perm_to_int32(index, W.device)
+        T = W.clone()
+        Q = torch.empty_like(W)
+        for i1 in range(n, 0, -block):
+            i0 = max(0, i1 - block)
+            T1 = T[:, i0:i1].contiguous()
+            W1 = W[:, i0:i1].contiguous()
+            Q1 = torch.empty_like(T1)
+            E1 = torch.empty_like(T1)
+            Lu1 = Lu[i0:i1, i0:i1].contiguous()
+            col_idx = None if perm_i32 is None else perm_i32[i0:i1]
+            launch_ptq_block(
+                desc,
+                mode=1,
+                W1=T1,
+                Worig1=W1,
+                Q1=Q1,
+                Err1=E1,
+                U1=Lu1,
+                i0=i0,
+                col_idx=col_idx,
+            )
+            Q[:, i0:i1] = Q1
+            if i0 > 0:
+                T[:, :i0].addmm_(E1, Lu[i0:i1, :i0])
+        return Q
+
     idx = (
         list(range(n))
         if index is None
         else (index.tolist() if torch.is_tensor(index) else list(index))
     )
-    Lu = Lu.to(device=W.device, dtype=W.dtype)
     T = W.clone()
     Q = torch.empty_like(W)
     for i1 in range(n, 0, -block):

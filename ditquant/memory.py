@@ -431,17 +431,33 @@ def estimate_memory(
         else PHASE1_BYTES_PER_K2
     )
 
+    try:
+        from .ptq.kernels import packed_tile_bytes, triton_available
+
+        has_triton_gpu = triton_available("cuda")
+    except Exception:
+        has_triton_gpu = False
+        packed_tile_bytes = None  # type: ignore[assignment]
+
+    def _acc_bytes(shapes_iter) -> int:
+        if has_triton_gpu and packed_tile_bytes is not None:
+            return sum(packed_tile_bytes(s[-1]) for s in shapes_iter)
+        return sum(4 * s[-1] * s[-1] for s in shapes_iter)
+
     if mode == "sequential":
+        group_bytes: dict[str, int] = {}
         group_sum: dict[str, int] = {}
         group_k: dict[str, int] = {}
         for layer, shape in calibrated.items():
             key = _block_key(layer)
             group_sum[key] = group_sum.get(key, 0) + shape[-1] * shape[-1]
+            group_bytes[key] = group_bytes.get(key, 0) + _acc_bytes([shape])
             group_k[key] = group_k.get(key, 0) + shape[-1]
         max_group = max(group_sum.values(), default=0)
+        max_group_bytes = max(group_bytes.values(), default=0)
         sum_k2 = sum(group_sum.values())
         phase1 = phase1_mult * k_max * k_max
-        vram = max((0 if dynamic else model_bytes) + 4 * max_group + margin, phase1)
+        vram = max((0 if dynamic else model_bytes) + max_group_bytes + margin, phase1)
         ram = model_bytes + 4 * max_group
         if needs_delta:
             per_block = per_block if per_block is not None else cal.get("per_block")
@@ -484,7 +500,9 @@ def estimate_memory(
     sum_k2 = sum(s[-1] * s[-1] for s in base.values()) + sum(s[-1] * s[-1] for s in extras.values())
     k_max = max([k_max] + [s[-1] for s in base.values()] + [s[-1] for s in extras.values()])
     phase1 = phase1_mult * k_max * k_max
-    index_cache = 4 * k_max * k_max
+    # With Triton GPU unpack, Bundle transfers 1-D triangles straight to CUDA
+    # without allocating the CPU int64 `_lower_index` table.
+    index_cache = 0 if has_triton_gpu else 4 * k_max * k_max
 
     cached = _bundle_hit(cfg, srcs[0], hessian_dir) if hessian_dir else False
     n_passes = 0
@@ -493,11 +511,11 @@ def estimate_memory(
     if cached:
         notes.append("bundle cache hit: calibration excluded")
     else:
-        base_sum = sum(s[-1] * s[-1] for s in base.values())
-        extra_sum = sum(s[-1] * s[-1] for s in extras.values())
+        base_acc = _acc_bytes(base.values())
+        extra_acc = _acc_bytes(extras.values())
         pass_shapes = base if base else extras
-        pass_sum = base_sum if base else extra_sum
-        other_sum = extra_sum if base else 0
+        pass_acc = base_acc if base else extra_acc
+        other_acc = extra_acc if base else 0
         try:
             from .ptq import calibration as calmod
 
@@ -508,9 +526,10 @@ def estimate_memory(
             n_passes = max(1, len(groups))
         except Exception:
             n_passes = 1
-        per_pass = max(pass_sum / n_passes if pass_sum else 0, other_sum)
-        calib_vram = (0 if dynamic else model_bytes) + 4 * per_pass + margin
-        hess_host = 4 * sum_k2 if str(cal.get("hessian_dtype", "fp16")) == "fp32" else sum_k2
+        per_pass_bytes = max(pass_acc / n_passes if pass_acc else 0, other_acc)
+        calib_vram = (0 if dynamic else model_bytes) + per_pass_bytes + margin
+        # finish_packed stores 1-D lower triangles (~1*K^2 fp16, ~2*K^2 fp32)
+        hess_host = 2 * sum_k2 if str(cal.get("hessian_dtype", "fp16")) == "fp32" else sum_k2
         notes.append(
             f"calibration: {n_passes} pass(es) over {len(base)} base + {len(extras)} extra layer(s)"
         )

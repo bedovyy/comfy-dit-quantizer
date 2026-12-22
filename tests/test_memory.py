@@ -103,6 +103,8 @@ def test_rtn_is_cheaper_than_calibrated(tmp_path):
 
 
 def test_global_estimate_terms(tmp_path):
+    from ditquant.ptq.kernels import triton_available
+
     src = _model(tmp_path)
     cfg = _cfg(algorithm="gptq")
     est = memory.estimate_memory(cfg, [str(src)], Plan(cfg))
@@ -111,8 +113,9 @@ def test_global_estimate_terms(tmp_path):
     assert est.sum_k2 == sum_k2
     assert est.k_max == 64
     assert est.n_passes == 1
-    # host: model + fp16 hessian (1 * sum_k2) + int64 triangle index cache (4 * k^2)
-    assert est.ram_est == model_bytes + sum_k2 + 4 * 64 * 64
+    # host: model + fp16 hessian (1 * sum_k2) + CPU int64 index cache (0 when GPU unpack active)
+    idx_cache = 0 if triton_available("cuda") else 4 * 64 * 64
+    assert est.ram_est == model_bytes + sum_k2 + idx_cache
     margin = memory._activation_margin(1024)
     assert margin == 2 << 30
     # VRAM: weights + one pass of fp32 accumulators + activation margin
@@ -175,11 +178,14 @@ def test_a_cached_bundle_skips_the_calibration_terms(tmp_path):
     identity = calibration.bundle_identity(cfg, str(src))
     calibration.bundle_path(hdir, identity).write_bytes(b"")
 
+    from ditquant.ptq.kernels import triton_available
+
     uncached = memory.estimate_memory(cfg, [str(src)], plan)
     cached = memory.estimate_memory(cfg, [str(src)], plan, hessian_dir=str(hdir))
+    idx_cache = 0 if triton_available("cuda") else 4 * 64 * 64
     assert cached.n_passes == 0
     assert cached.vram_est == memory.PHASE1_BYTES_PER_K2 * 64 * 64
-    assert cached.ram_est == 3616 + 4 * 64 * 64
+    assert cached.ram_est == 3616 + idx_cache
     assert cached.vram_est < uncached.vram_est
     assert cached.ram_est < uncached.ram_est
     assert any("cache hit" in n for n in cached.notes)

@@ -60,6 +60,15 @@ rather than at the repo root so the decisions and the work left are read togethe
       on the same two rules. `_ROOT_ALIASES` is gone -- names resolve by suffix
       plus weight shape against the loaded model, which is what Anima's
       `llm_adapter.blocks.N` twin names needed
+- [x] Phase 2 Triton & calibration-memory optimizations (`kernels/`, `dedup.py`):
+      packed lower-triangle SYRK (`~2×K²` VRAM, zero BF16->FP32 activation cast,
+      IEEE FP32 preserved for FP32 layers under `compute_dtype=auto/fp32`);
+      Copy-on-Divergence shared-input Hessian deduplication (Q/K/V, gate/up);
+      GPU-side `finish_packed()` and 1-D packed `_sum_bundles`/`cumulative.merge`
+      + `Bundle.get_on_device()` GPU triangle unpack (eliminating dense `K×K`
+      host RAM spikes and CPU int64 `_lower_index` cache on GPU); fused Triton
+      block kernels for GPTQ, LDLQ, and GPTAQ across all built-in formats
+      (including `actorder`) with automatic PyTorch fallback.
 - [x] Phase 1 speed/memory optimizations (targeting ≥16 GB VRAM / 32 GB RAM):
       pre-torch `backend:cudaMallocAsync` (`ditquant/cuda_env.py`), full
       ComfyUI/aimdo cleanup in `ComfyEnv.unload()`/`__exit__()` and
@@ -134,10 +143,9 @@ rather than at the repo root so the decisions and the work left are read togethe
   extension logs a note when it re-saves an fp16 master. TF32 error per
   measurement does not compound in the sum. Measured on Anima base (1 step,
   384 px, fp32): extending a 1-prompt legacy seed with one more prompt is
-  bit-identical to a full 2-prompt measurement (280/280 layers). Does not reduce
-  VRAM — peak is the k×k accumulators whatever the prompt count — and a merge
-  reads the bundle as dense fp32 on the host, so an extension costs the same
-  host RAM as a fresh measurement.
+  bit-identical to a full 2-prompt measurement (280/280 layers). Merges now
+  read and sum 1-D packed lower triangles directly (`~2×ΣK²` bytes instead of
+  `4×ΣK²` dense), halving host RAM and avoiding CPU `unpack`/`pack` overhead.
 
 - `awq_w4a16`, `svdquant_w4a4`, `mxfp4` stay unproducible. comfy_kitchen has the
   kernels for the first two (`TensorCoreAWQW4A16Layout`, `TensorCoreSVDQuantW4A4Layout`,

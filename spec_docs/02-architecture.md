@@ -33,9 +33,11 @@ ditquant/
     cumulative.py      cumulative bundle identity and prompt-subset merge
     comfy_env.py       sys.path insertion, args_parsing=False, load/unload
     inputs.py          empty_latent / sample / encode (via comfy.sample)
-    hooks.py           forward_pre_hook → H accumulation (GPU when it fits,
-                       else host chunks); NativeCapture for gptaq's X_ref
-    hessian.py         bundle save/load, triangle pack/unpack (Overlay, Bundle)
+    hooks.py           forward_pre_hook → packed lower-triangle SYRK + shared-input
+                       dedup (GPU when it fits, else host chunks); NativeCapture
+    hessian.py         bundle save/load, PackedTriangle, GPU/CPU triangle pack/unpack
+    dedup.py           Copy-on-Divergence shared-input Hessian deduplication (Q/K/V, gate/up)
+    kernels/           Triton kernels: syrk.py (packed SYRK & GPU pack/unpack), ptq_block.py (fused GPTQ/LDLQ/GPTAQ)
     stages.py          gptaq dependency-stage inference (arch yaml or probe)
     progress.py        progress lines / tqdm bars
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)

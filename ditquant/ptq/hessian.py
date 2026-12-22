@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -18,9 +19,33 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from ..provenance import file_sha16  # noqa: F401 (re-exported for callers)
+from .kernels import triton_available, unpack_tril_1d_gpu
 
 MANIFEST_KEY = "ditquant"
 SUFFIX = ".safetensors"
+
+
+@dataclass
+class PackedTriangle:
+    """1-D packed lower triangle (`k*(k+1)//2` elements), optionally fp16+scale.
+
+    Lets `HessianCollector.finish_packed()`, `_sum_bundles()`, `cumulative.merge()`
+    and `save_bundle()` pass lower triangles end-to-end without materializing
+    dense `K x K` matrices or the 256 MB+ int64 `_lower_index` table on host RAM.
+    """
+
+    data: torch.Tensor
+    scale: torch.Tensor | None = None
+    k: int = 0
+
+    def to_fp32_tril(self) -> torch.Tensor:
+        v = self.data.float()
+        if self.scale is not None:
+            v = v * self.scale.float()
+        return v
+
+    def unpack(self) -> torch.Tensor:
+        return unpack(self.to_fp32_tril())
 
 
 @lru_cache(maxsize=4)
@@ -75,18 +100,54 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
     half = dtype == "fp16"
 
     packed: dict[str, torch.Tensor] = {}
+    seen_ptrs: set[int] = set()
+
+    def _own(t: torch.Tensor) -> torch.Tensor:
+        # safetensors refuses tensors sharing the same underlying storage (which
+        # can happen when shared-input dedup aliases two layers in finish_packed).
+        ptr = t.data_ptr()
+        if ptr in seen_ptrs:
+            t = t.clone()
+            ptr = t.data_ptr()
+        seen_ptrs.add(ptr)
+        return t
+
     for layer in list(H):
         m = H.pop(layer)
-        if half:
+        if isinstance(m, PackedTriangle):
+            if half and m.data.dtype == torch.float16 and m.scale is not None:
+                packed[f"{layer}.H_scale"] = _own(m.scale.float().reshape(1).contiguous())
+                packed[f"{layer}.H"] = _own(m.data.contiguous())
+            else:
+                v = m.to_fp32_tril()
+                if half:
+                    scale = v.abs().max()
+                    if float(scale) > 0:
+                        v = v / scale
+                    packed[f"{layer}.H_scale"] = _own(scale.float().reshape(1))
+                    packed[f"{layer}.H"] = _own(v.to(torch.float16))
+                else:
+                    packed[f"{layer}.H"] = _own(v.contiguous())
+        elif m.ndim == 1:
+            v = m.float()
+            if half:
+                scale = v.abs().max()
+                if float(scale) > 0:
+                    v = v / scale
+                packed[f"{layer}.H_scale"] = _own(scale.float().reshape(1))
+                packed[f"{layer}.H"] = _own(v.to(torch.float16))
+            else:
+                packed[f"{layer}.H"] = _own(v.contiguous())
+        elif half:
             scale = m.abs().max()
             # pack() copies first: bundles load as read-only mmap views.
             v = pack(m)
             if float(scale) > 0:
                 v = v / scale
-            packed[f"{layer}.H_scale"] = scale.float().reshape(1)
-            packed[f"{layer}.H"] = v.to(torch.float16)
+            packed[f"{layer}.H_scale"] = _own(scale.float().reshape(1))
+            packed[f"{layer}.H"] = _own(v.to(torch.float16))
         else:
-            packed[f"{layer}.H"] = pack(m)
+            packed[f"{layer}.H"] = _own(pack(m))
         del m
 
     record = json.dumps({**meta, "layout": "triangle", "dtype": dtype},
@@ -159,6 +220,34 @@ class Bundle:
     def get(self, layer: str) -> torch.Tensor | None:
         return self[layer] if layer in self._layers else None
 
+    def get_tril_fp32(self, layer: str) -> torch.Tensor:
+        """1-D FP32 lower triangle directly from disk (no dense unpack / index cache)."""
+        if layer not in self._layers:
+            raise KeyError(layer)
+        t = self._file.get_tensor(f"{layer}.H")
+        if self._triangle:
+            v = t.float()
+            if self._scaled:
+                v.mul_(self._file.get_tensor(f"{layer}.H_scale").float())
+            return v
+        return pack(t).float()
+
+    def get_on_device(self, layer: str, device: torch.device | str) -> torch.Tensor | None:
+        """Load dense FP32 `H` directly on `device`.
+
+        On CUDA with Triton, transfers only the compact 1-D triangle over PCIe
+        (4x smaller for fp16 bundles, 2x for fp32) and unpacks + mirrors it on
+        the GPU without allocating CPU `_lower_index(k)`.
+        """
+        if layer not in self._layers:
+            return None
+        dev = torch.device(device)
+        if self._triangle and triton_available(dev):
+            v = self._file.get_tensor(f"{layer}.H").to(dev, non_blocking=True)
+            scale = self._file.get_tensor(f"{layer}.H_scale") if self._scaled else None
+            return unpack_tril_1d_gpu(v, scale)
+        return self[layer].to(dev, non_blocking=True)
+
     def keys(self) -> list[str]:
         return sorted(self._layers)
 
@@ -190,6 +279,13 @@ class Overlay:
             if hit is not None:
                 return hit
         return self.base.get(layer)
+
+    def get_on_device(self, layer: str, device: torch.device | str) -> torch.Tensor | None:
+        if self.extra is not None:
+            hit = self.extra.get_on_device(layer, device)
+            if hit is not None:
+                return hit
+        return self.base.get_on_device(layer, device)
 
     def keys(self) -> list[str]:
         out = set(self.base.keys())

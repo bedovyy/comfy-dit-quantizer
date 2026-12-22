@@ -49,16 +49,28 @@ def test_one_pass_when_not_requested(tmp_path):
 
 
 def test_splits_to_fit_the_gpu_budget(tmp_path):
-    # Six 32768-wide layers: 24 GiB of fp32 accumulators against an 8 GiB
-    # GPU budget -> three passes of two layers each.
+    # Six 32768-wide layers against an 8 GiB GPU budget:
+    # - dense fp32 accumulators (4*K^2 = 24 GiB) -> 3 passes
+    # - Triton packed lower-triangle tiles (~2*K^2 = 12 GiB) -> 2 passes
     src = tmp_path / "m.safetensors"
     src.write_bytes(b"")
     shapes = {f"l{i}": (1, 32768) for i in range(6)}
-    logs: list[str] = []
+
+    logs_dense: list[str] = []
     with mock.patch("ditquant.ptq.calibration.gpu_budget", lambda reserve=0: 8 << 30), \
-            mock.patch("ditquant.ptq.calibration._available_bytes", lambda: 1 << 40):
-        groups = _passes(shapes, str(src), None, logs.append)
+            mock.patch("ditquant.ptq.calibration._available_bytes", lambda: 1 << 40), \
+            mock.patch("ditquant.ptq.calibration.triton_available", lambda *a, **k: False):
+        groups = _passes(shapes, str(src), None, logs_dense.append)
     assert len(groups) == 3
     assert sum(len(g) for g in groups) == 6
-    assert logs and "3 passes" in logs[0]
-    assert "GPU budget" in logs[0]
+    assert logs_dense and "3 passes" in logs_dense[0]
+    assert "GPU budget" in logs_dense[0]
+
+    logs_packed: list[str] = []
+    with mock.patch("ditquant.ptq.calibration.gpu_budget", lambda reserve=0: 8 << 30), \
+            mock.patch("ditquant.ptq.calibration._available_bytes", lambda: 1 << 40), \
+            mock.patch("ditquant.ptq.calibration.triton_available", lambda *a, **k: True):
+        groups_p = _passes(shapes, str(src), None, logs_packed.append)
+    assert len(groups_p) == 2
+    assert sum(len(g) for g in groups_p) == 6
+    assert logs_packed and "2 passes" in logs_packed[0]

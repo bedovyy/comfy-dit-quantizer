@@ -9,6 +9,7 @@ from __future__ import annotations
 import torch
 
 from .base import Algorithm, hessian_factor, use_fp64_factor
+from ..kernels.ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format
 
 
 def _loop(
@@ -21,10 +22,25 @@ def _loop(
     index: torch.Tensor | list[int] | None = None,
 ) -> torch.Tensor:
     k = W.shape[1]
+    U = U.to(device=W.device, dtype=W.dtype)
+    desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if block <= 128 else None
+    if desc is not None:
+        perm_i32 = perm_to_int32(index, W.device)
+        for i0 in range(0, k, block):
+            i1 = min(i0 + block, k)
+            W1 = W[:, i0:i1].contiguous()
+            Err1 = torch.empty_like(W1)
+            U1 = U[i0:i1, i0:i1].contiguous()
+            col_idx = None if perm_i32 is None else perm_i32[i0:i1]
+            launch_ptq_block(desc, mode=0, W1=W1, Err1=Err1, U1=U1, i0=i0, col_idx=col_idx)
+            W[:, i0:i1] = W1
+            if carry and i1 < k:
+                W[:, i1:].addmm_(Err1, U[i0:i1, i1:], alpha=-1.0)
+        return W
+
     # Convert permutation to a Python list once on the host so `index[i]` does
     # not force a GPU-CPU synchronization on every column.
     idx = None if index is None else (index.tolist() if torch.is_tensor(index) else list(index))
-    U = U.to(device=W.device, dtype=W.dtype)
     for i0 in range(0, k, block):
         i1 = min(i0 + block, k)
         m = i1 - i0

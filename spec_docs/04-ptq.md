@@ -9,23 +9,29 @@ Phase 0  calibrate()
   load_diffusion_model(src, dtype=compute_dtype)  # auto: fp32 ckpt -> fp32, bf16/quant -> bf16
   load_clip(path, CLIPType.<type>)
   encode unique negative and prompts, then unload_clip()  # its VRAM is free for sampling
-  HessianCollector.attach(model)          # forward_pre_hook
+  HessianCollector.attach(model)          # forward_pre_hook: packed lower-triangle SYRK + shared-input dedup
   for prompt in prompts:
       latent = empty_latent(model, resolution)
       sample(model, positive, negative, latent, steps, seed,   # comfy.sample.sample (inference_mode)
              cfg, sampler, scheduler)
-  H = collector.finish()                  # keep the accumulation device as-is → copy to CPU fp32
+  H = collector.finish_packed(dtype)      # GPU tiles -> 1-D packed lower triangle on CPU (no dense K x K)
   del model; env.unload()                 # aimdo prefetch/cast/VBAR cleanup + unload_all_models + soft_empty_cache
 
 Phase 1  quantize()
-  H is read once per layer from the disk bundle onto the GPU (reused for metrics)
+  H is transferred as a compact 1-D triangle and unpacked on GPU once per layer (reused for metrics)
 ```
 
 The accumulator **lives on the GPU when it fits `hooks.gpu_budget`**, otherwise it
-stays on the host as before (`hooks._fits_vram`). Kept on the host, every layer ships k×k blocks
-over PCIe and waits for those copies — on the 254 layers of Anima that was 24.4 s per forward.
-With the same accumulator on the GPU it takes 1.2 s — the arithmetic is identical (fp32 add order
-unchanged) and results match at fp32 rounding level. `max_gb` applies only when it stays on the host.
+stays on the host as before (`hooks._fits_vram`). On CUDA with Triton, `HessianCollector`
+stores only the lower-triangular `128×128` tiles (`~2 × K²` bytes instead of `4 × K²` dense)
+and runs a fused Triton SYRK (`kernels.syrk.syrk_packed_tiles`) that reads BF16/FP16
+activations directly without allocating an FP32 copy (for FP32 activations under
+`compute_dtype: auto`/`fp32`, it preserves full IEEE FP32 precision). Layers sharing an
+identical input tensor in a block (Q/K/V, gate/up) share a single accumulator via
+Copy-on-Divergence deduplication, cutting both accumulator VRAM and SYRK compute by
+~30–40%. `finish_packed()` converts each layer directly on GPU to a 1-D packed lower
+triangle (`~1 × K²` bytes fp16 / `~2 × K²` fp32) without materializing dense `K×K` host
+buffers or the CPU int64 `_lower_index` cache. `max_gb` applies only when accumulators stay on the host.
 
 `gpu_budget` is half the free VRAM, or free VRAM minus a 2 GiB reserve when ComfyUI's
 DynamicVRAM (comfy-aimdo) is on: `ComfyEnv` initializes it the way ComfyUI's `main.py` does
@@ -498,10 +504,12 @@ Two easy wins (now implemented in Phase 1):
 - **Flip-Cholesky + FP32-first with FP64 fallback**: `hessian_factor` computes `U = J L_rev⁻¹ J` (`L_rev L_revᵀ = J H J`) via one `cholesky_ex` + in-place `solve_triangular` instead of three dense steps, running in FP32 at base damping first for BF16/FP16 weights with automatic FP64 fallback (FP32 weights and `compute_dtype: fp32` stay on FP64 directly). Peak factorization VRAM drops from `~51 × K²` to `~13 × K²` (FP32) or `~24 × K²` (FP64).
 - **GPTAQ `correction` in FP32** (with FP64 for FP32 weights, `compute_dtype: fp32`, or non-finite fallback), plus **block-diagonal ConvRot** (`256×256` block, single weight rotation), **blocked LDLQ** (`block=128` BLAS-3 `addmm_`, host permutation list), and **precomputed block scales / branchless GPU E2M1** for NVFP4/MXFP8/W4A8.
 
-The big one is the loop itself: a kernel that walks the columns inside one
-launch, parallel over output rows, would replace ~16k launches with one. That is
-the Triton-shaped change, and it has to keep the per-element order identical
-(round, clamp, multiply, subtract) to stay bit-exact.
+The big one — the column loop itself — is now implemented in Phase 2 (`kernels/ptq_block.py`):
+a fused Triton block kernel (`_ptq_block_kernel` / `_ptq_block_w4a8_kernel`) walks all `<=128`
+columns of each block inside a single GPU launch parallel over output rows, covering GPTQ,
+LDLQ, and GPTAQ across all built-in formats (`int8_tensorwise`, `convrot_w4a4`, `nvfp4`,
+`mxfp8`, `float8_e4m3fn`, `float8_e5m2`, `w3a8_int8`..`w6a8_int8`) including `actorder`,
+with automatic PyTorch fallback on CPU or when `DITQUANT_DISABLE_TRITON=1`.
 
 `tools/quant_fixtures.py` is how that is proven. It stores the input weight, the
 Hessian and the output the current code produces for a spread of real layers,
