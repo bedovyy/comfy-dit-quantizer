@@ -85,12 +85,14 @@ class GPTQ(Algorithm):
         carry: bool = True,
         actorder: bool = False,
         compute_dtype: str = "auto",
+        weight_dtype: torch.dtype | None = None,
     ):
         self.block = block
         self.damp = damp
         self.carry = carry
         self.actorder = actorder
         self.compute_dtype = compute_dtype
+        self.weight_dtype = weight_dtype
 
     def prepare(self, w, H, extra=None):
         k = w.shape[1]
@@ -104,7 +106,7 @@ class GPTQ(Algorithm):
             # this on by default; GPTQModel keeps it off.
             perm = torch.argsort(torch.diagonal(H), descending=True)
             H = H[perm][:, perm]
-        fp64 = use_fp64_factor(w.dtype, self.compute_dtype)
+        fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         return hessian_factor(H, self.damp, force_fp64=fp64), perm
 
     def run(self, w, grid, qtype, state):

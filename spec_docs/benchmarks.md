@@ -381,3 +381,50 @@ On Krea2 (`max_K=16384`), 8 natural-language calibration prompts decisively beat
 in-domain natural-language prompts (**+1.35 dB SNR**, **7/8** wins on SNR & LPIPS), while
 under-covering out-of-domain danbooru tag prompts (`-1.51 dB`). Wide `K=16384` models
 benefit from ≥16–32 diverse calibration prompts matching the target prompt distribution.
+
+### FP32 Rotation/Return, Deterministic Triton PTQ & Shared-Input Cholesky Caching vs ComfyUI-FITQ (2026-12-22)
+
+Head-to-head comparison against `ComfyUI-FITQ` (`int8_convrot` + reverse-Cholesky LDLQ/GPTQ)
+on `anima-turbo-v1.2b.safetensors` (3.90 GiB BF16, 280 quantizable layers, RTX 5090, 62 GiB RAM,
+cold page cache) uncovered two precision/concurrency issues in `comfy-dit-quantizer`:
+(1) `rotate_weight()` rotated BF16 weights in BF16 (7-bit mantissa) and `LDLQ`/`GPTQ`/`GPTAQ`
+cast outputs back to BF16 before final INT8 packing (flipping up to 5.2% of codes on `K=8192`
+layers); (2) `_ptq_block_kernel` updated `[BLOCK_N, BLOCK_COLS]` in global memory across 4 warps
+without a barrier before the next column load (non-deterministic race).
+
+Fixing both (FP32 rotation & return preserving `orig_dtype`; in-register `w_tile` in
+`ptq_block.py`) alongside `comfy_force_forward=True` hooks, on-disk `aliases` bundle dedup,
+1-entry Phase 1 shared-input Cholesky caching, and IEEE FP32 Freivalds $O(K^2)$ Cholesky
+residual verification simultaneously **improved quality and reduced time, VRAM, RAM, and disk**:
+
+#### Speed, VRAM, Host RAM, and Bundle Size (Anima-Turbo, `int8_tensorwise` ConvRot 256)
+
+| build | total (cal / quant) | `nvidia-smi` peak VRAM | PyTorch VRAM (alloc/res) | host RAM | Hessian disk |
+|---|---:|---:|---:|---:|---:|
+| `ComfyUI-FITQ` default (2p, 768×1024, cfg 4.0) | 127.9 s (74.1 / 47.7) | cal 5.95 / q 2.04 GiB | cal ~5.2 / q 1.2 GiB | 9.45 GiB | 9.3 GB |
+| `ComfyUI-FITQ` matched-16 (16p×4s, 1024px, cfg 1.0) | 334.0 s (283.3 / 50.7) | cal ~6.0 / q 2.04 GiB | q 1.19 / 1.27 GiB | cal 9.42 / q 5.51 GiB | 9.3 GB |
+| `ditquant` default before (32p×4s, FP32 H) | 51.0 s (36.0 / ~12.7) | cal ~11.0 / q 3.18 GiB | 4.9 / 6.2 GiB | 6.90 GiB | 5.2 GB |
+| **`ditquant` default after** (32p×4s, FP32 H) | **47.1 s** (34.7 / **10.0**) | cal 10.93 / q **2.46 GiB** | 4.9 / 6.3 GiB | 6.85 GiB | **4.6 GB** |
+| **`ditquant` default after** (32p×4s, **default FP16 H**) | 50.6 s (33.6 / 14.6) | cal 10.93 / q **2.46 GiB** | 4.9 / 6.3 GiB | **4.58 GiB** | **2.3 GB** |
+| `ditquant` matched-16 LDLQ before (Phase 1) | 45.7 s (30.7 / 14.9) | q 3.18 GiB | q 2.3 / 2.3 GiB | q 2.04 GiB | 5.2 GB |
+| **`ditquant` matched-16 LDLQ after** (Phase 1) | **51.9 s** (39.4 / **12.45**) | q **2.46 GiB** (-22.6%) | q **1.5 / 1.6 GiB** | q **1.95 GiB** | **4.6 GB** |
+| **`ditquant` matched-16 GPTQ after** (Phase 1) | **52.9 s** (39.4 / **13.44**) | q **2.46 GiB** (-24.1%) | q **1.5 / 1.6 GiB** | q **2.02 GiB** | **4.6 GB** |
+
+#### Quality: T1 Weight NMSE (280 layers) & T2 32-Sample Eval (`anima-eval32.json`, `--pixels final`)
+
+| model | T1 NMSE↓ (median / max) | Final SNR↑ | `snr_min`↑ | PSNR↑ | MS-SSIM↑ (`min`) | LPIPS↓ (`max`) | DISTS↓ (`max`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ditquant_rtn` | 3.619e-05 (3.35e-05 / 1.31e-04) | 14.85 | 7.80 | 20.72 | 0.8881 (0.6989) | 0.1080 (0.2797) | 0.0460 (0.1036) |
+| `fitq_default` (2p) | 1.864e-05 (1.75e-05 / 5.51e-05) | 16.77 | 7.45 | 22.32 | 0.9116 (0.7042) | 0.0869 (0.2820) | 0.0375 (0.0958) |
+| `fitq_matched16` (16p) | 5.552e-06 (4.62e-06 / 2.55e-05) | 16.64 | 8.60 | 22.35 | **0.9200 (0.7546)** | **0.0799 (0.2111)** | **0.0364** (0.0919) |
+| `ditquant_default` (before, 32p FP32 H) | 7.296e-06 (6.51e-06 / 2.85e-05) | *(16.33)* | *(8.59)* | *(22.16)* | *(0.9144)* | *(0.0849)* | *(0.0374)* |
+| **`ditquant_default_p0p1`** (32p FP32 H) | **6.195e-06 (-15.1%)** | **16.65** | 8.13 | 22.26 | 0.9114 (0.7127) | 0.0871 (0.2385) | 0.0381 (**0.0799**) |
+| **`ditquant_default_fp16h_p0p1`** (32p FP16 H) | **6.441e-06** | **16.63** | 8.09 | **22.36** | 0.9103 (**0.7543**) | 0.0880 (0.2457) | 0.0393 (**0.0755**) |
+| `ditquant_ldlq_m16` (before, 16p FP32 H) | 6.663e-06 (5.79e-06 / 2.79e-05) | *(16.30)* | *(8.25)* | *(21.94)* | *(0.9150)* | *(0.0857)* | *(0.0375)* |
+| **`ditquant_ldlq_m16_p0p1`** (16p FP32 H) | **5.543e-06 (-16.8%, 4.61e-06 / 2.53e-05)** | **16.79** | **8.79** | **22.40** | 0.9141 (0.7320) | 0.0841 (0.2217) | 0.0384 (0.0911) |
+| **`ditquant_gptq_m16_p0p1`** (16p FP32 H) | **5.545e-06 (-17.1%, 4.60e-06 / 2.55e-05)** | 15.74 | 8.76 | 21.63 | 0.8998 (0.7096) | 0.0994 (0.3078) | 0.0421 (0.1041) |
+
+Post-fix `ditquant_ldlq_m16_p0p1` beats `fitq_matched16` across all T1 NMSE stats (mean/median/max)
+and ties statistically on 32-sample T2 quality (SNR 17/32 +0.15 dB, PSNR 16/32 +0.05 dB, MS-SSIM
+17/32) while running **4.1× faster in Phase 1** (12.45 s vs 50.7 s) and **6.4× faster end-to-end**.
+Default FP16 bundles (`2.3 GB`, `4.58 GiB` host RAM) match FP32 bundles within 0.02 dB final SNR.

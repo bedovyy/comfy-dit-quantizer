@@ -21,9 +21,13 @@ class _FP8(QuantType):
     def make_scale(self, w, ctx):
         return resolve(w, ctx.scale, self.maxval, self._qd)
 
-    def quantize(self, w, ctx, *, scale=None, prepared=False):
+    def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
         s = self.make_scale(w, ctx) if scale is None else scale
         q, params = TensorCoreFP8Layout.quantize(w, scale=s, dtype=self.dtype)
+        if orig_dtype is not None and params.orig_dtype != orig_dtype:
+            from dataclasses import replace
+
+            params = replace(params, orig_dtype=orig_dtype)
         return QuantizedTensor(q, "TensorCoreFP8Layout", params)
 
     def quantize_block(self, w, grid, col=None):

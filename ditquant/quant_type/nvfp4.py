@@ -141,7 +141,7 @@ class NVFP4(QuantType):
         inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal())
         return _e2m1_deq(w.float() * inv) * total
 
-    def _pack(self, w, s, block_scale) -> QuantizedTensor:
+    def _pack(self, w, s, block_scale, orig_dtype=None) -> QuantizedTensor:
         """Pack the codes for values already on the frozen block grid."""
         wp, n_pad, k_pad = _padded(w)
         total = s.float() * block_scale.float()  # [n_pad, k_pad // 16]
@@ -153,24 +153,29 @@ class NVFP4(QuantType):
         params = TensorCoreNVFP4Layout.Params(
             scale=s,
             block_scale=to_blocked(block_scale.to(torch.float8_e4m3fn), flatten=False),
-            orig_dtype=w.dtype,
+            orig_dtype=w.dtype if orig_dtype is None else orig_dtype,
             orig_shape=tuple(w.shape),
         )
         return QuantizedTensor(qdata, "TensorCoreNVFP4Layout", params)
 
-    def quantize(self, w, ctx, *, scale=None, prepared=False):
+    def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
+        odt = w.dtype if orig_dtype is None else orig_dtype
         if prepared:
             if not isinstance(scale, dict):
                 raise UnsupportedError("nvfp4: prepared=True expects the grid from freeze()")
-            return self._pack(w, scale["scale"], scale["block_scale"])
+            return self._pack(w, scale["scale"], scale["block_scale"], orig_dtype=odt)
         s = self.make_scale(w, ctx) if scale is None else scale
         if not torch.is_tensor(s):
             s = torch.tensor(s, dtype=torch.float32, device=w.device)
         if float(s.float()) == 0.0:
             # All-zero weight: the kernel would divide 0/0 (scale 0); pack the
             # zero codes on zero block scales instead.
-            return self._pack(w, s.float(), _block_scales(w, s))
+            return self._pack(w, s.float(), _block_scales(w, s), orig_dtype=odt)
         q, params = TensorCoreNVFP4Layout.quantize(w, scale=s)
+        if orig_dtype is not None and params.orig_dtype != orig_dtype:
+            from dataclasses import replace
+
+            params = replace(params, orig_dtype=orig_dtype)
         return QuantizedTensor(q, "TensorCoreNVFP4Layout", params)
 
     @classmethod

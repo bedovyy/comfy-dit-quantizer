@@ -36,10 +36,10 @@ ditquant/
     comfy_env.py       sys.path insertion, args_parsing=False, load/unload
     inputs.py          empty_latent / sample / encode (via comfy.sample)
     hooks.py           forward_pre_hook → packed lower-triangle SYRK + shared-input
-                       dedup (GPU when it fits, else host chunks); NativeCapture
-    hessian.py         bundle save/load, PackedTriangle, GPU/CPU triangle pack/unpack
+                       dedup + ref-counted `comfy_force_forward`; NativeCapture
+    hessian.py         bundle save/load with `aliases` dedup, PackedTriangle, GPU/CPU triangle pack/unpack
     dedup.py           Copy-on-Divergence shared-input Hessian deduplication (Q/K/V, gate/up)
-    kernels/           Triton kernels: syrk.py (packed SYRK & GPU pack/unpack), ptq_block.py (fused GPTQ/LDLQ/GPTAQ)
+    kernels/           Triton kernels: syrk.py (packed SYRK & GPU pack/unpack), ptq_block.py (in-register deterministic GPTQ/LDLQ/GPTAQ)
     stages.py          gptaq dependency-stage inference (arch yaml or probe)
     progress.py        progress lines / tqdm bars
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
@@ -88,13 +88,13 @@ class QuantType:
     def make_scale(w, ctx) -> Tensor        # scalar or [N,1]
     def freeze(w, ctx, *, rotated=False) -> grid  # freeze the grid before the loop
     def quantize_block(w, grid, col=None) -> Tensor  # one column, fixed grid
-    def quantize(w, ctx, *, scale=None, prepared=False) -> QuantizedTensor
+    def quantize(w, ctx, *, scale=None, prepared=False, orig_dtype=None) -> QuantizedTensor
     def grid_step(grid) -> float | None     # actual step size used by the trust region
     def refit_channel(w, wq, H) -> (Tensor, Tensor) | None  # absorb the fp32 channel scale
     def rotation_block_size(ctx) -> int | None  # block-diagonal ConvRot block size, or None
     def rotation(k, ctx) -> Tensor | None   # dense K x K matrix (compat / inspection)
-    def rotate_weight(w, ctx) -> Tensor     # O(N*K*g) block-diagonal rotation
-    def rotate_matrix(m, ctx) -> Tensor     # O(K^2*g) block-diagonal A^T M A
+    def rotate_weight(w, ctx) -> Tensor     # O(N*K*g) FP32 block-diagonal rotation
+    def rotate_matrix(m, ctx) -> Tensor     # O(K^2*g) IEEE FP32 block-diagonal A^T M A
     def comfy_conf(qt) -> dict
     def state_dict(qt, prefix) -> dict      # key convention owned by ck
     @classmethod load(prefix, get, conf) -> Tensor   # --requantize

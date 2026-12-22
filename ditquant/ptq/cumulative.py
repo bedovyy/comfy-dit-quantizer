@@ -95,24 +95,45 @@ def merge(base: dict, new: dict) -> dict:
 
     Supports both dense 2-D tensors (legacy callers/tests) and 1-D
     `PackedTriangle` entries (staying in 1-D packed form to cut host RAM in
-    half and avoid `unpack`/`pack` overhead).
+    half and avoid `unpack`/`pack` overhead). Preserves shared-input alias
+    storage whenever both `base` and `new` share the exact same underlying
+    tensors for a pair of layers.
     """
     from .hessian import PackedTriangle
 
-    seen_ptrs: set[int] = set()
+    # Snapshot original (base_ptr, new_ptr) pairs before any in-place mutation.
+    pair_sigs: dict[str, tuple[int, int]] = {}
+    ptr_pairs: dict[int, set[tuple[int, int]]] = {}
+    for layer, h in new.items():
+        if layer in base:
+            cur = base[layer]
+            cur_t = cur.data if isinstance(cur, PackedTriangle) else cur
+            new_t = h.data if isinstance(h, PackedTriangle) else h
+            psig = (cur_t.data_ptr(), new_t.data_ptr())
+            pair_sigs[layer] = psig
+            ptr_pairs.setdefault(psig[0], set()).add(psig)
+
+    merged_pairs: dict[tuple[int, int], PackedTriangle] = {}
     for layer, h in new.items():
         if layer not in base:
             base[layer] = h
             continue
         cur = base[layer]
         if isinstance(cur, PackedTriangle) or isinstance(h, PackedTriangle) or cur.ndim == 1 or h.ndim == 1:
+            psig = pair_sigs[layer]
+            if psig in merged_pairs:
+                base[layer] = merged_pairs[psig]
+                continue
             v_cur, k = _as_fp32_tril(cur)
             v_new, _ = _as_fp32_tril(h)
-            if v_cur.data_ptr() in seen_ptrs:
+            # Only mutate `v_cur` in-place when no other distinct update reads
+            # from the same underlying `base` storage.
+            if len(ptr_pairs[psig[0]]) > 1 and v_cur.data_ptr() == psig[0]:
                 v_cur = v_cur.clone()
             v_cur = v_cur.add_(v_new)
-            seen_ptrs.add(v_cur.data_ptr())
-            base[layer] = PackedTriangle(data=v_cur, scale=None, k=k)
+            pt = PackedTriangle(data=v_cur, scale=None, k=k)
+            base[layer] = pt
+            merged_pairs[psig] = pt
         else:
             cur.add_(h.to(cur.dtype))
     return base

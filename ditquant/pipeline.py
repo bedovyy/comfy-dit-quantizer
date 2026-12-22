@@ -111,6 +111,45 @@ def _limited_formats(cfg: Config) -> list[str]:
     return sorted(out)
 
 
+def _group_by_canonical(weights: list[str], hess: Any) -> tuple[list[str], dict[str, int]]:
+    """Group `.weight` keys sharing the same canonical Hessian consecutively.
+
+    Keeps the overall checkpoint scan order intact while placing shared-input
+    siblings (e.g. `k_proj`, `q_proj`, `v_proj`) back-to-back so a 1-entry
+    cache can reuse `H` and the Cholesky factor with zero extra peak VRAM.
+    Returns `(ordered_weights, canon_counts)` where `canon_counts[canon]` is
+    how many weights share that canonical Hessian key.
+    """
+    if not hess or not hasattr(hess, "canonical"):
+        return weights, {}
+    by_canon: dict[str, list[str]] = {}
+    key_canon: dict[str, str] = {}
+    for key in weights:
+        if key.endswith(".weight"):
+            layer = key[: -len(".weight")]
+            if layer in hess:
+                canon = hess.canonical(layer)
+                key_canon[key] = canon
+                by_canon.setdefault(canon, []).append(key)
+    counts = {c: len(ks) for c, ks in by_canon.items()}
+    if all(n <= 1 for n in counts.values()):
+        return weights, counts
+    out: list[str] = []
+    emitted: set[str] = set()
+    for key in weights:
+        if key in emitted:
+            continue
+        canon = key_canon.get(key)
+        if canon is not None and counts[canon] > 1:
+            for sib in by_canon[canon]:
+                out.append(sib)
+                emitted.add(sib)
+        else:
+            out.append(key)
+            emitted.add(key)
+    return out, counts
+
+
 def _quantize(
     w,
     qtype: QuantType,
@@ -123,14 +162,18 @@ def _quantize(
     extra: dict | None = None,
     *,
     H_preloaded: torch.Tensor | None = None,
+    state_cache: dict | None = None,
+    canon_key: Any = None,
+    cache_state: bool = False,
 ):
     compute_dtype = str(cfg.calibration.get("compute_dtype", "auto"))
     with torch.no_grad():
         if compute_dtype == "bf16" and w.dtype == torch.float32:
             w = w.to(torch.bfloat16)
+        orig_dtype = w.dtype
         if ctx.algorithm == "rtn":
             if not bool(cfg.calibration.get("rtn_frozen", False)):
-                return qtype.quantize(w, ctx)
+                return qtype.quantize(w, ctx, orig_dtype=orig_dtype)
             # Round on the same grid the algorithms would use, with no ALS refit, so
             # an rtn-vs-gptq comparison isolates the feedback and nothing else.
             if qtype.freeze_needs_unrotated:
@@ -139,34 +182,22 @@ def _quantize(
             else:
                 wr = qtype.rotate_weight(w, ctx)
                 grid = qtype.freeze(wr, ctx, rotated=True)
-            return qtype.quantize(wr, ctx, scale=grid, prepared=True)
+            return qtype.quantize(wr, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
         from .ptq import algo
+        from .ptq.algo.base import use_fp64_factor
 
-        H = H_preloaded
-        if H is None:
-            if hasattr(hess, "get_on_device"):
-                H = hess.get_on_device(layer, device)
-            else:
-                H = hess.get(layer)
-        if H is None:
-            raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
-        if H.device != device:
-            H = H.to(device, non_blocking=True)
-        if extra and "dXXT" in extra:
-            # The cross product follows the weight to the device, and later through
-            # the rotation; a format without a rotation still needs the first step.
-            extra = {**extra, "dXXT": extra["dXXT"].to(w.device, non_blocking=True).float()}
         if qtype.freeze_needs_unrotated:
             grid = qtype.freeze(w, ctx)
-            w = qtype.rotate_weight(w, ctx)
+            w_work = qtype.rotate_weight(w, ctx)
         else:
-            w = qtype.rotate_weight(w, ctx)
-            grid = qtype.freeze(w, ctx, rotated=True)
-        if qtype.rotation_block_size(ctx) is not None or qtype.rotation(w.shape[1], ctx) is not None:
-            H = qtype.rotate_matrix(H, ctx)
-            if extra and "dXXT" in extra:
-                # The activations went through the same rotation, so does the pair.
-                extra = {**extra, "dXXT": qtype.rotate_matrix(extra["dXXT"], ctx)}
+            w_work = qtype.rotate_weight(w, ctx)
+            grid = qtype.freeze(w_work, ctx, rotated=True)
+        # Keep the working weight in FP32 through the algorithm loop and into
+        # `qtype.quantize(..., prepared=True)` so BF16 round-trip rounding never
+        # flips quantized codes after error feedback.
+        if w_work.dtype != torch.float32:
+            w_work = w_work.float()
+
         block = algorithm_block(cfg, qtype, ctx)
         algorithm = algo.get(
             ctx.algorithm,
@@ -177,21 +208,73 @@ def _quantize(
             alpha=float(cfg.calibration.get("alpha", 1.0)),
             trust=bool(cfg.calibration.get("trust", True)),
             compute_dtype=compute_dtype,
+            weight_dtype=orig_dtype,
         )
         algorithm.layer = layer
-        if extra and "dXXT" in extra:
-            # The trust region bounds the correction against the grid it lands on.
-            extra = {**extra, "grid_step": qtype.grid_step(grid)}
-        state = algorithm.prepare(w, H, extra)
-        wq = algorithm.run(w, grid, qtype, state)
-        if bool(cfg.calibration.get("refit_channel", False)):
-            got = qtype.refit_channel(w, wq, H)
+
+        refit = bool(cfg.calibration.get("refit_channel", False))
+        can_cache = (
+            state_cache is not None
+            and extra is None
+            and not refit
+            and ctx.algorithm in ("ldlq", "gptq")
+            and canon_key is not None
+        )
+        cache_key = None
+        if can_cache:
+            rot_bs = qtype.rotation_block_size(ctx)
+            rot_sig = rot_bs if rot_bs is not None else (qtype.name, tuple(sorted(ctx.options.items())))
+            cache_key = (
+                canon_key,
+                ctx.algorithm,
+                float(getattr(algorithm, "damp", 0.01)),
+                bool(getattr(algorithm, "actorder", False)),
+                use_fp64_factor(orig_dtype, compute_dtype),
+                rot_sig,
+            )
+
+        H = None
+        if cache_key is not None and state_cache.get("key") == cache_key:
+            state = state_cache["state"]
+        else:
+            if state_cache is not None:
+                state_cache.clear()
+            H = H_preloaded
+            if H is None:
+                if hasattr(hess, "get_on_device"):
+                    H = hess.get_on_device(layer, device)
+                else:
+                    H = hess.get(layer)
+            if H is None:
+                raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
+            if H.device != device:
+                H = H.to(device, non_blocking=True)
+            if extra and "dXXT" in extra:
+                # The cross product follows the weight to the device, and later through
+                # the rotation; a format without a rotation still needs the first step.
+                extra = {**extra, "dXXT": extra["dXXT"].to(w_work.device, non_blocking=True).float()}
+            if qtype.rotation_block_size(ctx) is not None or qtype.rotation(w_work.shape[1], ctx) is not None:
+                H = qtype.rotate_matrix(H, ctx)
+                if extra and "dXXT" in extra:
+                    # The activations went through the same rotation, so does the pair.
+                    extra = {**extra, "dXXT": qtype.rotate_matrix(extra["dXXT"], ctx)}
+            if extra and "dXXT" in extra:
+                # The trust region bounds the correction against the grid it lands on.
+                extra = {**extra, "grid_step": qtype.grid_step(grid)}
+            state = algorithm.prepare(w_work, H, extra)
+            if cache_key is not None and cache_state:
+                state_cache["key"] = cache_key
+                state_cache["state"] = state
+
+        wq = algorithm.run(w_work, grid, qtype, state)
+        if refit:
+            got = qtype.refit_channel(w_work, wq, H)
             if got is not None:
                 # The stored per-channel scale carries the gain, so the codes that
                 # get packed are unchanged — only their dequantisation moves.
                 wq, mul = got
                 grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
-        return qtype.quantize(wq, ctx, scale=grid, prepared=True)
+        return qtype.quantize(wq, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
 
 
 def _count_weights(srcs, requantize: bool) -> int:
@@ -574,19 +657,45 @@ def run(
                 for idx_src, src in enumerate(srcs):
                     want_sha = idx_src == 0 and not provenance.has_cached_sha16(src)
                     with Source(src, compute_sha=want_sha) as s:
-                        for key in s.weights():
+                        ordered_keys, canon_counts = _group_by_canonical(list(s.weights()), hess)
+                        canon_seen: dict[str, int] = {}
+                        state_cache: dict[str, Any] = {}
+                        h_cache_key: str | None = None
+                        h_cache_val: torch.Tensor | None = None
+                        def _drop_canon(c: str | None) -> None:
+                            nonlocal h_cache_key, h_cache_val
+                            if c is None:
+                                return
+                            if h_cache_key == c:
+                                h_cache_key = None
+                                h_cache_val = None
+                            if state_cache.get("key") is not None and state_cache["key"][0] == c:
+                                state_cache.clear()
+
+                        for key in ordered_keys:
                             if not key.endswith(".weight"):
                                 writer.add_plain(key, _downcast(s.get(key), cfg))
                                 continue
                             done += 1
                             bar.step()
                             layer = key[: -len(".weight")]
+                            canon = (
+                                hess.canonical(layer)
+                                if (hess and hasattr(hess, "canonical") and layer in hess)
+                                else None
+                            )
+                            has_more_sibs = False
+                            if canon is not None:
+                                canon_seen[canon] = canon_seen.get(canon, 0) + 1
+                                has_more_sibs = canon_seen[canon] < canon_counts.get(canon, 1)
                             qtype, ctx, named = plan.resolve(layer)
                             if layer in nonlinear:
                                 kept["not-a-linear"] = kept.get("not-a-linear", 0) + 1
                                 w_plain = s.dequantize(layer) if layer in s.conf else s.get(key)
                                 writer.add_plain(key, _downcast(w_plain, cfg))
                                 del w_plain
+                                if not has_more_sibs:
+                                    _drop_canon(canon)
                                 continue
                             if layer in s.conf:
                                 w = s.dequantize(layer)
@@ -596,6 +705,8 @@ def run(
                                         kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
                                     writer.add_plain(key, _downcast(w, cfg))
                                     del w
+                                    if not has_more_sibs:
+                                        _drop_canon(canon)
                                     continue
                                 shape = tuple(w.shape)
                                 w_dtype = w.dtype
@@ -612,6 +723,8 @@ def run(
                                     if why:
                                         kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
                                     writer.add_plain(key, _downcast(s.get(key), cfg))
+                                    if not has_more_sibs:
+                                        _drop_canon(canon)
                                     continue
                                 w = s.get_on_device(key, device)
 
@@ -620,20 +733,38 @@ def run(
                             if compute_dtype == "bf16" and w_dtype == torch.float32:
                                 fp32_bf16_layers += 1
                             bar.set_desc(layer)
-                            # When metrics are enabled, load H once onto the device and
-                            # reuse it for both `_quantize` and `measure` instead of
-                            # unpacking the triangle from disk twice per layer.
+                            # Load H once per canonical sibling group onto the device and
+                            # reuse it across both `_quantize` (Cholesky) and `measure`.
                             H_gpu = None
-                            if metrics_mode != "off" and hess:
-                                if hasattr(hess, "get_on_device"):
-                                    H_gpu = hess.get_on_device(layer, device)
+                            if metrics_mode != "off" and hess and layer in hess:
+                                if canon is not None and canon == h_cache_key and h_cache_val is not None:
+                                    H_gpu = h_cache_val
                                 else:
-                                    H_raw = hess.get(layer)
-                                    if H_raw is not None:
-                                        H_gpu = H_raw.to(device, non_blocking=True)
-                                        del H_raw
+                                    h_cache_key = None
+                                    h_cache_val = None
+                                    if hasattr(hess, "get_on_device"):
+                                        H_gpu = hess.get_on_device(layer, device)
+                                    else:
+                                        H_raw = hess.get(layer)
+                                        if H_raw is not None:
+                                            H_gpu = H_raw.to(device, non_blocking=True)
+                                            del H_raw
+                                    if canon is not None and has_more_sibs and H_gpu is not None:
+                                        h_cache_key = canon
+                                        h_cache_val = H_gpu
                             qt = _quantize(
-                                w, qtype, ctx, layer, hess, cfg, device, quiet, H_preloaded=H_gpu
+                                w,
+                                qtype,
+                                ctx,
+                                layer,
+                                hess,
+                                cfg,
+                                device,
+                                quiet,
+                                H_preloaded=H_gpu,
+                                state_cache=state_cache,
+                                canon_key=canon,
+                                cache_state=has_more_sibs,
                             )
                             writer.add_quantized(layer, qt, qtype)
                             resolved[layer] = {
@@ -651,8 +782,17 @@ def run(
                             if not bar.enabled and done % PROGRESS_EVERY == 0:
                                 progress(done, total, layer)
                             del w, qt, H_gpu
+                            if not has_more_sibs and canon is not None:
+                                if h_cache_key == canon:
+                                    h_cache_key = None
+                                    h_cache_val = None
+                                if state_cache.get("key") is not None and state_cache["key"][0] == canon:
+                                    state_cache.clear()
                             if device.type == "cuda" and done % 64 == 0:
                                 torch.cuda.empty_cache()
+                        h_cache_key = None
+                        h_cache_val = None
+                        state_cache.clear()
             bar.close()
 
             if fp32_bf16_layers and not quiet:

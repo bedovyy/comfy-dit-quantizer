@@ -176,9 +176,9 @@ def test_block_diagonal_convrot_matches_dense_matrix():
         H = torch.randn(512, 512, generator=g, dtype=torch.float32)
         A = convrot_matrix(512, 256)
 
-        wr_ref = w @ A.to(dtype)
+        wr_ref = w.float() @ A.float()
         wr_fast = rotate_weight(w, 256)
-        assert wr_fast.dtype == dtype
+        assert wr_fast.dtype == torch.float32
         assert torch.allclose(wr_fast, wr_ref, atol=1e-4, rtol=1e-4)
 
         Hr_ref = A.T @ H @ A

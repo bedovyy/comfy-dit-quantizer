@@ -94,6 +94,7 @@ class QuantType:
         *,
         scale: torch.Tensor | None = None,
         prepared: bool = False,
+        orig_dtype: torch.dtype | None = None,
     ) -> QuantizedTensor:
         raise NotImplementedError
 
@@ -126,7 +127,7 @@ class QuantType:
         return None
 
     def rotate_weight(self, w: torch.Tensor, ctx: QuantContext) -> torch.Tensor:
-        """Apply this format's input rotation to weight `w`, or return `w`."""
+        """Apply this format's input rotation to weight `w` in FP32, or return `w`."""
         gs = self.rotation_block_size(ctx)
         if gs is not None:
             k = w.shape[1]
@@ -136,7 +137,7 @@ class QuantType:
         a = self.rotation(w.shape[1], ctx)
         if a is None:
             return w
-        return w @ a.to(device=w.device, dtype=w.dtype)
+        return w.float() @ a.to(device=w.device, dtype=torch.float32)
 
     def rotate_matrix(self, m: torch.Tensor, ctx: QuantContext) -> torch.Tensor:
         """Conjugate a K x K matrix (`Aᵀ M A`) into the format's rotated basis."""
@@ -238,20 +239,29 @@ def convrot_block(
 
 
 def rotate_weight(w: torch.Tensor, group_size: int = 256) -> torch.Tensor:
-    """Apply block-diagonal ConvRot to `[N, K]` weight `w` without a dense K x K matrix."""
+    """Apply block-diagonal ConvRot to `[N, K]` weight `w` in FP32 without a dense K x K matrix.
+
+    Rotating BF16 weights in BF16 injects 7-bit-mantissa rounding noise on the
+    same order as INT8 quantization before PTQ even starts; computing the
+    rotation in FP32 preserves the exact rotated target for scale fitting and
+    column-wise error feedback.
+    """
     n, k = w.shape
-    blk = convrot_block(group_size, device=w.device, dtype=w.dtype)
-    return (w.reshape(n, k // group_size, group_size) @ blk).reshape(n, k)
+    blk = convrot_block(group_size, device=w.device, dtype=torch.float32)
+    return (w.float().reshape(n, k // group_size, group_size) @ blk).reshape(n, k)
 
 
 def rotate_matrix(m: torch.Tensor, group_size: int = 256) -> torch.Tensor:
-    """Compute `Aᵀ M A` for block-diagonal ConvRot `A = I_G ⊗ B` in O(K² g)."""
+    """Compute `Aᵀ M A` for block-diagonal ConvRot `A = I_G ⊗ B` in O(K² g) with IEEE FP32."""
+    from ..ptq.algo.base import no_tf32
+
     k = m.shape[0]
     g = group_size
     groups = k // g
     blk = convrot_block(g, device=m.device, dtype=torch.float32)
-    tmp = (m.float().reshape(k, groups, g) @ blk).reshape(groups, g, k)
-    return (blk.T @ tmp).reshape(k, k)
+    with no_tf32(m.device):
+        tmp = (m.float().reshape(k, groups, g) @ blk).reshape(groups, g, k)
+        return (blk.T @ tmp).reshape(k, k)
 
 
 @lru_cache(maxsize=64)

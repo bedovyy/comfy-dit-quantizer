@@ -70,14 +70,18 @@ class MXFP8(QuantType):
         s = _scale_of(grid[:, b])
         return (w.float() / s).clamp_(-MAXV, MAXV).to(torch.float8_e4m3fn).float() * s
 
-    def quantize(self, w, ctx, *, scale=None, prepared=False):
+    def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
         # Re-quantizing the GPTQ result with ck is exact: its values already sit on
         # the frozen block grid, so the kernel lands on the same scales and codes.
         # comfy_kitchen's CUDA MXFP8 kernel only accepts fp16/bf16; bf16's 7-bit
         # mantissa exceeds E4M3's 3-bit mantissa without overflowing fp32 range.
         if w.dtype == torch.float32:
-            w = w.bfloat16()
+            w = w.to(orig_dtype if orig_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16)
         q, params = TensorCoreMXFP8Layout.quantize(w)
+        if orig_dtype is not None and params.orig_dtype != orig_dtype:
+            from dataclasses import replace
+
+            params = replace(params, orig_dtype=orig_dtype)
         return QuantizedTensor(q, "TensorCoreMXFP8Layout", params)
 
     def state_dict(self, qt, prefix=""):

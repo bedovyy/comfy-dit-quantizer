@@ -53,8 +53,9 @@ class ConvRotW4A4(QuantType):
         s = grid.reshape(-1)
         return (w.float() / s).round().clamp(LOW, HIGH) * s
 
-    def quantize(self, w, ctx, *, scale=None, prepared=False):
+    def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
         rot = self._rot(ctx)
+        odt = w.dtype if orig_dtype is None else orig_dtype
         if prepared:
             from comfy_kitchen.backends.eager.convrot_w4a4 import _pack_int4_row_major
 
@@ -64,7 +65,7 @@ class ConvRotW4A4(QuantType):
             q = (w.float() / s).round().clamp(LOW, HIGH).to(torch.int32)
             params = TensorCoreConvRotW4A4Layout.Params(
                 scale=scale,
-                orig_dtype=w.dtype,
+                orig_dtype=odt,
                 orig_shape=tuple(w.shape),
                 convrot_groupsize=rot,
                 quant_group_size=GROUP,
@@ -76,6 +77,10 @@ class ConvRotW4A4(QuantType):
         q, params = TensorCoreConvRotW4A4Layout.quantize(
             w, convrot_groupsize=rot, quant_group_size=GROUP
         )
+        if orig_dtype is not None and params.orig_dtype != orig_dtype:
+            from dataclasses import replace
+
+            params = replace(params, orig_dtype=orig_dtype)
         return QuantizedTensor(q, "TensorCoreConvRotW4A4Layout", params)
 
     def comfy_conf(self, qt):

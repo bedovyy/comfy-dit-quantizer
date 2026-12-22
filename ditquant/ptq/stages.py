@@ -138,11 +138,14 @@ class StageProbe:
         self.inputs: dict[str, int] = {}
         self._keep: list = []
         self._handles: list = []
+        self._forced_modules: list = []
 
     def attach(self, model) -> None:
-        from .hooks import resolve_modules
+        from .hooks import enable_force_forward, resolve_modules
 
         for name, module in resolve_modules(model, self.shapes).items():
+            if enable_force_forward(module):
+                self._forced_modules.append(module)
             self._handles.append(module.register_forward_pre_hook(self._hook(name)))
 
     def _hook(self, name: str):
@@ -161,9 +164,14 @@ class StageProbe:
         return hook
 
     def detach(self) -> None:
+        from .hooks import disable_force_forward
+
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+        for module in self._forced_modules:
+            disable_force_forward(module)
+        self._forced_modules.clear()
 
     def finish(self) -> tuple[list[str], dict[str, int]]:
         self.detach()

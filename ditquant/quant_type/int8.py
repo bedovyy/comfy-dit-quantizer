@@ -59,19 +59,19 @@ class Int8Tensorwise(QuantType):
     def supports_shape(self, n, k, ctx):
         return k % self._gs(ctx) == 0 if self._convrot(ctx) else True
 
-    def _params(self, w, s, ctx):
+    def _params(self, w, s, ctx, orig_dtype=None):
         return TensorWiseINT8Layout.Params(
             scale=s,
-            orig_dtype=w.dtype,
+            orig_dtype=w.dtype if orig_dtype is None else orig_dtype,
             orig_shape=tuple(w.shape),
             is_weight=True,
             convrot=self._convrot(ctx),
             convrot_groupsize=self._gs(ctx),
         )
 
-    def _local(self, w, s, ctx) -> QuantizedTensor:
-        q = (w / s).round().clamp_(-128, 127).to(torch.int8)
-        return QuantizedTensor(q, "TensorWiseINT8Layout", self._params(w, s, ctx))
+    def _local(self, w, s, ctx, orig_dtype=None) -> QuantizedTensor:
+        q = (w.float() / s.float()).round().clamp_(-128, 127).to(torch.int8)
+        return QuantizedTensor(q, "TensorWiseINT8Layout", self._params(w, s, ctx, orig_dtype=orig_dtype))
 
     @classmethod
     def load(cls, prefix, get, conf):
@@ -92,10 +92,11 @@ class Int8Tensorwise(QuantType):
         s = resolve(w, ctx.scale, MAXV, _qd, dim=dim, p=self._p(ctx))
         return s.unsqueeze(1) if dim is not None else s
 
-    def quantize(self, w, ctx, *, scale=None, prepared=False):
+    def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
+        odt = w.dtype if orig_dtype is None else orig_dtype
         if prepared:
             s = self.make_scale(w, ctx) if scale is None else scale
-            return self._local(w, s, ctx)
+            return self._local(w, s, ctx, orig_dtype=odt)
         if scale is None and ctx.scale == "amax":
             # ck computes the same absmax scale; keep its fast paths.
             if self._convrot(ctx):
@@ -107,11 +108,15 @@ class Int8Tensorwise(QuantType):
                 q, params = TensorWiseINT8Layout.quantize(w, per_channel=True)
             else:
                 q, params = TensorWiseINT8Layout.quantize(w, scale=self.make_scale(w, ctx))
+            if orig_dtype is not None and params.orig_dtype != orig_dtype:
+                from dataclasses import replace
+
+                params = replace(params, orig_dtype=orig_dtype)
             return QuantizedTensor(q, "TensorWiseINT8Layout", params)
         if self._convrot(ctx):
             w = self.rotate_weight(w, ctx)
         s = self.make_scale(w, ctx) if scale is None else scale
-        return self._local(w, s, ctx)
+        return self._local(w, s, ctx, orig_dtype=odt)
 
     def quantize_block(self, w, scale, col=None):
         return _qd(w, _flat(scale))

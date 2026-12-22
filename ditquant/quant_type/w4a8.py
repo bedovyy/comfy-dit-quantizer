@@ -226,8 +226,9 @@ class _W4A8(QuantType):
             out.append(codes)
         return torch.cat(out, dim=1).to(torch.int32)
 
-    def quantize(self, w, ctx, *, scale=None, prepared=False):
+    def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
         n, k = w.shape
+        odt = w.dtype if orig_dtype is None else orig_dtype
         group, rot = self._group(ctx), self._rot(ctx)
         if k % rot or k % group:
             raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {rot}")
@@ -239,7 +240,7 @@ class _W4A8(QuantType):
             # code is the level index + 1.
             assert isinstance(scale, dict)
             codebook = None if self.uniform else scale["codebook"]
-            params = _params(scale["s_rel"], scale["s_channel"], None, codebook, w.shape, group, rot, w.dtype)
+            params = _params(scale["s_rel"], scale["s_channel"], None, codebook, w.shape, group, rot, odt)
             codes = self._codes(w, scale)
             if self.uniform:
                 codes = codes + 1
@@ -250,7 +251,7 @@ class _W4A8(QuantType):
         return QuantizedTensor(
             qdata,
             "AsymW4A8Int8Layout",
-            _params(s_rel, s_channel, correction, codebook, w.shape, group, rot, w.dtype),
+            _params(s_rel, s_channel, correction, codebook, w.shape, group, rot, odt),
         )
 
     def comfy_conf(self, qt):

@@ -8,6 +8,49 @@ import weakref
 
 import torch
 
+_FORCE_FORWARD_STATE: weakref.WeakKeyDictionary[object, list] = weakref.WeakKeyDictionary()
+
+
+def enable_force_forward(module) -> bool:
+    """Force ComfyUI `MixedPrecisionOp`/`CombinedLinear` to execute `forward()` so hooks fire.
+
+    ComfyUI's `CombinedLinear` and `linear_input_act()` bypass `linear.__call__()`
+    (skipping PyTorch forward pre-hooks!) unless `module.comfy_force_forward` is
+    truthy. Ref-counted so overlapping hooks (e.g. `NativeCapture` + `StageProbe`)
+    restore the original attribute state cleanly on detach.
+    """
+    entry = _FORCE_FORWARD_STATE.get(module)
+    if entry is not None:
+        entry[0] += 1
+        return True
+    had = hasattr(module, "comfy_force_forward")
+    prev = getattr(module, "comfy_force_forward", None)
+    try:
+        setattr(module, "comfy_force_forward", True)
+    except (AttributeError, TypeError):
+        return False
+    _FORCE_FORWARD_STATE[module] = [1, had, prev]
+    return True
+
+
+def disable_force_forward(module) -> None:
+    """Release one `enable_force_forward(module)` reference and restore on 0."""
+    entry = _FORCE_FORWARD_STATE.get(module)
+    if entry is None:
+        return
+    entry[0] -= 1
+    if entry[0] > 0:
+        return
+    _FORCE_FORWARD_STATE.pop(module, None)
+    _, had, prev = entry
+    try:
+        if had:
+            setattr(module, "comfy_force_forward", prev)
+        elif hasattr(module, "comfy_force_forward"):
+            delattr(module, "comfy_force_forward")
+    except (AttributeError, TypeError):
+        pass
+
 from .dedup import SharedInputTracker, _input_sig, _sig_matches, _tensor_probe
 from .kernels import (
     MIN_PACKED_K,
@@ -270,6 +313,7 @@ class NativeCapture:
         self.k = {n: s[-1] for n, s in shapes.items()}
         self.out: dict[str, list[torch.Tensor]] = {n: [] for n in self.k}
         self._handles = []
+        self._forced_modules = []
         # Host-RAM guard: counts unique host bytes actually allocated. Fail on
         # the hook that crosses the cap instead of letting the OS OOM-kill it.
         self.max_bytes = max_bytes
@@ -282,6 +326,8 @@ class NativeCapture:
 
     def attach(self, model) -> None:
         for name, module in resolve_modules(model, self.shapes).items():
+            if enable_force_forward(module):
+                self._forced_modules.append(module)
             self._handles.append(module.register_forward_pre_hook(self._hook(name)))
 
     def _hook(self, name: str):
@@ -339,6 +385,9 @@ class NativeCapture:
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+        for module in self._forced_modules:
+            disable_force_forward(module)
+        self._forced_modules.clear()
         self._recent.clear()
 
     def finish(self) -> dict[str, list[torch.Tensor]]:
@@ -432,6 +481,7 @@ class HessianCollector:
         )
         self._calls = {n: 0 for n in self.k}
         self._handles = []
+        self._forced_modules = []
 
     def _alloc_h(self, name: str) -> torch.Tensor:
         k = self.k[name]
@@ -496,6 +546,8 @@ class HessianCollector:
     def attach(self, model) -> None:
         resolved = resolve_modules(model, self.shapes)
         for name, module in resolved.items():
+            if enable_force_forward(module):
+                self._forced_modules.append(module)
             self._handles.append(module.register_forward_pre_hook(self._hook(name)))
 
     def _hook(self, name: str):
@@ -570,6 +622,9 @@ class HessianCollector:
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+        for module in self._forced_modules:
+            disable_force_forward(module)
+        self._forced_modules.clear()
         if self._tracker is not None:
             self._tracker.clear_ephemeral()
 

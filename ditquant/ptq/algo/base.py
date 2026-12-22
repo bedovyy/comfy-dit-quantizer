@@ -13,10 +13,86 @@ in `needs` instead of being discovered mid-loop.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
+import threading
 from typing import Any
 
 import torch
+
+_TF32_LOCK = threading.RLock()
+
+
+@contextmanager
+def no_tf32(device: torch.device | str | None):
+    """Disable CUDA matmul TF32 for exact IEEE FP32 Hessian rotation and Cholesky."""
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    if dev.type != "cuda":
+        yield
+        return
+    with _TF32_LOCK:
+        prev = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            yield
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+def _is_fast_fp64_gpu(device: torch.device | str | None) -> bool:
+    """True on datacenter GPUs with full/half-rate FP64 (A100 SM80, H100 SM90)."""
+    if device is None:
+        return False
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability(dev)
+    except Exception:
+        return False
+    return (major, minor) in {(8, 0), (9, 0)}
+
+
+def _freivalds_ok(
+    A: torch.Tensor | None,
+    L: torch.Tensor,
+    inv: torch.Tensor | None = None,
+    *,
+    base: float = 1.0,
+    tol: float = 1e-3,
+    v: torch.Tensor | None = None,
+) -> tuple[bool, torch.Tensor | None]:
+    """Cheap O(K^2) randomized residual check for FP32 Cholesky / triangular inverse.
+
+    Verifies:
+    1. Scale-invariant diagonal floor: min(|diag(L)|) >= 1e-6 * sqrt(base).
+    2. If `A` is given: ||L L^T v - A v|| / ||A v|| <= tol.
+    3. If `inv` is given: ||L (inv v) - v|| / ||v|| <= tol.
+    Returns `(ok, v)` so callers can reuse `v` between steps 2 and 3.
+    """
+    k = L.shape[0]
+    if k == 0:
+        return True, v
+    if A is not None:
+        diag_abs = L.diagonal().abs()
+        floor = 1e-6 * math.sqrt(max(base, 1e-30))
+        if not bool(torch.isfinite(diag_abs).all()) or float(diag_abs.min().item()) < floor:
+            return False, None
+    if v is None:
+        gen = torch.Generator(device=L.device).manual_seed(0)
+        v = torch.randn((k, 4), dtype=L.dtype, device=L.device, generator=gen)
+    if A is not None:
+        rhs = A @ v
+        lhs = L @ (L.T @ v)
+        rel = float((lhs - rhs).norm().item() / max(float(rhs.norm().item()), 1e-12))
+        del lhs, rhs
+        if not math.isfinite(rel) or rel > tol:
+            return False, None
+    if inv is not None:
+        inv_res = float((L @ (inv @ v) - v).norm().item() / max(float(v.norm().item()), 1e-12))
+        if not math.isfinite(inv_res) or inv_res > tol:
+            return False, None
+    return True, v
 
 
 def use_fp64_factor(weight_dtype: torch.dtype, compute_dtype: str = "auto") -> bool:
@@ -43,25 +119,44 @@ def _diag_base(H: torch.Tensor) -> float:
 
 
 def _try_cholesky(
-    H: torch.Tensor, damp: float, base: float, tries: int, dtype: torch.dtype
+    H: torch.Tensor,
+    damp: float,
+    base: float,
+    tries: int,
+    dtype: torch.dtype,
+    *,
+    verify_residual: bool = False,
 ) -> torch.Tensor | None:
-    """In-place damped Cholesky in `dtype`, returning None if non-SPD/non-finite."""
-    A = H.to(dtype=dtype, copy=True)
-    diag = A.diagonal().clone()
-    for i in range(tries):
-        if i > 0:
-            A.diagonal().copy_(diag)
-        A.diagonal().add_(damp * base * (10.0**i))
-        L, info = torch.linalg.cholesky_ex(A)
-        if int(info) == 0 and bool(torch.isfinite(L).all()):
-            del A, diag
-            return L
-    del A, diag
-    return None
+    """In-place damped Cholesky in `dtype`, returning None if non-SPD/ill-conditioned."""
+    ctx = no_tf32(H.device) if dtype == torch.float32 else no_tf32("cpu")
+    with ctx:
+        A = H.to(dtype=dtype, copy=True)
+        diag = A.diagonal().clone()
+        for i in range(tries):
+            if i > 0:
+                A.diagonal().copy_(diag)
+            A.diagonal().add_(damp * base * (10.0**i))
+            L, info = torch.linalg.cholesky_ex(A)
+            if int(info) == 0 and bool(torch.isfinite(L).all()):
+                if verify_residual and dtype != torch.float64:
+                    ok, _ = _freivalds_ok(A, L, base=base)
+                    if not ok:
+                        del L
+                        continue
+                del A, diag
+                return L
+        del A, diag
+        return None
 
 
 def _try_upper_factor(
-    H: torch.Tensor, damp: float, base: float, tries: int, dtype: torch.dtype
+    H: torch.Tensor,
+    damp: float,
+    base: float,
+    tries: int,
+    dtype: torch.dtype,
+    *,
+    verify_residual: bool = False,
 ) -> torch.Tensor | None:
     """Compute upper-triangular `U` with `UᵀU = (H + λI)⁻¹` via flip-Cholesky.
 
@@ -76,28 +171,42 @@ def _try_upper_factor(
     identical factor.
     """
     k = H.shape[0]
-    A = H.flip(0, 1).to(dtype=dtype, copy=True)
-    diag = A.diagonal().clone()
-    L = None
-    for i in range(tries):
-        if i > 0:
-            A.diagonal().copy_(diag)
-        A.diagonal().add_(damp * base * (10.0**i))
-        L_try, info = torch.linalg.cholesky_ex(A)
-        if int(info) == 0:
-            L = L_try
-            break
-    del A, diag
-    if L is None:
-        return None
-    B = torch.eye(k, dtype=dtype, device=H.device)
-    torch.linalg.solve_triangular(L, B, upper=False, out=B)
-    del L
-    U = B.flip(0, 1)
-    del B
-    if not bool(torch.isfinite(U).all()):
-        return None
-    return U
+    ctx = no_tf32(H.device) if dtype == torch.float32 else no_tf32("cpu")
+    with ctx:
+        A = H.flip(0, 1).to(dtype=dtype, copy=True)
+        diag = A.diagonal().clone()
+        L = None
+        v_probe = None
+        for i in range(tries):
+            if i > 0:
+                A.diagonal().copy_(diag)
+            A.diagonal().add_(damp * base * (10.0**i))
+            L_try, info = torch.linalg.cholesky_ex(A)
+            if int(info) == 0 and bool(torch.isfinite(L_try).all()):
+                if verify_residual and dtype != torch.float64:
+                    ok, v_probe = _freivalds_ok(A, L_try, base=base)
+                    if not ok:
+                        del L_try
+                        continue
+                L = L_try
+                break
+        del A, diag
+        if L is None:
+            return None
+        B = torch.eye(k, dtype=dtype, device=H.device)
+        torch.linalg.solve_triangular(L, B, upper=False, out=B)
+        if verify_residual and dtype != torch.float64:
+            ok, _ = _freivalds_ok(None, L, B, base=base, v=v_probe)
+            del v_probe
+            if not ok:
+                del L, B
+                return None
+        del L
+        U = B.flip(0, 1)
+        del B
+        if not bool(torch.isfinite(U).all()):
+            return None
+        return U
 
 
 def _upper_inverse_factor(
@@ -108,11 +217,11 @@ def _upper_inverse_factor(
     base = _diag_base(H)
     if base <= 0.0:
         return torch.eye(k, dtype=torch.float64 if force_fp64 else H.dtype, device=H.device)
-    if not force_fp64 and H.dtype != torch.float64:
-        # Try fp32 at the base damping only: if fp32 loses SPD on a near-singular
-        # layer, fall back to fp64 at the same base damping instead of raising
-        # damping 10x prematurely.
-        U = _try_upper_factor(H, damp, base, 1, torch.float32)
+    if not force_fp64 and H.dtype != torch.float64 and not _is_fast_fp64_gpu(H.device):
+        # Try fp32 at the base damping only with Freivalds O(K^2) verification:
+        # if fp32 loses SPD or accuracy on an ill-conditioned layer, fall back
+        # to fp64 at the same base damping instead of raising damping 10x prematurely.
+        U = _try_upper_factor(H, damp, base, 1, torch.float32, verify_residual=True)
         if U is not None:
             return U
     U = _try_upper_factor(H, damp, base, tries, torch.float64)
@@ -183,8 +292,8 @@ def _damped_cholesky(
         # factor makes every loop reduce to plain rounding (RTN) instead of a
         # damped Cholesky of a zero matrix, which cannot succeed.
         return torch.eye(k, dtype=torch.float64 if force_fp64 else H.dtype, device=H.device)
-    if not force_fp64 and H.dtype != torch.float64:
-        L = _try_cholesky(H, damp, base, 1, torch.float32)
+    if not force_fp64 and H.dtype != torch.float64 and not _is_fast_fp64_gpu(H.device):
+        L = _try_cholesky(H, damp, base, 1, torch.float32, verify_residual=True)
         if L is not None:
             return L
     L = _try_cholesky(H, damp, base, tries, torch.float64)

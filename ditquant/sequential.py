@@ -68,6 +68,23 @@ def _load_stage_h(H, layer: str, device: torch.device) -> torch.Tensor | None:
     return entry.to(device, non_blocking=True)
 
 
+def _stage_canon_key(H, layer: str):
+    if not H or layer not in H:
+        return None
+    entry = H[layer]
+    from .ptq.hessian import PackedTriangle
+
+    if isinstance(entry, PackedTriangle):
+        return (
+            entry.data.data_ptr(),
+            entry.data.storage_offset(),
+            None if entry.scale is None else entry.scale.data_ptr(),
+        )
+    if torch.is_tensor(entry):
+        return (entry.data_ptr(), entry.storage_offset())
+    return None
+
+
 def _quantize_stage(
     stage, s, H, extra, cfg, device, quiet, writer, resolved, rows, metrics_mode, model
 ):
@@ -77,8 +94,38 @@ def _quantize_stage(
     modules = resolve_modules(model, {layer: shape for (layer, _, _, _, shape) in stage})
     compute_dtype = str(cfg.calibration.get("compute_dtype", "auto"))
     fp32_bf16_count = 0
+
+    # Group siblings sharing the same in-memory Hessian storage when no per-layer
+    # delta is present so Cholesky factors and GPU-unpacked H are reused.
+    ordered_stage = list(stage)
+    canon_counts: dict = {}
+    if extra is None and H:
+        by_canon: dict = {}
+        item_canon: list = []
+        for item in ordered_stage:
+            ck = _stage_canon_key(H, item[0])
+            item_canon.append(ck)
+            if ck is not None:
+                by_canon.setdefault(ck, []).append(item)
+        canon_counts = {c: len(v) for c, v in by_canon.items()}
+        if any(n > 1 for n in canon_counts.values()):
+            reordered = []
+            seen_canons = set()
+            for item, ck in zip(ordered_stage, item_canon):
+                if ck is not None and canon_counts[ck] > 1:
+                    if ck not in seen_canons:
+                        reordered.extend(by_canon[ck])
+                        seen_canons.add(ck)
+                else:
+                    reordered.append(item)
+            ordered_stage = reordered
+
+    canon_seen: dict = {}
+    state_cache: dict = {}
+    h_cache_key = None
+    h_cache_val = None
     with torch.no_grad():
-        for layer, key, qtype, ctx, _k in stage:
+        for layer, key, qtype, ctx, _k in ordered_stage:
             if layer in s.conf:
                 w = s.dequantize(layer).to(device, non_blocking=True)
             else:
@@ -87,9 +134,34 @@ def _quantize_stage(
                 fp32_bf16_count += 1
             # `extra` mirrors `H`: one entry per layer, selected here.
             layer_extra = {"dXXT": extra["dXXT"][layer]} if extra is not None else None
-            H_gpu = _load_stage_h(H, layer, device)
+            ck = _stage_canon_key(H, layer) if extra is None else None
+            has_more_sibs = False
+            if ck is not None:
+                canon_seen[ck] = canon_seen.get(ck, 0) + 1
+                has_more_sibs = canon_seen[ck] < canon_counts.get(ck, 1)
+            if ck is not None and ck == h_cache_key and h_cache_val is not None:
+                H_gpu = h_cache_val
+            else:
+                h_cache_key = None
+                h_cache_val = None
+                H_gpu = _load_stage_h(H, layer, device)
+                if ck is not None and has_more_sibs and H_gpu is not None:
+                    h_cache_key = ck
+                    h_cache_val = H_gpu
             qt = _quantize(
-                w, qtype, ctx, layer, H, cfg, device, quiet, layer_extra, H_preloaded=H_gpu
+                w,
+                qtype,
+                ctx,
+                layer,
+                H,
+                cfg,
+                device,
+                quiet,
+                layer_extra,
+                H_preloaded=H_gpu,
+                state_cache=state_cache if extra is None else None,
+                canon_key=ck,
+                cache_state=has_more_sibs,
             )
             writer.add_quantized(layer, qt, qtype)
             resolved[layer] = {
@@ -107,6 +179,15 @@ def _quantize_stage(
             # The next stage calibrates against this weight, so install it.
             install_quantized_weight(model, modules[layer], deq)
             del w, qt, deq, H_gpu
+            if not has_more_sibs and ck is not None:
+                if h_cache_key == ck:
+                    h_cache_key = None
+                    h_cache_val = None
+                if state_cache.get("key") is not None and state_cache["key"][0] == ck:
+                    state_cache.clear()
+        h_cache_key = None
+        h_cache_val = None
+        state_cache.clear()
     return fp32_bf16_count
 
 

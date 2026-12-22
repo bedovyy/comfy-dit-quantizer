@@ -181,6 +181,7 @@ class GPTAQ(Algorithm):
         trust: bool = True,
         carry: bool = True,
         compute_dtype: str = "auto",
+        weight_dtype: torch.dtype | None = None,
     ):
         self.block = block
         self.damp = damp
@@ -188,6 +189,7 @@ class GPTAQ(Algorithm):
         self.trust = trust
         self.carry = carry
         self.compute_dtype = compute_dtype
+        self.weight_dtype = weight_dtype
 
     def prepare(self, w, H, extra=None):
         k = w.shape[1]
@@ -200,7 +202,7 @@ class GPTAQ(Algorithm):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
         # One factorization feeds both the loop's upper factor and the
         # correction: U with UᵀU = H⁻¹, and its transpose is the L of the paper.
-        use_double = use_fp64_factor(w.dtype, self.compute_dtype)
+        use_double = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         U = hessian_factor(H, self.damp, force_fp64=use_double)
         P = correction(dXXT, U, self.alpha, double=use_double)
         return U, self._trust_region(w, P, extra.get("grid_step")), H, dXXT

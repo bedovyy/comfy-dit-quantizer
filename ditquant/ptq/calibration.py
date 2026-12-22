@@ -566,17 +566,42 @@ def _sum_bundles(paths: list[Path]) -> dict[str, PackedTriangle]:
 
     Keeps the sum strictly in 1-D lower-triangular form (`2 * sum K^2` bytes
     instead of `4 * sum K^2` dense) without unpacking or building `_lower_index`.
+    Reads each canonical owner once per bundle and preserves shared-input alias
+    storage whenever layers stay consistently aliased across all summed bundles.
     """
     H: dict[str, PackedTriangle] = {}
+    alias_history: dict[str, list[str]] = {}
     for path in paths:
         with load_bundle(path) as bundle:
+            loaded_canon: dict[str, torch.Tensor] = {}
             for layer in bundle.keys():
-                v = bundle.get_tril_fp32(layer)
-                if layer in H:
-                    H[layer].data.add_(v)
+                canon = bundle.canonical(layer)
+                if canon not in loaded_canon:
+                    loaded_canon[canon] = bundle.get_tril_fp32(canon)
+                alias_history.setdefault(layer, []).append(canon)
+            # Group layers that have identical alias history across all bundles seen so far.
+            by_hist: dict[tuple[str, ...], list[str]] = {}
+            for layer in bundle.keys():
+                by_hist.setdefault(tuple(alias_history[layer]), []).append(layer)
+            seen_ptrs: set[int] = set()
+            for hist, group in by_hist.items():
+                v = loaded_canon[hist[-1]]
+                first = group[0]
+                if first in H:
+                    cur = H[first]
+                    if cur.data.data_ptr() in seen_ptrs:
+                        data = cur.data.clone().add_(v)
+                    else:
+                        data = cur.data.add_(v)
+                    seen_ptrs.add(data.data_ptr())
+                    pt = PackedTriangle(data=data, scale=None, k=cur.k)
                 else:
-                    k = (math.isqrt(8 * v.numel() + 1) - 1) // 2
-                    H[layer] = PackedTriangle(data=v, scale=None, k=k)
+                    data = v.clone()
+                    seen_ptrs.add(data.data_ptr())
+                    k = (math.isqrt(8 * data.numel() + 1) - 1) // 2
+                    pt = PackedTriangle(data=data, scale=None, k=k)
+                for layer in group:
+                    H[layer] = pt
     return H
 
 

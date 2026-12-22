@@ -117,11 +117,13 @@ class LDLQ(Algorithm):
         damp: float = 0.01,
         actorder: bool = False,
         compute_dtype: str = "auto",
+        weight_dtype: torch.dtype | None = None,
     ):
         self.block = block
         self.damp = damp
         self.actorder = actorder
         self.compute_dtype = compute_dtype
+        self.weight_dtype = weight_dtype
 
     def prepare(self, w, H, extra=None):
         k = w.shape[1]
@@ -135,7 +137,7 @@ class LDLQ(Algorithm):
             # here puts the least important column first and is backwards.)
             perm = torch.argsort(torch.diagonal(H), descending=False)
             H = H[perm][:, perm]
-        fp64 = use_fp64_factor(w.dtype, self.compute_dtype)
+        fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         return _unit_lower(H, self.damp, force_fp64=fp64).float(), perm
 
     def run(self, w, grid, qtype, state):

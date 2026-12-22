@@ -27,6 +27,7 @@ if HAS_TRITON:
 
     @triton.jit
     def _propagate_block_error(
+        w_tile,
         col,
         q,
         j,
@@ -34,7 +35,6 @@ if HAS_TRITON:
         rk,
         mask_n,
         mask_m,
-        col_ptr,
         W_ptr,
         Worig_ptr,
         Qout_ptr,
@@ -55,7 +55,12 @@ if HAS_TRITON:
         stride_pk,
         MODE: tl.constexpr,
     ):
-        """Store quantized column, record error, and update remaining columns in block."""
+        """Store quantized column, record error, and update remaining columns in registers.
+
+        Keeping `w_tile` in registers across all column iterations eliminates both
+        the 128x global-memory read-modify-writes and any cross-warp coherence
+        hazard between a 2D global store and the next column's 1D global load.
+        """
         if MODE == 1:
             tl.store(Qout_ptr + rn * stride_qn + j * stride_qk, q, mask=mask_n)
             orig = tl.load(
@@ -67,12 +72,9 @@ if HAS_TRITON:
             u_row = tl.load(
                 U_ptr + j * stride_un + rk * stride_uk, mask=mask_k, other=0.0
             ).to(tl.float32)
-            w_ptrs = W_ptr + rn[:, None] * stride_wn + rk[None, :] * stride_wk
-            m2d = mask_n[:, None] & mask_k[None, :]
-            w_cur = tl.load(w_ptrs, mask=m2d, other=0.0).to(tl.float32)
-            tl.store(w_ptrs, w_cur + err[:, None] * u_row[None, :], mask=m2d)
+            return w_tile + err[:, None] * u_row[None, :]
         else:
-            tl.store(col_ptr, q, mask=mask_n)
+            tl.store(W_ptr + rn * stride_wn + j * stride_wk, q, mask=mask_n)
             u_jj = tl.maximum(
                 tl.load(U_ptr + j * stride_un + j * stride_uk).to(tl.float32), 1e-8
             )
@@ -82,17 +84,12 @@ if HAS_TRITON:
             u_row = tl.load(
                 U_ptr + j * stride_un + rk * stride_uk, mask=mask_k, other=0.0
             ).to(tl.float32)
-            w_ptrs = W_ptr + rn[:, None] * stride_wn + rk[None, :] * stride_wk
-            m2d = mask_n[:, None] & mask_k[None, :]
-            w_cur = tl.load(w_ptrs, mask=m2d, other=0.0).to(tl.float32)
             if MODE == 2:
                 p_row = tl.load(
                     P_ptr + j * stride_pn + rk * stride_pk, mask=mask_k, other=0.0
                 ).to(tl.float32)
-                w_cur = w_cur - err[:, None] * u_row[None, :] + col[:, None] * p_row[None, :]
-            else:
-                w_cur = w_cur - err[:, None] * u_row[None, :]
-            tl.store(w_ptrs, w_cur, mask=m2d)
+                return w_tile - err[:, None] * u_row[None, :] + col[:, None] * p_row[None, :]
+            return w_tile - err[:, None] * u_row[None, :]
 
     @triton.jit
     def _ptq_block_kernel(
@@ -150,10 +147,13 @@ if HAS_TRITON:
         else:
             s_row = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
+        w_ptrs = W_ptr + rn[:, None] * stride_wn + rk[None, :] * stride_wk
+        m2d = mask_n[:, None] & mask_m[None, :]
+        w_tile = tl.load(w_ptrs, mask=m2d, other=0.0).to(tl.float32)
+
         for step in range(M_COLS):
             j = (M_COLS - 1 - step) if MODE == 1 else step
-            col_ptr = W_ptr + rn * stride_wn + j * stride_wk
-            col = tl.load(col_ptr, mask=mask_n, other=0.0).to(tl.float32)
+            col = tl.sum(tl.where(rk[None, :] == j, w_tile, 0.0), axis=1)
 
             if MODE == 2:
                 tl.store(Cols_ptr + rn * stride_cn + j * stride_ck, col, mask=mask_n)
@@ -199,8 +199,8 @@ if HAS_TRITON:
                 x = tl.minimum(tl.maximum(tl.div_rn(col, s_row), -57344.0), 57344.0)
                 q = x.to(tl.float8e5).to(tl.float32) * s_row
 
-            _propagate_block_error(
-                col, q, j, rn, rk, mask_n, mask_m, col_ptr,
+            w_tile = _propagate_block_error(
+                w_tile, col, q, j, rn, rk, mask_n, mask_m,
                 W_ptr, Worig_ptr, Qout_ptr, Err_ptr, U_ptr, P_ptr,
                 stride_wn, stride_wk, stride_won, stride_wok,
                 stride_qn, stride_qk, stride_en, stride_ek,
@@ -261,10 +261,13 @@ if HAS_TRITON:
         s_ch = tl.load(SCh_ptr + rn, mask=mask_n, other=1.0).to(tl.float32)
         inv_s_ch = tl.load(InvSCh_ptr + rn, mask=mask_n, other=0.0).to(tl.float32)
 
+        w_ptrs = W_ptr + rn[:, None] * stride_wn + rk[None, :] * stride_wk
+        m2d = mask_n[:, None] & mask_m[None, :]
+        w_tile = tl.load(w_ptrs, mask=m2d, other=0.0).to(tl.float32)
+
         for step in range(M_COLS):
             j = (M_COLS - 1 - step) if MODE == 1 else step
-            col_ptr = W_ptr + rn * stride_wn + j * stride_wk
-            col = tl.load(col_ptr, mask=mask_n, other=0.0).to(tl.float32)
+            col = tl.sum(tl.where(rk[None, :] == j, w_tile, 0.0), axis=1)
 
             if MODE == 2:
                 tl.store(Cols_ptr + rn * stride_cn + j * stride_ck, col, mask=mask_n)
@@ -284,8 +287,8 @@ if HAS_TRITON:
             best_lvl = tl.sum(tl.where(rl[None, :] == best_idx[:, None], levels, 0.0), axis=1)
             q = best_lvl * s_ch
 
-            _propagate_block_error(
-                col, q, j, rn, rk, mask_n, mask_m, col_ptr,
+            w_tile = _propagate_block_error(
+                w_tile, col, q, j, rn, rk, mask_n, mask_m,
                 W_ptr, Worig_ptr, Qout_ptr, Err_ptr, U_ptr, P_ptr,
                 stride_wn, stride_wk, stride_won, stride_wok,
                 stride_qn, stride_qk, stride_en, stride_ek,
@@ -449,9 +452,9 @@ def launch_ptq_block(
             num_warps=4,
         )
     else:
-        # w4a8 keeps [BLOCK_N, L_PAD] levels in registers; shrink BLOCK_N for 6-bit (L_PAD=64)
+        # w4a8 keeps [BLOCK_N, BLOCK_COLS] and [BLOCK_N, L_PAD] in registers
         l_pad = desc["l_pad"]
-        block_n = 16 if l_pad >= 64 else 32
+        block_n = 16
         grid_dim = (triton.cdiv(n, block_n),)
         s_rel = desc["s_rel"]
         _ptq_block_w4a8_kernel[grid_dim](
