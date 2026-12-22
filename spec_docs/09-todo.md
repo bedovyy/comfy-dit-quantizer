@@ -60,6 +60,19 @@ rather than at the repo root so the decisions and the work left are read togethe
       on the same two rules. `_ROOT_ALIASES` is gone -- names resolve by suffix
       plus weight shape against the loaded model, which is what Anima's
       `llm_adapter.blocks.N` twin names needed
+- [x] Phase 3 streaming I/O, cold page eviction, and sequential-mode memory optimizations
+      (`streaming.py`, `checkpoint.py`, `source.py`, `hessian.py`, `hooks.py`, `sequential.py`, `comfy_env.py`, `pipeline.py`):
+      `StreamingSafetensorsWriter` (pre-reserved padded header, bounded background writer thread,
+      atomic rename, overflow rewrite fallback) eliminates output-checkpoint RAM buffering;
+      `ColdSafetensorsReader` replaces `mmap` in `Source` and `Bundle` with offset reads +
+      `POSIX_FADV_DONTNEED`, pass-through streaming SHA-256 (`provenance.py`), and direct
+      Disk->GPU streaming (`comfy_aimdo.host_buffer.read_file_to_device` with `mark_cold=True`
+      and automatic fallback to a single reusable pinned staging buffer);
+      header-only gating avoids a full redundant source read in sequential mode;
+      `NativeCapture` keeps native dtypes and weakref-deduplicates shared inputs (~70% less RAM,
+      bit-exact `dXXT`); sequential mode extracted to `sequential.py`, uses `finish_packed("fp32")`
+      + GPU unpack, and enables DynamicVRAM safely via `comfy_env.install_quantized_weight`
+      (with automatic capability fallback and `DITQUANT_DISABLE_DYNAMIC_VRAM=1` escape hatch).
 - [x] Phase 2 Triton & calibration-memory optimizations (`kernels/`, `dedup.py`):
       packed lower-triangle SYRK (`~2×K²` VRAM, zero BF16->FP32 activation cast,
       IEEE FP32 preserved for FP32 layers under `compute_dtype=auto/fp32`);

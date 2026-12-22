@@ -15,10 +15,9 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
-from safetensors.torch import save_file
 
 from ..provenance import file_sha16  # noqa: F401 (re-exported for callers)
+from ..streaming import ColdSafetensorsReader, StreamingSafetensorsWriter
 from .kernels import triton_available, unpack_tril_1d_gpu
 
 MANIFEST_KEY = "ditquant"
@@ -91,72 +90,56 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                 dtype: str = "fp16") -> None:
     """Write the triangles and the manifest as one file, atomically.
 
-    The tensors go to a temporary name first: a 3 GB write that dies halfway
-    would otherwise leave a file whose header promises data that is not there.
+    Streams each layer straight to disk and frees it immediately so saving a
+    large bundle never holds two copies in Host RAM, and renames atomically so
+    a failed write leaves no partial file behind.
     """
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + ".tmp")
     half = dtype == "fp16"
 
-    packed: dict[str, torch.Tensor] = {}
-    seen_ptrs: set[int] = set()
+    # Serialize metadata first so invalid metadata fails before touching disk.
+    record = json.dumps({**meta, "layout": "triangle", "dtype": dtype}, separators=(",", ":"))
+    expected = max(16, len(H) * (2 if half else 1))
 
-    def _own(t: torch.Tensor) -> torch.Tensor:
-        # safetensors refuses tensors sharing the same underlying storage (which
-        # can happen when shared-input dedup aliases two layers in finish_packed).
-        ptr = t.data_ptr()
-        if ptr in seen_ptrs:
-            t = t.clone()
-            ptr = t.data_ptr()
-        seen_ptrs.add(ptr)
-        return t
-
-    for layer in list(H):
-        m = H.pop(layer)
-        if isinstance(m, PackedTriangle):
-            if half and m.data.dtype == torch.float16 and m.scale is not None:
-                packed[f"{layer}.H_scale"] = _own(m.scale.float().reshape(1).contiguous())
-                packed[f"{layer}.H"] = _own(m.data.contiguous())
-            else:
-                v = m.to_fp32_tril()
+    with StreamingSafetensorsWriter(out, expected_tensors=expected, async_write=False) as writer:
+        for layer in list(H):
+            m = H.pop(layer)
+            if isinstance(m, PackedTriangle):
+                if half and m.data.dtype == torch.float16 and m.scale is not None:
+                    writer.write_tensor(f"{layer}.H_scale", m.scale.float().reshape(1))
+                    writer.write_tensor(f"{layer}.H", m.data)
+                else:
+                    v = m.to_fp32_tril()
+                    if half:
+                        scale = v.abs().max()
+                        if float(scale) > 0:
+                            v = v / scale
+                        writer.write_tensor(f"{layer}.H_scale", scale.float().reshape(1))
+                        writer.write_tensor(f"{layer}.H", v.to(torch.float16))
+                    else:
+                        writer.write_tensor(f"{layer}.H", v)
+            elif m.ndim == 1:
+                v = m.float()
                 if half:
                     scale = v.abs().max()
                     if float(scale) > 0:
                         v = v / scale
-                    packed[f"{layer}.H_scale"] = _own(scale.float().reshape(1))
-                    packed[f"{layer}.H"] = _own(v.to(torch.float16))
+                    writer.write_tensor(f"{layer}.H_scale", scale.float().reshape(1))
+                    writer.write_tensor(f"{layer}.H", v.to(torch.float16))
                 else:
-                    packed[f"{layer}.H"] = _own(v.contiguous())
-        elif m.ndim == 1:
-            v = m.float()
-            if half:
-                scale = v.abs().max()
+                    writer.write_tensor(f"{layer}.H", v)
+            elif half:
+                scale = m.abs().max()
+                v = pack(m)
                 if float(scale) > 0:
-                    v = v / scale
-                packed[f"{layer}.H_scale"] = _own(scale.float().reshape(1))
-                packed[f"{layer}.H"] = _own(v.to(torch.float16))
+                    v.div_(scale)
+                writer.write_tensor(f"{layer}.H_scale", scale.float().reshape(1))
+                writer.write_tensor(f"{layer}.H", v.to(torch.float16))
             else:
-                packed[f"{layer}.H"] = _own(v.contiguous())
-        elif half:
-            scale = m.abs().max()
-            # pack() copies first: bundles load as read-only mmap views.
-            v = pack(m)
-            if float(scale) > 0:
-                v = v / scale
-            packed[f"{layer}.H_scale"] = _own(scale.float().reshape(1))
-            packed[f"{layer}.H"] = _own(v.to(torch.float16))
-        else:
-            packed[f"{layer}.H"] = _own(pack(m))
-        del m
-
-    record = json.dumps({**meta, "layout": "triangle", "dtype": dtype},
-                        separators=(",", ":"))
-    try:
-        save_file(packed, str(tmp), metadata={MANIFEST_KEY: record})
-        tmp.replace(out)
-    finally:
-        tmp.unlink(missing_ok=True)
+                writer.write_tensor(f"{layer}.H", pack(m))
+            del m
+        writer.finalize(out, metadata={MANIFEST_KEY: record})
 
 
 def read_manifest(path: str | Path) -> dict:
@@ -189,17 +172,27 @@ class Bundle:
     whole K x K set in RAM (13GB for a 6.6GB triangle bundle).
     """
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, evict: bool = True):
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(f"{p} missing; run --calibrate-only first")
         self.path = p
-        self._file = safe_open(str(p), framework="pt", device="cpu")
-        raw = (self._file.metadata() or {}).get(MANIFEST_KEY)
+        self._reader = ColdSafetensorsReader(p, evict=evict)
+        raw = self._reader.meta.get(MANIFEST_KEY)
         self.meta = json.loads(raw) if raw else {}
         self._triangle = self.meta.get("layout") == "triangle"
         self._scaled = self.meta.get("dtype") == "fp16"
-        self._layers = {k[: -len(".H")] for k in self._file.keys() if k.endswith(".H")}
+        self._layers = {k[: -len(".H")] for k in self._reader.keys if k.endswith(".H")}
+
+    def close(self) -> None:
+        self._reader.close()
+
+    def __enter__(self) -> Bundle:
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        return False
 
     def __contains__(self, layer: str) -> bool:
         return layer in self._layers
@@ -210,11 +203,11 @@ class Bundle:
     def __getitem__(self, layer: str) -> torch.Tensor:
         if layer not in self._layers:
             raise KeyError(layer)
-        t = self._file.get_tensor(f"{layer}.H")
+        t = self._reader.get_tensor(f"{layer}.H")
         if self._triangle:
             t = unpack(t)
         if self._scaled:
-            t = t * self._file.get_tensor(f"{layer}.H_scale")
+            t = t * self._reader.get_tensor(f"{layer}.H_scale")
         return t
 
     def get(self, layer: str) -> torch.Tensor | None:
@@ -224,27 +217,27 @@ class Bundle:
         """1-D FP32 lower triangle directly from disk (no dense unpack / index cache)."""
         if layer not in self._layers:
             raise KeyError(layer)
-        t = self._file.get_tensor(f"{layer}.H")
+        t = self._reader.get_tensor(f"{layer}.H")
         if self._triangle:
             v = t.float()
             if self._scaled:
-                v.mul_(self._file.get_tensor(f"{layer}.H_scale").float())
+                v.mul_(self._reader.get_tensor(f"{layer}.H_scale").float())
             return v
         return pack(t).float()
 
     def get_on_device(self, layer: str, device: torch.device | str) -> torch.Tensor | None:
         """Load dense FP32 `H` directly on `device`.
 
-        On CUDA with Triton, transfers only the compact 1-D triangle over PCIe
-        (4x smaller for fp16 bundles, 2x for fp32) and unpacks + mirrors it on
-        the GPU without allocating CPU `_lower_index(k)`.
+        On CUDA with Triton, streams the compact 1-D triangle straight from disk
+        to GPU via pinned DMA / `comfy_aimdo` (`mark_cold=True`, zero mmap RSS)
+        and unpacks + mirrors it on the GPU without CPU `_lower_index(k)`.
         """
         if layer not in self._layers:
             return None
         dev = torch.device(device)
         if self._triangle and triton_available(dev):
-            v = self._file.get_tensor(f"{layer}.H").to(dev, non_blocking=True)
-            scale = self._file.get_tensor(f"{layer}.H_scale") if self._scaled else None
+            v = self._reader.get_tensor_on_device(f"{layer}.H", dev)
+            scale = self._reader.get_tensor(f"{layer}.H_scale") if self._scaled else None
             return unpack_tril_1d_gpu(v, scale)
         return self[layer].to(dev, non_blocking=True)
 
@@ -292,3 +285,8 @@ class Overlay:
         if self.extra is not None:
             out.update(self.extra.keys())
         return sorted(out)
+
+    def close(self) -> None:
+        self.base.close()
+        if self.extra is not None:
+            self.extra.close()

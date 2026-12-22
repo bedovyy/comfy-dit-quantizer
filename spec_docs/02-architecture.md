@@ -10,11 +10,13 @@ ditquant/
   catalog.py           policy/algorithm/scale/dtype names only (torch-free)
   config.py            YAML/JSON loading, schema validation, Config/Rule
   policy.py            layer name → (QuantType, QuantContext). first match
-  pipeline.py          orchestration, metric collection, --dump-resolved-config
+  pipeline.py          global orchestration, _quantize(), validation, metrics, self_test
+  sequential.py        block-by-block sequential & GPTAQ orchestration (DynamicVRAM-aware)
   paths.py             model name → actual file (ComfyUI folder_paths preferred)
   provenance.py        build record in the checkpoint header
-  source.py            safetensors streaming reader + dequantization (--requantize)
-  checkpoint.py        writer (comfy_quant | metadata), replace_names
+  streaming.py         ColdSafetensorsReader (offset reads + POSIX_FADV_DONTNEED + aimdo/pinned GPU DMA) and StreamingSafetensorsWriter
+  source.py            cold streaming checkpoint reader + dequantization (--requantize)
+  checkpoint.py        streaming or in-memory writer (comfy_quant | metadata), replace_names
   metrics.py           sqnr/cos/rel_err, w_err (activation-weighted), fp32 per chunk
   sample_input.py      load_prompts(); reference images for editing models go here too
   selection.py         structural rules: block membership, denylist, shape gate
@@ -56,11 +58,11 @@ tests/                 pytest (no model needed, torch required)
 ```
 run(cfg, srcs, dst)
   ├─ needs_hessian? → load bundle or calibrate()
-  ├─ for src: Source(src)                # safe_open, one tensor at a time
+  ├─ for src: Source(src)                # ColdSafetensorsReader, zero mmap/page-cache bloat
   │    for key in weights:
   │      layer = key - ".weight"
   │      qtype, ctx = plan.resolve(layer)     # skip/scope/rule
-  │      w = dequantize(layer) if already quantized
+  │      w = get_on_device() / dequantize()   # header-only gate skips unnecessary reads
   │      qtype=None → add_plain(downcast(w))
   │      not 2D → add_plain + warning once
   │      w.to(device) → [gptq] → qtype.quantize → add_quantized

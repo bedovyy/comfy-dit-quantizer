@@ -1,13 +1,18 @@
-"""Streaming checkpoint reader; also undoes quantization for --requantize."""
+"""Streaming checkpoint reader; also undoes quantization for --requantize.
+
+Reads tensors directly via `ColdSafetensorsReader` (offset reads + `POSIX_FADV_DONTNEED`,
+and `comfy_aimdo` direct Disk->GPU DMA when available) so scanning a 24 GB model
+does not pin the checkpoint into mmap RSS or Linux page cache.
+"""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 
 from .quant_type import by_format
+from .streaming import ColdSafetensorsReader
 
 SIDECARS = (
     ".weight_scale",
@@ -22,11 +27,11 @@ SIDECARS = (
 
 
 class Source:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, evict: bool = True, compute_sha: bool = False):
         self.path = Path(path)
-        self._f = safe_open(str(path), framework="pt", device="cpu")
-        self.meta = self._f.metadata() or {}
-        self.keys = list(self._f.keys())
+        self._reader = ColdSafetensorsReader(self.path, evict=evict, compute_sha=compute_sha)
+        self.meta = self._reader.meta
+        self.keys = list(self._reader.keys)
         self.conf = self._collect_conf()
 
     def _collect_conf(self) -> dict:
@@ -37,17 +42,23 @@ class Source:
         for key in self.keys:
             if key.endswith(".comfy_quant"):
                 layer = key[: -len(".comfy_quant")]
-                out[layer] = json.loads(bytes(self._f.get_tensor(key).tolist()))
+                out[layer] = json.loads(bytes(self._reader.get_tensor(key, evict=False).tolist()))
         return out
 
     def get(self, key: str) -> torch.Tensor:
-        return self._f.get_tensor(key)
+        return self._reader.get_tensor(key)
+
+    def get_on_device(self, key: str, device: torch.device | str) -> torch.Tensor:
+        return self._reader.get_tensor_on_device(key, device)
 
     def shape(self, key: str) -> tuple[int, ...]:
-        return tuple(self._f.get_slice(key).get_shape())
+        return self._reader.shape(key)
+
+    def dtype(self, key: str) -> torch.dtype:
+        return self._reader.dtype(key)
 
     def weights(self):
-        for key in self.keys:
+        for key in self._reader.keys_in_file_order():
             if key.endswith(SIDECARS):
                 continue
             yield key
@@ -57,7 +68,7 @@ class Source:
         return by_format(conf.get("format")).load(f"{layer}.weight", self.get, conf)
 
     def close(self) -> None:
-        self._f.__exit__(None, None, None)
+        self._reader.close()
 
     def __enter__(self):
         return self

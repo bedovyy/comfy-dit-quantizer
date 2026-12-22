@@ -564,14 +564,14 @@ def _sum_bundles(paths: list[Path]) -> dict[str, PackedTriangle]:
     """
     H: dict[str, PackedTriangle] = {}
     for path in paths:
-        bundle = load_bundle(path)
-        for layer in bundle.keys():
-            v = bundle.get_tril_fp32(layer)
-            if layer in H:
-                H[layer].data.add_(v)
-            else:
-                k = (math.isqrt(8 * v.numel() + 1) - 1) // 2
-                H[layer] = PackedTriangle(data=v, scale=None, k=k)
+        with load_bundle(path) as bundle:
+            for layer in bundle.keys():
+                v = bundle.get_tril_fp32(layer)
+                if layer in H:
+                    H[layer].data.add_(v)
+                else:
+                    k = (math.isqrt(8 * v.numel() + 1) - 1) // 2
+                    H[layer] = PackedTriangle(data=v, scale=None, k=k)
     return H
 
 

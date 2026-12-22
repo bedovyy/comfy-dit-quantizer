@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import gc
 import importlib
+import os
 import sys
 from pathlib import Path
 
@@ -65,13 +66,87 @@ def _mute_aimdo_log() -> None:
         pass
 
 
+def _dynamic_vram_disabled() -> bool:
+    return os.environ.get("DITQUANT_DISABLE_DYNAMIC_VRAM", "").lower() in ("1", "true", "yes")
+
+
+def install_quantized_weight(model, module, deq: torch.Tensor) -> None:
+    """Install dequantized weight onto `module`, safely under DynamicVRAM too.
+
+    Under ComfyUI's `ModelPatcherDynamic`, `module.weight` can be backed by a
+    read-only safetensors mmap, cached in host pinned memory (`_pins`), and
+    resident in a VBAR (`_v_signature`). Replacing the Parameter instead of
+    writing in-place, updating any pinned copy, and clearing `_v_signature`
+    forces ComfyUI to reload the new quantized weight without segfaulting.
+    """
+    old_w = module.weight
+    is_dyn_fn = getattr(model, "is_dynamic", None)
+    is_dynamic = bool(is_dyn_fn()) if callable(is_dyn_fn) else False
+    if is_dynamic:
+        try:
+            import comfy.model_management as mm
+
+            if hasattr(mm, "sync_all_offload_streams"):
+                mm.sync_all_offload_streams()
+        except Exception:
+            pass
+        new_w = deq.detach().to(device=old_w.device, dtype=old_w.dtype).contiguous()
+        if hasattr(module, "_v") or old_w.device.type == "cpu":
+            new_p = torch.nn.Parameter(new_w, requires_grad=False)
+            if hasattr(old_w, "_model_dtype"):
+                new_p._model_dtype = old_w._model_dtype
+            module.weight = new_p
+            pins = module.__dict__.get("_pins")
+            if pins:
+                try:
+                    import comfy.memory_management as cmm
+
+                    gather_fn = getattr(cmm, "interpret_gathered_like", None)
+                except Exception:
+                    gather_fn = None
+                for mpin in pins.values():
+                    pin = mpin.get("pin")
+                    if pin is not None and gather_fn is not None:
+                        views = gather_fn(
+                            [module.weight, getattr(module, "bias", None)], pin
+                        )
+                        if views and views[0] is not None:
+                            views[0].copy_(new_p)
+            if hasattr(module, "_v_signature"):
+                module._v_signature = None
+            grp = getattr(module, "_combined_linear", None)
+            if grp is not None:
+                grp._v_weight = None
+                for peer in grp.linears:
+                    if hasattr(peer, "_v_signature"):
+                        peer._v_signature = None
+            # Keep force-loaded backups (e.g. tiny <=16 KiB linears) updated too.
+            backup = getattr(model, "backup", None)
+            if isinstance(backup, dict):
+                for bk_key, bk in list(backup.items()):
+                    if bk.weight is old_w:
+                        backup[bk_key] = bk._replace(
+                            weight=new_w.to(device=bk.weight.device, dtype=bk.weight.dtype)
+                        )
+            return
+    old_w.data.copy_(deq.to(device=old_w.device, dtype=old_w.dtype))
+
+
 class ComfyEnv:
-    def __init__(self, path: str | Path, folders: dict | None = None, dynamic: bool = True):
+    def __init__(
+        self,
+        path: str | Path,
+        folders: dict | None = None,
+        dynamic: bool = True,
+        *,
+        require_weight_update: bool = False,
+    ):
         self.path = Path(path).resolve()
         # Folder names come from the config so a box that files its models
         # elsewhere keeps working; the ComfyUI defaults apply otherwise.
         self.folders = paths.folder_map(folders)
-        self.dynamic = dynamic
+        self.dynamic = bool(dynamic and not _dynamic_vram_disabled())
+        self.require_weight_update = require_weight_update
         if not (self.path / "comfy" / "sd.py").is_file():
             raise FileNotFoundError(f"{self.path} does not look like a ComfyUI checkout")
 
@@ -124,8 +199,24 @@ class ComfyEnv:
         Hessian accumulator can take that VRAM instead of falling back to the
         host. Returns whether the dynamic path is in use.
         """
-        import comfy.memory_management as mm
+        try:
+            import comfy.memory_management as mm
+            import comfy.model_patcher as mp
+        except Exception:
+            return False
 
+        if not hasattr(mp, "ModelPatcherDynamic") or not hasattr(mm, "aimdo_enabled"):
+            return False
+        if self.require_weight_update and not hasattr(mm, "interpret_gathered_like"):
+            # Upstream ComfyUI changed its DynamicVRAM pin layout; fall back cleanly
+            # to standard ModelPatcher rather than risking stale pinned weights.
+            print(
+                "note: ComfyUI DynamicVRAM pin API changed; falling back to dynamic=False "
+                "for sequential mode",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
         if mm.aimdo_enabled:
             return True
         import comfy_aimdo.control as aimdo
@@ -137,7 +228,6 @@ class ComfyEnv:
                     return False
         except Exception:
             return False
-        import comfy.model_patcher as mp
 
         mp.CoreModelPatcher = mp.ModelPatcherDynamic
         mm.aimdo_enabled = True

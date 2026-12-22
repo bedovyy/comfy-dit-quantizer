@@ -1,12 +1,14 @@
 """Forward pre-hooks that accumulate H = X^T X per linear layer."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import contextmanager
 import sys
+import weakref
 
 import torch
 
-from .dedup import SharedInputTracker
+from .dedup import SharedInputTracker, _input_sig, _sig_matches, _tensor_probe
 from .kernels import (
     MIN_PACKED_K,
     SYRK_TILE,
@@ -216,11 +218,11 @@ class NativeCapture:
     inputs to do better is not affordable -- 280 layers at 4k tokens and k=2048
     is tens of GB -- so the limitation is written down rather than worked around.
 
-    Kept on the host in fp32: a block's worth is a few hundred MB and it is only
-    alive while that block is quantized. It used to be fp16, which overflows to
-    inf on large activations (z_image's gated MLP input at 10240 dim reaches
-    past 65504) and turns the delta into NaN -- the guard then rejects every
-    layer that sees it.
+    Kept on the host in the activation's native dtype (bf16/fp16 stays 2 B/elem,
+    fp32 stays 4 B/elem; `HessianCollector` casts to fp32 on the GPU when
+    forming `dXXT`, which is bit-exact with eager fp32 capture and cuts host RAM
+    and PCIe transfer in half). Layers that share the exact same live input
+    tensor (Q/K/V, gate/up) also share one host copy via weakref matching.
     """
 
     def __init__(self, shapes: dict[str, tuple[int, ...]], max_bytes: int | None = None):
@@ -228,11 +230,15 @@ class NativeCapture:
         self.k = {n: s[-1] for n, s in shapes.items()}
         self.out: dict[str, list[torch.Tensor]] = {n: [] for n in self.k}
         self._handles = []
-        # Host-RAM guard: the buffer is per_block x steps fp32 inputs per layer,
-        # which is hundreds of GB at the default all-prompts per_block. Fail on
+        # Host-RAM guard: counts unique host bytes actually allocated. Fail on
         # the hook that crosses the cap instead of letting the OS OOM-kill it.
         self.max_bytes = max_bytes
         self.bytes = 0
+        # Bounded weakref ring of recently copied live inputs for Q/K/V & gate/up dedup:
+        # id(raw_x) -> (weakref(raw_x), sig, probe_or_None, cpu_tensor)
+        self._recent: OrderedDict[
+            int, tuple[weakref.ref, tuple, torch.Tensor | None, torch.Tensor]
+        ] = OrderedDict()
 
     def attach(self, model) -> None:
         for name, module in resolve_modules(model, self.shapes).items():
@@ -242,22 +248,49 @@ class NativeCapture:
         want = self.k[name]
 
         def hook(_module, args):
-            x = args[0]
-            if not isinstance(x, torch.Tensor) or x.shape[-1] != want:
+            raw_x = args[0]
+            if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want:
                 return
-            t = _flatten(x.detach()).to("cpu", torch.float32)
-            self.bytes += t.numel() * 4
+            x = _flatten(raw_x.detach())
+            sig = _input_sig(raw_x)
+
+            # Reuse host copy if an earlier layer in this step saw the exact same live input.
+            for rid, (cref, csig, cprobe, cached_cpu) in list(reversed(self._recent.items())):
+                if cref() is None:
+                    self._recent.pop(rid, None)
+                    continue
+                if _sig_matches(x, sig, csig, cprobe):
+                    self.out[name].append(cached_cpu)
+                    return
+
+            # Keep native bf16/fp16/fp32 dtype (upcast to fp32 happens on GPU during dXXT).
+            # `copy=True` guarantees CPU activations aren't aliased if mutated in-place.
+            if x.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                t = x.to("cpu", copy=True)
+            else:
+                t = x.to("cpu", torch.float32, copy=True)
+            self.bytes += t.numel() * t.element_size()
             if self.max_bytes is not None and self.bytes > self.max_bytes:
                 from ..config import ConfigError
 
                 raise ConfigError(
                     f"gptaq's native capture passed its host-RAM cap "
                     f"({self.max_bytes / 2**30:.1f} GiB): it holds per_block x steps "
-                    f"fp32 inputs for every layer in the block. Lower "
+                    f"inputs for every unique activation in the block. Lower "
                     f"calibration.sequential.per_block (1 is the measured setting) "
                     f"or raise calibration.max_gb."
                 )
             self.out[name].append(t)
+            try:
+                ref = weakref.ref(raw_x)
+            except TypeError:
+                ref = None
+            if ref is not None:
+                probe = _tensor_probe(x) if sig[4] is None else None
+                self._recent[id(raw_x)] = (ref, sig, probe, t)
+                self._recent.move_to_end(id(raw_x))
+                while len(self._recent) > 4:
+                    self._recent.popitem(last=False)
 
         return hook
 
@@ -265,6 +298,7 @@ class NativeCapture:
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+        self._recent.clear()
 
     def finish(self) -> dict[str, list[torch.Tensor]]:
         self.detach()

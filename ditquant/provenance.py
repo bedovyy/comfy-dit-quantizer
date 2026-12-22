@@ -50,20 +50,75 @@ def attention() -> str | None:
     return _ATTENTION.get(name, name)
 
 
+_REGISTERED_SHA: dict[tuple[str, int, int], str] = {}
+_HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+
+
+def _stat_key(path: str | Path) -> tuple[str, int, int]:
+    p = Path(path)
+    st = p.stat()
+    return (os.path.realpath(p), st.st_size, st.st_mtime_ns)
+
+
 @lru_cache(maxsize=256)
 def _sha16_cached(realpath: str, size: int, mtime_ns: int) -> str:
     h = hashlib.sha256()
     with open(realpath, "rb") as f:
+        fd = f.fileno()
+        if _HAS_FADVISE and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+            except OSError:
+                pass
+        read_off = 0
+        evict_off = 0
         for chunk in iter(lambda: f.read(1 << 22), b""):
             h.update(chunk)
+            read_off += len(chunk)
+            if _HAS_FADVISE and read_off - evict_off >= (64 << 20):
+                try:
+                    os.posix_fadvise(fd, evict_off, read_off - evict_off, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+                evict_off = read_off
+        if _HAS_FADVISE:
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
     return h.hexdigest()[:16]
 
 
+def has_cached_sha16(path: str | Path) -> bool:
+    try:
+        return _stat_key(path) in _REGISTERED_SHA
+    except OSError:
+        return False
+
+
+def register_sha16(path: str | Path, digest_hex16: str) -> None:
+    """Record a verified 16-hex-char SHA-256 digest computed during streaming I/O."""
+    try:
+        key = _stat_key(path)
+    except OSError:
+        return
+    if len(_REGISTERED_SHA) >= 256:
+        _REGISTERED_SHA.pop(next(iter(_REGISTERED_SHA)))
+    _REGISTERED_SHA[key] = digest_hex16
+
+
 def file_sha16(path: str | Path) -> str:
-    """Content identity of a file (first 16 hex chars of SHA-256), cached by stat."""
-    p = Path(path)
-    st = p.stat()
-    return _sha16_cached(os.path.realpath(p), st.st_size, st.st_mtime_ns)
+    """Content identity of a file (first 16 hex chars of SHA-256), cached by stat.
+
+    Uses a streaming pass-through digest when already computed by `Source`, or
+    hashes in 4 MiB chunks with `POSIX_FADV_DONTNEED` so a 24 GB checkpoint
+    never pollutes Linux page cache.
+    """
+    key = _stat_key(path)
+    hit = _REGISTERED_SHA.get(key)
+    if hit is not None:
+        return hit
+    return _sha16_cached(*key)
 
 
 def _sha16(path: str | Path | None) -> str | None:

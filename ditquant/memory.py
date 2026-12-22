@@ -395,17 +395,20 @@ def estimate_memory(
 
     max_layer_bytes = max((layers[layer][2] for layer in targets), default=0)
     k_max = max((shape[-1] for shape in targets.values()), default=0)
+    # Streaming safetensors writer + cold reader hold at most a few layers in
+    # flight instead of buffering the entire output model in Host RAM.
+    stream_buf = min(model_bytes, max(max_layer_bytes, 1) * 3) if model_bytes else 0
 
     if not calibrated:
         return MemoryEstimate(
             mode="rtn",
             vram_est=max_layer_bytes * 4,
-            ram_est=model_bytes,
+            ram_est=stream_buf,
             model_bytes=model_bytes,
             k_max=k_max,
             sum_k2=0,
             n_passes=1,
-            notes=["no Hessian: RTN buffers only"],
+            notes=["no Hessian: RTN streaming buffers only"],
         )
 
     notes: list[str] = []
@@ -458,7 +461,9 @@ def estimate_memory(
         sum_k2 = sum(group_sum.values())
         phase1 = phase1_mult * k_max * k_max
         vram = max((0 if dynamic else model_bytes) + max_group_bytes + margin, phase1)
-        ram = model_bytes + 4 * max_group
+        # Packed FP32 triangles (2*K^2) for non-delta sequential blocks; 4*K^2 with dXXT.
+        seq_hess_mult = 4 if needs_delta else 2
+        ram = model_bytes + seq_hess_mult * max_group
         if needs_delta:
             per_block = per_block if per_block is not None else cal.get("per_block")
             if per_block is None:
@@ -471,7 +476,9 @@ def estimate_memory(
             if per_block:
                 steps = int(cal.get("steps", 30))
                 tokens = max(1, (resolution // 16) ** 2)
-                cap_est = int(per_block) * steps * tokens * 4 * max(group_k.values(), default=0)
+                # NativeCapture keeps native dtype (2 B for BF16/FP16, 4 B for FP32).
+                elem_bytes = 4 if has_fp32_cal else 2
+                cap_est = int(per_block) * steps * tokens * elem_bytes * max(group_k.values(), default=0)
                 cap = int(float(cal.get("max_gb", 8)) * GIB)
                 ram += min(cap, cap_est)
                 notes.append(
@@ -538,7 +545,7 @@ def estimate_memory(
             f"({cal.get('hessian_dtype', 'fp16')})"
         )
     vram = max(calib_vram, phase1)
-    ram = model_bytes + hess_host + index_cache
+    ram = stream_buf + hess_host + index_cache
     notes.append(f"phase-1 buffers {phase1_mult}*k_max^2 = {phase1 / GIB:.1f} GiB (k_max={k_max})")
     return MemoryEstimate(
         mode="global",

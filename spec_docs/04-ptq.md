@@ -37,9 +37,19 @@ buffers or the CPU int64 `_lower_index` cache. `max_gb` applies only when accumu
 DynamicVRAM (comfy-aimdo) is on: `ComfyEnv` initializes it the way ComfyUI's `main.py` does
 (`aimdo.init`, `init_devices`, `CoreModelPatcher = ModelPatcherDynamic`, `aimdo_enabled`), so
 the weights are evictable VBAR pages and the accumulators can take their VRAM. Sequential mode
-passes `dynamic=False`: it installs quantized blocks by writing into `module.weight` in place,
-and under DynamicVRAM the weights are read-only safetensors mmaps until loaded into the VBAR
-(writing to one segfaults). The matmul is
+enables DynamicVRAM (`dynamic=True`) for standard (BF16/FP16/FP32) checkpoints as well:
+`comfy_env.install_quantized_weight` replaces `module.weight` with a new writable `nn.Parameter`,
+refreshes any host-pinned copy (`_pins`), updates force-loaded backups, and clears `_v_signature`
+(and any `_combined_linear` peer signatures) instead of mutating read-only safetensors mmaps in
+place (`ComfyEnv(..., require_weight_update=True)` automatically falls back to `dynamic=False` if
+a future ComfyUI build removes/renames its internal pin-gathering helper, and
+`DITQUANT_DISABLE_DYNAMIC_VRAM=1` forces `dynamic=False` at any time). Already-quantized `--requantize` sequential runs keep `dynamic=False` so dequantized
+weights cannot overflow compact `QuantizedTensor` VBAR slots. Non-delta sequential blocks also
+collect `finish_packed("fp32")` triangles and unpack each layer directly on GPU. In GPTAQ mode,
+`NativeCapture` stores activations in their native dtype (BF16/FP16 stays 2 B/elem, FP32 stays
+4 B/elem) and deduplicates shared live inputs (Q/K/V, gate/up) via weakrefs; `HessianCollector`
+casts to FP32 on the GPU when forming `dXXT`, remaining bit-exact with eager FP32 capture. The
+fallback CPU/delta matmul is
 `H.addmm_(part.T, part)` over fp32 chunks of `chunk_bytes` rows (the product is k×k whatever
 the chunking), and on the GPU it runs in TF32 (`hooks._tf32`), whose 10-bit mantissa stays
 below the fp16 the bundle stores. The negative is encoded even at `cfg: 1.0`: the sampler

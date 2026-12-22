@@ -87,7 +87,7 @@ def test_rtn_is_cheaper_than_calibrated(tmp_path):
     est_rtn = memory.estimate_memory(_cfg(), [str(src)], plan_rtn)
     assert est_rtn.mode == "rtn"
     assert est_rtn.vram_est == 2048 * 4      # max layer bytes * 4
-    assert est_rtn.ram_est == 3616           # the whole model, host-assembled
+    assert est_rtn.ram_est == 3616           # streaming buffer capped at model_bytes
     assert est_rtn.k_max == 64
 
     cfg_global = _cfg(algorithm="gptq")
@@ -113,7 +113,7 @@ def test_global_estimate_terms(tmp_path):
     assert est.sum_k2 == sum_k2
     assert est.k_max == 64
     assert est.n_passes == 1
-    # host: model + fp16 hessian (1 * sum_k2) + CPU int64 index cache (0 when GPU unpack active)
+    # host: streaming staging buffer (min(model_bytes, 3*max_layer)) + fp16 hessian + index cache
     idx_cache = 0 if triton_available("cuda") else 4 * 64 * 64
     assert est.ram_est == model_bytes + sum_k2 + idx_cache
     margin = memory._activation_margin(1024)

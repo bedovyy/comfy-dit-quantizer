@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from . import paths, provenance
+from . import provenance
 from .checkpoint import Writer
 from .config import Config, ConfigError, Rule, calibration_settings
 from .memory import (
@@ -23,8 +23,15 @@ from .memory import (
 )
 from .metrics import compare, measure, storage_bits, summary
 from .policy import Plan
+from .ptq.comfy_env import install_quantized_weight as _install_quantized_weight  # noqa: F401
 from .quant_type import QuantContext, QuantType
-from .selection import block_of, quantizable, rejected
+from .selection import quantizable, rejected
+from .sequential import (
+    block_key as _block_key,  # noqa: F401 (re-exported for tests/callers)
+    resolve_per_block,  # noqa: F401
+    run_sequential as _run_sequential,
+    stage_hessian as _stage_hessian,  # noqa: F401
+)
 from .source import Source
 
 QUANT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -197,42 +204,6 @@ def _count_weights(srcs, requantize: bool) -> int:
     return total
 
 
-def _block_key(layer: str) -> str:
-    """Sort key that keeps transformer blocks in numeric order, tail last."""
-    return block_of(layer) or "~" + layer
-
-
-def resolve_per_block(per_block: int | None, prompts: list) -> int:
-    """Prompts per block for a sequential run; None means all prompts in the file."""
-    return len(prompts) if per_block is None else max(1, int(per_block))
-
-
-def _stage_hessian(
-    stage, model, native, sample, max_bytes: int, device=None, compute_dtype: str = "auto"
-):
-    """GPTAQ's per-stage pair, measured in one pass on the quantized-side input.
-
-    H = X_q^T X_q and dXXT = (X_ref - X_q)^T X_q, from the same pass and the
-    same input X_q (paper Alg. 2, eqs. 9-11). Returns (H, dXXT) on the host;
-    the delta is taken before finish() clears it.
-    """
-    from .ptq.hooks import HessianCollector
-
-    collector = HessianCollector(
-        {layer: shape for (layer, _, _, _, shape) in stage},
-        max_bytes=max_bytes,
-        native=native,
-        delta_only=False,
-        device=device,
-        compute_dtype=compute_dtype,
-    )
-    collector.attach(model)
-    sample()
-    dXXT = collector.take_delta()
-    H = collector.finish()
-    return H, dXXT
-
-
 def _warn_named_denied(layer: str, shape: tuple[int, ...], quiet: bool) -> None:
     """Say so when a rule names a layer the structural rules would have kept.
 
@@ -248,11 +219,18 @@ def _warn_named_denied(layer: str, shape: tuple[int, ...], quiet: bool) -> None:
     print(f"         {why}: quality may suffer", file=sys.stderr, flush=True)
 
 
+def _gate_meta(
+    qtype, ctx, layer: str, dtype: torch.dtype, shape: tuple[int, ...], named: tuple[str, ...]
+) -> str | None:
+    """Why this layer keeps its precision (from dtype + shape metadata only)."""
+    if dtype not in QUANT_DTYPES:
+        return f"dtype={dtype}"
+    return quantizable(qtype, ctx, layer, shape, named)
+
+
 def _gate(qtype, ctx, layer: str, w, named: tuple[str, ...]) -> str | None:
     """Why this layer keeps its precision, or None to go ahead."""
-    if w.dtype not in QUANT_DTYPES:
-        return f"dtype={w.dtype}"
-    return quantizable(qtype, ctx, layer, tuple(w.shape), named)
+    return _gate_meta(qtype, ctx, layer, w.dtype, tuple(w.shape), named)
 
 
 def _announce_memory(cfg, srcs, plan, hessian_dir, quiet, mode=None, per_block=None):
@@ -298,7 +276,7 @@ def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_u
             raise ConfigError("output check failed:\n  " + "\n  ".join(problems[:10]))
 
     writer.save(dst, provenance.build(cfg, src, calibration=cal_override))
-    log(f"wrote {dst} in {time.time() - started:.1f}s ({len(writer.tensors)} tensors)", quiet)
+    log(f"wrote {dst} in {time.time() - started:.1f}s ({writer.tensor_count} tensors)", quiet)
     if memory is not None:
         log(format_peak(memory["peak"]), quiet)
 
@@ -395,374 +373,6 @@ def validate_plan(
                 "column permutation mixes scale groups inside one block; set carry: true "
                 "(the default) or actorder: false"
             )
-
-
-def _quantize_stage(stage, s, H, extra, cfg, device, quiet, writer, resolved, rows, metrics_mode, model):
-    from .ptq.hooks import resolve_modules
-
-    modules = resolve_modules(model, {layer: shape for (layer, _, _, _, shape) in stage})
-    compute_dtype = str(cfg.calibration.get("compute_dtype", "auto"))
-    fp32_bf16_count = 0
-    with torch.no_grad():
-        for layer, key, qtype, ctx, _k in stage:
-            w = s.dequantize(layer) if layer in s.conf else s.get(key)
-            if compute_dtype == "bf16" and w.dtype == torch.float32:
-                fp32_bf16_count += 1
-            w = w.to(device, non_blocking=True)
-            # `extra` mirrors `H`: one entry per layer, selected here.
-            layer_extra = {"dXXT": extra["dXXT"][layer]} if extra is not None else None
-            H_gpu = None
-            if metrics_mode != "off" and H and layer in H:
-                H_gpu = H[layer].to(device, non_blocking=True)
-            qt = _quantize(
-                w, qtype, ctx, layer, H, cfg, device, quiet, layer_extra, H_preloaded=H_gpu
-            )
-            writer.add_quantized(layer, qt, qtype)
-            resolved[layer] = {
-                "policy": qtype.name,
-                "scale": ctx.scale,
-                "algorithm": ctx.algorithm,
-            }
-            # Dequantize once: both metrics and the in-place model update read it.
-            deq = qt.dequantize()
-            if metrics_mode != "off":
-                m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
-                rows.append((layer, m))
-                if metrics_mode == "layer":
-                    log(f"  {layer}: {m.row()}", quiet)
-            # The next stage calibrates against this weight, so install it.
-            module = modules[layer]
-            module.weight.data.copy_(deq.to(module.weight.dtype))
-            del w, qt, deq, H_gpu
-    return fp32_bf16_count
-
-
-def _drop_nonlinear(groups, model, source, writer, cfg, quiet) -> dict[str, list]:
-    """Move layers the model does not run as a linear back to plain precision."""
-    from .ptq.hooks import ModuleIndex, linear_like
-
-    index = ModuleIndex(model)
-    out: dict[str, list] = {}
-    for name, items in groups.items():
-        kept = []
-        for item in items:
-            layer, key, _, _, shape = item
-            try:
-                module = index.resolve(layer, shape)
-            except KeyError as exc:
-                raise ConfigError(str(exc)) from exc
-            if linear_like(module):
-                kept.append(item)
-            else:
-                log(f"  keep {layer}: not a linear module", quiet)
-                writer.add_plain(key, _downcast(source.get(key), cfg))
-        if kept:
-            out[name] = kept
-    return out
-
-
-def _run_sequential(
-    cfg: Config,
-    src: str,
-    dst: str,
-    plan: Plan,
-    *,
-    per_block: int | None,
-    metrics_mode: str,
-    fail_under,
-    dump: str | None,
-    verify: bool,
-    quiet: bool,
-    metrics_json: str | None = None,
-    estimate=None,
-    tracker=None,
-) -> int:
-    """Quantize block by block, calibrating each on the blocks already quantized.
-
-    Every group is measured on the model that already holds the earlier groups'
-    quantized weights, so its Hessian sees the activations it will really get
-    rather than the clean ones. Costs one sampling run per group.
-    """
-    from .ptq import inputs
-    from .ptq.comfy_env import ComfyEnv
-    from .ptq.hooks import HessianCollector
-    from .ptq.stages import StageProbe, load_arch, split_stages
-    from .ptq.algo import gptaq as gptaq_mod
-
-    started = time.time()
-    cal = calibration_settings(cfg)
-    try:
-        comfyui = paths.comfyui_root()
-    except FileNotFoundError as exc:
-        raise ConfigError(str(exc)) from exc
-    prompts = inputs.calibration_prompts(cal)
-    sampling = inputs.sampling(cal)
-    max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
-    auto = per_block is None
-    per_block = resolve_per_block(per_block, prompts)
-    if auto:
-        log(f"per_block: {per_block} (auto: all prompts in the file)", quiet)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    arch, arch_file = load_arch(Path(src).stem)
-    if arch_file:
-        log(f"architectures: {arch_file}", quiet)
-    gptaq_mod.reset_stats()
-
-    writer = Writer(cfg.container, cfg.replace_names)
-    rows: list = []
-    resolved: dict[str, dict] = {}
-    groups: dict[str, list] = {}
-    kept: dict[str, int] = {}
-
-    with Source(src) as s:
-        for key in s.weights():
-            if not key.endswith(".weight"):
-                writer.add_plain(key, _downcast(s.get(key), cfg))
-                continue
-            layer = key[: -len(".weight")]
-            qtype, ctx, named = plan.resolve(layer)
-            w = s.dequantize(layer) if layer in s.conf else s.get(key)
-            why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
-            if qtype is None or why:
-                if why:
-                    kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
-                writer.add_plain(key, _downcast(w, cfg))
-                continue
-            if named:
-                _warn_named_denied(layer, tuple(w.shape), quiet)
-            groups.setdefault(_block_key(layer), []).append(
-                (layer, key, qtype, ctx, tuple(w.shape))
-            )
-            del w
-
-        if kept:
-            detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))
-            log(f"  keep bf16: {detail}", quiet)
-        order = sorted(groups)
-        total = sum(len(g) for g in groups.values())
-        log(
-            f"sequential: {total} layers in {len(order)} groups, "
-            f"{per_block} prompt(s) x {sampling['steps']} step(s) at "
-            f"{sampling['resolution']}px each, cfg {sampling['cfg']}, "
-            f"seed {sampling['seed']}, "
-            f"{sampling['sampler']}/{sampling['scheduler']}",
-            quiet,
-        )
-
-        # DynamicVRAM stays off here: sequential mode installs each quantized
-        # block by writing into `module.weight` in place, and under
-        # DynamicVRAM the weights are read-only safetensors mmaps
-        # (utils.load_safetensors) until loaded into the VBAR -- writing to one
-        # segfaults. The per-block Hessians are small, so the extra VRAM
-        # DynamicVRAM frees buys nothing here.
-        with ComfyEnv(comfyui, cal.get("folders"), dynamic=False) as env:
-            compute_dtype = str(cal.get("compute_dtype", "auto"))
-            model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
-            # Only the calibration path has a live model, so only here can a
-            # layer be checked for being a GEMM at all: a 2-D weight inside a
-            # block can still be an embedding or a table, and quantizing one
-            # makes ComfyUI's strict load fail rather than degrade.
-            groups = _drop_nonlinear(groups, model, s, writer, cfg, quiet)
-            order = sorted(groups)
-            clip = None
-            if cal.get("clip"):
-                clip = env.load_clip(
-                    cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
-                )
-            # Encode every unique prompt (and the negative, even at cfg 1: the guider
-            # walks both conds when the patcher is dynamic, and None is not
-            # iterable), then let the text encoder go: its VRAM is free while
-            # blocks are calibrated instead of sitting next to the activations.
-            if clip is not None:
-                encoded_cache: dict[str, object] = {}
-
-                def _enc(text: str):
-                    if text not in encoded_cache:
-                        encoded_cache[text] = inputs.encode(clip, text)
-                    return encoded_cache[text]
-
-                negative = _enc(sampling["negative"])
-                positives = [_enc(prompt) for prompt in prompts]
-                env.unload_clip(clip)
-                clip = None
-            else:
-                negative = None
-                positives = None
-            from .ptq import algo as algos
-            from .ptq.hooks import NativeCapture
-            from .ptq.progress import Bars
-
-            # ComfyUI's per-call bar is off: one bar over blocks, one over the
-            # steps of the block's sampling passes, both reused in place.
-            bars = Bars(len(order), sampling["steps"], desc="blocks")
-            bars.reset_inner(per_block * sampling["steps"])
-
-            def end_block() -> None:
-                bars.outer()
-                bars.reset_inner(per_block * sampling["steps"])
-
-            def sample_block(gi: int) -> None:
-                start = (gi * per_block) % len(prompts)
-                for n in range(per_block):
-                    latent = inputs.empty_latent(model, sampling["resolution"])
-                    positive = (
-                        positives[(start + n) % len(prompts)] if positives is not None else None
-                    )
-                    bars.begin()
-                    inputs.sample(
-                        model,
-                        positive,
-                        negative,
-                        latent,
-                        sampling["steps"],
-                        seed=sampling["seed"],
-                        cfg=sampling["cfg"],
-                        sampler=sampling["sampler"],
-                        scheduler=sampling["scheduler"],
-                        callback=bars.callback,
-                        disable_pbar=True,
-                    )
-                    bars.end()
-
-            fp32_bf16_layers = 0
-            for gi, name in enumerate(order):
-                bars.set_desc(name)
-                group = groups[name]
-                shapes = {layer: shape for (layer, _, _, _, shape) in group}
-                needs_delta = any(
-                    ctx.algorithm != "rtn" and "delta" in algos.get(ctx.algorithm).needs
-                    for (_, _, _, ctx, _) in group
-                )
-                if not needs_delta:
-                    # Block at a time: one pass, one Hessian, ten layers. This is
-                    # the path every algorithm but gptaq takes.
-                    collector = HessianCollector(
-                        shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
-                    )
-                    collector.attach(model)
-                    sample_block(gi)
-                    H = collector.finish()
-                    fp32_bf16_layers += _quantize_stage(
-                        group, s, H, None, cfg, device, quiet, writer, resolved, rows, metrics_mode, model
-                    )
-                    del H, collector
-                    if device.type == "cuda":
-                        torch.cuda.empty_cache()
-                    log(
-                        f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers, "
-                        f"{time.time() - started:.0f}s elapsed",
-                        quiet,
-                    )
-                    if not bars.enabled:
-                        progress(gi + 1, len(order), name)
-                    end_block()
-                    continue
-
-                # gptaq measures the pair (input to correct from, input the
-                # layer will really see) per dependency stage. The block-entry
-                # pass captures only the native inputs and the execution order;
-                # each stage then accumulates H = X_q^T X_q and
-                # dXXT = (X_ref - X_q)^T X_q in one pass, on the same
-                # quantized-side input X_q (paper Alg. 2, eqs. 9-11).
-                #
-                # The reference is this block's entry, not the full-precision
-                # input: upstream blocks are already quantized here. The delta
-                # therefore covers drift within the block only, which is the
-                # documented limitation of this implementation.
-                cap = NativeCapture(shapes, max_bytes=max_bytes)
-                probe = StageProbe(shapes)
-                cap.attach(model)
-                probe.attach(model)
-                try:
-                    sample_block(gi)
-                finally:
-                    # detach on the error path too (the RAM cap raises inside
-                    # the hook): a leaked hook would keep the model alive.
-                    cap.detach()
-                    probe.detach()
-                native = cap.finish()
-                # `order` is the block list this loop enumerates; the probe's
-                # execution order is a different list (layer names).
-                exec_order, inputs_seen = probe.finish()
-
-                stages_list, stage_source = split_stages(
-                    group, arch=arch, order=exec_order, inputs=inputs_seen
-                )
-                if len(stages_list) < 2:
-                    log(
-                        f"  WARNING: {name}: gptaq sees one stage for {len(group)} layers "
-                        f"({stage_source}); the delta is zero and gptaq equals gptq here",
-                        quiet,
-                    )
-                any_delta = False
-                for stage in stages_list:
-                    H, dXXT = _stage_hessian(
-                        stage,
-                        model,
-                        native,
-                        lambda: sample_block(gi),
-                        max_bytes,
-                        compute_dtype=compute_dtype,
-                    )
-                    if not any_delta and any(bool(v.abs().any()) for v in dXXT.values()):
-                        any_delta = True
-                    fp32_bf16_layers += _quantize_stage(
-                        stage,
-                        s,
-                        H,
-                        {"dXXT": dXXT},
-                        cfg,
-                        device,
-                        quiet,
-                        writer,
-                        resolved,
-                        rows,
-                        metrics_mode,
-                        model,
-                    )
-                    del H, dXXT
-                    if device.type == "cuda":
-                        torch.cuda.empty_cache()
-                if len(stages_list) > 1 and not any_delta:
-                    log(
-                        f"  WARNING: {name}: gptaq delta is zero at every stage "
-                        f"({stage_source}); the correction does nothing for this block",
-                        quiet,
-                    )
-                native = None
-                del native
-                log(
-                    f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers in "
-                    f"{len(stages_list)} stage(s) via {stage_source}, "
-                    f"{time.time() - started:.0f}s elapsed",
-                    quiet,
-                )
-                if not bars.enabled:
-                    progress(gi + 1, len(order), name)
-                end_block()
-            bars.close()
-            # Drop the reference before unloading so the allocator can reclaim
-            # the weights immediately; `del` here makes pyflakes treat the
-            # closure's use as undefined.
-            model = None
-            env.unload()
-
-    if fp32_bf16_layers and not quiet:
-        print(
-            f"warning: {fp32_bf16_layers} FP32 layer(s) quantized with compute_dtype=bf16; "
-            "precision loss may occur (use compute_dtype=auto or fp32 to preserve FP32)",
-            file=sys.stderr,
-            flush=True,
-        )
-
-    line = gptaq_mod.stats_line()
-    if line:
-        log(line, quiet)
-    vram = tracker.vram() if tracker is not None else (None, None)
-    peak = _peak_dict(estimate, vram, tracker.ram() if tracker is not None else None)
-    memory = _memory_block(estimate, peak)
-    return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-                   src, metrics_json, cal_override={"per_block": per_block}, memory=memory)
 
 
 def run(
@@ -943,7 +553,6 @@ def run(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     log(f"input: {len(srcs)} file(s), {total} weights, container={cfg.container}, device={device}", quiet)
 
-    writer = Writer(cfg.container, cfg.replace_names)
     rows = []
     resolved: dict[str, dict] = {}
     done = 0
@@ -954,98 +563,128 @@ def run(
     bar = Bar(total, desc="quantize")
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     fp32_bf16_layers = 0
-    with torch.inference_mode():
-        for src in srcs:
-            with Source(src) as s:
-                for key in s.weights():
-                    if not key.endswith(".weight"):
-                        writer.add_plain(key, _downcast(s.get(key), cfg))
-                        continue
-                    done += 1
-                    bar.step()
-                    layer = key[: -len(".weight")]
-                    qtype, ctx, named = plan.resolve(layer)
-                    w = s.dequantize(layer) if layer in s.conf else s.get(key)
-                    if layer in nonlinear:
-                        # The loaded model runs this 2-D weight as something other
-                        # than a linear: no GEMM, so no Hessian and no quantization.
-                        kept["not-a-linear"] = kept.get("not-a-linear", 0) + 1
-                        writer.add_plain(key, _downcast(w, cfg))
-                        continue
-                    why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
-                    if qtype is None or why:
-                        if why:
-                            kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
-                        writer.add_plain(key, _downcast(w, cfg))
-                        continue
+    try:
+        with Writer(
+            cfg.container,
+            cfg.replace_names,
+            stream_path=dst,
+            expected_tensors=max(64, total * 4),
+        ) as writer:
+            with torch.inference_mode():
+                for idx_src, src in enumerate(srcs):
+                    want_sha = idx_src == 0 and not provenance.has_cached_sha16(src)
+                    with Source(src, compute_sha=want_sha) as s:
+                        for key in s.weights():
+                            if not key.endswith(".weight"):
+                                writer.add_plain(key, _downcast(s.get(key), cfg))
+                                continue
+                            done += 1
+                            bar.step()
+                            layer = key[: -len(".weight")]
+                            qtype, ctx, named = plan.resolve(layer)
+                            if layer in nonlinear:
+                                kept["not-a-linear"] = kept.get("not-a-linear", 0) + 1
+                                w_plain = s.dequantize(layer) if layer in s.conf else s.get(key)
+                                writer.add_plain(key, _downcast(w_plain, cfg))
+                                del w_plain
+                                continue
+                            if layer in s.conf:
+                                w = s.dequantize(layer)
+                                why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
+                                if qtype is None or why:
+                                    if why:
+                                        kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
+                                    writer.add_plain(key, _downcast(w, cfg))
+                                    del w
+                                    continue
+                                shape = tuple(w.shape)
+                                w_dtype = w.dtype
+                                w = w.to(device, non_blocking=True)
+                            else:
+                                shape = s.shape(key)
+                                w_dtype = s.dtype(key)
+                                why = (
+                                    None
+                                    if qtype is None
+                                    else _gate_meta(qtype, ctx, layer, w_dtype, shape, named)
+                                )
+                                if qtype is None or why:
+                                    if why:
+                                        kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
+                                    writer.add_plain(key, _downcast(s.get(key), cfg))
+                                    continue
+                                w = s.get_on_device(key, device)
 
-                    if named:
-                        _warn_named_denied(layer, tuple(w.shape), quiet)
-                    if compute_dtype == "bf16" and w.dtype == torch.float32:
-                        fp32_bf16_layers += 1
-                    bar.set_desc(layer)
-                    w = w.to(device, non_blocking=True)
-                    # When metrics are enabled, load H once onto the device and
-                    # reuse it for both `_quantize` and `measure` instead of
-                    # unpacking the triangle from disk twice per layer.
-                    H_gpu = None
-                    if metrics_mode != "off" and hess:
-                        if hasattr(hess, "get_on_device"):
-                            H_gpu = hess.get_on_device(layer, device)
-                        else:
-                            H_raw = hess.get(layer)
-                            if H_raw is not None:
-                                H_gpu = H_raw.to(device, non_blocking=True)
-                                del H_raw
-                    qt = _quantize(
-                        w, qtype, ctx, layer, hess, cfg, device, quiet, H_preloaded=H_gpu
-                    )
-                    writer.add_quantized(layer, qt, qtype)
-                    resolved[layer] = {
-                        "policy": qtype.name,
-                        "scale": ctx.scale,
-                        "algorithm": ctx.algorithm,
-                    }
-                    if metrics_mode != "off":
-                        deq = qt.dequantize()
-                        m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
-                        rows.append((layer, m))
-                        if metrics_mode == "layer":
-                            log(f"  {layer}: {m.row()}", quiet)
-                        del deq
-                    if not bar.enabled and done % PROGRESS_EVERY == 0:
-                        progress(done, total, layer)
-                    del w, qt, H_gpu
-                    if device.type == "cuda" and done % 64 == 0:
-                        torch.cuda.empty_cache()
-    bar.close()
+                            if named:
+                                _warn_named_denied(layer, shape, quiet)
+                            if compute_dtype == "bf16" and w_dtype == torch.float32:
+                                fp32_bf16_layers += 1
+                            bar.set_desc(layer)
+                            # When metrics are enabled, load H once onto the device and
+                            # reuse it for both `_quantize` and `measure` instead of
+                            # unpacking the triangle from disk twice per layer.
+                            H_gpu = None
+                            if metrics_mode != "off" and hess:
+                                if hasattr(hess, "get_on_device"):
+                                    H_gpu = hess.get_on_device(layer, device)
+                                else:
+                                    H_raw = hess.get(layer)
+                                    if H_raw is not None:
+                                        H_gpu = H_raw.to(device, non_blocking=True)
+                                        del H_raw
+                            qt = _quantize(
+                                w, qtype, ctx, layer, hess, cfg, device, quiet, H_preloaded=H_gpu
+                            )
+                            writer.add_quantized(layer, qt, qtype)
+                            resolved[layer] = {
+                                "policy": qtype.name,
+                                "scale": ctx.scale,
+                                "algorithm": ctx.algorithm,
+                            }
+                            if metrics_mode != "off":
+                                deq = qt.dequantize()
+                                m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
+                                rows.append((layer, m))
+                                if metrics_mode == "layer":
+                                    log(f"  {layer}: {m.row()}", quiet)
+                                del deq
+                            if not bar.enabled and done % PROGRESS_EVERY == 0:
+                                progress(done, total, layer)
+                            del w, qt, H_gpu
+                            if device.type == "cuda" and done % 64 == 0:
+                                torch.cuda.empty_cache()
+            bar.close()
 
-    if fp32_bf16_layers and not quiet:
-        print(
-            f"warning: {fp32_bf16_layers} FP32 layer(s) quantized with compute_dtype=bf16; "
-            "precision loss may occur (use compute_dtype=auto or fp32 to preserve FP32)",
-            file=sys.stderr,
-            flush=True,
-        )
+            if fp32_bf16_layers and not quiet:
+                print(
+                    f"warning: {fp32_bf16_layers} FP32 layer(s) quantized with compute_dtype=bf16; "
+                    "precision loss may occur (use compute_dtype=auto or fp32 to preserve FP32)",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
-    if kept:
-        detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))
-        log(f"  keep bf16: {detail}", quiet)
+            if kept:
+                detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))
+                log(f"  keep bf16: {detail}", quiet)
 
-    quant_peak = tracker.vram()
-    peak = _peak_dict(est, quant_peak, tracker.ram())
-    phases = {}
-    if cal_peak is not None:
-        phases["calibration"] = {"vram_alloc": cal_peak[0], "vram_reserved": cal_peak[1]}
-    if quant_peak[0] is not None:
-        phases["quantize"] = {"vram_alloc": quant_peak[0], "vram_reserved": quant_peak[1]}
-    if cal_peak is not None and cal_peak[0] is not None and quant_peak[0] is not None:
-        # the CUDA peak counters were reset between the phases: take the max
-        peak["vram_alloc"] = max(cal_peak[0], quant_peak[0])
-        peak["vram_reserved"] = max(cal_peak[1], quant_peak[1])
-    memory = _memory_block(est, peak, phases)
-    return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-                   srcs[0], metrics_json, memory=memory)
+            quant_peak = tracker.vram()
+            peak = _peak_dict(est, quant_peak, tracker.ram())
+            phases = {}
+            if cal_peak is not None:
+                phases["calibration"] = {"vram_alloc": cal_peak[0], "vram_reserved": cal_peak[1]}
+            if quant_peak[0] is not None:
+                phases["quantize"] = {"vram_alloc": quant_peak[0], "vram_reserved": quant_peak[1]}
+            if cal_peak is not None and cal_peak[0] is not None and quant_peak[0] is not None:
+                # the CUDA peak counters were reset between the phases: take the max
+                peak["vram_alloc"] = max(cal_peak[0], quant_peak[0])
+                peak["vram_reserved"] = max(cal_peak[1], quant_peak[1])
+            memory = _memory_block(est, peak, phases)
+            return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
+                           srcs[0], metrics_json, memory=memory)
+    finally:
+        bar.close()
+        if hasattr(hess, "close"):
+            hess.close()
 
 
 def self_test(cfg: Config, quiet: bool = False) -> int:

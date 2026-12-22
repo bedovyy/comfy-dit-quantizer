@@ -1,4 +1,12 @@
-"""Checkpoint writer: per-layer comfy_quant markers or legacy metadata."""
+"""Checkpoint writer: per-layer comfy_quant markers or legacy metadata.
+
+Supports two modes:
+- Streaming (`stream_path` provided): writes each tensor straight to disk via
+  `StreamingSafetensorsWriter` and drops it immediately, keeping output-model
+  Host RAM near zero on 32 GB RAM machines.
+- In-memory (`stream_path=None`): keeps tensors in `self.tensors` and saves via
+  `safetensors.torch.save_file` (default for unit tests and small callers).
+"""
 from __future__ import annotations
 
 import json
@@ -9,6 +17,7 @@ from comfy_kitchen.tensor import QuantizedTensor
 from safetensors.torch import save_file
 
 from .quant_type import QuantType
+from .streaming import StreamingSafetensorsWriter
 
 
 def encode_conf(conf: dict) -> torch.Tensor:
@@ -21,11 +30,33 @@ def _clean(t: torch.Tensor) -> torch.Tensor:
 
 
 class Writer:
-    def __init__(self, container: str = "comfy_quant", rename: dict | None = None):
+    def __init__(
+        self,
+        container: str = "comfy_quant",
+        rename: dict | None = None,
+        *,
+        stream_path: str | Path | None = None,
+        expected_tensors: int = 256,
+        async_write: bool = True,
+    ):
         self.container = container
         self.rename = dict(rename or {})
         self.tensors: dict[str, torch.Tensor] = {}
         self.layers: dict[str, dict] = {}
+        self._keys: set[str] = set()
+        self._stream: StreamingSafetensorsWriter | None = (
+            StreamingSafetensorsWriter(
+                stream_path,
+                expected_tensors=expected_tensors,
+                async_write=async_write,
+            )
+            if stream_path is not None
+            else None
+        )
+
+    @property
+    def tensor_count(self) -> int:
+        return len(self._keys) if self._stream is not None else len(self.tensors)
 
     def _renamed(self, key: str) -> str:
         for old, new in self.rename.items():
@@ -33,17 +64,25 @@ class Writer:
                 return new + key[len(old) :]
         return key
 
+    def _put(self, key: str, tensor: torch.Tensor) -> None:
+        rkey = self._renamed(key)
+        if self._stream is not None:
+            self._stream.write_tensor(rkey, tensor)
+            self._keys.add(rkey)
+        else:
+            self.tensors[rkey] = _clean(tensor)
+
     def add_plain(self, key: str, tensor: torch.Tensor) -> None:
-        self.tensors[self._renamed(key)] = _clean(tensor)
+        self._put(key, tensor)
 
     def add_quantized(self, layer: str, qt: QuantizedTensor, qtype: QuantType) -> None:
         for key, tensor in qtype.state_dict(qt, f"{layer}.weight").items():
-            self.tensors[self._renamed(key)] = _clean(tensor)
+            self._put(key, tensor)
         conf = qtype.comfy_conf(qt)
         if self.container == "metadata":
             self.layers[self._renamed(layer)] = conf
         else:
-            self.tensors[f"{self._renamed(layer)}.comfy_quant"] = encode_conf(conf)
+            self._put(f"{layer}.comfy_quant", encode_conf(conf))
 
     def save(self, path: str | Path, metadata: dict | None = None) -> None:
         meta = dict(metadata or {})
@@ -51,17 +90,32 @@ class Writer:
             meta["_quantization_metadata"] = json.dumps(
                 {"format_version": "1.0", "layers": self.layers}, separators=(",", ":")
             )
-        save_file(self.tensors, str(path), metadata=meta)
+        if self._stream is not None:
+            self._stream.finalize(path, metadata=meta)
+        else:
+            save_file(self.tensors, str(path), metadata=meta)
+
+    def close(self) -> None:
+        if self._stream is not None:
+            self._stream.abort()
+
+    def __enter__(self) -> Writer:
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        return False
 
     def verify(self) -> list[str]:
         """Structural check of the output before it is written."""
+        keys = self._keys if self._stream is not None else self.tensors
         problems = []
         for layer in self.layers:
-            if not any(k.startswith(f"{layer}.weight") for k in self.tensors):
+            if not any(k.startswith(f"{layer}.weight") for k in keys):
                 problems.append(f"{layer}: metadata entry without weights")
-        for key in self.tensors:
+        for key in keys:
             if key.endswith(".comfy_quant"):
                 layer = key[: -len(".comfy_quant")]
-                if f"{layer}.weight" not in self.tensors:
+                if f"{layer}.weight" not in keys:
                     problems.append(f"{layer}: comfy_quant without weight")
         return problems
