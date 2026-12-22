@@ -1,26 +1,20 @@
-"""Image-space metrics from a compare_latents run, without regenerating anything.
+#!/usr/bin/env python3
+"""Image-space metrics from a compare_latents --images directory, on GPU.
 
-`compare_latents.py --images` writes every denoising step of every model, so the
-paired pixel comparison is already on disk. This reads that directory and scores
-each model against the reference, per step.
+Reads PNGs already written by `compare_latents.py --images` and scores every
+model against the reference using the shared persistent GPU metric engine
+(`tools/_pixel_metrics.py`: PSNR, MS-SSIM, LPIPS, localized patch_lpips, DISTS)
+with reference-feature caching and threaded PNG prefetch.
 
-Latent SNR answers "how far did the trajectory move"; these answer "does it look
-different", which the question a latent number cannot answer. PSNR is pure numpy
-and always runs. SSIM and LPIPS are optional: when their modules are missing, or
-the LPIPS weights cannot be fetched, the run says so once and reports the rest.
-Neither is a dependency of the package, so `pip install .` pulls no model zoo.
-
-FID is deliberately not here. It scores two *distributions*, so it needs many
-unpaired samples (1e3+), it is biased upward at small N, and against a bf16 base
-it would mostly measure sampling noise. The paired metrics below are far more
-sensitive for "did this checkpoint get worse".
+FID is deliberately not here: paired full-reference perceptual & local metrics
+are far more sensitive for small-N quantization comparisons against a BF16 base.
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
-import statistics
 import sys
 from pathlib import Path
 
@@ -29,63 +23,74 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from ditquant.cuda_env import configure_cuda_allocator  # noqa: E402
+
+configure_cuda_allocator()
+
+import torch  # noqa: E402
+
 from ditquant.ptq.progress import Bar  # noqa: E402
+from tools._pixel_metrics import (  # noqa: E402
+    ALL_PIXEL_METRICS,
+    PERCEPTUAL_METRICS,
+    build_engine_with_fallback,
+)
+from tools.compare_latents import (  # noqa: E402
+    aggregate_pixels,
+    compute_pairwise,
+    print_pairwise,
+    print_pixel_table,
+)
 
 NAME = re.compile(r"^(?P<model>.+?)__(?P<sample>.+?)__s(?P<step>\d+)\.png$")
 
 
-def load(path: Path) -> np.ndarray:
-    return np.asarray(Image.open(path).convert("RGB"), dtype=np.float32) / 255.0
+def load_tensor(path: Path) -> torch.Tensor:
+    """Load RGB PNG as `[1, 3, H, W]` float32 CPU tensor in `[0, 1]`."""
+    arr = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32) * (1.0 / 255.0)
+    return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).contiguous()
 
 
-def psnr(a: np.ndarray, b: np.ndarray) -> float:
-    mse = float(((a - b) ** 2).mean())
-    return 99.0 if mse <= 0 else 10.0 * np.log10(1.0 / mse)
+def _parse_steps(at: str, available: list[int]) -> list[int]:
+    spec = (at or "final").strip().lower()
+    if spec == "final":
+        return [max(available)]
+    if spec == "all":
+        return list(available)
+    out = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        idx = int(part)
+        if idx in available and idx not in out:
+            out.append(idx)
+    return sorted(out)
 
 
-def make_ssim():
-    try:
-        from skimage.metrics import structural_similarity
-    except ImportError:
-        print("ssim: scikit-image not installed, skipping", file=sys.stderr)
-        return None
-
-    def ssim(a: np.ndarray, b: np.ndarray) -> float:
-        return float(structural_similarity(a, b, channel_axis=2, data_range=1.0))
-
-    return ssim
-
-
-def make_lpips():
-    try:
-        import torch
-        from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
-    except ImportError:
-        print("lpips: torchmetrics not installed, skipping", file=sys.stderr)
-        return None
-    try:
-        metric = LearnedPerceptualImagePatchSimilarity(net_type="alex", normalize=True).cuda()
-
-        def lpips(a: np.ndarray, b: np.ndarray) -> float:
-            t = torch.from_numpy(np.stack([a, b])).permute(0, 3, 1, 2).cuda()
-            return float(metric(t[0:1], t[1:2]))
-
-        return lpips
-    except Exception as exc:  # no CUDA, or the AlexNet weights cannot be downloaded
-        print(f"lpips: unavailable ({type(exc).__name__}: {exc}), skipping", file=sys.stderr)
-        return None
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("images", help="directory written by compare_latents.py --images")
     ap.add_argument("--ref", default="orig", help="reference model prefix (default: orig)")
-    ap.add_argument("--at", default="", metavar="I,J",
-                    help="step indices to report, not sampling steps (default: all)")
-    ap.add_argument("--lpips", action="store_true", help="also compute LPIPS")
-    ap.add_argument("--no-ssim", action="store_true", help="skip SSIM")
-    ap.add_argument("--json", help="write the full table here")
-    args = ap.parse_args()
+    ap.add_argument(
+        "--at",
+        default="final",
+        metavar="SPEC",
+        help="step indices to score: 'final' (default), 'all', or comma-separated indices e.g. 0,3,7",
+    )
+    ap.add_argument(
+        "--no-perceptual",
+        action="store_true",
+        help="skip AlexNet/VGG perceptual metrics (lpips, patch_lpips, dists)",
+    )
+    ap.add_argument("--no-ssim", action="store_true", help="skip SSIM / MS-SSIM")
+    ap.add_argument(
+        "--lpips",
+        action="store_true",
+        help=argparse.SUPPRESS,  # kept so existing invocations stay valid (enabled by default)
+    )
+    ap.add_argument("--json", help="write full per-image and summary metrics JSON here")
+    args = ap.parse_args(argv)
 
     files: dict[tuple[str, str, int], Path] = {}
     for p in sorted(Path(args.images).glob("*.png")):
@@ -95,87 +100,101 @@ def main() -> int:
     if not files:
         raise SystemExit(f"no compare_latents images in {args.images}")
 
-    models = sorted({k[0] for k in files})
+    all_models = sorted({k[0] for k in files})
     samples = sorted({k[1] for k in files})
     steps = sorted({k[2] for k in files})
-    if args.ref not in models:
-        raise SystemExit(f"reference {args.ref!r} not among {models}")
-    want = [int(s) for s in args.at.split(",") if s.strip()] or steps
+    if args.ref not in all_models:
+        raise SystemExit(f"reference {args.ref!r} not among {all_models}")
+    candidates = [m for m in all_models if m != args.ref]
+    want_steps = _parse_steps(args.at, steps)
+    if not want_steps:
+        raise SystemExit(f"--at {args.at!r} matched none of the available steps {steps}")
 
-    ssim = None if args.no_ssim else make_ssim()
-    lpips = make_lpips() if args.lpips else None
+    keys = list(ALL_PIXEL_METRICS)
+    if args.no_ssim:
+        keys = [k for k in keys if k not in ("px_ssim", "px_ms_ssim")]
+    if args.no_perceptual:
+        keys = [k for k in keys if k not in PERCEPTUAL_METRICS]
 
-    pairs = [
-        (model, step, s)
-        for model in models if model != args.ref
-        for step in want
-        for s in samples
-        if (args.ref, s, step) in files and (model, s, step) in files
-    ]
-    rows = []
-    bar = Bar(len(pairs), desc="pairs")
-    try:
-        for model in models:
-            if model == args.ref:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    active_keys, engine = build_engine_with_fallback(keys, device)
+
+    # Plan grouped by (step, sample) so each reference PNG is loaded and encoded
+    # ONCE across all candidate models, with threaded PNG prefetch overlapping GPU compute.
+    plans: list[tuple[int, str, list[str]]] = []
+    total_pairs = 0
+    for step in want_steps:
+        for s in samples:
+            if (args.ref, s, step) not in files:
                 continue
-            for step in want:
-                mine = [s for (m, st, s) in pairs if m == model and st == step]
-                if not mine:
-                    continue
-                vals, ssims, lps = [], [], []
-                for s in mine:
-                    bar.set_desc(f"{model} s{step}")
-                    x = load(files[(args.ref, s, step)])
-                    y = load(files[(model, s, step)])
-                    vals.append(psnr(x, y))
-                    if ssim is not None:
-                        ssims.append(ssim(x, y))
-                    if lpips is not None:
-                        lps.append(lpips(x, y))
+            ms = [m for m in candidates if (m, s, step) in files]
+            if ms:
+                plans.append((step, s, ms))
+                total_pairs += len(ms)
+
+    pixel_rows: list[dict] = []
+    bar = Bar(total_pairs, desc="images")
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            # Prefetch all paths for each (step, sample) group one step ahead.
+            def _submit_group(step: int, s: str, ms: list[str]):
+                f_ref = pool.submit(load_tensor, files[(args.ref, s, step)])
+                f_cands = [(m, pool.submit(load_tensor, files[(m, s, step)])) for m in ms]
+                return f_ref, f_cands
+
+            pending = [_submit_group(*plans[0])] if plans else []
+            for idx, (step, s, ms) in enumerate(plans):
+                if idx + 1 < len(plans):
+                    pending.append(_submit_group(*plans[idx + 1]))
+                f_ref, f_cands = pending.pop(0)
+                a = f_ref.result().to(device, non_blocking=True)
+                ref_feats = engine.encode_ref(a)
+                for m, fut in f_cands:
+                    bar.set_desc(f"{m}/{s} s{step}")
+                    b = fut.result().to(device, non_blocking=True)
+                    scores = engine.score(a, b, ref=ref_feats)
+                    pixel_rows.append({"model": m, "sample": s, "step": step, **scores})
+                    del b
                     bar.step()
-                rows.append({
-                    "model": model,
-                    "step": step,
-                    "n": len(vals),
-                    "psnr": statistics.mean(vals),
-                    "ssim": statistics.mean(ssims) if ssims else None,
-                    "lpips": statistics.mean(lps) if lps else None,
-                    "psnr_values": vals,
-                    "ssim_values": ssims,
-                    "lpips_values": lps or None,
-                    "samples": mine,
-                })
+                del a, ref_feats
     finally:
         bar.close()
 
-    final = max(steps)
-    print(f"{len(samples)} samples, {len(steps)} steps, reference {args.ref!r}\n")
-    head = f"{'model':46s} {'psnr':>7s}"
-    if ssim is not None:
-        head += f" {'ssim':>7s}"
-    if lpips is not None:
-        head += f" {'lpips':>7s}"
-    print(f"{head}   (final step {final})")
-    print("-" * len(head))
-    for r in sorted(rows, key=lambda r: -r["psnr"]):
-        if r["step"] != final:
-            continue
-        line = f"{r['model'][:46]:46s} {r['psnr']:7.2f}"
-        if ssim is not None:
-            line += f" {r['ssim']:7.4f}" if r["ssim"] is not None else f" {'-':>7s}"
-        if lpips is not None:
-            line += f" {r['lpips']:7.4f}" if r["lpips"] is not None else f" {'-':>7s}"
-        print(line)
+    names = [args.ref] + candidates
+    final = max(want_steps)
+    final_px_rows = [r for r in pixel_rows if int(r["step"]) == final]
+    summary = aggregate_pixels(final_px_rows, names, active_keys)
 
-    print(f"\nper-step PSNR (where the error appears)")
-    pick = [s for s in (0, 5, 10, 15, 20, 25, final) if s in steps] or steps
-    print(f"{'model':46s} " + " ".join(f"{s:>6d}" for s in pick))
-    for model in sorted({r['model'] for r in rows}):
-        by = {r["step"]: r["psnr"] for r in rows if r["model"] == model}
-        print(f"{model[:46]:46s} " + " ".join(f"{by.get(s, float('nan')):6.2f}" for s in pick))
+    print(f"{len(samples)} sample(s), step(s) {want_steps}, reference {args.ref!r}, device={device}")
+    print_pixel_table(summary, active_keys, f"{args.ref} (pixels, step {final})")
+
+    # Paired head-to-head vs first candidate model (using final step pixel rows)
+    pairwise = compute_pairwise([], final_px_rows, names) if len(names) >= 3 else []
+    print_pairwise(pairwise)
+
+    if len(want_steps) > 1 and "px_psnr" in active_keys:
+        print("\nper-step PSNR (where the error appears)")
+        print(f"{'model':36s} " + " ".join(f"{st:>7d}" for st in want_steps))
+        for m in candidates:
+            vals = []
+            for st in want_steps:
+                mine = [r["px_psnr"] for r in pixel_rows if r["model"] == m and int(r["step"]) == st]
+                vals.append(f"{sum(mine)/len(mine):7.2f}" if mine else f"{'nan':>7s}")
+            print(f"{m[:36]:36s} " + " ".join(vals))
 
     if args.json:
-        Path(args.json).write_text(json.dumps(rows, indent=2))
+        payload = {
+            "reference": args.ref,
+            "models": candidates,
+            "samples": samples,
+            "steps": want_steps,
+            "pixel_metrics": active_keys,
+            "pixel_summary": summary,
+            "pixel_rows": pixel_rows,
+            **({"pairwise": pairwise} if pairwise else {}),
+        }
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"\nwrote {args.json}")
     return 0
 

@@ -154,13 +154,13 @@ Manual tools that need a model or GPU. Tests that run without a model are in `te
 
 | file | purpose |
 |---|---|
-| `tools/compare_weights.py` | T1: comparison against the original in weight/Hessian space |
-| `tools/compare_latents.py` | T2: latent & pixel fidelity (SNR/p10/min, var_ratio, LPIPS/DISTS/MS-SSIM, paired win-rates) |
-| `tools/compare_images.py` | image-space comparison (VAE required) |
+| `tools/compare_weights.py` | T1: GPU Hessian-weighted NMSE/w_err comparison (reuses canonical H, supports AWQ) |
+| `tools/compare_latents.py` | T2: latent & GPU pixel fidelity (SNR/p10/min, var_ratio, LPIPS/patch_lp/DISTS/MS-SSIM, paired win-rates) |
+| `tools/compare_images.py` | offline GPU image-space comparison on `--images` PNGs (same engine + paired win-rates) |
 | `tools/time_inference.py` | median-of-N inference time after warmup |
 | `tools/check_comfy_load.py` | actually load the output checkpoint with ComfyUI |
 | `tools/check_safetensors.py` | inspect safetensors metadata/keys |
-| `tools/contact_sheet.py` | comparison results as an image grid |
+| `tools/contact_sheet.py` | visual review sheet (`--worst N`, metric overlays, `--diff` 5x residual heatmap) |
 | `tools/fetch_captions.py` | collect captions for calibration |
 | `tools/inspect_bundle.py` | inspect Hessian bundle contents |
 | `tools/profile_quantize.py` | time per build segment |

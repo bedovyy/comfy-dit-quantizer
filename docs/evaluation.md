@@ -19,6 +19,7 @@ python tools/compare_latents.py \
     --comfyui "$COMFYUI_PATH" \
     --input eval16.json \
     --pixels final \
+    --images eval16_images/ \
     --json eval16_res.json
 ```
 
@@ -27,14 +28,26 @@ alone can disagree with decoded image quality, and the final denoising step is
 what decides the image (the trajectory mean mixes in early 60+ dB steps and is
 only kept for comparison with older logs).
 
+When `--images DIR` is set, `--images-steps` defaults to `auto`, which saves
+only the final step unless `--pixels all` is requested (pass `--images-steps all`
+to explicitly dump intermediate steps). PNGs are converted to `uint8` on GPU and
+compressed asynchronously on background threads, and `--latents CACHE.pt` writes
+incrementally after each model finishes so interrupted runs don't lose work.
+
 ## Reading order (what to check first)
 
-1. **Perceptual pixel metrics (`lpips`, `dists`, `ms_ssim`)** — closest to human
-   visual judgment.
-   - `lpips` (↓) measures deep perceptual distance (AlexNet features).
+1. **Perceptual pixel metrics (`lpips`, `dists`, `patch_lp`, `ms_ssim`)** — closest
+   to human visual judgment.
+   - `lpips` (↓) measures global perceptual distance (AlexNet features).
    - `dists` (↓) is sensitive to texture and fine-structure drift (blurring,
      painterly softening, ringing).
+   - `patch_lp` (`px_lpips_patch`, ↓) takes the worst `1/4 × 1/4` local patch
+     (`256×256` on a 1024 px image) from the same AlexNet feature map at
+     `< 0.1 ms` overhead. It catches localized face, eye, hand, or text collapse
+     that global mean `lpips` averages away.
    - `ms_ssim` (↑) measures multi-scale structural fidelity.
+   - Redundant columns (`px_ssim`, `px_cos`) remain in `--json` output for
+     compatibility but are omitted from stdout to keep the table readable.
 2. **Tail / worst-case stability (`snr_p10`, `snr_min`, `lpips_max`, `dists_max`, `ms_min`)**
    — catches prompts where a checkpoint collapses even though its mean looks fine.
    - Example (`flux-2-klein-4b`, 16 samples): `flux2_rtn` averaged `12.52 dB` SNR,
@@ -42,7 +55,7 @@ only kept for comparison with older logs).
      `ms_min = 0.7703`). Sequential GPTQ rescued that tail to `snr_min = 11.23 dB`
      (`lpips_max = 0.0595`, `ms_min = 0.9500`).
 3. **Paired head-to-head vs RTN (`wins/n`, mean delta)** — counts how many
-   identical prompts a candidate beat RTN on (`snr`, `lpips`, `dists`, `ms_ssim`).
+   identical prompts a candidate beat RTN on (`snr`, `lpips`, `patch`, `dists`, `ms_ssim`).
    - If a candidate wins only 8/16 prompts despite a higher mean SNR, the mean is
      being carried by one or two outliers rather than a consistent improvement.
    - Conversely, a consistent 12–14/16 win rate across `lpips`, `dists`, and
@@ -68,8 +81,9 @@ only kept for comparison with older logs).
 |---|---|---:|---|---|
 | Pixel (perceptual) | `lpips` | lower (↓) | `< 0.05` nearly identical · `0.05–0.12` minor shifts · `> 0.20` clearly different | Overall perceptual difference |
 | Pixel (perceptual) | `dists` | lower (↓) | `< 0.02` nearly identical · `0.02–0.05` subtle texture change · `> 0.08` visible texture loss | Fine texture / detail degradation |
+| Pixel (local) | `patch_lp` | lower (↓) | Watch spikes relative to `lpips` (`> 0.35` indicates visible local region shift) | Localized face / hand / text collapse |
 | Pixel (structural) | `ms_ssim` | higher (↑) | `> 0.95` very close · `0.88–0.95` solid · `< 0.80` noticeable layout/detail drift | Multi-scale composition & edge match |
-| Pixel (structural) | `psnr` / `ssim` | higher (↑) | `psnr > 25 dB` / `ssim > 0.93` very close | Pixel-level L2 & local luminance/contrast |
+| Pixel (structural) | `psnr` | higher (↑) | `psnr > 25 dB` very close (`ssim`/`cos` also saved in JSON) | Pixel-level L2 fidelity |
 | Pixel (tail) | `lpips_max` / `dists_max` / `ms_min` | ↓ / ↓ / ↑ | Watch for big spikes vs the mean (e.g. `lpips_max > 2× lpips`) | Single-prompt visual breakdown |
 | Latent (headline) | `snr_db` | higher (↑) | `> 15 dB` strong · `10–15 dB` usable (check pixels) · `< 8 dB` divergent | Overall final-latent signal-to-noise |
 | Latent (tail) | `snr_p10` / `snr_min` | higher (↑) | Keep `snr_p10 > 10 dB`, `snr_min > 8 dB` where possible | Worst 10% / worst single-prompt collapse |
@@ -77,6 +91,37 @@ only kept for comparison with older logs).
 | Head-to-head | `wins/n` (`pairwise`) | higher (↑) | `≥ 12/16` clear win · `7–9/16` statistical tie | Whether gains hold across prompts or just outliers |
 | Build-time | `mean_w_err` / `max_w_err` | lower (↓) | `< 0.5%` strong at int8; compare only across builds using the same Hessian | Layer output error on calibration activations |
 | Build-time | `mean_sqnr` / `min_cos` | higher (↑) | Use for format/RTN sanity or FP32 vs BF16 check (`auto` vs `bf16`) | Broken scales, NaNs, precision truncation |
+
+## Visual triage & offline tools
+
+Instead of opening every saved PNG by hand, use `tools/contact_sheet.py` to
+triage only the worst samples side-by-side with the reference and an amplified
+`5× |orig − quant|` residual heatmap:
+
+```bash
+# Auto-pick the 4 worst prompts by worst-patch LPIPS, with reference + 5x diff heatmap
+python tools/contact_sheet.py \
+    --json eval16_res.json --images eval16_images/ \
+    --worst 4 --sort-by patch_lpips --diff \
+    --out eval16_worst4.png
+```
+
+- `--sort-by` accepts `auto` (`lpips`, falling back to `snr`), `lpips`,
+  `patch_lpips`, `dists`, `ms_ssim`, or `snr`.
+- Each tile header stamps `SNR | LP | P (patch) | DI`, and `--worst` includes
+  the reference column automatically (pass `--no-reference` to hide it).
+- `contact_sheet.py` works with JSON from either `compare_latents.py` or
+  `compare_images.py`.
+
+For offline scoring without re-running diffusion sampling:
+
+```bash
+# Re-score an existing --images directory on GPU (PSNR, MS-SSIM, LPIPS, patch_lp, DISTS + paired win-rates)
+python tools/compare_images.py eval16_images/ --at final --json img_res.json
+
+# T1 weight/Hessian-space comparison across multiple checkpoints (reuses canonical H on GPU, supports AWQ pre_quant_scale)
+python tools/compare_weights.py orig.safetensors hessians/<bundle>.safetensors ckpt1.safetensors ckpt2.safetensors --worst 5 --json weights_res.json
+```
 
 ## Common pitfalls
 

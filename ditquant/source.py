@@ -65,12 +65,13 @@ class Source:
                 continue
             yield key
 
-    def dequantize(self, layer: str) -> torch.Tensor:
+    def dequantize(self, layer: str, *, device: torch.device | str | None = None) -> torch.Tensor:
         conf = self.conf[layer]
-        w = by_format(conf.get("format")).load(f"{layer}.weight", self.get, conf)
+        getter = (lambda k: self.get_on_device(k, device)) if device is not None else self.get
+        w = by_format(conf.get("format")).load(f"{layer}.weight", getter, conf)
         pqs_key = f"{layer}.pre_quant_scale"
         if pqs_key in self._reader.keys:
-            pqs = self.get(pqs_key).to(device=w.device, dtype=torch.float32)
+            pqs = getter(pqs_key).to(device=w.device, dtype=torch.float32)
             w = (w.float() * pqs.reshape(1, -1)).to(w.dtype)
         return w
 

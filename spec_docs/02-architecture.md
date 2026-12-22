@@ -46,8 +46,11 @@ ditquant/
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
 webui/server.py        stdlib HTTP + SSE, invokes only the CLI
 webui/index.html       single-file UI
-tools/compare_weights.py   T1: weight-space comparison (model required)
-tools/compare_latents.py   T2: latent + pixel fidelity (SNR/p10/min, var_ratio, LPIPS/DISTS/MS-SSIM tails, paired win-rates)
+tools/_pixel_metrics.py    shared persistent GPU pixel metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS + ref feature cache) & AsyncPngWriter
+tools/compare_weights.py   T1: GPU weight/Hessian-space NMSE (cold I/O, canonical H reuse, AWQ pre_quant_scale aware)
+tools/compare_latents.py   T2: latent + GPU pixel fidelity (SNR/p10/min, var_ratio, LPIPS/patch_lp/DISTS/MS-SSIM tails, paired win-rates)
+tools/compare_images.py    offline GPU image scoring on `--images` PNGs (threaded prefetch + ref feature cache)
+tools/contact_sheet.py     visual triage grid (`--worst N`, metric overlays, `--diff` 5x residual heatmap)
 tools/time_inference.py    median-of-N inference time
 tools/check_comfy_load.py  verify actual ComfyUI load
 tools/check_matrix.py      format x algorithm x scale on a small tensor (GPU)
