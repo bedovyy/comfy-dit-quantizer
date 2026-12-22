@@ -113,7 +113,11 @@ def summary(rows: list[tuple[str, Metrics]], worst: int = 5) -> str:
     mean_sqnr = sum(m.sqnr for _, m in rows) / n
     mean_bits = sum(m.bits for _, m in rows) / n
     cos = min(m.cos for _, m in rows)
-    out = [f"layers={n} mean_sqnr={mean_sqnr:.2f}dB min_cos={cos:.6f} mean_bits={mean_bits:.2f}"]
+    w_errs = [m.w_err for _, m in rows if m.w_err and m.w_err > 0]
+    w_part = ""
+    if w_errs:
+        w_part = f" mean_w_err={sum(w_errs)/len(w_errs):.2%} max_w_err={max(w_errs):.2%}"
+    out = [f"layers={n} mean_sqnr={mean_sqnr:.2f}dB min_cos={cos:.6f}{w_part} mean_bits={mean_bits:.2f}"]
     for name, m in sorted(rows, key=lambda r: r[1].sqnr)[:worst]:
         out.append(f"  worst {name}: {m.row()}")
     return "\n".join(out)

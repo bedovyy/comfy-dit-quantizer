@@ -1,5 +1,7 @@
 # Mixed precision: analysis and plan
 
+> **Historical study (pre-optimization `≤ 13063fc`, 2026-12-13).** Superseded as a plan by `13-mixed-speed-gate.md` (mixed precision dropped); timings/tooling predate Phases 1–3 (`benchmarks.md`, 2026-12-22).
+
 ## 1. `convrot_w4a4` already has the algorithm axis
 
 Measured, not inferred: GPTQ and LDLQ run on `convrot_w4a4` today with no code

@@ -93,7 +93,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--compute-dtype",
         choices=["auto", "fp32", "bf16"],
         help="compute precision for FP32 layers and Hessian math (auto | fp32 | bf16; "
-             "auto keeps FP32 layers in FP32/FP64 and uses fast FP32 Cholesky for BF16/FP16)",
+             "auto keeps FP32 layers in FP32/FP64 and uses fast FP32 Cholesky for BF16/FP16; "
+             "bf16 downcasts FP32 layers with a warning)",
     )
     p.add_argument(
         "--hessian-dir",
@@ -120,17 +121,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--calibration-groups",
         type=int,
         metavar="N",
-        help="split calibration into N passes; default auto when the Hessians do not fit in RAM",
+        help="split calibration into N passes; default auto when the Hessians do not fit in VRAM or RAM",
     )
     p.add_argument("--metrics", default="summary", choices=["summary", "layer", "off"],
-                   help="summary prints the worst layers, layer prints every one")
+                   help="summary prints totals (incl. w_err when calibrated) and worst layers; layer prints every one")
     p.add_argument("--fail-under", metavar="KEY=VALUE",
                    help="exit 3 if any layer is below it, e.g. sqnr=30")
     p.add_argument("--dump-resolved-config", metavar="FILE",
                    help="write the config with every layer's resolved policy")
     p.add_argument(
         "--metrics-json", metavar="FILE",
-        help="per-layer metrics as JSON, for inspecting a build",
+        help="per-layer metrics and peak memory as JSON, for inspecting a build",
     )
     p.add_argument("--validate-only", action="store_true",
                    help="parse and check the config, print JSON, quantize nothing")

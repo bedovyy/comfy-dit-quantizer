@@ -7,9 +7,11 @@ raw metric JSON and the per-block stage log are in this repository
 checkpoints and ComfyUI are not — they live on the test machine.
 
 These numbers measure fidelity to the FP model's own output (latent SNR and
-pixel PSNR/SSIM/LPIPS against the unquantized model on the same 16 samples),
-not aesthetic quality or text alignment. 16 samples, one run per arm: no
-confidence intervals, no repeat runs, no paired test.
+pixel PSNR/SSIM/MS-SSIM/LPIPS/DISTS against the unquantized model on the same
+samples), not aesthetic quality or text alignment. The pre-2026-12-22 tables
+below report single-run means with no confidence intervals or paired tests; the
+2026-12-22 section adds tail stability (`snr_p10`, `snr_min`, `var_ratio`,
+`lpips_max`, `dists_max`, `ms_min`) and paired head-to-head prompt win-rates.
 
 > **GPTAQ rows are pre-stage-H-fix.** The GPTAQ numbers below (both α sweeps)
 > were produced by the earlier implementation that reused one block-entry `H`
@@ -62,6 +64,16 @@ per_block, damp, block, carry, trust and alpha, so a row can be checked against
 the file it came from.
 
 ## Results
+
+> **Pre-optimization historical sections (2026-12-15 ~ 2026-12-20, commits `76dde57` / `eab2705` / `b7a1290` / `≤ 13063fc`).**
+> All build, calibration and eval timings as well as VRAM/RAM costs in the three
+> sections below were measured **before** Phases 1–3 optimizations (`499d7fd` →
+> `c2942f2` → `40eef68` + `malloc_graph`/VBAR fixes: `cudaMallocAsync`, packed
+> Triton SYRK + shared-input dedup, flip-Cholesky + fused Triton PTQ block
+> kernels, DynamicVRAM, cold streaming I/O, and GPU single-decode `compare_latents`).
+> For current post-optimization speed, memory, FP32 safety and multi-metric
+> RTN-vs-calibrated comparisons, see
+> [Phases 1–3 Optimization A/B & Real-Model Validation (2026-12-22)](#phases-13-optimization-ab--real-model-rtn-vs-calibrated-validation-2026-12-22).
 
 ### z_image_turbo, int8_tensorwise, GPTAQ sequential, α sweep (2026-12-15)
 
@@ -287,5 +299,85 @@ During these runs `hessian.pack/unpack` intermittently raised
 `IndexError: index … out of bounds` on the 8192² layers (torch 2.15): indexing
 with a (8192, 8192) bool mask occasionally produced garbage indices. The mask
 was replaced with a flat int64 `tril_indices` index (256 MB cached per k,
-`maxsize=4`); `tests/test_hessian.py` passes and a 280-layer bundle unpacks
-cleanly.
+`maxsize=4`); note that torch 2.15 later hit the same intermittent CPU index
+corruption on `tril_indices(8192)` during the `13063fc` A/B run below, which
+Phase 2's GPU `tiles_to_tril_1d` / `unpack_tril_1d_gpu` path eliminates on CUDA.
+
+### Phases 1–3 Optimization A/B & Real-Model RTN vs Calibrated Validation (2026-12-22)
+
+Measured on RTX 5090 (32 GB VRAM, 62 GiB host RAM, NVMe `/ai/ditquant/verify_opt/`,
+torch 2.15.0+cu132, triton 3.9.0) with cold Linux page cache (`POSIX_FADV_DONTNEED`
+before each run) comparing pre-optimization baseline `13063fc` against Phase 1–3
+(`40eef68` + `malloc_graph` hook pause & DynamicVRAM multi-pass VBAR fix). Every
+quantized model below (except `nanosaur`, which is FP32-test only and not a built-in
+ComfyUI architecture) passed `tools/check_comfy_load.py`.
+
+#### 1. Speed, VRAM, Host RAM, and Page Cache (Before `13063fc` vs After)
+
+| benchmark | before (`13063fc`) | after (Phases 1–3) | improvement |
+|---|---|---|---|
+| **anima-turbo** (3.90 GiB, 280 L, `max_K=8192`) global cal 16p×4s (`fp32`) | CRASH (`IndexError` in CPU `_lower_index(8192)` at 38.4s, RAM 13.49 GiB) | **29.15 s** (cal 21.7s), VRAM **4.9 / 6.2 GiB**, RAM **6.86 GiB**, 111/280 deduped | crash eliminated (GPU `tiles_to_tril_1d`), **-49% RAM** |
+| **anima-turbo** global cal 16p×4s (`fp16`) | — | **27.89 s** (cal 20.9s), VRAM **4.9 / 6.2 GiB**, RAM **4.63 GiB**, 111/280 deduped | **-66% RAM** vs before |
+| **anima-turbo** LDLQ quantize (reusing `fp32` bundle, cold cache) | 120.02 s, VRAM 10.6 / 10.7 GiB, RAM 13.57 GiB, Page Cache 3,988.5 MiB | **14.19 s**, VRAM **1.5 / 1.6 GiB**, RAM **2.04 GiB**, Page Cache **0.0 MiB** | **8.46× faster**, **7.05× less VRAM**, **6.67× less RAM**, **-100% cache** (`mean_sqnr` 38.56 dB identical) |
+| **anima-turbo** `compare_latents --pixels final` (8 samples × 8 steps, 1024px) | 109.32 s, RAM 4.47 GiB | **29.11 s**, RAM **4.07 GiB** | **3.76× faster** |
+| **krea2-turbo** (24.76 GiB, 240 L, `max_K=16384`) RTN `int8_tensorwise` (cold cache) | 36.62 s, VRAM 1.5 / 2.0 GiB, RAM **37.26 GiB** (OOMs 32 GB), Page Cache **23.59 GiB** | **33.92 s**, VRAM **1.5 / 1.6 GiB**, RAM **1.70 GiB**, Page Cache **0.0 MiB** | **21.88× less RAM (-95.4%)**, **-100% Page Cache**, bit-identical `mean_sqnr` 40.04 dB |
+| **krea2-turbo** global cal 8p×1s (`-g 4`, `fp16` bundle) | `backend:native` + unfixed pass 2–4 CPU fallback: 312 s (cal 279.8s), VRAM 7.2 / 9.1 GiB, RAM 32.2 GiB | default `cudaMallocAsync` + `pause_malloc_graph` + VBAR accounting: **92.46 s** (cal 57.6s), VRAM **6.9 / 6.9 GiB**, RAM **21.34 GiB** | **3.37× wall / 4.86× cal faster**, **-10.8 GiB RAM**, all 4 passes on GPU |
+| **krea2-turbo** global cal 8p×4s (`-g 4`, `fp16` bundle) | aborted under `cudaMallocAsync` (`cuMemFreeAsync`) without `pause_malloc_graph` | **182.99 s** (cal 148.2s), VRAM **6.9 / 6.9 GiB**, RAM **25.14 GiB** | fits 16 GB VRAM / 32 GB RAM |
+| **krea2-turbo** LDLQ quantize (24.76 GiB → 13.29 GiB, `fp16` bundle, cold cache) | — | **91.21 s** (write 89.0s), VRAM **9.1 / 9.2 GiB**, RAM **2.31 GiB**, Page Cache **0.0 MiB** | fits 16 GB VRAM / 32 GB RAM (`mean_w_err=0.24%`) |
+| **flux-2-klein-4b** (7.22 GiB, 80 L, 25 blocks, `max_K=12288`) RTN / Seq GPTQ (`per_block=1`, 4s, DynamicVRAM) | — | RTN: **11.83 s**, VRAM 0.7 / 0.8 GiB, RAM **1.72 GiB**, Cache **0.0 MiB**<br>Seq GPTQ: **63.37 s** (write 61.0s), VRAM **3.9 / 4.1 GiB**, RAM **10.80 GiB**, Cache **0.0 MiB** | fits 16 GB VRAM / 32 GB RAM (`mean_w_err=0.25%`) |
+
+VRAM cells list `allocated / reserved` GiB.
+
+#### 2. FP32 Checkpoint Precision Preservation (`nanosaur_diffusion_model.safetensors`, 4.63 GiB pure FP32, 131 layers, `max_K=6144`)
+
+| mode | wall / write (s) | VRAM (alloc/res) | RAM | Page Cache | `mean_sqnr` | `min_sqnr` | `min_cos` | worst `rel_max` | warning |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `--compute-dtype auto` (default) | 8.51 / 6.3 | 0.2 / 0.2 GiB | 1.35 GiB | 0.0 MiB | **41.58 dB** | **40.91 dB** | **0.999959** | **0.0015** | none |
+| `--compute-dtype bf16` | 7.37 / 5.2 | 0.2 / 0.2 GiB | 1.37 GiB | 0.0 MiB | 40.52 dB (-1.06 dB) | 40.01 dB | 0.999950 | 0.0051 (3.4× worse) | emitted for 131 FP32 layers |
+
+#### 3. RTN vs Calibrated Quality Evaluation (`int8_tensorwise`, 16 samples, 1024 px, `--pixels final`)
+
+`tools/compare_latents.py` now reports tail stability (`snr_p10`, `snr_min`, `var_ratio`,
+`lpips_max`, `dists_max`, `ms_min`) and paired head-to-head prompt win-rates against RTN
+in addition to mean SNR/PSNR/SSIM/MS-SSIM/LPIPS/DISTS.
+
+**Anima-Turbo v1.2b** (`anima-eval32.json[:16]`, 8 steps, cfg 1.0; global 16p×4s `fp32` bundle):
+
+| model | SNR (mean / p10 / min) | cos | var_rat | PSNR | SSIM | MS-SSIM (mean / min) | LPIPS (mean / max) | DISTS (mean / max) | paired vs RTN (SNR / LPIPS / DISTS / MS-SSIM) |
+|---|---|---:|---:|---:|---:|---|---|---|---|
+| `anima_rtn` | 15.01 / 9.71 / 8.19 | 0.9750 | 0.9958 | 20.92 | 0.8733 | 0.8935 / 0.7495 | 0.1028 / 0.2308 | 0.0429 / 0.0773 | baseline |
+| `anima_ldlq_before` (`13063fc`) | **15.94** / 10.34 / 8.86 | 0.9792 | 0.9981 | 21.90 | 0.8862 | 0.9076 / 0.7511 | **0.0891** / 0.2415 | 0.0376 / 0.0763 | 10/16 (+0.93 dB) / 11/16 / 11/16 / 11/16 |
+| `anima_ldlq_after` (Phases 1–3) | 15.00 / **11.70** / **9.30** | **0.9802** | **0.9994** | 21.33 | **0.8879** | **0.9086** / 0.7366 | 0.0907 / 0.2281 | 0.0407 / 0.0792 | 10/16 (-0.02 dB) / 10/16 / 8/16 / 10/16 |
+| `anima_gptq` (Phases 1–3) | 15.82 / 9.81 / **9.30** | 0.9784 | 0.9978 | **21.96** | 0.8858 | 0.9047 / **0.7521** | 0.0929 / **0.2178** | **0.0370** / **0.0699** | **12/16** (+0.80 dB) / 11/16 / **12/16** / **12/16** |
+
+`anima_ldlq_before` and `anima_ldlq_after` tie 8/16 head-to-head on per-prompt SNR and
+match to 0.0001 dB weight SQNR (38.5592 vs 38.5591 dB) and 0.0001% `mean_w_err` (0.2352%
+vs 0.2353%): one single high-SNR prompt (`danbooru-03`, 26.91 vs 16.41 dB) shifted
+arithmetic mean SNR while `anima_ldlq_after` improved worst-case `snr_p10` (+1.36 dB),
+`snr_min` (+0.44 dB), `cos`, `var_ratio`, `SSIM`, `MS-SSIM`, and `lpips_max`.
+
+**FLUX.2 [klein] 4B** (`flux2-eval16.json`, 4 steps, cfg 1.0; `configs/flux2-klein-base.yaml` sequential GPTQ `per_block=1`, 4 steps, DynamicVRAM):
+
+| model | SNR (mean / p10 / min) | cos | var_rat | PSNR | SSIM | MS-SSIM (mean / min) | LPIPS (mean / max) | DISTS (mean / max) | paired vs RTN (SNR / LPIPS / DISTS / MS-SSIM) |
+|---|---|---:|---:|---:|---:|---|---|---|---|
+| `flux2_rtn` | 12.52 / 7.35 / 3.26 | 0.9549 | 0.9913 | 25.12 | 0.9461 | 0.9548 / 0.7703 | 0.0418 / 0.1784 | 0.0213 / 0.0737 | baseline |
+| `flux2_seq_gptq` | **15.25** / **12.81** / **11.23** | **0.9827** | **0.9988** | **27.36** | **0.9674** | **0.9792** / **0.9500** | **0.0218** / **0.0595** | **0.0137** / **0.0232** | **14/16** (+2.73 dB) / **14/16** (-0.0200) / **12/16** / **14/16** |
+
+Sequential GPTQ eliminates RTN's worst-prompt collapse (`snr_min` 3.26 → **11.23 dB**,
+`lpips_max` 0.1784 → **0.0595**, `ms_min` 0.7703 → **0.9500**).
+
+**Krea2-Turbo** (`krea2_eval16.json` = 8 tag + 8 natural-language from `flux2-eval16.json`, 4 steps, cfg 1.0; global 8 natural-language prompts × 4 steps, `-g 4`, `fp16` bundle; both INT8 builds run inference at 1.4 s/img vs 2.8 s/img BF16 = **2.0× faster**):
+
+| model | subset | SNR (mean / p10 / min) | cos | var_rat | PSNR | SSIM | MS-SSIM (mean / min) | LPIPS (mean / max) | DISTS (mean / max) | paired vs RTN |
+|---|---|---|---:|---:|---:|---:|---|---|---|---|
+| `krea2_rtn_after` | all 16 | **10.58** / 7.10 / **6.04** | **0.9459** | 1.0088 | **17.39** | 0.8046 | **0.8126** / **0.6817** | **0.1737** / **0.2727** | **0.0617** / **0.0880** | baseline |
+| `krea2_ldlq_after` (8 NL prompts) | all 16 | 10.50 / **7.20** / 5.35 | 0.9449 | **1.0045** | 17.19 | **0.8060** | 0.8082 / 0.6563 | 0.1796 / 0.3279 | 0.0638 / 0.1090 | SNR 9/16 (-0.08 dB), LPIPS **11/16**, DISTS 8/16, MS-SSIM 9/16 |
+| `krea2_rtn_after` | `nl-` (8) | 10.46 | — | — | — | — | — | 0.1640 | — | baseline (in-domain NL) |
+| `krea2_ldlq_after` (8 NL prompts) | `nl-` (8) | **11.81** (+1.35 dB) | — | — | — | — | — | **0.1423** (-0.0217) | — | SNR **7/8**, LPIPS **7/8** |
+| `krea2_rtn_after` | `tag-` (8) | **10.70** | — | — | — | — | — | **0.1834** | — | baseline (out-of-domain tags) |
+| `krea2_ldlq_after` (8 NL prompts) | `tag-` (8) | 9.19 (-1.51 dB) | — | — | — | — | — | 0.2169 (+0.0335) | — | SNR 2/8, LPIPS 4/8 |
+
+On Krea2 (`max_K=16384`), 8 natural-language calibration prompts decisively beat RTN on
+in-domain natural-language prompts (**+1.35 dB SNR**, **7/8** wins on SNR & LPIPS), while
+under-covering out-of-domain danbooru tag prompts (`-1.51 dB`). Wide `K=16384` models
+benefit from ≥16–32 diverse calibration prompts matching the target prompt distribution.

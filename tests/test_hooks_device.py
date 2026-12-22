@@ -200,3 +200,74 @@ def test_one_pass_accumulates_h_and_delta_on_the_same_input():
     H = collector.finish()["lin"]
     assert torch.allclose(H, x.T @ x)
     assert torch.allclose(delta, (ref - x).T @ x)
+
+
+def test_pause_malloc_graph_wraps_hook_allocations(monkeypatch):
+    """Hook body must pause ComfyUI's aimdo malloc_graph when active."""
+    import sys
+    import types
+    from contextlib import contextmanager
+
+    events: list[str] = []
+
+    @contextmanager
+    def fake_pause():
+        events.append("pause")
+        try:
+            yield
+        finally:
+            events.append("resume")
+
+    fake_mp = types.ModuleType("comfy.model_prefetch")
+    fake_mp.pause_malloc_graph = fake_pause
+    fake_comfy = sys.modules.get("comfy") or types.ModuleType("comfy")
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.model_prefetch", fake_mp)
+    monkeypatch.setattr(fake_comfy, "model_prefetch", fake_mp, raising=False)
+
+    model = _Model(8)
+    collector = hooks.HessianCollector({"lin": (8, 8)}, device="cpu")
+    collector.attach(model)
+    model.model(torch.randn(4, 8))
+    collector.finish()
+    assert events == ["pause", "resume"]
+
+    events.clear()
+    cap = hooks.NativeCapture({"lin": (8, 8)})
+    cap.attach(model)
+    model.model(torch.randn(4, 8))
+    cap.finish()
+    assert events == ["pause", "resume"]
+
+
+def test_free_vram_counts_cached_blocks_and_evictable_vbars(monkeypatch):
+    """Multi-pass DynamicVRAM calibration must count evictable VBARs as free."""
+    import sys
+    import types
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (3 << 30, 32 << 30))
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_stats",
+        lambda: {
+            "reserved_bytes.all.current": 5 << 30,
+            "active_bytes.all.current": 3 << 30,
+        },
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    fake_mv = types.ModuleType("comfy_aimdo.model_vbar")
+    fake_mv.vbars_analyze = lambda dev=None: 20 << 30
+    fake_aimdo = sys.modules.get("comfy_aimdo") or types.ModuleType("comfy_aimdo")
+    monkeypatch.setitem(sys.modules, "comfy_aimdo", fake_aimdo)
+    monkeypatch.setitem(sys.modules, "comfy_aimdo.model_vbar", fake_mv)
+    monkeypatch.setattr(fake_aimdo, "model_vbar", fake_mv, raising=False)
+
+    # Without DynamicVRAM: raw free (3 GiB) + PyTorch cached slack (2 GiB) = 5 GiB
+    monkeypatch.setattr(hooks, "_dynamic_vram", lambda: False)
+    assert hooks._free_vram() == 5 << 30
+
+    # With DynamicVRAM: also includes evictable VBAR pages (+20 GiB = 25 GiB)
+    monkeypatch.setattr(hooks, "_dynamic_vram", lambda: True)
+    assert hooks._free_vram() == 25 << 30

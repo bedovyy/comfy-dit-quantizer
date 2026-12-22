@@ -82,8 +82,8 @@ Per-step latents are captured via a sampler callback, but the last callback valu
 **just before the final denoise**, so it is still noisy. The last step must be overwritten with the
 `sample()` return value. Missing this doubles the high-frequency energy at 1024² (0.11 → 0.21) and everything looks like pointillism.
 
-- `--json FILE` — sample × model × step metrics table (mse, mae, max, rel_rmse, snr_db, cos,
-  var_ratio, outlier_pct). Steps with noise exactly identical to the reference model's (pre-denoise noise) are counted as `identical_steps`.
+- `--json FILE` — sample × model × step metrics table (`mse`, `mae`, `max`, `rel_rmse`, `snr_db`, `cos`, `var_ratio`, `outlier_pct`), final & trajectory summaries with tail stability (`snr_p10`, `snr_min`, `var_ratio`), optional pixel metrics (`px_psnr`, `px_ssim`, `px_ms_ssim`/`px_ms_ssim_min`, `px_lpips`/`px_lpips_max`, `px_dists`/`px_dists_max`), and paired head-to-head prompt win-rates (`pairwise`) against the first quantized model (typically RTN). Steps with noise exactly identical to the reference model's (pre-denoise noise) are counted as `identical_steps`.
+- `--pixels {none,final,all}` — decode latents through the VAE on GPU (with OOM tiled fallback latch) and compute pixel + perceptual metrics (`psnr`, `ssim`, `ms_ssim`, `lpips`, `dists`, `cos`).
 - `--images DIR` — PNGs decoded through the VAE, `{model}__{sample}__s{step:03d}.png`. Requires a `vae` entry.
 - On a terminal sampling draws two tqdm lines (sample runs, sampler steps) and the pixel
   and image passes one each; ComfyUI's own per-call bar is off. Piped output (the WebUI)
@@ -95,7 +95,10 @@ The T2 tab in the WebUI runs this tool as a subprocess and shows the result tabl
 Measured (anima-turbo original vs int8 rowwise GPTQ, 8 steps 512², 2 samples): snr 24.07dB,
 cos 0.9823, rel_rmse 1.33e-01.
 
-## 2026-12-12 measured results
+## 2026-12-12 measured results *(historical pre-optimization snapshot `≤ 13063fc`)*
+
+> Superseded for speed, memory and end-to-end quality by the 2026-12-22 Phase 1–3
+> A/B benchmarks in `spec_docs/benchmarks.md`. Kept here as the initial smoke record.
 
 | item | result |
 |---|---|
@@ -113,7 +116,8 @@ cos 0.9823, rel_rmse 1.33e-01.
 2. Does `check_comfy_load.py` report `quantized modules > 0` for every output
 3. Are embedding layers saved with their original shape and no `comfy_quant`
 4. Does `--validate-only` exit 2 on dead rules/unknown policies/impossible combinations
-5. GPTQ output NMSE < RTN output NMSE (same H)
+5. GPTQ/LDLQ output `mean_w_err` < RTN (same H)
+6. FP32 checkpoint (`--compute-dtype auto`) preserves FP32 precision cleanly and `--compute-dtype bf16` emits an explicit stderr warning
 
 ## Known pitfalls
 

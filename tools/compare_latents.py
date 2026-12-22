@@ -396,6 +396,35 @@ def pixel_metrics(a: torch.Tensor, b: torch.Tensor, fns: dict) -> dict:
     return out
 
 
+def _quantile(values: list[float], q: float) -> float:
+    s = sorted(values)
+    if not s:
+        return 0.0
+    if len(s) == 1:
+        return s[0]
+    pos = max(0.0, min(1.0, q)) * (len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(s) - 1, lo + 1)
+    return s[lo] + (pos - lo) * (s[hi] - s[lo])
+
+
+def aggregate_latents(rows: list[dict], names: list[str]) -> list[dict]:
+    out = []
+    for name in names[1:]:
+        mine = [r for r in rows if r["model"] == name]
+        if not mine:
+            continue
+        row: dict[str, float | str] = {"model": name}
+        for m in METRICS:
+            values = [float(r[m]) for r in mine]
+            row[m] = sum(values) / len(values)
+        snrs = [float(r["snr_db"]) for r in mine]
+        row["snr_p10"] = _quantile(snrs, 0.10)
+        row["snr_min"] = min(snrs)
+        out.append(row)
+    return out
+
+
 def aggregate_pixels(rows: list[dict], names: list[str], keys: list[str]) -> list[dict]:
     out = []
     for name in names[1:]:
@@ -406,6 +435,12 @@ def aggregate_pixels(rows: list[dict], names: list[str], keys: list[str]) -> lis
         for k in keys:
             values = [float(r[k]) for r in mine]
             row[k] = sum(values) / len(values)
+        if "px_lpips" in keys:
+            row["px_lpips_max"] = max(float(r["px_lpips"]) for r in mine)
+        if "px_dists" in keys:
+            row["px_dists_max"] = max(float(r["px_dists"]) for r in mine)
+        if "px_ms_ssim" in keys:
+            row["px_ms_ssim_min"] = min(float(r["px_ms_ssim"]) for r in mine)
         out.append(row)
     return out
 
@@ -413,33 +448,131 @@ def aggregate_pixels(rows: list[dict], names: list[str], keys: list[str]) -> lis
 def print_pixel_table(summary: list[dict], keys: list[str], ref: str) -> None:
     if not summary or not keys:
         return
-    head = f"{'model':<24}" + "".join(f"{k[3:]:>11}" for k in keys)
+    extra_cols = []
+    if "px_lpips" in keys and "px_lpips_max" in summary[0]:
+        extra_cols.append(("px_lpips_max", "lpips_max"))
+    if "px_dists" in keys and "px_dists_max" in summary[0]:
+        extra_cols.append(("px_dists_max", "dists_max"))
+    if "px_ms_ssim" in keys and "px_ms_ssim_min" in summary[0]:
+        extra_cols.append(("px_ms_ssim_min", "ms_min"))
+    head = (
+        f"{'model':<24}"
+        + "".join(f"{k[3:]:>11}" for k in keys)
+        + "".join(f"{label:>11}" for _, label in extra_cols)
+    )
     print(f"\nvs {ref}")
     print(head)
     print("-" * len(head))
     for row in summary:
         cells = "".join(
             f"{row[k]:>11.2f}" if k == "px_psnr" else f"{row[k]:>11.4f}" for k in keys
-        )
+        ) + "".join(f"{row[k]:>11.4f}" for k, _ in extra_cols)
         print(f"{row['model']:<24}{cells}")
 
 
 def print_table(summary: list[dict], ref: str) -> None:
     if not summary:
         return
-    head = f"{'model':<24}{'mse':>12}{'rel_rmse':>12}{'snr_db':>9}{'cos':>10}{'max':>12}"
+    has_tail = "snr_p10" in summary[0]
+    if has_tail:
+        head = (
+            f"{'model':<24}{'snr_db':>9}{'snr_p10':>9}{'snr_min':>9}"
+            f"{'cos':>10}{'var_rat':>9}{'rel_rmse':>11}{'mse':>12}"
+        )
+    else:
+        head = f"{'model':<24}{'mse':>12}{'rel_rmse':>12}{'snr_db':>9}{'cos':>10}{'max':>12}"
     print(f"\nvs {ref}")
     print(head)
     print("-" * len(head))
     for row in summary:
-        print(
-            f"{row['model']:<24}{row['mse']:>12.4e}{row['rel_rmse']:>12.4e}"
-            f"{row['snr_db']:>9.2f}{row['cos']:>10.6f}{row['max']:>12.4e}"
-        )
+        if has_tail:
+            print(
+                f"{row['model']:<24}{row['snr_db']:>9.2f}{row['snr_p10']:>9.2f}"
+                f"{row['snr_min']:>9.2f}{row['cos']:>10.6f}{row['var_ratio']:>9.4f}"
+                f"{row['rel_rmse']:>11.4e}{row['mse']:>12.4e}"
+            )
+        else:
+            print(
+                f"{row['model']:<24}{row['mse']:>12.4e}{row['rel_rmse']:>12.4e}"
+                f"{row['snr_db']:>9.2f}{row['cos']:>10.6f}{row['max']:>12.4e}"
+            )
+
+
+def compute_pairwise(
+    final_rows: list[dict], pixel_rows: list[dict], names: list[str]
+) -> list[dict]:
+    """Paired win-rates and mean deltas of each quantized model vs `names[1]`."""
+    if len(names) < 3:
+        return []
+    base_name = names[1]
+    lat_by = {(r["model"], r["sample"]): r for r in final_rows}
+    # Use final step per (model, sample) for pixel rows
+    px_by: dict[tuple[str, str], dict] = {}
+    for r in pixel_rows:
+        key = (r["model"], r["sample"])
+        if key not in px_by or int(r["step"]) >= int(px_by[key]["step"]):
+            px_by[key] = r
+    samples = sorted({r["sample"] for r in final_rows if r["model"] == base_name})
+    specs = [
+        ("snr_db", True, lat_by),
+        ("px_lpips", False, px_by),
+        ("px_dists", False, px_by),
+        ("px_ms_ssim", True, px_by),
+    ]
+    out = []
+    for name in names[2:]:
+        entry: dict[str, object] = {"model": name, "baseline": base_name, "metrics": {}}
+        for metric, higher_better, table in specs:
+            deltas = []
+            wins = 0
+            for s in samples:
+                a = table.get((base_name, s))
+                b = table.get((name, s))
+                if a is None or b is None or metric not in a or metric not in b:
+                    continue
+                d = float(b[metric]) - float(a[metric])
+                deltas.append(d)
+                if (d > 0) if higher_better else (d < 0):
+                    wins += 1
+            if deltas:
+                entry["metrics"][metric] = {
+                    "wins": wins,
+                    "n": len(deltas),
+                    "mean_delta": sum(deltas) / len(deltas),
+                }
+        out.append(entry)
+    return out
+
+
+def print_pairwise(pairwise: list[dict]) -> None:
+    if not pairwise:
+        return
+    base = pairwise[0]["baseline"]
+    print(f"\npaired head-to-head vs {base} (wins/n, mean delta)")
+    for item in pairwise:
+        parts = []
+        m = item["metrics"]
+        if "snr_db" in m:
+            s = m["snr_db"]
+            parts.append(f"snr {s['wins']}/{s['n']} ({s['mean_delta']:+.2f} dB)")
+        if "px_lpips" in m:
+            s = m["px_lpips"]
+            parts.append(f"lpips {s['wins']}/{s['n']} ({s['mean_delta']:+.4f})")
+        if "px_dists" in m:
+            s = m["px_dists"]
+            parts.append(f"dists {s['wins']}/{s['n']} ({s['mean_delta']:+.4f})")
+        if "px_ms_ssim" in m:
+            s = m["px_ms_ssim"]
+            parts.append(f"ms_ssim {s['wins']}/{s['n']} ({s['mean_delta']:+.4f})")
+        if parts:
+            print(f"  {item['model']:<22} " + " | ".join(parts))
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="T2: compare latents of original vs quantized models")
+    ap = argparse.ArgumentParser(
+        description="T2: compare latent and pixel fidelity of original vs quantized models "
+                    "(SNR/p10/min, var_ratio, LPIPS/DISTS/MS-SSIM tails, paired win-rates)"
+    )
     ap.add_argument("orig", help="reference model")
     ap.add_argument("quant", nargs="+", help="models to compare against the reference")
     ap.add_argument("--input", required=True, metavar="FILE", help="sample spec JSON")
@@ -451,7 +584,8 @@ def main(argv=None) -> int:
         "--pixels",
         choices=("none", "final", "all"),
         default="none",
-        help="also compare decoded pixels (needs 'vae'): psnr, ssim, ms-ssim, lpips, dists",
+        help="also compare decoded pixels (needs 'vae'): psnr, ssim, ms-ssim (mean/min), "
+             "lpips/dists (mean/max) and paired head-to-head win-rates",
     )
     add_sampling_overrides(ap)
     ap.add_argument(
@@ -595,21 +729,8 @@ def main(argv=None) -> int:
         last = max(int(r["step"]) for r in rows) if rows else None
         final_rows = [r for r in rows if int(r["step"]) == last]
 
-        def aggregate(source: list[dict]) -> list[dict]:
-            out = []
-            for name in names[1:]:
-                mine = [r for r in source if r["model"] == name]
-                if not mine:
-                    continue
-                row = {"model": name}
-                for m in METRICS:
-                    values = [float(r[m]) for r in mine]
-                    row[m] = sum(values) / len(values)
-                out.append(row)
-            return out
-
-        summary = aggregate(final_rows)
-        trajectory = aggregate(rows)
+        summary = aggregate_latents(final_rows, names)
+        trajectory = aggregate_latents(rows, names)
 
         vae = None
         # Decode where the weights are. `env.device()` answers for ComfyUI's
@@ -732,6 +853,9 @@ def main(argv=None) -> int:
         result["pixel_metrics"] = pixel_keys
         result["pixel_rows"] = pixel_rows
         result["pixel_summary"] = pixel_summary
+    pairwise = compute_pairwise(final_rows, pixel_rows, names)
+    if pairwise:
+        result["pairwise"] = pairwise
     if images:
         result["images"] = images
         result["images_dir"] = str(args.images)
@@ -745,6 +869,7 @@ def main(argv=None) -> int:
     if pixel_summary:
         label = "final step" if args.pixels == "final" else "mean over every step"
         print_pixel_table(pixel_summary, pixel_keys, f"{ref} (pixels, {label})")
+    print_pairwise(pairwise)
     if len(samples) < 32:
         print(
             f"\nwarning: {len(samples)} samples. The per-prompt spread of paired SNR is "

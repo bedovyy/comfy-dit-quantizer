@@ -197,3 +197,52 @@ def test_pixel_metrics_are_ordered_and_bounded():
     for k in ("px_psnr", "px_ssim", "px_ms_ssim", "px_cos"):
         assert close[k] > away[k], k
     assert 0.0 < away["px_ssim"] < close["px_ssim"] <= 1.0
+
+
+def test_quantile_interpolation_and_edge_cases():
+    assert cl._quantile([], 0.1) == 0.0
+    assert cl._quantile([7.5], 0.1) == 7.5
+    assert cl._quantile([10.0, 20.0, 30.0, 40.0, 50.0], 0.0) == 10.0
+    assert cl._quantile([50.0, 10.0, 30.0, 40.0, 20.0], 0.5) == 30.0
+    assert cl._quantile([10.0, 20.0, 30.0, 40.0, 50.0], 0.1) == pytest.approx(14.0)
+
+
+def test_aggregate_and_pairwise_tail_metrics():
+    final_rows = [
+        {"model": "rtn", "sample": "s0", "mse": 0.1, "mae": 0.2, "max": 1.0, "rel_rmse": 0.2, "snr_db": 5.0, "cos": 0.90, "var_ratio": 0.95, "outlier_pct": 1.0},
+        {"model": "rtn", "sample": "s1", "mse": 0.05, "mae": 0.1, "max": 0.5, "rel_rmse": 0.1, "snr_db": 15.0, "cos": 0.98, "var_ratio": 0.99, "outlier_pct": 0.1},
+        {"model": "ldlq", "sample": "s0", "mse": 0.04, "mae": 0.1, "max": 0.4, "rel_rmse": 0.1, "snr_db": 12.0, "cos": 0.97, "var_ratio": 1.00, "outlier_pct": 0.2},
+        {"model": "ldlq", "sample": "s1", "mse": 0.06, "mae": 0.12, "max": 0.6, "rel_rmse": 0.12, "snr_db": 14.0, "cos": 0.98, "var_ratio": 1.00, "outlier_pct": 0.1},
+    ]
+    pixel_rows = [
+        {"model": "rtn", "sample": "s0", "step": 4, "px_psnr": 20.0, "px_ssim": 0.85, "px_ms_ssim": 0.80, "px_lpips": 0.15, "px_dists": 0.06},
+        {"model": "rtn", "sample": "s1", "step": 4, "px_psnr": 26.0, "px_ssim": 0.95, "px_ms_ssim": 0.96, "px_lpips": 0.05, "px_dists": 0.02},
+        {"model": "ldlq", "sample": "s0", "step": 4, "px_psnr": 25.0, "px_ssim": 0.93, "px_ms_ssim": 0.94, "px_lpips": 0.06, "px_dists": 0.03},
+        {"model": "ldlq", "sample": "s1", "step": 4, "px_psnr": 25.5, "px_ssim": 0.94, "px_ms_ssim": 0.95, "px_lpips": 0.04, "px_dists": 0.02},
+    ]
+    names = ["orig", "rtn", "ldlq"]
+
+    lat_sum = {r["model"]: r for r in cl.aggregate_latents(final_rows, names)}
+    assert lat_sum["rtn"]["snr_min"] == 5.0
+    assert lat_sum["rtn"]["snr_p10"] == pytest.approx(6.0)
+    assert lat_sum["rtn"]["var_ratio"] == pytest.approx(0.97)
+    assert lat_sum["ldlq"]["snr_min"] == 12.0
+
+    px_keys = ["px_psnr", "px_ssim", "px_ms_ssim", "px_lpips", "px_dists"]
+    px_sum = {r["model"]: r for r in cl.aggregate_pixels(pixel_rows, names, px_keys)}
+    assert px_sum["rtn"]["px_lpips_max"] == 0.15
+    assert px_sum["rtn"]["px_dists_max"] == 0.06
+    assert px_sum["rtn"]["px_ms_ssim_min"] == 0.80
+    assert px_sum["ldlq"]["px_lpips_max"] == 0.06
+    assert px_sum["ldlq"]["px_ms_ssim_min"] == 0.94
+
+    pw = cl.compute_pairwise(final_rows, pixel_rows, names)
+    assert len(pw) == 1
+    assert pw[0]["baseline"] == "rtn"
+    assert pw[0]["model"] == "ldlq"
+    m = pw[0]["metrics"]
+    assert m["snr_db"]["wins"] == 1 and m["snr_db"]["n"] == 2
+    assert m["snr_db"]["mean_delta"] == pytest.approx(3.0)
+    assert m["px_lpips"]["wins"] == 2 and m["px_lpips"]["mean_delta"] == pytest.approx(-0.05)
+    assert m["px_dists"]["wins"] == 1 and m["px_dists"]["mean_delta"] == pytest.approx(-0.015)
+    assert m["px_ms_ssim"]["wins"] == 1 and m["px_ms_ssim"]["mean_delta"] == pytest.approx(0.065)

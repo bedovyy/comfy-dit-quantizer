@@ -469,13 +469,15 @@ def _collect(
             # ComfyUI's own per-call bar is off: one bar over prompts, one over
             # the steps of the pass that is running, both reused in place.
             bars = Bars(len(passes) * len(prompts), sampling["steps"], desc="prompts")
+            last_device: str | None = None
             try:
                 for i, group in enumerate(passes):
                     collector = HessianCollector(
                         group, max_bytes=max_bytes, compute_dtype=compute_dtype
                     )
-                    if i == 0:
+                    if collector.device.type != last_device:
                         log(f"  hessians on {collector.device.type}")
+                        last_device = collector.device.type
                     collector.attach(model)
                     for n in range(len(prompts)):
                         latent = inputs.empty_latent(model, sampling["resolution"])
@@ -501,6 +503,9 @@ def _collect(
                             log(f"  prompt {n + 1}/{len(prompts)}")
                     aliased = collector.aliased_layers
                     H.update(collector.finish_packed(dtype=packed_dtype))
+                    del collector
+                    if len(passes) > 1 and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
                     if aliased and i == 0:
                         log(f"  shared-input dedup: {aliased}/{len(group)} layers aliased")
                     if len(passes) > 1:

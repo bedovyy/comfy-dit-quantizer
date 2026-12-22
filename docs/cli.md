@@ -66,7 +66,7 @@ quantizes the first source only.
 
 | option | meaning |
 |---|---|
-| `--metrics {summary,layer,off}` | `summary` prints the worst layers, `layer` prints all of them, `off` prints the totals. Default `summary`. `-v` means `layer`. |
+| `--metrics {summary,layer,off}` | `summary` prints totals (`mean_sqnr`, `min_cos`, plus `mean_w_err`/`max_w_err` when calibrated) and the worst layers; `layer` prints all of them; `off` prints the totals. Default `summary`. `-v` means `layer`. |
 | `--fail-under KEY=VALUE` | exit 3 if any layer misses it. Keys: `sqnr`, `cos`, `rel_fro`, `rel_max`. Example: `--fail-under sqnr=30`. |
 | `--metrics-json FILE` | per-layer metrics as JSON (`{"layers": [...], "memory": {...}}`), for looking at a build after the fact; `memory` carries the estimate, the measured peak and per-phase peaks. |
 | `--dump-resolved-config FILE` | write the config with every layer's resolved policy, so a mixed build can be read back. |
@@ -89,6 +89,15 @@ progress as one-line `PROGRESS {...}` JSON, which the WebUI follows.
 | `--dump-paths` | print every model ComfyUI resolves as JSON, with absolute paths, and exit. `extra_model_paths.yaml` is included, which is how you find the name to put in a config. Pass a CONFIG too and its `calibration.folders` are added, so the list matches what that build will see. |
 | `-t, --test` | quantize a synthetic tensor with every policy in the config, to check the code path on a new machine. |
 | `--version` | print the version. Also works without torch. |
+
+## Environment variables
+
+| variable | effect |
+|---|---|
+| `COMFYUI_PATH` | Default ComfyUI checkout path (overridden by `--comfyui`). |
+| `DITQUANT_DISABLE_CUDA_MALLOC=1` | Skip setting `PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync` before torch import (ignored if `PYTORCH_CUDA_ALLOC_CONF` already specifies `backend:`). |
+| `DITQUANT_DISABLE_TRITON=1` | Force the PyTorch fallback for Hessian SYRK, triangle pack/unpack, and GPTQ/LDLQ/GPTAQ block loops. |
+| `DITQUANT_DISABLE_DYNAMIC_VRAM=1` | Disable `comfy-aimdo` DynamicVRAM in `ComfyEnv` (useful for troubleshooting ComfyUI/aimdo compatibility). |
 
 ## Exit codes
 

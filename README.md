@@ -21,7 +21,7 @@ Hessian, six seconds for a 1.2B model. On anima-turbo-v1.2b it quantizes 280 wei
 and copies the rest through.
 
 ```bash
-# The same selection with LDLQ, which needs a calibration pass (~4 min for 1.2B)
+# The same selection with LDLQ, which needs a calibration pass (~45 s for 16p×4s on 1.2B)
 python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
 
 # A preset that knows the model, for a tighter selection
@@ -88,18 +88,23 @@ calibration:
   mode: global            # default; one pass over the clean model
 ```
 
-`mode: global` takes about five minutes for a 1.2B model and measured 16.17 dB
-with `gptq` (15.89 dB with `ldlq`) on v1.2b; `mode: sequential` quantizes block
-by block on top of the already quantized prefix, takes about 26 minutes at
-`per_block: 1`, and measured 15.46 dB with `gptq` (14.88 dB with `ldlq`). RTN on
-the same model is 14.96 dB and takes six seconds, which is why the quick start
-above does not calibrate.
-
-On this model `mode: global` is the better mode for both `gptq` and `ldlq`
-(16.17 vs 15.46 dB, 15.89 vs 14.88 dB); sequential LDLQ measures about the same
-as RTN. `gptaq` runs only in sequential — a global pass has no delta.
-[docs/calibration.md](docs/calibration.md) has the numbers, the option table and
-the cost of a bundle.
+After Phases 1–3 optimizations (packed Triton SYRK, shared-input dedup, fused
+Triton GPTQ/LDLQ/GPTAQ kernels, flip-Cholesky, DynamicVRAM and streaming cold
+I/O), a 1.2B model (`anima-turbo-v1.2b`, 16 prompts × 4 steps) takes **~28 s to
+calibrate + ~14 s to quantize** (~4.9 GiB VRAM, ~2.0–4.6 GiB RAM); a 24.8 GiB
+model (`krea2-turbo`, `max_K=16384`) runs RTN in **34 s** (1.7 GiB RAM, 0 MiB
+page cache) and 4-step global LDLQ in **183 s calibrate + 91 s quantize**
+(6.9–9.1 GiB VRAM, ≤25.1 GiB RAM) — fitting 16 GB VRAM / 32 GB RAM machines.
+In the earlier 64-prompt / 8-step baseline (pre-optimization `≤ 13063fc`, 32-sample
+eval on `anima-turbo-v1.2b`), `mode: global` measured 16.17 dB with `gptq` (15.89 dB
+with `ldlq`) against `mode: sequential` (`per_block: 1`) at 15.46 dB (`gptq`) /
+14.88 dB (`ldlq`) and RTN at 14.96 dB. On `flux-2-klein-4b`, sequential GPTQ
+(`per_block: 1`, 4 steps, 63 s, 3.9 GiB VRAM) raises 16-sample SNR from 12.52 to
+15.25 dB and eliminates worst-prompt collapse (min SNR 3.26 → 11.23 dB).
+`gptaq` runs only in sequential — a global pass has no delta.
+[docs/calibration.md](docs/calibration.md) and
+[spec_docs/benchmarks.md](spec_docs/benchmarks.md) have the full A/B speed,
+memory and multi-metric quality tables.
 
 A calibration bundle is format-independent, so a sweep should measure once.
 `--hessian-dir` is a cache: a run reuses the bundle its settings name and
@@ -131,6 +136,7 @@ Only calls the CLI as a subprocess. Form → validation → run-log streaming.
 | `docs/cli.md` | all options, exit codes, examples |
 | `docs/config.md` | config schema, rule matching order, calibration keys |
 | `docs/calibration.md` | the two calibration modes, what they cost, what they measure |
+| `docs/evaluation.md` | how to read quality metrics (LPIPS/DISTS/MS-SSIM, tails, paired win-rates, `w_err`) |
 | `docs/formats.md` | the ten formats, the three reserved names, scale & algorithm |
 | `docs/presets.md` | presets in `configs/` |
 | `spec_docs/01-decisions.md` | confirmed decisions + v2 TODO |
@@ -150,7 +156,7 @@ Manual tools that need a model or GPU. Tests that run without a model are in `te
 | file | purpose |
 |---|---|
 | `tools/compare_weights.py` | T1: comparison against the original in weight/Hessian space |
-| `tools/compare_latents.py` | T2: latent agreement between two checkpoints with the same prompt |
+| `tools/compare_latents.py` | T2: latent & pixel fidelity (SNR/p10/min, var_ratio, LPIPS/DISTS/MS-SSIM, paired win-rates) |
 | `tools/compare_images.py` | image-space comparison (VAE required) |
 | `tools/time_inference.py` | median-of-N inference time after warmup |
 | `tools/check_comfy_load.py` | actually load the output checkpoint with ComfyUI |

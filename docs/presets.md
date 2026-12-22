@@ -47,7 +47,7 @@ and `te_gemma-4-nvfp4` writes `container: metadata`, the older layout.
 | preset | what it does |
 |---|---|
 | `all-int8-convrot.yaml` | Everything int8 with the rotation, RTN. No ComfyUI, no prompts, no Hessian: the fast one, and the one the README starts from. |
-| `all-int8-convrot-ldlq.yaml` | The same selection, quantized with LDLQ after one global calibration pass. About four minutes for a 1.2B model. |
+| `all-int8-convrot-ldlq.yaml` | The same selection, quantized with LDLQ after one global calibration pass (~45 s for 16p×4s on a 1.2B model; ~2 min at 64p). |
 | `all-fp8.yaml` | Everything FP8. The one to reach for when a model is unknown. |
 | `all-mxfp8.yaml` | Everything MXFP8. |
 | `all-nvfp4.yaml` | Everything NVFP4. |
@@ -60,8 +60,9 @@ calibrated presets: gptq 16.17 dB global against 15.46 sequential, ldlq 15.89
 against 14.88 — with the caveat that global calibrates on 64 prompts and the
 sequential arm on 1 per block (`per_block: 1`), so the mode effect is not
 isolated. The older numbers that pinned `sequential` (15.33 against 12.79) came
-from a 254-layer, 16-prompt run and no longer apply; the two Anima presets still
-pin `sequential` and are due a re-check. [calibration.md](calibration.md) has
+from a 254-layer, 16-prompt run and no longer apply; `anima-turbo.yaml` now uses
+`mode: global` (4 steps, 32 prompts), while `anima-base.yaml` still pins
+`sequential` and is due a re-check. [calibration.md](calibration.md) has
 the table and its caveats.
 
 The sequential presets also pin `per_block: 1` explicitly: `per_block` omitted

@@ -1,5 +1,7 @@
 # Why GPTQ and GPTAQ lose to RTN at asym_w4a8_int8
 
+> **Historical study (pre-optimization `≤ 13063fc`).** Root cause and fixes landed before `13063fc` (see `08-format-algorithm-matrix.md` and `11-gptq-hessian-factor.md`). Kept as design provenance.
+
 Static reading of the code plus the numbers in an actual asym_w4a8_int8 checkpoint. No new
 runs. Four mechanisms, ranked by how much they can explain, and one outright bug.
 

@@ -9,7 +9,7 @@ Phase 0  calibrate()
   load_diffusion_model(src, dtype=compute_dtype)  # auto: fp32 ckpt -> fp32, bf16/quant -> bf16
   load_clip(path, CLIPType.<type>)
   encode unique negative and prompts, then unload_clip()  # its VRAM is free for sampling
-  HessianCollector.attach(model)          # forward_pre_hook: packed lower-triangle SYRK + shared-input dedup
+  HessianCollector.attach(model)          # forward_pre_hook (pause_malloc_graph): packed lower-triangle SYRK + shared-input dedup
   for prompt in prompts:
       latent = empty_latent(model, resolution)
       sample(model, positive, negative, latent, steps, seed,   # comfy.sample.sample (inference_mode)
@@ -36,7 +36,13 @@ buffers or the CPU int64 `_lower_index` cache. `max_gb` applies only when accumu
 `gpu_budget` is half the free VRAM, or free VRAM minus a 2 GiB reserve when ComfyUI's
 DynamicVRAM (comfy-aimdo) is on: `ComfyEnv` initializes it the way ComfyUI's `main.py` does
 (`aimdo.init`, `init_devices`, `CoreModelPatcher = ModelPatcherDynamic`, `aimdo_enabled`), so
-the weights are evictable VBAR pages and the accumulators can take their VRAM. Sequential mode
+the weights are evictable VBAR pages and the accumulators can take their VRAM. `hooks._free_vram()`
+adds PyTorch's cached-but-inactive blocks and evictable VBAR pages (`comfy_aimdo.model_vbar.vbars_analyze()`)
+so passes 2..N of multi-pass calibration stay on the GPU instead of falling back to CPU once pass 1
+has faulted VBAR pages into VRAM. Both `HessianCollector` and `NativeCapture` forward pre-hooks wrap
+their body in `comfy.model_prefetch.pause_malloc_graph()` so architectures using `malloc_graph_scope()`
+(e.g. Krea2, Flux3, Qwen-Image-2.1) do not route persistent hook allocations into graph-scoped VBAR
+addresses under `cudaMallocAsync`. Sequential mode
 enables DynamicVRAM (`dynamic=True`) for standard (BF16/FP16/FP32) checkpoints as well:
 `comfy_env.install_quantized_weight` replaces `module.weight` with a new writable `nn.Parameter`,
 refreshes any host-pinned copy (`_pins`), updates force-loaded backups, and clears `_v_signature`
@@ -82,7 +88,7 @@ each step costs two evaluations.
 
 The file name is the cache key: the model half is the checkpoint's first 16 sha256 hex digits for human eyes, and the second half is 12 hex digits of a hash over the checkpoint's bytes, the base set (`arch`: layer names and shapes, plus `BASE_RULES_VERSION` from calibration.py), the text encoder (file and `type`), the prompts and the sampling settings (`steps`, `resolution`, `cfg`, `seed`, `sampler`, `scheduler` and the `negative` prompt) — everything that changes the matrices. `damp`, `max_gb` and `groups` are not in it: they change how the numbers are used, not the numbers. The config's rules, policy and algorithm are not in it either: the base bundle holds every layer a config can ask for without naming a denylisted one (`selection.rejected`: 2-D, inside a block, N >= 8, not denylisted — 280 on Anima). `arch` in the key also means a code change to those default rules — or to `hooks.linear_like`, via the rules version — lands on a new file rather than failing verification against the old one. Layers a config names past the base set — a denylisted one (e.g. `adaln_modulation`) or a named 2-D layer outside an indexed block — go in an overlay file whose name adds a hash of that extra layer set; the overlay must record `extras` and the base key (`base_key`) it was measured for. Only what the config needs is measured: a config whose calibrated rules all resolve to `rtn`/`keep` calibrates nothing, and an extras-only config never touches the base bundle. A base layer the loaded model runs as a non-linear (`hooks.linear_like` false: an embedding or a table) is recorded in `nonlinear`, stays at plain precision and is skipped by the collector; a bundle whose every target is non-linear holds no Hessians, only that record. The filter needs the loaded model, so it covers the calibrated path only: a plain `rtn` run loads no model and reads no bundle.
 
-With a `hessian_dir` the run also keeps a **cumulative** bundle `<model>-<settings_key>[-x<extras>]-cum.safetensors` (the key without the prompts) whose manifest records `prompt_hashes`, the 16-hex hash of every prompt the H sums over (`prompts` then hashes that list, not the texts): a run whose prompts are a multiset superset of the bundle's samples only the missing prompts and rewrites the same file; a run whose prompts are all covered reuses it without measuring. Otherwise the run sums the existing same-settings bundles whose `prompt_hashes` cover disjoint parts of its prompt list (greedy, largest first; a legacy prompt-keyed bundle counts only when its prompt list is a prefix of the run's — the old key formula finds it), samples what is still missing, and writes the cumulative path; two bundles that together cover the list mean no sampling at all, just the sum. Every prompt uses the configured `calibration.seed` (default 39), so its H does not depend on its place in the list: a subset measured alone, appended or summed gives the same H one run over the combined list would give. A cumulative bundle that covers prompts the run does not ask for is left alone (nothing can be subtracted back out of a sum) and the run sums exact bundles into a prompt-keyed file as before; prompt-keyed bundles are never rewritten. Keep a cumulative master in fp32 — an fp16 one is re-rounded on every add and the error grows with the square root of the number of extensions (the extension logs a note when it re-saves one). A merge reads each bundle one layer at a time into one dense fp32 H on the host, so an extension costs the same host RAM as a fresh measurement.
+With a `hessian_dir` the run also keeps a **cumulative** bundle `<model>-<settings_key>[-x<extras>]-cum.safetensors` (the key without the prompts) whose manifest records `prompt_hashes`, the 16-hex hash of every prompt the H sums over (`prompts` then hashes that list, not the texts): a run whose prompts are a multiset superset of the bundle's samples only the missing prompts and rewrites the same file; a run whose prompts are all covered reuses it without measuring. Otherwise the run sums the existing same-settings bundles whose `prompt_hashes` cover disjoint parts of its prompt list (greedy, largest first; a legacy prompt-keyed bundle counts only when its prompt list is a prefix of the run's — the old key formula finds it), samples what is still missing, and writes the cumulative path; two bundles that together cover the list mean no sampling at all, just the sum. Every prompt uses the configured `calibration.seed` (default 39), so its H does not depend on its place in the list: a subset measured alone, appended or summed gives the same H one run over the combined list would give. A cumulative bundle that covers prompts the run does not ask for is left alone (nothing can be subtracted back out of a sum) and the run sums exact bundles into a prompt-keyed file as before; prompt-keyed bundles are never rewritten. Keep a cumulative master in fp32 — an fp16 one is re-rounded on every add and the error grows with the square root of the number of extensions (the extension logs a note when it re-saves one). Merges (`_sum_bundles` / `cumulative.merge`) read and sum 1-D packed lower triangles directly (`~2 × ΣK²` bytes instead of `4 × ΣK²` dense), halving host RAM and avoiding dense `K × K` unpacking on the host.
 
 - H is symmetric, so only the lower triangle is stored. The file becomes exactly half, and is mirrored on load.
 - The BLAS covariance is asymmetric by as much as floating-point noise, so the upper triangle is made by copying the lower
@@ -104,9 +110,9 @@ Older bundles without a `layout` key are read as full-matrix fp32.
 
 ### Group splitting
 
-The accumulation matrix stays resident as dense fp32, so a large bundle is the only point that requires memory.
-At calibration start the pass count is the larger of what the GPU budget (`hooks.gpu_budget`)
-needs for the fp32 accumulators (`ΣK² x 4`) and what `MemAvailable − model size − 2GiB`
+On CUDA with Triton, GPU accumulators store packed lower-triangular `128×128` tiles (`~2 × K²` bytes via `packed_tile_bytes`, falling back to `4 × K²` dense without Triton), and `finish_packed()` streams each layer directly to a 1-D packed triangle on the host.
+At calibration start the pass count is the larger of what the GPU budget (`hooks.gpu_budget`, including evictable VBAR pages under DynamicVRAM)
+needs for the accumulators (`_estimate_gpu_bytes`) and what `MemAvailable − model size − 2GiB`
 needs for the bundle (`ΣK²`, fp16 lower-triangular ≈ K² bytes); groups are split evenly by
 K². The console prints the pass count and the rationale.
 
@@ -152,7 +158,15 @@ for block of 128 columns:
 
 ## Measured (Anima Turbo 1.2B, all 515 layers, 20 prompts × 4 steps, 384px)
 
-Calibration 8.4 min / bundle 13.2GB. Full-model GPTQ 82 s.
+> **Historical study (pre-optimization `≤ 13063fc`, 2026-12-12 ~ 2026-12-16).**
+> The calibration/quantization durations, memory footprints, and per-layer timings in the
+> study sections below were measured before Phases 1–3 (`499d7fd` → `c2942f2` → `40eef68`
+> + `malloc_graph`/VBAR fixes: packed Triton SYRK, shared-input dedup, flip-Cholesky,
+> fused Triton PTQ kernels, streaming cold I/O). See `spec_docs/benchmarks.md`
+> (`2026-12-22` section) for post-optimization timings, VRAM/RAM footprints, and
+> multi-metric (LPIPS/DISTS/MS-SSIM/tail/paired) quality results.
+
+Calibration 8.4 min / bundle 13.2GB. Full-model GPTQ 82 s *(pre-optimization)*.
 
 | variant | NMSE (mean) | median | vs RTN |
 |---|---|---|---|
@@ -246,11 +260,11 @@ and the same layer policy. T2 = final latent vs the original.
 | Phase 1 | 1 layer (fp32-equivalent) + H (K²) + kernel workspace |
 | H cap | `calibration.max_gb` (default 8GB), abort if exceeded — host accumulators only |
 
-## v2
+## v2 (resolved — see `09-todo.md`)
 
-- nvfp4/mxfp8/convrot_w4a4/asym_w4a8_int8 GPTQ: needs a format-specific fixed-scale quantizer (ck takes no scale injection)
-- `auto`: auto-promote sensitive layers by Hessian NMSE
-- Sequential propagation (block mode)
+- ~~nvfp4/mxfp8/convrot_w4a4/asym_w4a8_int8 GPTQ~~ — done (`08-format-algorithm-matrix.md`)
+- ~~`auto`: auto-promote sensitive layers by Hessian NMSE~~ — dropped (`01-decisions.md` #41, `14-keep-list.md`)
+- ~~Sequential propagation (block mode)~~ — done (`calibration.mode: sequential`, DynamicVRAM-enabled in Phase 3)
 
 ## Why 4-bit loses to RTN
 
@@ -312,14 +326,17 @@ from 8 to 4 bits costs about 5.5 dB on its own. It is not what decides whether
 GPTQ pays, though -- at A8 the 8-bit formats gain 2.8-3.9 dB while the 4-bit
 weights lose 2.6-2.7. The activation quantizer is identical across that split.
 
-## Build cost, and which backend runs it
+## Build cost, and which backend runs it *(historical pre-optimization `≤ 13063fc`)*
 
 Every comfy_kitchen op we call resolves to the CUDA backend on this box:
 quantize_w4a8_int8_weight, dequantize_w4a8_int8_weight and
-rotate_int8_convrot_weight all land in comfy_kitchen.backends.cuda. Only the
-one-off ConvRot matrix build asks for eager, and it is cached per K.
+rotate_int8_convrot_weight all land in comfy_kitchen.backends.cuda. ConvRot now
+caches a single `256×256` block (256 KB) via `convrot_block(g)` instead of a
+dense `K × K` matrix per `K`.
 
-Per 2048x2048 layer, GPTQ:
+Per 2048x2048 layer, GPTQ *(pre-Phase 1–2 Python column loop + FP64 Cholesky;
+Phase 1–2 flip-Cholesky + fused Triton block kernels sped full-model LDLQ up
+8.46× end-to-end — see `benchmarks.md` 2026-12-22)*:
 
 | policy | freeze (grid) | rotate + H | GPTQ loop |
 |---|---|---|---|
@@ -339,17 +356,19 @@ actually used. Sequential propagation closes that gap: walk the blocks in model
 order, and for each one collect the Hessian on a model that already holds the
 earlier blocks' quantized weights, quantize it, install the result, move on.
 
-    $P -m ditquant.cli spec_docs/benchmarks/configs/anima-int8convrot.yaml $M $DST --sequential --per-block 1
+    $P -m ditquant.cli spec_docs/benchmarks/configs/anima-int8convrot.yaml $M $DST --mode sequential --per-block 1
 
 `--per-block N` runs N prompts through the sampler per block, rotating the
 window through the prompt file so the blocks do not all see the same caption.
-The install is `dequantize()` written back into the live weight, which keeps the
-weight error the quantizer chose without paying for the activation quantizer on
-every calibration step; the runtime path is unchanged.
+The install replaces `module.weight` with `dequantize()` (updating DynamicVRAM
+pins and invalidating VBAR signatures via `comfy_env.install_quantized_weight`),
+which keeps the weight error the quantizer chose without paying for the
+activation quantizer on every calibration step; the runtime path is unchanged.
 
-Cost is one sampling run per block. At 8 steps and 1024 px that is ~55 s per
-block, so a 28-block model takes ~26 minutes against ~2 minutes for a single
-global pass. `--calibrate-only` plus `--hessian-dir` stays as the reference
+Cost is one sampling run per block *(pre-optimization `≤ 13063fc` at 8 steps and
+1024 px: ~55 s/block, ~26 min for 28 blocks; after Phases 1–3 with DynamicVRAM
+and packed Triton SYRK, 4-step `flux-2-klein-4b` 25 blocks completes in **63 s**
+at 3.9 GiB VRAM)*. `--calibrate-only` plus `--hessian-dir` stays as the reference
 path: it is how you measure what sequential buys.
 
 The bundle we had been using (`anima-full-fp16`) came from 4 steps at 384 px
@@ -496,7 +515,8 @@ watching the layer metric.
 ## Where the time goes, and what a faster loop would have to preserve
 
 Per layer of `blocks.N.self_attn.q_proj` (2048x2048, int8_tensorwise, gptq, measured
-on the calibration box):
+on the calibration box **pre-optimization `≤ 13063fc`** — kept as the baseline that
+motivated Phases 1–2 below):
 
 | step | cost | note |
 |---|---|---|
@@ -702,5 +722,7 @@ forward per block, roughly 15% more build time -- and until that exists gptaq
 should be read as "corrects the drift inside the block", which at α=0.5 it does
 well enough to tie GPTQ.
 
-Cost on the same selection: rtn 4 s, ldlq 101 s, gptq 119 s, gptaq 394 s. Staged
-calibration is 7 forward passes per block instead of 1.
+Pre-optimization (`≤ 13063fc`) build cost on the same selection: rtn 4 s, ldlq 101 s,
+gptq 119 s, gptaq 394 s *(after Phases 1–3, Anima 280-layer RTN is 6 s, LDLQ 14 s,
+GPTQ 16 s — see `spec_docs/benchmarks.md` 2026-12-22)*. Staged calibration is 7
+forward passes per block instead of 1.

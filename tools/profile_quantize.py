@@ -13,9 +13,9 @@ the config. The format and the scale are per-rule, so a config that overrides
 them per rule needs `--layer`: without it only the top-level values are known,
 and the format is inferred when the whole config quantizes one.
 
-The loop is the one that looks suspicious: it is a Python `for` over columns,
-each column a handful of separate torch calls, so it can be dispatch-bound while
-the GPU sits idle. The utilization number is what tells them apart.
+On CUDA the column loop dispatches fused Triton block kernels (set
+`DITQUANT_DISABLE_TRITON=1` to profile the PyTorch per-column fallback);
+the utilization number distinguishes dispatch-bound from compute-bound runs.
 """
 from __future__ import annotations
 

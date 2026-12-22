@@ -1,5 +1,7 @@
 # Why GPTQ lost to RTN: the Hessian factor was the wrong object
 
+> **Historical study (pre-optimization `≤ 13063fc`).** The mathematical derivation and carry findings still hold; `hessian_factor` was later accelerated in Phase 1 (`499d7fd`) with flip-Cholesky + FP32-first/FP64-fallback (`benchmarks.md`, 2026-12-22).
+
 The question was why GPTQ and GPTAQ trail plain round-to-nearest at 4 bits while
 winning at 8, when GPTQ is the standard choice in LLMs. The answer is not about
 DiTs, activation quantization, block size or calibration. It is a one-line

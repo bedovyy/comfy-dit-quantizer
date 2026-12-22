@@ -8,6 +8,7 @@ Install, quick start and the tool list live in the project README:
 | [cli.md](cli.md) | every option, exit codes, examples |
 | [config.md](config.md) | the YAML schema, rule matching, calibration keys |
 | [calibration.md](calibration.md) | the two modes, their cost, and what they measure |
+| [evaluation.md](evaluation.md) | how to read latent, pixel, tail, paired win-rate and build-time metrics |
 | [formats.md](formats.md) | the ten policies, the three reserved names, and what ComfyUI loads |
 | [presets.md](presets.md) | the configs that ship, and how to pick one |
 | `spec_docs/` | why it is built this way, with the measurements behind each choice |

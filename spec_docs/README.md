@@ -20,9 +20,6 @@ Design notes and measurements. The status column says what to trust as current.
 | `13-mixed-speed-gate.md` | study | 4-bit activations speed gate |
 | `14-keep-list.md` | study | automated keep list |
 | `15-stage-inference.md` | active | gptaq dependency-stage inference |
-| `benchmarks.md`, `benchmarks/configs/` | study | configs and results behind the quoted numbers |
+| `benchmarks.md`, `benchmarks/configs/` | active + studies | configs and results behind the quoted numbers (incl. 2026-12-22 Phase 1–3 A/B) |
 
-"study" files are records of what was measured at the time; their numbers are
-not updated when the code changes. "active" files describe the current tree and
-are kept in sync with it. `05-paper-deltas.md` and `05-testing.md` both use the
-number 05; the numbers stay as they are so existing links keep working.
+"study" files (`06`, `07`, `10`–`14`, plus pre-2026-12-22 sections of `04-ptq.md` and `benchmarks.md`) are historical records measured on pre-optimization commits (`≤ 13063fc`) before Phases 1–3 (`499d7fd` → `c2942f2` → `40eef68` + `malloc_graph`/VBAR fixes); their build timings, memory footprints and single-metric SNR tables are kept intact as provenance and are not retroactively rewritten. "active" files describe the current tree and are kept in sync with it. `05-paper-deltas.md` and `05-testing.md` both use the number 05; the numbers stay as they are so existing links keep working.

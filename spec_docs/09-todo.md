@@ -60,6 +60,16 @@ rather than at the repo root so the decisions and the work left are read togethe
       on the same two rules. `_ROOT_ALIASES` is gone -- names resolve by suffix
       plus weight shape against the loaded model, which is what Anima's
       `llm_adapter.blocks.N` twin names needed
+- [x] Real-model A/B validation, `malloc_graph`/DynamicVRAM multi-pass fixes, and evaluation metrics
+      upgrade (`hooks.py`, `calibration.py`, `tools/compare_latents.py`, `ditquant/metrics.py`,
+      `spec_docs/benchmarks.md`):
+      wrapped `HessianCollector` and `NativeCapture` hooks in `comfy.model_prefetch.pause_malloc_graph()`
+      so `malloc_graph_scope` architectures (Krea2, Flux3, Qwen-Image-2.1, etc.) run cleanly under
+      `cudaMallocAsync`; counted evictable `comfy-aimdo` VBAR pages (`vbars_analyze()`) and reusable
+      PyTorch cache in `hooks._free_vram()` so multi-pass DynamicVRAM calibration keeps passes 2..N on
+      GPU; upgraded `compare_latents.py` with tail stability (`snr_p10`, `snr_min`, `var_ratio`,
+      `px_lpips_max`, `px_dists_max`, `px_ms_ssim_min`) and paired head-to-head prompt win-rates
+      (`compute_pairwise`), plus `mean_w_err`/`max_w_err` in `ditquant/metrics.py` summary.
 - [x] Phase 3 streaming I/O, cold page eviction, and sequential-mode memory optimizations
       (`streaming.py`, `checkpoint.py`, `source.py`, `hessian.py`, `hooks.py`, `sequential.py`, `comfy_env.py`, `pipeline.py`):
       `StreamingSafetensorsWriter` (pre-reserved padded header, bounded background writer thread,

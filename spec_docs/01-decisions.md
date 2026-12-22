@@ -9,7 +9,7 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 1 | input = original ComfyUI checkpoint, output = a single safetensors loaded as-is by ComfyUI |
 | 2 | No output sharding (ComfyUI `load_torch_file` loads the entire single file) |
 | 3 | MoE/3D tensors excluded — quantize only 2D weights, keep the rest as originals |
-| 4 | Streaming: read the input one tensor at a time, accumulate the output in a dict, save once at the end |
+| 4 | Streaming cold I/O: read source weights and Hessian bundles via `ColdSafetensorsReader` (offset reads + `POSIX_FADV_DONTNEED`, direct Disk→GPU DMA via `comfy_aimdo` or a single pinned staging buffer) and stream quantized outputs directly to disk via `StreamingSafetensorsWriter` (pre-reserved header, bounded background writer thread, atomic rename) — neither input nor output accumulates in Host RAM or Linux page cache |
 | 5 | VRAM: split Phase 0 (calibration) and Phase 1 (quantization) with an unload between them; Phase 1 keeps only one layer on the GPU |
 | 6 | `dequantize()` uses the original dtype. fp32 only inside metric-computation chunks |
 
@@ -52,7 +52,7 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 
 | # | Decision |
 |---|---|
-| 27 | Calibration accepts bf16/fp16 originals only; anything else errors, bypassable with `--requantize` |
+| 27 | Calibration accepts bf16/fp16/fp32 originals (FP32 preserved by default via `compute_dtype: auto`/`fp32`, or downcast with a warning under `bf16`); already-quantized sources error unless `--requantize` is passed |
 | 28 | Calibration uses `sys.path` insertion + `comfy.sample.sample()` without modifying ComfyUI code |
 | 29 | CLIP path/type are specified in the config; a `--detect-clip` that only suggests was planned and never built |
 | 30 | Hessian bundles are format-independent → content-addressed cache, skip Phase 0 on a key hit (`--hessian-dir`) |
@@ -63,9 +63,9 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 35 | `tests/` holds unit tests that run without a model; `tools/` holds tools that need a model/GPU |
 | 36 | Hessian bundles are lower-triangular + fp16 by default (switch with `--hessian-dtype fp32`); bf16 excluded for poor tail quality |
 | 37 | pinv fallback is forbidden on Cholesky failure — retry with damping raised 10x at a time, and error if it still fails |
-| 38 | Calibration group splitting is automatic (`ΣK²` vs available RAM), forced with `-g N`. Results are bit-identical |
+| 38 | Calibration group splitting is automatic (`packed_tile_bytes` `~2×K²` on Triton or `4×K²` fallback vs `hooks.gpu_budget`, which counts evictable `comfy-aimdo` VBAR pages, and bundle size vs available host RAM), forced with `-g N`. Results are bit-identical |
 | 39 | T2 results are viewed in the WebUI; no separate HTML report, the tools emit only JSON + PNG |
-| 40 | T2 sample inputs are `webui/samples/*.json` (clip/vae/samples); metrics cover the latent space only |
+| 40 | T2 sample inputs are `webui/samples/*.json` (clip/vae/samples); `compare_latents.py` reports latent metrics (`snr_db`, `snr_p10`, `snr_min`, `cos`, `var_ratio`, etc.), optional VAE-decoded pixel metrics (`psnr`, `ssim`, `ms_ssim`/`ms_min`, `lpips`/`lpips_max`, `dists`/`dists_max`), and paired head-to-head prompt win-rates |
 | 41 | **mixed precision automation dropped.** Sensitivity depends on the model structure, so a universal automatic choice is not viable. Layer error rankings are unrelated to end-to-end results (`13`, `14`), and per-class sensitivity tables must be re-measured for every structure. Provided only via per-model presets (`configs/*.yaml`) |
 
 ## v2 TODO
@@ -75,7 +75,7 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 3. ~~Sequential propagation (block mode) calibration~~ — done (`calibration.mode: sequential`, decision 32)
 4. ~~T2 latent evaluation harness (`tools/compare_latents.py`)~~ — done
 5. int8 K-blockwise scales — requires adding ComfyUI/ck formats first
-6. Re-measure after the review fixes: LDLQ `actorder` (permutation direction corrected) and the nvfp4 algorithm rows of `08`
+6. ~~Re-measure after the review fixes: LDLQ `actorder` (permutation direction corrected) and the nvfp4 algorithm rows of `08`~~ — done (`benchmarks.md`, 2026-12-20)
 
 Done: 6 lower-triangular + fp16 (decision 36) · 7 group splitting (decision 38) · 8 lazy load (no measured gain, reverted)
 
@@ -84,3 +84,11 @@ Done: 6 lower-triangular + fp16 (decision 36) · 7 group splitting (decision 38)
 | # | Decision |
 |---|---|
 | 42 | Policy names equal the `comfy_quant` format strings (`w3a8_int8`, `asym_w4a8_int8`, `w5a8_int8`, `w6a8_int8`, `convrot_w4a4`, `int8_tensorwise`). Sizes that used to be module constants (`group_size`, `convrot_groupsize`) and the int8 `per_channel`/`convrot` switches are experimental rule options; the defaults are the measured configuration and only `spec_docs` mentions them |
+
+## Consumer-hardware target, FP32 safety & multi-metric evaluation (2026-12-22)
+
+| # | Decision |
+|---|---|
+| 43 | Target hardware floor is consumer ≥16 GB VRAM / 32 GB host RAM: achieved via Phases 1–3 (`cudaMallocAsync`, `comfy-aimdo` DynamicVRAM with `pause_malloc_graph` around hooks and `vbars_analyze()` multi-pass accounting, packed Triton SYRK + CoD dedup, flip-Cholesky + fused Triton PTQ kernels, and streaming cold I/O). Verified up to 24.76 GiB `max_K=16384` (`krea2-turbo`) |
+| 44 | FP32 checkpoints and FP32 layers are preserved by default (`calibration.compute_dtype: auto`): BF16/FP16 layers use fast FP32 Cholesky (with FP64 fallback), while FP32 layers stay in FP32/FP64 (IEEE FP32 SYRK + FP64 factorization); explicit `compute_dtype: bf16` downcasts with a stderr warning |
+| 45 | Quantization quality is judged by multi-metric fidelity rather than mean latent SNR alone: perceptual pixel metrics (`LPIPS`, `DISTS`, `MS-SSIM`), worst-case tail metrics (`snr_p10`, `snr_min`, `lpips_max`, `dists_max`, `ms_min`), `var_ratio`, paired prompt win-rates (`compare_latents.py`), and Hessian-weighted layer error (`mean_w_err`/`max_w_err` in `ditquant/metrics.py`) |

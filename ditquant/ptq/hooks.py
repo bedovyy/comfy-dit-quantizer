@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import sys
 import weakref
 
@@ -141,7 +141,47 @@ def _free_vram() -> int | None:
         free, _ = torch.cuda.mem_get_info()
     except RuntimeError:  # no current device
         return None
+    # Count PyTorch's cached-but-inactive blocks (immediately reusable).
+    try:
+        stats = torch.cuda.memory_stats()
+        free += max(
+            0,
+            int(stats.get("reserved_bytes.all.current", 0))
+            - int(stats.get("active_bytes.all.current", 0)),
+        )
+    except Exception:
+        pass
+    # Under DynamicVRAM, resident VBAR pages are evictable on demand; count them
+    # as available just like ComfyUI's `ModelPatcherDynamic.get_free_memory()`.
+    # Without this, pass 2..N of a multi-pass calibration sees VRAM occupied by
+    # pass 1's VBAR pages and silently falls back to CPU.
+    if _dynamic_vram():
+        try:
+            import comfy_aimdo.model_vbar as mv
+
+            free += int(mv.vbars_analyze(torch.cuda.current_device()))
+        except Exception:
+            pass
     return free
+
+
+def _pause_malloc_graph():
+    """Pause ComfyUI's aimdo malloc_graph while a calibration hook allocates.
+
+    Newer ComfyUI architectures (Krea2, Flux3, Qwen-Image-2.1, etc.) run
+    `forward()` inside `comfy.model_prefetch.malloc_graph_scope()`. Under
+    `backend:cudaMallocAsync`, `comfy-aimdo` intercepts `cuMemAllocAsync` in
+    that scope and returns graph-scoped virtual addresses. Persistent tensors
+    allocated inside a hook (lazy Hessian buffers, dedup probes, SYRK scratch)
+    outlive the scope and would abort `cuMemFreeAsync` with
+    `CUDA_ERROR_INVALID_VALUE` unless the graph is paused.
+    """
+    try:
+        import comfy.model_prefetch as mp
+    except Exception:
+        return nullcontext()
+    pause = getattr(mp, "pause_malloc_graph", None)
+    return pause() if callable(pause) else nullcontext()
 
 
 def gpu_budget(reserve: int = 0) -> int | None:
@@ -251,46 +291,47 @@ class NativeCapture:
             raw_x = args[0]
             if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want:
                 return
-            x = _flatten(raw_x.detach())
-            sig = _input_sig(raw_x)
+            with _pause_malloc_graph():
+                x = _flatten(raw_x.detach())
+                sig = _input_sig(raw_x)
 
-            # Reuse host copy if an earlier layer in this step saw the exact same live input.
-            for rid, (cref, csig, cprobe, cached_cpu) in list(reversed(self._recent.items())):
-                if cref() is None:
-                    self._recent.pop(rid, None)
-                    continue
-                if _sig_matches(x, sig, csig, cprobe):
-                    self.out[name].append(cached_cpu)
-                    return
+                # Reuse host copy if an earlier layer in this step saw the exact same live input.
+                for rid, (cref, csig, cprobe, cached_cpu) in list(reversed(self._recent.items())):
+                    if cref() is None:
+                        self._recent.pop(rid, None)
+                        continue
+                    if _sig_matches(x, sig, csig, cprobe):
+                        self.out[name].append(cached_cpu)
+                        return
 
-            # Keep native bf16/fp16/fp32 dtype (upcast to fp32 happens on GPU during dXXT).
-            # `copy=True` guarantees CPU activations aren't aliased if mutated in-place.
-            if x.dtype in (torch.bfloat16, torch.float16, torch.float32):
-                t = x.to("cpu", copy=True)
-            else:
-                t = x.to("cpu", torch.float32, copy=True)
-            self.bytes += t.numel() * t.element_size()
-            if self.max_bytes is not None and self.bytes > self.max_bytes:
-                from ..config import ConfigError
+                # Keep native bf16/fp16/fp32 dtype (upcast to fp32 happens on GPU during dXXT).
+                # `copy=True` guarantees CPU activations aren't aliased if mutated in-place.
+                if x.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                    t = x.to("cpu", copy=True)
+                else:
+                    t = x.to("cpu", torch.float32, copy=True)
+                self.bytes += t.numel() * t.element_size()
+                if self.max_bytes is not None and self.bytes > self.max_bytes:
+                    from ..config import ConfigError
 
-                raise ConfigError(
-                    f"gptaq's native capture passed its host-RAM cap "
-                    f"({self.max_bytes / 2**30:.1f} GiB): it holds per_block x steps "
-                    f"inputs for every unique activation in the block. Lower "
-                    f"calibration.sequential.per_block (1 is the measured setting) "
-                    f"or raise calibration.max_gb."
-                )
-            self.out[name].append(t)
-            try:
-                ref = weakref.ref(raw_x)
-            except TypeError:
-                ref = None
-            if ref is not None:
-                probe = _tensor_probe(x) if sig[4] is None else None
-                self._recent[id(raw_x)] = (ref, sig, probe, t)
-                self._recent.move_to_end(id(raw_x))
-                while len(self._recent) > 4:
-                    self._recent.popitem(last=False)
+                    raise ConfigError(
+                        f"gptaq's native capture passed its host-RAM cap "
+                        f"({self.max_bytes / 2**30:.1f} GiB): it holds per_block x steps "
+                        f"inputs for every unique activation in the block. Lower "
+                        f"calibration.sequential.per_block (1 is the measured setting) "
+                        f"or raise calibration.max_gb."
+                    )
+                self.out[name].append(t)
+                try:
+                    ref = weakref.ref(raw_x)
+                except TypeError:
+                    ref = None
+                if ref is not None:
+                    probe = _tensor_probe(x) if sig[4] is None else None
+                    self._recent[id(raw_x)] = (ref, sig, probe, t)
+                    self._recent.move_to_end(id(raw_x))
+                    while len(self._recent) > 4:
+                        self._recent.popitem(last=False)
 
         return hook
 
@@ -467,60 +508,61 @@ class HessianCollector:
             raw_x = args[0]
             if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want:
                 return
-            x = _flatten(raw_x.detach())
+            with _pause_malloc_graph():
+                x = _flatten(raw_x.detach())
 
-            # Fast path: shared-input dedup + packed-tile SYRK (when no native delta)
-            if D is None and not self.delta_only:
-                tracker = self._tracker
-                if tracker is not None:
-                    deduped, sig = tracker.try_dedup(
-                        name, raw_x, x, self.H, self.tokens, self._accum_h
-                    )
-                    if deduped:
+                # Fast path: shared-input dedup + packed-tile SYRK (when no native delta)
+                if D is None and not self.delta_only:
+                    tracker = self._tracker
+                    if tracker is not None:
+                        deduped, sig = tracker.try_dedup(
+                            name, raw_x, x, self.H, self.tokens, self._accum_h
+                        )
+                        if deduped:
+                            return
+                        if name not in self.H:
+                            self.H[name] = self._alloc_h(name)
+                        self._accum_h(name, x, alpha=1.0)
+                        self.tokens[name] += x.shape[0]
+                        tracker.record_owner(name, raw_x, x, sig, x.shape[0], self.tokens[name])
                         return
-                    if name not in self.H:
-                        self.H[name] = self._alloc_h(name)
+
                     self._accum_h(name, x, alpha=1.0)
                     self.tokens[name] += x.shape[0]
-                    tracker.record_owner(name, raw_x, x, sig, x.shape[0], self.tokens[name])
                     return
 
-                self._accum_h(name, x, alpha=1.0)
-                self.tokens[name] += x.shape[0]
-                return
-
-            # GPTAQ path (with native reference inputs for dXXT)
-            nat = None
-            if D is not None:
-                captured = self.native.get(name) or []
-                idx = self._calls[name]
-                self._calls[name] = idx + 1
-                if idx < len(captured):
-                    nat = captured[idx].to(x.device, torch.float32)
-                    if nat.shape != x.shape:
-                        nat = None  # token counts differ; skip the correction
-            if not self.delta_only and self._is_packed[name]:
-                self._accum_h(name, x, alpha=1.0)
-            use_tf32 = (not host) and (x.dtype != torch.float32 or self.compute_dtype == "bf16")
-            ctx = _tf32(self.device) if use_tf32 else _tf32(torch.device("cpu"))
-            H = self.H[name]
-            with ctx:
-                for a in range(0, x.shape[0], step):
-                    part = x[a : a + step].float()
-                    if not self.delta_only and not self._is_packed[name]:
-                        if host:
-                            H.add_((part.T @ part).cpu())
-                        else:
-                            H.addmm_(part.T, part)
-                    if nat is not None and D is not None:
-                        ref = nat[a : a + step]
-                        if ref.shape[0] == part.shape[0]:
-                            diff = ref - part
+                # GPTAQ path (with native reference inputs for dXXT)
+                nat = None
+                if D is not None:
+                    captured = self.native.get(name) or []
+                    idx = self._calls[name]
+                    self._calls[name] = idx + 1
+                    if idx < len(captured):
+                        nat = captured[idx].to(x.device, torch.float32)
+                        if nat.shape != x.shape:
+                            nat = None  # token counts differ; skip the correction
+                if not self.delta_only and self._is_packed[name]:
+                    self._accum_h(name, x, alpha=1.0)
+                use_tf32 = (not host) and (x.dtype != torch.float32 or self.compute_dtype == "bf16")
+                ctx = _tf32(self.device) if use_tf32 else _tf32(torch.device("cpu"))
+                H = self.H[name]
+                with ctx:
+                    for a in range(0, x.shape[0], step):
+                        part = x[a : a + step].float()
+                        if not self.delta_only and not self._is_packed[name]:
                             if host:
-                                D.add_((diff.T @ part).cpu())
+                                H.add_((part.T @ part).cpu())
                             else:
-                                D.addmm_(diff.T, part)
-            self.tokens[name] += x.shape[0]
+                                H.addmm_(part.T, part)
+                        if nat is not None and D is not None:
+                            ref = nat[a : a + step]
+                            if ref.shape[0] == part.shape[0]:
+                                diff = ref - part
+                                if host:
+                                    D.add_((diff.T @ part).cpu())
+                                else:
+                                    D.addmm_(diff.T, part)
+                self.tokens[name] += x.shape[0]
 
         return hook
 

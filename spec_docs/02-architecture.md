@@ -46,7 +46,7 @@ ditquant/
 webui/server.py        stdlib HTTP + SSE, invokes only the CLI
 webui/index.html       single-file UI
 tools/compare_weights.py   T1: weight-space comparison (model required)
-tools/compare_latents.py   T2: latent agreement
+tools/compare_latents.py   T2: latent + pixel fidelity (SNR/p10/min, var_ratio, LPIPS/DISTS/MS-SSIM tails, paired win-rates)
 tools/time_inference.py    median-of-N inference time
 tools/check_comfy_load.py  verify actual ComfyUI load
 tools/check_matrix.py      format x algorithm x scale on a small tensor (GPU)

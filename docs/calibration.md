@@ -24,18 +24,21 @@ read the same variable.
 
 `calibration.mode` decides how the Hessians are collected.
 
-| mode | what it does | time, 1.2B on a 5090 | int8_tensorwise + ldlq, final-step SNR |
+| mode | what it does | time, 1.2B on a 5090 (Phase 1–3 / pre-opt `13063fc`) | int8_tensorwise + ldlq, final-step SNR (pre-opt 64p×8s, 32-sample eval) |
 |---|---|---|---|
-| `rtn` | no calibration: per-row scales, no second moments | 6 s | 14.96 dB |
-| `global` (default) | one pass over the clean model, all layers at once | 5.3 min calibrate + 1.4 min quantize | 15.89 dB |
-| `sequential` | one pass per block, on a model that already holds the earlier quantized blocks | ~26 min at `per_block: 1` (×N with all N prompts, the default) | 14.88 dB |
+| `rtn` | no calibration: per-row scales, no second moments | **6 s** (1.2 GiB RAM, 0 MiB cache) | 14.96 dB |
+| `global` (default) | one pass over the clean model, all layers at once | **28 s cal + 14 s quantize** (16p×4s, 4.9 GiB VRAM) · *(pre-opt `13063fc` 64p×8s: 5.3 min cal + 1.4 min quantize)* | 15.89 dB *(16p×4s Phase 1–3: 15.00 dB mean / 11.70 p10, LPIPS 0.0907)* |
+| `sequential` | one pass per block, on a model that already holds the earlier quantized blocks | **~1 min** at `per_block: 1`, 4 steps (e.g. `flux2-klein-4b` 63 s, 3.9 GiB VRAM) · *(pre-opt `13063fc` 8 steps: ~26 min at `per_block: 1`)* | 14.88 dB |
 
-Measured on anima-turbo-v1.2b, the 280-layer catch-all selection, 64 calibration
-prompts at 1024 px, against the unquantized model on 32 held-out prompts: same
-selection, same prompts, same text encoder, the algorithm and mode the only
-differences. Earlier runs on a 254-layer selection and a 16-prompt bundle landed
-in a different order (global 16.71, sequential 16.57, rtn 14.55) and do not carry
-over. Details and the per-prompt spread are in
+Quality column above (64p×8s, 32-sample eval) is the historical pre-optimization
+baseline (`≤ 13063fc`) on `anima-turbo-v1.2b` (280-layer catch-all selection);
+post-optimization A/B timings, memory footprints and 16-sample multi-metric
+comparisons (SNR/p10/min, LPIPS, DISTS, MS-SSIM, paired win-rates across
+`anima-turbo-v1.2b`, `flux-2-klein-4b` and `krea2-turbo`) are in
+[spec_docs/benchmarks.md](../spec_docs/benchmarks.md). Earlier runs on a
+254-layer selection and a 16-prompt bundle landed in a different order (global
+16.71, sequential 16.57, rtn 14.55) and do not carry over. Details and the
+per-prompt spread are in
 [spec_docs/04-ptq.md](../spec_docs/04-ptq.md#what-sequential-buys-on-32-danbooru-prompts).
 
 **Mode comparison needs matched prompts and noise.** Every calibration prompt
@@ -62,7 +65,9 @@ What the three numbers actually say, since the means hide it:
   Whatever sequential buys, it is not visible at 280 layers.
 - Per-layer error disagrees with sample quality: sequential scored slightly
   better on the layers (mean SQNR 39.20 vs 39.09 dB) and worse on the samples.
-  Judge a mode by what it renders.
+  Judge a mode by what it renders — see [evaluation.md](evaluation.md) for how
+  to read perceptual (`LPIPS`/`DISTS`/`MS-SSIM`), tail (`snr_p10`/`snr_min`),
+  and paired win-rate metrics.
 
 **`gptq` and `mode: global`.** On the 280-layer selection with 64 prompts, global
 gptq measures 16.17 dB against 15.46 sequential — the best int8 arm measured so
@@ -111,13 +116,16 @@ inputs. `X_ref` is the block's entry input, not the full-precision model's
 input, so the delta covers drift *inside* the block and not the error the block
 inherited from quantized upstream layers — narrower than the paper, which
 measures against full-precision inputs, because keeping those for 280 layers
-would take tens of GB. The reference is kept in fp32, so the delta carries full
-single-precision digits. `calibration.actorder` does not apply to `gptaq`: the
+would take tens of GB. The reference is stored on the host in its native activation
+dtype (BF16/FP16 stays 2 B/elem, FP32 stays 4 B/elem; shared inputs like Q/K/V
+and gate/up share one host copy via weakrefs) and upcast to FP32 on the GPU when
+forming `dXXT`, so the delta carries full single-precision digits at ~65–70% less
+host RAM. `calibration.actorder` does not apply to `gptaq`: the
 correction has no column permutation. What it cannot recover is the error the
 block inherited from quantized upstream layers, and a block quantized in one
 stage has a zero delta (`gptaq` is then plain `gptq`); the pipeline warns in
-both cases. The capture holds `per_block x steps` fp32 inputs per layer of the
-block on the host, so `calibration.max_gb` caps it and the run stops with a
+both cases. The capture holds `per_block x steps` unique activations per block
+on the host, so `calibration.max_gb` caps it and the run stops with a
 clear error asking for a lower `per_block`.
 
 **Stages are inferred, not hardcoded.** A block is quantized stage by stage so
@@ -179,11 +187,12 @@ calibration:
 python quantize.py my.yaml model.safetensors out.safetensors
 ```
 
-That is the whole thing: one pass over the model, then the quantization. On
-anima-turbo-v1.2b with the bundled 64 prompts at 1024 px the two halves took
-315 s and 86 s. That was measured at `cfg: 1.0`, the calibration setting then;
-at the `cfg: 5.0` default the sampler also runs the unconditional pass, so
-expect roughly twice the model evaluations.
+That is the whole thing: one pass over the model, then the quantization. After
+Phases 1–3 optimizations, `anima-turbo-v1.2b` at 16 prompts × 4 steps (`cfg: 1.0`,
+1024 px) takes **28 s to calibrate + 14 s to quantize** (~2 min total at 64
+prompts × 4 steps). *(Historical pre-optimization `13063fc` timing for 64 prompts
+× 8 steps at `cfg: 1.0` was 315 s + 86 s.)* At the `cfg: 5.0` default the sampler
+also runs the unconditional pass, so expect roughly twice the model evaluations.
 
 ## A config that picks everything
 
@@ -323,10 +332,10 @@ already-quantized prefix, so its Hessians describe that run and nothing else.
 
 | | |
 |---|---|
-| time | ~5 min global, ~26 min sequential at `per_block: 1` for a 1.2B model on a 5090 with the bundled 64 prompts at 1024 px (measured at `cfg: 1.0`); sequential with `per_block` omitted (all 64 prompts per block) is about 64x that. Global scales with `prompts x steps x resolution`, sequential with `blocks x per_block x steps x resolution`; `cfg` above 1 roughly doubles the model evaluations per step, since the unconditional pass runs too. An overlay costs one more global pass for its extras. |
+| time | After Phases 1–3 on a 5090 at 1024 px (`cfg: 1.0`): **~28 s cal + ~14 s quantize** for `anima-turbo-v1.2b` (16p×4s global; ~1.5–2 min at 64p×4s), **~63 s** for `flux-2-klein-4b` sequential (`per_block: 1`, 4 steps, DynamicVRAM), and **~183 s cal + ~91 s quantize** for 24.8 GiB `krea2-turbo` (8p×4s global, `-g 4`). *(Pre-optimization `13063fc` timings for 1.2B at 64p×8s were ~5 min global and ~26 min sequential at `per_block: 1`.)* Sequential with `per_block` omitted (all N prompts per block) scales by ~N×. Global scales with `prompts x steps x resolution`, sequential with `blocks x per_block x steps x resolution`; `cfg` above 1 roughly doubles the model evaluations per step, since the unconditional pass runs too. An overlay costs one more global pass for its extras. |
 | disk | the bundle is one lower-triangular matrix per layer, `~in_features²` bytes at `hessian_dtype: fp16` (`K(K+1)/2 × 2` bytes). An int8 build of a 1.2B model is 3.1 GB; `fp32` doubles it (`~2 × in_features²` bytes). Each distinct set of calibration settings keeps its own file — the prompt-keyed one and, once prompts are added to a set, one cumulative file (`-cum`) beside it, whatever the prompt count. An overlay adds only its extras (Anima's 168 adaLN layers: ~0.36 GB). |
 | RAM | Output checkpoints stream straight to disk via `StreamingSafetensorsWriter` (pre-reserved padded header + bounded background writer thread, atomic rename on finish), and `Source`/`Bundle` use `ColdSafetensorsReader` (offset reads + `POSIX_FADV_DONTNEED`, plus `comfy_aimdo.host_buffer.read_file_to_device(..., mark_cold=True)` or a single reusable pinned staging buffer on CUDA) so neither the source checkpoint, the Hessian bundle, nor the output checkpoint accumulates in Host RAM or Linux page cache. Global calibration calls `finish_packed()` layer by layer straight from GPU to compact 1-D lower triangles (`~1 × ΣK²` bytes in fp16, `~2 × ΣK²` in fp32), and GPU `Bundle.get_on_device()` unpacks directly on CUDA without caching the CPU int64 `_lower_index` table. In sequential GPTAQ mode, `NativeCapture` keeps activations in their native dtype (BF16/FP16 stays 2 B/elem; FP32 stays 4 B/elem) and deduplicates shared inputs (Q/K/V, gate/up), cutting capture RAM by ~65–70% with bit-exact deltas. `max_gb` (8 by default) caps host accumulators and `NativeCapture`. |
-| VRAM | Entry points configure `PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync` before importing torch (unless already configured) so `comfy-aimdo` sees freed VRAM directly. In calibration, Triton packed lower-triangle SYRK stores only the lower-triangular `128×128` tiles (`~2 × K²` bytes instead of `4 × K²`) with zero temporary FP32 activation cast for BF16/FP16 inputs (FP32 activations preserve IEEE FP32 under `compute_dtype: auto`/`fp32`), and Copy-on-Divergence shared-input deduplication shares one accumulator across layers receiving the same activation (Q/K/V, gate/up), cutting calibration VRAM and SYRK work by ~30–40%. The accumulators live on the GPU when they fit `hooks.gpu_budget` (`ComfyEnv` enables DynamicVRAM/aimdo and `ComfyEnv.unload()` clears aimdo cast buffers, prefetch queues, dynamic pin flags and VBAR watermark limits between phases). Sequential mode enables DynamicVRAM for standard (BF16/FP16/FP32) checkpoints too by replacing `module.weight` and invalidating VBAR/pinned caches instead of mutating read-only safetensors mmaps in place (already-quantized `--requantize` runs keep `dynamic=False`). The text encoder is unloaded after the prompts are encoded. In Phase 1, flip-Cholesky with in-place `solve_triangular` keeps peak factorization VRAM around `~13–20 × K²` bytes in FP32 (`~24–28 × K²` in FP64), keeping 16 GB VRAM / 32 GB RAM machines within budget even at `K=8192–16384`. |
+| VRAM | Entry points configure `PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync` before importing torch (unless already configured) so `comfy-aimdo` sees freed VRAM directly. In calibration, Triton packed lower-triangle SYRK stores only the lower-triangular `128×128` tiles (`~2 × K²` bytes instead of `4 × K²`) with zero temporary FP32 activation cast for BF16/FP16 inputs (FP32 activations preserve IEEE FP32 under `compute_dtype: auto`/`fp32`), and Copy-on-Divergence shared-input deduplication shares one accumulator across layers receiving the same activation (Q/K/V, gate/up), cutting calibration VRAM and SYRK work by ~30–40%. Forward pre-hooks pause ComfyUI's `comfy.model_prefetch.malloc_graph` around hook allocations so architectures using `malloc_graph_scope()` (e.g. Krea2, Flux3, Qwen-Image-2.1) stay safe under `cudaMallocAsync`. The accumulators live on the GPU when they fit `hooks.gpu_budget` (`hooks._free_vram()` counts PyTorch's cached-but-inactive blocks and evictable `comfy-aimdo` VBAR pages via `vbars_analyze()` so passes 2..N of multi-pass DynamicVRAM calibration stay on GPU; `ComfyEnv.unload()` clears aimdo cast buffers, prefetch queues, dynamic pin flags and VBAR watermark limits between phases). Sequential mode enables DynamicVRAM for standard (BF16/FP16/FP32) checkpoints too by replacing `module.weight` and invalidating VBAR/pinned caches instead of mutating read-only safetensors mmaps in place (already-quantized `--requantize` runs keep `dynamic=False`). The text encoder is unloaded after the prompts are encoded. In Phase 1, flip-Cholesky with in-place `solve_triangular` keeps peak factorization VRAM around `~13–20 × K²` bytes in FP32 (`~24–28 × K²` in FP64), keeping 16 GB VRAM / 32 GB RAM machines within budget even at `K=8192–16384`. |
 
 Without `hessian_dir` the bundle goes to a temporary directory and is deleted
 when the run ends: fine for a one-off, wasteful for a sweep.

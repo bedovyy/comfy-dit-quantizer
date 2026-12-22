@@ -1,5 +1,7 @@
 # 13. Mixed precision: measured, and stopped
 
+> **Historical study (pre-optimization `≤ 13063fc`).** Inference speed-gate conclusion (4-bit activations slower than int8 on ComfyUI/comfy_kitchen) remains valid; build timings predate Phases 1–3 (`benchmarks.md`, 2026-12-22).
+
 `06-mixed-plan.md` proposed w4a4 + int8 layers as a way to buy speed at some
 quality cost, and flagged the central risk itself: *"a byte-count argument is not
 a speed argument"*. This document records the measurement that settles it.

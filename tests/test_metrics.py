@@ -94,3 +94,18 @@ def test_measure_reports_w_err_when_a_hessian_is_given():
     m = measure(W, W + 0.01, 8.0, X.T @ X)
     assert m.w_err > 0
     assert "w_err=" in m.row()
+
+
+def test_summary_includes_w_err_only_when_calibrated():
+    from ditquant.metrics import summary
+
+    torch.manual_seed(0)
+    X = torch.randn(16, 8)
+    W = torch.randn(4, 8)
+    rtn_m = measure(W, W + 0.01, 8.0)
+    cal_m = measure(W, W + 0.01, 8.0, X.T @ X)
+
+    rtn_s = summary([("l0", rtn_m)])
+    cal_s = summary([("l0", cal_m)])
+    assert "w_err" not in rtn_s
+    assert "mean_w_err=" in cal_s and "max_w_err=" in cal_s
