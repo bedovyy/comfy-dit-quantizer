@@ -74,15 +74,16 @@ def _case(shape, seed=0):
 
 def _cfg(args) -> types.SimpleNamespace:
     """The pipeline's calibration defaults, with the matrix flags on top."""
-    from ditquant.config import CALIBRATION_DEFAULTS
-
     return types.SimpleNamespace(
         calibration={
-            **CALIBRATION_DEFAULTS,
-            "carry": bool(args.carry),
-            "actorder": bool(args.actorder),
-            "alpha": float(args.alpha),
-            "refit_channel": bool(args.refit_channel),
+            "ptq": {
+                "carry": bool(args.carry),
+                "actorder": bool(args.actorder),
+                "refit_channel": bool(args.refit_channel),
+            },
+            "gptaq": {
+                "alpha": float(args.alpha),
+            },
         }
     )
 
@@ -233,14 +234,14 @@ def main(argv=None) -> int:
     p.add_argument("--rot", help="none|convrot (default all)")
     p.add_argument("--shape", default=f"{DEFAULT_SHAPE[0]},{DEFAULT_SHAPE[1]}", help="N,K")
     p.add_argument("--carry", action=argparse.BooleanOptionalAction, default=True,
-                   help="carry the block error into later columns (calibration.carry; default on)")
+                   help="carry the block error into later columns (calibration.ptq.carry; default on)")
     p.add_argument("--actorder", action=argparse.BooleanOptionalAction, default=False,
-                   help="Hessian-ordered columns (calibration.actorder; default off)")
+                   help="Hessian-ordered columns (calibration.ptq.actorder; default off)")
     p.add_argument("--refit-channel", dest="refit_channel",
                    action=argparse.BooleanOptionalAction, default=False,
-                   help="refit the per-channel scale after the loop (default off)")
+                   help="refit the per-channel scale after the loop (calibration.ptq.refit_channel; default off)")
     p.add_argument("--alpha", type=float, default=1.0,
-                   help="GPTAQ correction strength (calibration.alpha; default 1.0)")
+                   help="GPTAQ correction strength (calibration.gptaq.alpha; default 1.0)")
     p.add_argument("--json", help="write the full result here")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)

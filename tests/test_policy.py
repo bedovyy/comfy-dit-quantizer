@@ -23,9 +23,15 @@ def test_first_match_wins():
     assert name(p, "model.blocks.1.mlp.layer1") == "nvfp4"
 
 
-def test_skip_beats_rules():
+def test_embeddings_are_kept_by_selection_defaults_on_catch_all():
+    from ditquant.selection import quantizable
+
     p = plan(rules=[{"match": [""], "policy": "nvfp4"}])
-    assert p.resolve("llm_adapter.embed.weight")[0] is None
+    qt, ctx, named = p.resolve("blocks.0.embed_tokens")
+    assert qt is not None and named == ()
+    assert quantizable(qt, ctx, "blocks.0.embed_tokens", (32000, 2048), named) == "denylist"
+    qt2, ctx2, named2 = p.resolve("llm_adapter.embed")
+    assert quantizable(qt2, ctx2, "llm_adapter.embed", (32000, 2048), named2) == "not-in-indexed-block"
 
 
 def test_scope_limits():

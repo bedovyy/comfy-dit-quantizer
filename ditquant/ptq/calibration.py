@@ -24,7 +24,7 @@ from ..source import Source
 from . import cumulative, inputs
 from .comfy_env import ComfyEnv
 from .hessian import PackedTriangle, file_sha16, load_bundle, read_manifest, save_bundle
-from .hooks import HessianCollector, InputAmaxCollector, gpu_budget, model_reserve
+from .hooks import AWQCollector, HessianCollector, InputAmaxCollector, gpu_budget, model_reserve
 from .kernels import packed_tile_bytes, triton_available
 
 
@@ -404,6 +404,17 @@ def _merge_input_amax(maps: list[dict[str, float] | None]) -> dict[str, float] |
     return out
 
 
+def _with_hessian_dtype(cfg: Config, out_dtype: str) -> Config:
+    """Return a copy of `cfg` with `calibration.global.hessian_dtype = out_dtype`."""
+    import dataclasses
+
+    cal = dict(cfg.calibration or {})
+    glob = dict(cal.get("global") or {})
+    glob["hessian_dtype"] = out_dtype
+    cal["global"] = glob
+    return dataclasses.replace(cfg, calibration=cal)
+
+
 def calibrate_input_amax(
     cfg: Config,
     src: str,
@@ -413,7 +424,7 @@ def calibrate_input_amax(
 ) -> tuple[dict[str, float], list[str]]:
     """Collect per-layer activation amax without allocating Hessian accumulators.
 
-    Used for `rtn` runs with `calibration.input_scale` enabled and as a fast
+    Used for `rtn` runs with `rules[].options.input_scale` enabled and as a fast
     fallback when reusing a cached Hessian bundle that predates `input_amax`.
     """
     if not shapes:
@@ -495,6 +506,104 @@ def calibrate_input_amax(
     if unseen:
         log(f"  input_scale: {len(unseen)} layer(s) unseen during calibration (skipped)")
     return amax, unseen
+
+
+def calibrate_awq(
+    cfg: Config,
+    src: str,
+    shapes: dict[str, tuple[int, ...]],
+    *,
+    quiet: bool = False,
+) -> tuple[dict[str, object], list[str]]:
+    """Collect per-channel activation stats + token subsamples for NVFP4 AWQ-Lite.
+
+    Runs one calibration pass with zero Hessian VRAM overhead. Also records
+    exact per-channel activation `amax`, which callers reuse for `input_scale`.
+    """
+    if not shapes:
+        return {}, []
+    cal = calibration_settings(cfg)
+    awq_cfg = cal["awq"]
+    try:
+        comfyui = paths.comfyui_root()
+    except FileNotFoundError as exc:
+        raise ConfigError(str(exc)) from exc
+    prompts = inputs.calibration_prompts(cal)
+    sampling = inputs.sampling(cal)
+    compute_dtype = str(cal.get("compute_dtype", "auto"))
+    log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
+
+    with ComfyEnv(comfyui, cal.get("folders")) as env:
+        model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
+        from .hooks import linear_shapes
+
+        lin_shapes, _ = linear_shapes(model, shapes)
+        if not lin_shapes:
+            del model
+            env.unload()
+            return {}, []
+
+        clip = None
+        if cal.get("clip"):
+            clip = env.load_clip(
+                cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
+            )
+        if clip is not None:
+            encoded_cache: dict[str, object] = {}
+
+            def _enc(text: str):
+                if text not in encoded_cache:
+                    encoded_cache[text] = inputs.encode(clip, text)
+                return encoded_cache[text]
+
+            negative = _enc(sampling["negative"])
+            positives = [_enc(p) for p in prompts]
+            env.unload_clip(clip)
+            clip = None
+        else:
+            negative = None
+            positives = None
+
+        collector = AWQCollector(
+            lin_shapes,
+            tokens_per_step=int(awq_cfg["tokens_per_step"]),
+            max_calls=int(awq_cfg["max_calls"]),
+        )
+        collector.attach(model)
+        from .progress import Bars
+
+        bars = Bars(len(prompts), sampling["steps"], desc="awq")
+        try:
+            with torch.inference_mode():
+                for n in range(len(prompts)):
+                    latent = inputs.empty_latent(model, sampling["resolution"])
+                    positive = positives[n] if positives is not None else None
+                    bars.begin()
+                    inputs.sample(
+                        model,
+                        positive,
+                        negative,
+                        latent,
+                        sampling["steps"],
+                        seed=sampling["seed"],
+                        cfg=sampling["cfg"],
+                        sampler=sampling["sampler"],
+                        scheduler=sampling["scheduler"],
+                        callback=bars.callback,
+                        disable_pbar=True,
+                    )
+                    bars.end()
+                    bars.outer()
+                    bars.reset_inner()
+            stats = collector.finish(allow_unseen=True)
+            unseen = list(collector.unseen_layers)
+        finally:
+            bars.close()
+        del model
+        env.unload()
+    if unseen:
+        log(f"  awq: {len(unseen)} layer(s) unseen during calibration (skipped)")
+    return stats, unseen
 
 
 def _collect(
@@ -932,11 +1041,7 @@ def prepare_bundle(
     if missing:
         collect_cfg = cfg
         if out_dtype != cal.get("hessian_dtype", "fp16"):
-            import dataclasses
-
-            collect_cfg = dataclasses.replace(
-                cfg, calibration={**(cfg.calibration or {}), "hessian_dtype": out_dtype}
-            )
+            collect_cfg = _with_hessian_dtype(cfg, out_dtype)
         new_H, meta = _collect(
             collect_cfg, src, shapes, identity, quiet=quiet, groups=groups, extra=extra,
             prompts=[prompts[i] for i in missing],
@@ -997,11 +1102,7 @@ def calibrate(
     out_dtype = dtype or calibration_settings(cfg).get("hessian_dtype", "fp16")
     collect_cfg = cfg
     if out_dtype != calibration_settings(cfg).get("hessian_dtype", "fp16"):
-        import dataclasses
-
-        collect_cfg = dataclasses.replace(
-            cfg, calibration={**(cfg.calibration or {}), "hessian_dtype": out_dtype}
-        )
+        collect_cfg = _with_hessian_dtype(cfg, out_dtype)
     H, meta = _collect(collect_cfg, src, shapes, identity, quiet=quiet, groups=groups)
     save_bundle(out_path, H, meta, dtype=out_dtype)
     log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
@@ -1033,11 +1134,7 @@ def calibrate_extras(
     out_dtype = dtype or calibration_settings(cfg).get("hessian_dtype", "fp16")
     collect_cfg = cfg
     if out_dtype != calibration_settings(cfg).get("hessian_dtype", "fp16"):
-        import dataclasses
-
-        collect_cfg = dataclasses.replace(
-            cfg, calibration={**(cfg.calibration or {}), "hessian_dtype": out_dtype}
-        )
+        collect_cfg = _with_hessian_dtype(cfg, out_dtype)
     H, meta = _collect(collect_cfg, src, extras, identity, quiet=quiet, groups=groups, extra=True)
     save_bundle(out_path, H, meta, dtype=out_dtype)
     log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")

@@ -23,6 +23,7 @@ SIDECARS = (
     ".weight_correction",
     ".weight_zeros",
     ".input_scale",
+    ".pre_quant_scale",
     ".comfy_quant",
 )
 
@@ -66,7 +67,12 @@ class Source:
 
     def dequantize(self, layer: str) -> torch.Tensor:
         conf = self.conf[layer]
-        return by_format(conf.get("format")).load(f"{layer}.weight", self.get, conf)
+        w = by_format(conf.get("format")).load(f"{layer}.weight", self.get, conf)
+        pqs_key = f"{layer}.pre_quant_scale"
+        if pqs_key in self._reader.keys:
+            pqs = self.get(pqs_key).to(device=w.device, dtype=torch.float32)
+            w = (w.float() * pqs.reshape(1, -1)).to(w.dtype)
+        return w
 
     def close(self) -> None:
         self._reader.close()

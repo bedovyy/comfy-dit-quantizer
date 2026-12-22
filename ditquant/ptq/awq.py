@@ -1,0 +1,168 @@
+"""AWQ-Lite (`pre_quant_scale`) channel smoothing for NVFP4 (W4A4).
+
+Implements ModelOpt's AWQ-Lite search over exponent `alpha in [0, 1]`:
+    s_j(alpha) = act_scale_j^alpha / (w_scale_j^(1 - alpha) + eps)
+    s_j        = s_j / sqrt(max(s) * min(s))
+    pre_quant_scale = (1 / s).to(bfloat16)
+
+At inference, ComfyUI's stock `TensorCoreNVFP4Layout` / `MixedPrecisionOp`
+multiplies activations by `pre_quant_scale` before NVFP4 activation quantization
+(`x' = x * pre_quant_scale`), while the stored weight was quantized from
+`W' = W / pre_quant_scale[None, :]`. Because we invert the exact BF16
+`pre_quant_scale` tensor stored in the checkpoint, `(x * pqs) @ (W / pqs)^T`
+matches `x @ W^T` algebraically with zero runtime dtype cast or ComfyUI changes.
+
+Compatible with both RTN (0 Hessian VRAM) and Hessian PTQ (`ldlq`/`gptq`/`gptaq`,
+transforming `H' = diag(pqs) @ H @ diag(pqs)` and `dXXT' = diag(pqs) @ dXXT @ diag(pqs)`).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+NVFP4_DIV = 448.0 * 6.0  # F8_E4M3_MAX * F4_E2M1_MAX = 2688.0
+
+
+@dataclass
+class AWQStats:
+    """Per-layer activation summary collected in one lightweight calibration pass."""
+
+    act_scale: torch.Tensor    # [K] float32 CPU: mean(|X|) per input channel
+    act_amax_ch: torch.Tensor  # [K] float32 CPU: max(|X|) per input channel
+    x_sub: torch.Tensor        # [M_sub, K] bfloat16 CPU: strided token subsample
+
+
+def alpha_grid(alpha_step: float = 0.1) -> list[float]:
+    """Build `[0.0, alpha_step, ..., 1.0]`, always including both endpoints."""
+    step = float(alpha_step)
+    if step <= 0.0 or step > 1.0:
+        raise ValueError(f"alpha_step must be in (0, 1], got {alpha_step!r}")
+    out = [0.0]
+    k = 1
+    while True:
+        a = round(k * step, 6)
+        if a >= 1.0 - 1e-6:
+            break
+        out.append(a)
+        k += 1
+    out.append(1.0)
+    return out
+
+
+def _get_weight_scale(w: torch.Tensor, block_size: int = 16) -> torch.Tensor:
+    """Mean per-channel weight magnitude relative to each 16-wide block's amax."""
+    orig_k = w.shape[1]
+    pad = (-orig_k) % block_size
+    wp = F.pad(w.float(), (0, pad)) if pad else w.float()
+    wb = wp.reshape(-1, block_size).abs()
+    wb_amax = wb.amax(dim=1, keepdim=True)
+    rel = wb / (wb_amax + torch.finfo(torch.float32).tiny)
+    rel = rel.reshape(w.shape[0], -1)[:, :orig_k]
+    return rel.mean(dim=0)
+
+
+def _candidate_scale(
+    act_scale: torch.Tensor, w_scale: torch.Tensor, alpha: float
+) -> torch.Tensor:
+    """AWQ-Lite scale `s = act^alpha / w^(1 - alpha)`, balanced around geometric mean."""
+    eps = torch.finfo(torch.float32).tiny
+    s = act_scale.float().pow(alpha) / (w_scale.float().pow(1.0 - alpha) + eps)
+    s = s.clamp(min=1e-4, max=1e4)
+    norm = (s.max() * s.min()).sqrt().clamp(min=1e-12)
+    return s / norm
+
+
+def _nvfp4_w4a4_linear(
+    x_s: torch.Tensor,
+    in_sc: torch.Tensor,
+    qt_w,
+    m_orig: int,
+    n_orig: int,
+) -> torch.Tensor:
+    """Evaluate W4A4 NVFP4 linear output via Blackwell `scaled_mm_nvfp4` or dequant fallback."""
+    import comfy_kitchen as ck
+
+    pad_x = (m_orig % 16 != 0) or (x_s.shape[1] % 16 != 0)
+    x_qdata, bs_x = ck.quantize_nvfp4(x_s, in_sc, pad_16x=pad_x)
+    if x_s.is_cuda:
+        try:
+            y_q = ck.scaled_mm_nvfp4(
+                x_qdata,
+                qt_w._qdata,
+                tensor_scale_a=in_sc,
+                tensor_scale_b=qt_w._params.scale,
+                block_scale_a=bs_x,
+                block_scale_b=qt_w._params.block_scale,
+                out_dtype=torch.bfloat16,
+            )
+            return y_q[:m_orig, :n_orig]
+        except (NotImplementedError, RuntimeError):
+            pass
+    # CPU or pre-Blackwell GPU fallback: identical algebraic W4A4 result.
+    x_deq = ck.dequantize_nvfp4(x_qdata, in_sc, bs_x, torch.bfloat16)[:m_orig, : x_s.shape[1]]
+    w_deq = qt_w.dequantize().to(dtype=torch.bfloat16)
+    return F.linear(x_deq, w_deq)
+
+
+@torch.no_grad()
+def search_awq_pre_quant_scale(
+    w: torch.Tensor,
+    stats: AWQStats,
+    qtype,
+    ctx,
+    *,
+    alpha_step: float = 0.1,
+    input_scale_mult: float | None = None,
+) -> tuple[torch.Tensor, float]:
+    """Find best BF16 `pre_quant_scale` (`[K]`) minimizing true W4A4 NVFP4 output MSE.
+
+    Returns `(pqs_bf16, best_alpha)`. When `best_alpha == 0.0`, smoothing did
+    not improve output MSE over baseline (`pqs_bf16` is all-ones) and callers
+    should omit `.pre_quant_scale` from the checkpoint.
+    """
+    device = w.device
+    n_orig, k = w.shape
+    ones = torch.ones(k, device=device, dtype=torch.bfloat16)
+    if stats.x_sub.numel() == 0 or float(stats.act_amax_ch.max()) <= 0.0:
+        return ones, 0.0
+
+    x_dev = stats.x_sub.to(device=device, dtype=torch.bfloat16)
+    m_orig = x_dev.shape[0]
+    w_bf16 = w.to(torch.bfloat16)
+    y_ref = F.linear(x_dev, w_bf16).float()
+
+    w_sc = _get_weight_scale(w_bf16, block_size=16)
+    a_sc = stats.act_scale.to(device=device, dtype=torch.float32)
+    a_am = stats.act_amax_ch.to(device=device, dtype=torch.float32)
+
+    best_loss = float("inf")
+    best_alpha = 0.0
+    best_pqs = ones
+
+    for alpha in alpha_grid(alpha_step):
+        if alpha == 0.0:
+            pqs_bf16 = ones
+            w_scaled = w.float()
+        else:
+            s = _candidate_scale(a_sc, w_sc, alpha)
+            pqs_bf16 = (1.0 / s).to(torch.bfloat16)
+            w_scaled = w.float() / pqs_bf16.float().clamp(min=1e-6)[None, :]
+
+        qt_w = qtype.quantize(w_scaled, ctx, orig_dtype=torch.bfloat16)
+        x_s = (x_dev * pqs_bf16[None, :]).contiguous()
+        if input_scale_mult is not None:
+            in_amax = (a_am * pqs_bf16.float()).amax() * float(input_scale_mult)
+        else:
+            in_amax = x_s.abs().amax().float()
+        in_sc = (in_amax / NVFP4_DIV).clamp(min=1e-12).reshape(1)
+
+        y_q = _nvfp4_w4a4_linear(x_s, in_sc, qt_w, m_orig, n_orig)
+        loss = float((y_q.float() - y_ref).pow(2).mean().item())
+        if loss < best_loss:
+            best_loss = loss
+            best_alpha = alpha
+            best_pqs = pqs_bf16
+
+    return best_pqs, best_alpha

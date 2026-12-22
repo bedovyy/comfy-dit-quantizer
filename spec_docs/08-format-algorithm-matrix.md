@@ -29,12 +29,12 @@ after a 400-second build.
 Policy names are the `comfy_quant` format strings, so `policy` in a config can be
 grepped straight out of a checkpoint's `comfy_quant` JSON.
 
-## Experimental policy options
+## Policy options (`rules[].options`)
 
-Every size that used to be a module constant can be changed per rule through
-`options`. The defaults are the measured configuration and nothing in `docs/`
-mentions these knobs — they are for experiments, validated only by comfy_kitchen
-when the layer is quantized (a wrong size raises there).
+Format-specific options are configured per rule under `rules[].options` (see
+`docs/config.md#per-format-options`). Defaults are the measured configuration;
+unknown options or options unsupported by the chosen policy fail fast at config
+validation.
 
 | policy | option | default | allowed |
 |---|---|---|---|
@@ -42,10 +42,12 @@ when the layer is quantized (a wrong size raises there).
 | `int8_tensorwise` | `convrot` | `true` | `false` → no rotation |
 | `int8_tensorwise` | `convrot_groupsize` | 256 | power of 4 (4,16,64,256,1024…), divides K |
 | `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `group_size` | 16 | ≥4 and divides 16 or multiple of 16; 3/5/6-bit: multiple of 16 |
-| same four | `convrot_groupsize` | 256 | power of 4, divides K; 3/5/6-bit also needs K%64 / K%32 |
+| `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `convrot_groupsize` | 256 | power of 4, divides K; 3/5/6-bit also needs K%64 / K%32 |
 | `convrot_w4a4` | `convrot_groupsize` | 256 | power of 4, divides K (`quant_group_size` stays 64) |
 | `nvfp4` | `four_over_six` | `true` | `false` → legacy `E4M3_MAX = 448` tensor scale |
 | `nvfp4` | `scale_sweep` | `true` | `false` → legacy `amax_16 / 6 / s` block scales (no 126-candidate sweep or OTF refit) |
+| `nvfp4` | `awq` | `false` | `true` → AWQ-Lite (`pre_quant_scale`) channel smoothing (0-Hessian RTN or combined with PTQ via `H' = diag(pqs) H diag(pqs)`) |
+| `nvfp4` / `float8_e4m3fn` / `float8_e5m2` | `input_scale` | `false` | `false` \| `true` \| `"max"` \| positive float headroom multiplier (e.g. `1.25`) |
 
 Speed caveats from the kernels (cuda backend): the fused ConvRot kernels and the
 w4a8 decode GEMV are gated on `convrot_groupsize == 256`, `group_size >= 16` and

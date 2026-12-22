@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
+import random
 import sys
 import weakref
 
@@ -788,7 +789,7 @@ class HessianCollector:
 class InputAmaxCollector:
     """Lightweight activation amax tracker (0 Hessian VRAM) for static `input_scale`.
 
-    Used when `calibration.input_scale` is enabled on an `rtn` run or when
+    Used when `rules[].options.input_scale` is enabled on an `rtn` run or when
     reusing a legacy Hessian bundle whose manifest predates `input_amax`.
     """
 
@@ -850,4 +851,132 @@ class InputAmaxCollector:
             if self.tokens.get(name, 0) > 0
         }
         self._amax_tensors.clear()
+        return out
+
+
+class AWQCollector:
+    """Lightweight per-channel activation collector for NVFP4 AWQ-Lite (0 Hessian VRAM).
+
+    Captures exact per-channel `mean(|X|)` (`act_scale`) and `max(|X|)`
+    (`act_amax_ch`) over every calibration token and call, plus a bounded
+    strided token subsample (`<= max_calls * tokens_per_step` rows in BF16 on
+    CPU, using deterministic reservoir sampling across calls so all prompts and
+    denoising timesteps are represented evenly).
+    """
+
+    def __init__(
+        self,
+        shapes: dict[str, tuple[int, ...]],
+        *,
+        tokens_per_step: int = 128,
+        max_calls: int = 16,
+    ):
+        self.shapes = dict(shapes)
+        self.k = {n: s[-1] for n, s in shapes.items()}
+        self.tokens_per_step = max(1, int(tokens_per_step))
+        self.max_calls = max(1, int(max_calls))
+        self._act_sum: dict[str, torch.Tensor] = {}
+        self._act_amax: dict[str, torch.Tensor] = {}
+        self._calls: dict[str, int] = {n: 0 for n in self.k}
+        self._x_subs: dict[str, list[torch.Tensor]] = {n: [] for n in self.k}
+        self._rngs: dict[str, random.Random] = {n: random.Random(0) for n in self.k}
+        self._handles = []
+        self._forced_modules = []
+        self.unseen_layers: list[str] = []
+        self.input_amax: dict[str, float] = {}
+
+    def attach(self, model) -> None:
+        for name, module in resolve_modules(model, self.shapes).items():
+            if enable_force_forward(module):
+                self._forced_modules.append(module)
+            self._handles.append(module.register_forward_pre_hook(self._hook(name)))
+
+    def _hook(self, name: str):
+        want = self.k[name]
+        tok_cap = self.tokens_per_step
+        call_cap = self.max_calls
+
+        def hook(_module, args):
+            raw_x = args[0]
+            if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want or raw_x.numel() == 0:
+                return
+            with _pause_malloc_graph():
+                x = _flatten(raw_x.detach())
+                xa = x.abs()
+                c_mean = xa.mean(dim=0, dtype=torch.float32)
+                c_max = xa.amax(dim=0).float()
+                if name not in self._act_sum:
+                    self._act_sum[name] = c_mean
+                    self._act_amax[name] = c_max
+                else:
+                    if self._act_sum[name].device != c_mean.device:
+                        c_mean = c_mean.to(self._act_sum[name].device)
+                        c_max = c_max.to(self._act_amax[name].device)
+                    self._act_sum[name] = self._act_sum[name] + c_mean
+                    self._act_amax[name] = torch.maximum(self._act_amax[name], c_max)
+
+                call_idx = self._calls[name]
+                self._calls[name] = call_idx + 1
+
+                # Deterministic reservoir sampling over forward calls so early and
+                # late timesteps/prompts share equal representation within bounded RAM.
+                subs = self._x_subs[name]
+                slot: int | None
+                if len(subs) < call_cap:
+                    slot = -1
+                else:
+                    j = self._rngs[name].randrange(call_idx + 1)
+                    slot = j if j < call_cap else None
+
+                if slot is not None:
+                    m_tok = x.shape[0]
+                    if m_tok <= tok_cap:
+                        sub = x.to(device="cpu", dtype=torch.bfloat16, copy=True)
+                    else:
+                        stride = max(1, m_tok // tok_cap)
+                        sub = x[::stride][:tok_cap].to(
+                            device="cpu", dtype=torch.bfloat16, copy=True
+                        )
+                    if slot == -1:
+                        subs.append(sub)
+                    else:
+                        subs[slot] = sub
+
+        return hook
+
+    def detach(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+        for module in self._forced_modules:
+            disable_force_forward(module)
+        self._forced_modules.clear()
+
+    def finish(self, *, allow_unseen: bool = True):
+        from .awq import AWQStats
+
+        self.detach()
+        empty = sorted(n for n, c in self._calls.items() if c == 0)
+        if empty and (not allow_unseen or len(empty) == len(self._calls)):
+            raise RuntimeError(
+                f"no activations captured for {len(empty)} layer(s): {empty[:5]} "
+                "-- the sampler never ran them; AWQ cannot be calibrated"
+            )
+        self.unseen_layers = empty
+        out: dict[str, AWQStats] = {}
+        in_amax: dict[str, float] = {}
+        for name in self.k:
+            cnt = self._calls[name]
+            if cnt <= 0:
+                continue
+            sc = (self._act_sum[name] / float(cnt)).cpu()
+            am = self._act_amax[name].cpu()
+            subs = self._x_subs[name]
+            x_cat = torch.cat(subs, dim=0) if subs else torch.empty((0, self.k[name]), dtype=torch.bfloat16)
+            out[name] = AWQStats(act_scale=sc, act_amax_ch=am, x_sub=x_cat)
+            in_amax[name] = float(am.max().item()) if am.numel() else 0.0
+        self.input_amax = in_amax
+        self._act_sum.clear()
+        self._act_amax.clear()
+        self._x_subs.clear()
         return out

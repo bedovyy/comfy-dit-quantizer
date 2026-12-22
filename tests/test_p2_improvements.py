@@ -67,14 +67,9 @@ def test_p2a_w4a8_stores_fp8_s_rel_and_beats_rtn(policy, algo_name):
     ctx = QuantContext(scale="amax", algorithm=algo_name)
     cfg = types.SimpleNamespace(
         calibration={
-            "damp": 0.01,
-            "block": 128,
-            "carry": True,
-            "actorder": False,
-            "alpha": 0.5,
-            "trust": True,
-            "refit_channel": False,
             "compute_dtype": "auto",
+            "ptq": {"damp": 0.01, "block": 128, "carry": True, "actorder": False, "refit_channel": False},
+            "gptaq": {"alpha": 0.5, "trust": True},
         }
     )
     extra = {"dXXT": dXXT} if algo_name == "gptaq" else None
@@ -138,14 +133,9 @@ def test_p2a_triton_otfg_matches_pytorch_fallback(policy, algo_name, monkeypatch
     ctx = QuantContext(scale="amax", algorithm=algo_name)
     cfg = types.SimpleNamespace(
         calibration={
-            "damp": 0.01,
-            "block": 128,
-            "carry": True,
-            "actorder": False,
-            "alpha": 0.5,
-            "trust": True,
-            "refit_channel": False,
             "compute_dtype": "auto",
+            "ptq": {"damp": 0.01, "block": 128, "carry": True, "actorder": False, "refit_channel": False},
+            "gptaq": {"alpha": 0.5, "trust": True},
         }
     )
     extra = {"dXXT": dXXT} if algo_name == "gptaq" else None

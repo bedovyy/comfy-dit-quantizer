@@ -312,8 +312,9 @@ def test_triton_fused_ptq_matches_pytorch_fallback(policy, algo_name, monkeypatc
     qt = get_type(policy)
     ctx = QuantContext(scale="amax", algorithm=algo_name)
     cfg = types.SimpleNamespace(calibration={
-        "damp": 0.01, "block": 96, "carry": True, "actorder": algo_name != "gptaq",
-        "alpha": 1.0, "trust": True, "refit_channel": False, "compute_dtype": "auto",
+        "compute_dtype": "auto",
+        "ptq": {"damp": 0.01, "block": 96, "carry": True, "actorder": algo_name != "gptaq", "refit_channel": False},
+        "gptaq": {"alpha": 1.0, "trust": True},
     })
     extra = {"dXXT": dXXT} if algo_name == "gptaq" else None
 

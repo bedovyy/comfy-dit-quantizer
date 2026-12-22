@@ -63,8 +63,9 @@ def test_convrot_w4a4_hmse_beats_unweighted_mse_and_amax_under_ldlq():
     qt = get_type("convrot_w4a4")
     cfg = types.SimpleNamespace(
         calibration={
-            "damp": 0.01, "block": 128, "carry": True, "actorder": False,
-            "alpha": 1.0, "trust": True, "refit_channel": False, "compute_dtype": "auto",
+            "compute_dtype": "auto",
+            "ptq": {"damp": 0.01, "block": 128, "carry": True, "actorder": False, "refit_channel": False},
+            "gptaq": {"alpha": 1.0, "trust": True},
         }
     )
 

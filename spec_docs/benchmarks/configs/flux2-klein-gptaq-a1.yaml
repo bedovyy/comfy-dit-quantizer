@@ -7,7 +7,8 @@ algorithm: gptaq
 calibration:
   mode: sequential
   cfg: 1.0  # measured CFG-free
-  alpha: 1.0
+  gptaq:
+    alpha: 1.0
   sequential:
     per_block: 1
   clip:

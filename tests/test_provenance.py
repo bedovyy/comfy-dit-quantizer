@@ -11,7 +11,7 @@ def _cfg(tmp_path, **cal):
     raw = {
         "scale": "amax",
         "algorithm": "gptq",
-        "calibration": {"steps": 4, "resolution": 1024, "actorder": True, **cal},
+        "calibration": {"steps": 4, "resolution": 1024, "ptq": {"actorder": True}, **cal},
         "rules": [{"match": ["blocks"], "policy": "int8_tensorwise"}],
     }
     return cfgmod.parse(raw)

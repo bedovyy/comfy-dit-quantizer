@@ -1,25 +1,20 @@
-# Anima Turbo preset: int8_tensorwise + LDLQ, global calibration at steps=4 on the first
-# 32 prompts (spec_docs/benchmarks.md, "Cheap calibration"): 16.44 dB latent SNR and
-# LPIPS 0.0816 on anima-eval32 — above the 64-prompt/8-step global (15.89 dB) and
-# sequential (14.88 dB) LDLQ arms at a fraction of the sampling cost. 1.62x faster than
-# bf16 at inference; the hand-written keep list is 0.88 dB worse and 0.23 GB bigger than
-# the automated one (spec_docs/14-keep-list.md).
 scale: amax
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
-  - {match: ["adaln_modulation"], policy: "keep"}  # worth 4.4 dB
+  - {match: ["adaln_modulation"], policy: "keep"}
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_tensorwise"}
 algorithm: ldlq
 calibration:
-  mode: global  # one pass over the clean model (was sequential)
-  max_prompts: 32  # first 32 of the default prompt file: the 16.44 dB arm
+  mode: global
+  max_prompts: 32
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image
   vae:
     path: qwen_image_vae.safetensors
-  cfg: 1.0  # distilled, runs at cfg 1; the 5.0 default costs ~2x per step
+  cfg: 1.0
   steps: 4
   resolution: 1024
   max_gb: 16
-  actorder: false
+  ptq:
+    actorder: false

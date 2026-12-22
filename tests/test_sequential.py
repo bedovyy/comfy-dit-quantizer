@@ -235,7 +235,7 @@ def test_validate_plan_refuses_actorder_with_carry_off_on_a_grouped_format():
     bad = Config(
         default="asym_w4a8_int8",
         algorithm="gptq",
-        calibration={"mode": "global", "actorder": True, "carry": False},
+        calibration={"mode": "global", "ptq": {"actorder": True, "carry": False}},
     )
     try:
         validate_plan(bad)
@@ -245,9 +245,9 @@ def test_validate_plan_refuses_actorder_with_carry_off_on_a_grouped_format():
         raise AssertionError("actorder + carry:false on a grouped format was accepted")
     # ldlq has no block to cap and int8_tensorwise has no group limit.
     validate_plan(Config(default="asym_w4a8_int8", algorithm="ldlq",
-                         calibration={"mode": "global", "actorder": True, "carry": False}))
+                         calibration={"mode": "global", "ptq": {"actorder": True, "carry": False}}))
     validate_plan(Config(default="int8_tensorwise", algorithm="gptq",
-                         calibration={"mode": "global", "actorder": True, "carry": False}))
+                         calibration={"mode": "global", "ptq": {"actorder": True, "carry": False}}))
 
 
 def test_the_block_cap_only_applies_when_carry_is_off():
@@ -259,8 +259,8 @@ def test_the_block_cap_only_applies_when_carry_is_off():
     ctx = QuantContext(scale="amax", algorithm="gptq")
 
     class _Cfg:
-        def __init__(self, **cal):
-            self.calibration = cal
+        def __init__(self, **ptq):
+            self.calibration = {"ptq": ptq}
 
     assert algorithm_block(_Cfg(block=128, carry=True), qtype, ctx) == 128
     assert algorithm_block(_Cfg(block=128, carry=False), qtype, ctx) == 16

@@ -7,7 +7,8 @@ algorithm: gptq
 calibration:
   mode: global
   cfg: 1.0  # measured CFG-free
-  groups: 4  # Hessians total 18.3 GB; one pass must fit in half the free VRAM
+  global:
+    groups: 4  # Hessians total 18.3 GB; one pass must fit in half the free VRAM
   clip:
     path: qwen_3_4b.safetensors
     type: lumina2

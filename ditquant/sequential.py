@@ -9,7 +9,7 @@ import torch
 
 from . import paths
 from .checkpoint import Writer
-from .config import Config, ConfigError, calibration_settings, normalize_input_scale
+from .config import Config, ConfigError, calibration_settings
 from .metrics import measure, storage_bits
 from .policy import Plan
 from .ptq.comfy_env import ComfyEnv, install_quantized_weight
@@ -36,6 +36,9 @@ def stage_hessian(
     device=None,
     compute_dtype: str = "auto",
     input_amax_out: dict[str, float] | None = None,
+    awq_shapes: dict[str, tuple[int, ...]] | None = None,
+    awq_cfg: dict | None = None,
+    awq_out: dict | None = None,
 ):
     """GPTAQ's per-stage pair, measured in one pass on the quantized-side input.
 
@@ -43,7 +46,7 @@ def stage_hessian(
     same input X_q (paper Alg. 2, eqs. 9-11). Returns (H, dXXT) on the host;
     the delta is taken before finish() clears it.
     """
-    from .ptq.hooks import HessianCollector
+    from .ptq.hooks import AWQCollector, HessianCollector
 
     collector = HessianCollector(
         {layer: shape for (layer, _, _, _, shape) in stage},
@@ -54,9 +57,22 @@ def stage_hessian(
         compute_dtype=compute_dtype,
     )
     collector.attach(model)
+    awq_col = None
+    if awq_shapes:
+        cfg_awq = awq_cfg or {}
+        awq_col = AWQCollector(
+            awq_shapes,
+            tokens_per_step=int(cfg_awq.get("tokens_per_step", 128)),
+            max_calls=int(cfg_awq.get("max_calls", 16)),
+        )
+        awq_col.attach(model)
     sample()
     dXXT = collector.take_delta()
     H = collector.finish(allow_unseen=True)
+    if awq_col is not None:
+        stats = awq_col.finish(allow_unseen=True)
+        if awq_out is not None:
+            awq_out.update(stats)
     if input_amax_out is not None:
         input_amax_out.update(collector.input_amax)
     return H, dXXT
@@ -108,13 +124,15 @@ def _quantize_stage(
     metrics_mode,
     model,
     input_amax: dict[str, float] | None = None,
+    awq_stats: dict | None = None,
 ):
     from .pipeline import _quantize, log
     from .ptq.hooks import resolve_modules
 
+    cal = calibration_settings(cfg)
+    awq_alpha_step = float(cal["awq"]["alpha_step"])
     modules = resolve_modules(model, {layer: shape for (layer, _, _, _, shape) in stage})
-    compute_dtype = str(cfg.calibration.get("compute_dtype", "auto"))
-    in_scale_mult = normalize_input_scale(cfg.calibration.get("input_scale", False))
+    compute_dtype = str(cal.get("compute_dtype", "auto"))
     fp32_bf16_count = 0
 
     # Group siblings sharing the same in-memory Hessian storage when no per-layer
@@ -177,6 +195,24 @@ def _quantize_stage(
                 if ck is not None and has_more_sibs and H_gpu is not None:
                     h_cache_key = ck
                     h_cache_val = H_gpu
+            in_scale_mult = qtype.input_scale_multiplier(ctx)
+            pqs_bf16 = None
+            layer_awq = (
+                awq_stats.get(layer) if (qtype.uses_awq(ctx) and awq_stats) else None
+            )
+            if layer_awq is not None:
+                from .ptq.awq import search_awq_pre_quant_scale
+
+                cand_pqs, best_alpha = search_awq_pre_quant_scale(
+                    w,
+                    layer_awq,
+                    qtype,
+                    ctx,
+                    alpha_step=awq_alpha_step,
+                    input_scale_mult=in_scale_mult,
+                )
+                if best_alpha > 0.0:
+                    pqs_bf16 = cand_pqs
             qt = _quantize(
                 w,
                 qtype,
@@ -191,25 +227,38 @@ def _quantize_stage(
                 state_cache=state_cache if extra is None else None,
                 canon_key=ck,
                 cache_state=has_more_sibs,
+                pre_quant_scale=pqs_bf16,
             )
-            extra_tensors = None
-            if (
-                in_scale_mult is not None
-                and qtype.supports_input_scale
-                and input_amax
-                and layer in input_amax
-            ):
-                in_s = qtype.make_input_scale(input_amax[layer] * in_scale_mult, ctx)
-                if in_s is not None:
-                    extra_tensors = {"input_scale": in_s}
-            writer.add_quantized(layer, qt, qtype, extra_tensors=extra_tensors)
+            extra_tensors: dict[str, torch.Tensor] = {}
+            if pqs_bf16 is not None:
+                extra_tensors["pre_quant_scale"] = pqs_bf16
+            if in_scale_mult is not None:
+                eff_amax: float | None = None
+                if pqs_bf16 is not None and layer_awq is not None:
+                    eff_amax = float(
+                        (layer_awq.act_amax_ch * pqs_bf16.cpu().float()).amax().item()
+                    )
+                elif input_amax and layer in input_amax:
+                    eff_amax = input_amax[layer]
+                if eff_amax is not None:
+                    in_s = qtype.make_input_scale(eff_amax * in_scale_mult, ctx)
+                    if in_s is not None:
+                        extra_tensors["input_scale"] = in_s
+            writer.add_quantized(layer, qt, qtype, extra_tensors=extra_tensors or None)
             resolved[layer] = {
                 "policy": qtype.name,
                 "scale": ctx.scale,
                 "algorithm": ctx.algorithm,
             }
             # Dequantize once: both metrics and the live model update read it.
+            # When AWQ pre_quant_scale is active, the effective linear weight seen
+            # at inference is `W_q * pre_quant_scale[None, :]`.
             deq = qt.dequantize()
+            if pqs_bf16 is not None:
+                deq = (
+                    deq.float()
+                    * pqs_bf16.to(device=deq.device, dtype=torch.float32)[None, :]
+                ).to(w.dtype)
             if metrics_mode != "off":
                 m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
                 rows.append((layer, m))
@@ -217,7 +266,7 @@ def _quantize_stage(
                     log(f"  {layer}: {m.row()}", quiet)
             # The next stage calibrates against this weight, so install it.
             install_quantized_weight(model, modules[layer], deq)
-            del w, qt, deq, H_gpu
+            del w, qt, deq, H_gpu, pqs_bf16
             if not has_more_sibs and ck is not None:
                 if h_cache_key == ck:
                     h_cache_key = None
@@ -291,7 +340,7 @@ def run_sequential(
     from .ptq import algo as algos
     from .ptq import inputs
     from .ptq.algo import gptaq as gptaq_mod
-    from .ptq.hooks import HessianCollector, NativeCapture
+    from .ptq.hooks import AWQCollector, HessianCollector, InputAmaxCollector, NativeCapture
     from .ptq.progress import Bars
     from .ptq.stages import StageProbe, load_arch, split_stages
 
@@ -448,12 +497,63 @@ def run_sequential(
                         for (_, _, _, ctx, _) in group
                     )
                     if not needs_delta:
-                        collector = HessianCollector(
-                            shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
+                        awq_shapes = {
+                            layer: shape
+                            for (layer, _, qtype, ctx, shape) in group
+                            if qtype.uses_awq(ctx)
+                        }
+                        needs_hess = any(
+                            ctx.algorithm != "rtn" for (_, _, _, ctx, _) in group
                         )
-                        collector.attach(model)
-                        sample_block(gi)
-                        H = collector.finish_packed("fp32", allow_unseen=True)
+                        needs_in = any(
+                            qtype.input_scale_multiplier(ctx) is not None
+                            for (_, _, qtype, ctx, _) in group
+                        )
+                        collector = (
+                            HessianCollector(
+                                shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
+                            )
+                            if needs_hess
+                            else None
+                        )
+                        awq_col = (
+                            AWQCollector(
+                                awq_shapes,
+                                tokens_per_step=int(cal["awq"]["tokens_per_step"]),
+                                max_calls=int(cal["awq"]["max_calls"]),
+                            )
+                            if awq_shapes
+                            else None
+                        )
+                        in_col = (
+                            InputAmaxCollector(shapes)
+                            if (not needs_hess and needs_in and len(awq_shapes) < len(shapes))
+                            else None
+                        )
+                        if collector is not None:
+                            collector.attach(model)
+                        if awq_col is not None:
+                            awq_col.attach(model)
+                        if in_col is not None:
+                            in_col.attach(model)
+                        if collector is not None or awq_col is not None or in_col is not None:
+                            sample_block(gi)
+                        H = (
+                            collector.finish_packed("fp32", allow_unseen=True)
+                            if collector is not None
+                            else None
+                        )
+                        stage_awq = (
+                            awq_col.finish(allow_unseen=True) if awq_col is not None else None
+                        )
+                        stage_amax: dict[str, float] = {}
+                        if collector is not None:
+                            stage_amax.update(collector.input_amax)
+                        if in_col is not None:
+                            stage_amax.update(in_col.finish(allow_unseen=True))
+                        if awq_col is not None:
+                            for lname, val in awq_col.input_amax.items():
+                                stage_amax.setdefault(lname, val)
                         fp32_bf16_layers += _quantize_stage(
                             group,
                             s,
@@ -467,9 +567,10 @@ def run_sequential(
                             rows,
                             metrics_mode,
                             model,
-                            input_amax=collector.input_amax,
+                            input_amax=stage_amax,
+                            awq_stats=stage_awq,
                         )
-                        del H, collector
+                        del H, collector, awq_col, in_col, stage_awq
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
                         log(
@@ -506,6 +607,12 @@ def run_sequential(
                     any_delta = False
                     for stage in stages_list:
                         stage_amax: dict[str, float] = {}
+                        stage_awq: dict = {}
+                        stage_awq_shapes = {
+                            layer: shape
+                            for (layer, _, qtype, ctx, shape) in stage
+                            if qtype.uses_awq(ctx)
+                        }
                         H, dXXT = stage_hessian(
                             stage,
                             model,
@@ -514,6 +621,9 @@ def run_sequential(
                             max_bytes,
                             compute_dtype=compute_dtype,
                             input_amax_out=stage_amax,
+                            awq_shapes=stage_awq_shapes or None,
+                            awq_cfg=cal["awq"],
+                            awq_out=stage_awq,
                         )
                         if not any_delta and any(bool(v.abs().any()) for v in dXXT.values()):
                             any_delta = True
@@ -531,8 +641,9 @@ def run_sequential(
                             metrics_mode,
                             model,
                             input_amax=stage_amax,
+                            awq_stats=stage_awq or None,
                         )
-                        del H, dXXT
+                        del H, dXXT, stage_awq
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
                     if len(stages_list) > 1 and not any_delta:

@@ -95,12 +95,11 @@ calibrate + ~14 s to quantize** (~4.9 GiB VRAM, ~2.0–4.6 GiB RAM); a 24.8 GiB
 model (`krea2-turbo`, `max_K=16384`) runs RTN in **34 s** (1.7 GiB RAM, 0 MiB
 page cache) and 4-step global LDLQ in **183 s calibrate + 91 s quantize**
 (6.9–9.1 GiB VRAM, ≤25.1 GiB RAM) — fitting 16 GB VRAM / 32 GB RAM machines.
-In the earlier 64-prompt / 8-step baseline (pre-optimization `≤ 13063fc`, 32-sample
-eval on `anima-turbo-v1.2b`), `mode: global` measured 16.17 dB with `gptq` (15.89 dB
-with `ldlq`) against `mode: sequential` (`per_block: 1`) at 15.46 dB (`gptq`) /
-14.88 dB (`ldlq`) and RTN at 14.96 dB. On `flux-2-klein-4b`, sequential GPTQ
-(`per_block: 1`, 4 steps, 63 s, 3.9 GiB VRAM) raises 16-sample SNR from 12.52 to
-15.25 dB and eliminates worst-prompt collapse (min SNR 3.26 → 11.23 dB).
+On `flux-2-klein-4b`, sequential GPTQ (`per_block: 1`, 4 steps, 63 s, 3.9 GiB VRAM)
+raises 16-sample SNR from 12.52 to 15.25 dB and eliminates worst-prompt collapse
+(min SNR 3.26 → 11.23 dB), while NVFP4 (`4/6 + sweep` + `options.input_scale: true`)
+reaches **2.20×** speed over BF16 and beats the official NVFP4 checkpoint by
+**+1.04 dB SNR / -0.0259 LPIPS**.
 `gptaq` runs only in sequential — a global pass has no delta.
 [docs/calibration.md](docs/calibration.md) and
 [spec_docs/benchmarks.md](spec_docs/benchmarks.md) have the full A/B speed,
@@ -134,8 +133,8 @@ Only calls the CLI as a subprocess. Form → validation → run-log streaming.
 | file | contents |
 |---|---|
 | `docs/cli.md` | all options, exit codes, examples |
-| `docs/config.md` | config schema, rule matching order, calibration keys |
-| `docs/calibration.md` | the two calibration modes, what they cost, what they measure |
+| `docs/config.md` | quick start, YAML schema, rules, per-format options, matching order, provenance |
+| `docs/calibration.md` | `global` vs `sequential` modes, full `calibration:` sub-block schema, bundles, costs |
 | `docs/evaluation.md` | how to read quality metrics (LPIPS/DISTS/MS-SSIM, tails, paired win-rates, `w_err`) |
 | `docs/formats.md` | the ten formats, the three reserved names, scale & algorithm |
 | `docs/presets.md` | presets in `configs/` |

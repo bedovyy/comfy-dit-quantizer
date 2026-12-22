@@ -54,10 +54,25 @@ FP8 E4M3 block-scale Triton sweep by default (`four_over_six: true`,
 `scale_sweep: true`): RTN minimizes per-block MSE, `freeze()` initializes with
 Local-Hessian `dwᵀ H_b dw`, and `gptq`/`ldlq`/`gptaq` refit each 16-column
 block on-the-fly under exact post-feedback diagonal weights `D_jj` right before
-quantizing it (`actorder: false`). `quantize(..., prepared=True)` packs straight
-into stock `TensorCoreNVFP4Layout` with zero ComfyUI or `comfy_kitchen` runtime
-changes; set `options: {four_over_six: false, scale_sweep: false}` to reproduce
-the legacy naive `amax_16 / 6 / s` baseline.
+quantizing it (`actorder: false`). Two optional activation-calibrated switches
+are available under `rules[].options` (see [config.md](config.md#per-format-options)):
+
+- `input_scale: true | "max" | <float>` — calibrates and stores static
+  `<layer>.input_scale` (FP32 `[1]`), eliminating runtime `abs+amax` for
+  **6–12% faster inference** (`1.93×–1.97×` over BF16 on Anima `cfg=5`,
+  `2.20×` on Flux 2 Klein 4B) with equal or better quality. Also supported on
+  `float8_e4m3fn` and `float8_e5m2`.
+- `awq: true` — runs AWQ-Lite (`pre_quant_scale`) channel smoothing before
+  weight quantization (works with both 0-Hessian `rtn` and `ldlq`/`gptq`/`gptaq`
+  by transforming `H' = diag(pqs) H diag(pqs)`). On Anima 1.2B, AWQ + LDLQ +
+  `input_scale` lifts NVFP4 to **8.42 dB SNR / 0.2829 LPIPS** (`+0.54 dB /
+  -0.0224 LPIPS` over LDLQ + `input_scale`, surpassing `convrot_w4a4 / mse`),
+  at `+4–11%` inference latency for the extra `pre_quant_scale` multiply.
+
+All `nvfp4` outputs pack straight into stock `TensorCoreNVFP4Layout` with zero
+ComfyUI or `comfy_kitchen` runtime changes; set
+`options: {four_over_six: false, scale_sweep: false}` to reproduce the legacy
+naive `amax_16 / 6 / s` baseline.
 
 `convrot_w4a4` accepts `scale: mse` and `percentile` in addition to `amax`/`none`.
 Under `rtn`, `scale: mse` searches 25 clipping ratios (`0.40..1.00`) in L2 space;
@@ -107,11 +122,13 @@ Measured on `anima-turbo-v1.2b` (RTX 5090, 8 steps, 1024 px, median of 3,
 - `nvfp4` (`4/6 + sweep`, 1.54 GiB): **0.80 s** (**1.21×** native allocator;
   `1.02 s` under `cudaMallocAsync` at `1024 px, cfg=1`, where the 1.2B model is
   CPU-dispatch bound despite **453.7 ms** GPU time — at `cfg=5 (B=2)` or
-  `1536 px` it reaches **1.80× / 1.56×**, overtaking `int8_tensorwise`).
-  Enabling `calibration.input_scale: true` (`--input-scale`) removes runtime
-  `abs+amax` and accelerates `nvfp4` by a further **6–12%** (`0.89 s`
-  `cudaMallocAsync` / `0.76 s` native at `1024 cfg=1`; **1.93×–1.97×** at
-  `cfg=5`) with zero quality regression on Anima.
+  `1536 px` it reaches **1.80× / 1.56×**, overtaking `int8_tensorwise`, and on
+  larger models like `flux-2-klein-4b` it reaches **2.10×–2.20×** even at
+  `1024 px, cfg=1`). Enabling `rules[].options.input_scale: true` removes
+  runtime `abs+amax` and accelerates `nvfp4` by a further **4–12%** (`0.89 s`
+  `cudaMallocAsync` / `0.76 s` native on Anima `1024 cfg=1`; **1.93×–1.97×** at
+  `cfg=5`; **2.20×** on Klein 4B, matching the official `flux-2-klein-4b-nvfp4`
+  speed while improving quality by `+1.04 dB SNR / -0.0259 LPIPS`).
 
 4-bit formats primarily buy **VRAM / file size** (1.44–1.54 GiB vs 2.26 GiB for
 int8), while `asym_w4a8_int8` and `convrot_w4a4` still run **1.35×–1.42× faster

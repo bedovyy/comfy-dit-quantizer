@@ -30,13 +30,14 @@ ditquant/
     offline.py         unimplemented format names (for validation errors)
   ptq/
     __init__.py        empty (config imports ptq.algo before anything else)
-    calibration.py     calibrate()/calibrate_extras()/prepare_bundle(): load
-                       ComfyUI → hooks → save bundle; pass splitting; verify
+    calibration.py     calibrate()/calibrate_extras()/prepare_bundle()/calibrate_input_amax()/calibrate_awq():
+                       load ComfyUI → hooks → save bundle; pass splitting; verify
+    awq.py             NVFP4 AWQ-Lite (`pre_quant_scale`) alpha grid search under W4A4 output MSE
     cumulative.py      cumulative bundle identity and prompt-subset merge
     comfy_env.py       sys.path insertion, args_parsing=False, load/unload
     inputs.py          empty_latent / sample / encode (via comfy.sample)
     hooks.py           forward_pre_hook → packed lower-triangle SYRK + shared-input
-                       dedup + ref-counted `comfy_force_forward` + `input_amax`; `InputAmaxCollector`; `NativeCapture`
+                       dedup + ref-counted `comfy_force_forward` + `input_amax`; `InputAmaxCollector`; `AWQCollector`; `NativeCapture`
     hessian.py         bundle save/load with `aliases` dedup, PackedTriangle, GPU/CPU triangle pack/unpack
     dedup.py           Copy-on-Divergence shared-input Hessian deduplication (Q/K/V, gate/up)
     kernels/           Triton kernels: syrk.py (packed SYRK & GPU pack/unpack), ptq_block.py (in-register deterministic GPTQ/LDLQ/GPTAQ), nvfp4_sweep.py (126-candidate FP8 E4M3 MSE/diag/Hessian sweep), w4a8_fit.py (fused 2-step D_jj ALS + ±1 ULP FP8 s_rel)
@@ -61,7 +62,7 @@ run(cfg, srcs, dst)
   ├─ for src: Source(src)                # ColdSafetensorsReader, zero mmap/page-cache bloat
   │    for key in weights:
   │      layer = key - ".weight"
-  │      qtype, ctx = plan.resolve(layer)     # skip/scope/rule
+  │      qtype, ctx = plan.resolve(layer)     # scope/rules/default
   │      w = get_on_device() / dequantize()   # header-only gate skips unnecessary reads
   │      qtype=None → add_plain(downcast(w))
   │      not 2D → add_plain + warning once
@@ -78,13 +79,16 @@ class QuantType:
     comfy_format: str              # comfy_quant "format"
     scales: frozenset[str]         # {"amax","mse","percentile"} / {"amax","none"}
     algorithms: frozenset[str]     # informational only: the real gate is family-based (see below)
-    option_types: dict[str, type]  # rules[].options: name -> bool/int; unknown keys fail
+    option_types: dict[str, Any]   # rules[].options: name -> type or validator; unknown keys fail
     algo_block: int | None         # block cap for block-local (carry off) runs; block_limit(ctx) overrides
     offline: bool                  # offline calibration required → error
     supports_input_scale: bool     # whether ComfyUI accepts static <layer>.input_scale (nvfp4, fp8)
+    supports_awq: bool             # whether ComfyUI accepts <layer>.pre_quant_scale (nvfp4)
 
     def check(ctx)                          # config validation (with error messages)
     def check_options(ctx)                  # unknown option key / wrong type → UnsupportedError
+    def input_scale_multiplier(ctx) -> float | None  # resolved headroom multiplier from options.input_scale
+    def uses_awq(ctx) -> bool               # True when supports_awq and options.awq is True
     def block_limit(ctx) -> int | None      # algo_block, or the option-derived group size
     def make_input_scale(amax, ctx) -> Tensor | None  # optional static FP32 [1] input_scale
     def make_scale(w, ctx, H=None) -> Tensor      # scalar or [N,1] (optional 1-D D_jj or 2-D H)
@@ -115,9 +119,9 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 
 | policy | comfy format | scale | algorithm | notes |
 |---|---|---|---|---|
-| `float8_e4m3fn` / `float8_e5m2` | same | amax/mse/percentile | rtn/gptq family | scale injection possible |
+| `float8_e4m3fn` / `float8_e5m2` | same | amax/mse/percentile | rtn/gptq family | scale injection possible; option `input_scale` |
 | `int8_tensorwise` | int8_tensorwise | ditto | rtn/gptq family | defaults: rowwise scale + 256 ConvRot; options `per_channel`, `convrot`, `convrot_groupsize` |
-| `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | defaults: `four_over_six: true` (`E4M3_MAX_46=256`), `scale_sweep: true` (126-candidate FP8 Triton sweep: MSE for RTN, Local-Hessian in `freeze`, on-the-fly `D_jj` in `fit_group`), `algo_block=16`; 100% stock ComfyUI `TensorCoreNVFP4Layout` |
+| `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | defaults: `four_over_six: true` (`E4M3_MAX_46=256`), `scale_sweep: true` (126-candidate FP8 Triton sweep: MSE for RTN, Local-Hessian in `freeze`, on-the-fly `D_jj` in `fit_group`), `algo_block=16`; optional `input_scale` and `awq` (`pre_quant_scale`); 100% stock ComfyUI `TensorCoreNVFP4Layout` |
 | `mxfp8` | mxfp8 | amax/none | rtn/gptq family | E8M0 block scales frozen by `freeze`, `algo_block=32` |
 | `convrot_w4a4` | convrot_w4a4 | amax/mse/percentile/none | rtn/gptq family | option `convrot_groupsize` (default 256); `scale: mse` uses exact `D_jj` weights under LDLQ/GPTQ; supports `refit_channel` |
 | `w3a8_int8` / `asym_w4a8_int8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=group_size`; Triton-fused on-the-fly `D_jj`-weighted FP8 E4M3 `s_rel` (±1 ULP) + 1.02× `s_channel` headroom during PTQ (`actorder=False`); options `group_size` (16), `convrot_groupsize` (256) |

@@ -1,60 +1,141 @@
 # Config
 
 A config is a YAML (or JSON) mapping. It is validated completely before a
-checkpoint is opened: an unknown key, an unknown policy, or a bad regex fails
-immediately and names the key and the allowed values.
+checkpoint is opened: an unknown key, an unknown policy, an unsupported rule
+option, or a bad regex fails immediately and names the key and the allowed
+values.
+
+## Quick start
+
+Most builds only need a few lines — start from one of these two and add options
+only when you need them.
+
+### Minimal RTN (no calibration, no ComfyUI)
+
+```yaml
+scale: amax                     # scale method (amax | mse | percentile | none)
+algorithm: rtn                  # round-to-nearest; no calibration pass or ComfyUI needed
+rules:
+  - match: [""]                 # catch-all: quantize every eligible linear layer (defaults keep norms/adaLN/embeddings)
+    policy: int8_tensorwise     # rowwise INT8 + 256-wide ConvRot
+```
+
+### Simple calibrated config (LDLQ)
+
+```yaml
+scale: amax                     # scale method
+algorithm: ldlq                 # Hessian-guided PTQ (gptq | ldlq | gptaq)
+rules:
+  - match: [""]                 # catch-all: quantize every eligible linear layer
+    policy: int8_tensorwise
+
+calibration:
+  clip: {path: qwen_3_06b_base.safetensors, type: qwen_image}  # text encoder for encoding calibration prompts
+  cfg: 1.0                      # CFG scale (use 1.0 for distilled/turbo models; default 5.0 doubles step cost)
+  steps: 4                      # sampling steps per calibration prompt
+  max_prompts: 16               # use the first 16 prompts of the bundled prompt file
+```
+
+```bash
+python quantize.py my.yaml model.safetensors out.safetensors
+```
+
+## Schema at a glance
+
+```yaml
+container: comfy_quant          # comfy_quant (default) | metadata
+downcast_fp32: null             # null (default, keep) | bf16 | fp16 — cast unquantized FP32 tensors
+scope: []                       # list[str] — substrings to include; [] = all layers
+regex: false                    # false (substring) | true (regex search)
+default: keep                   # keep | error | <policy name>
+scale: amax                     # amax (default) | mse | percentile | none
+algorithm: rtn                  # rtn (default) | gptq | ldlq | gptaq
+replace_names: {}               # {old_prefix: new_prefix} applied to output tensor keys
+
+rules:                          # ordered list; first match wins
+  - match: ["adaln_modulation"] # required: non-empty list[str]
+    policy: keep                # required: keep | error | <policy name>
+    # regex: false              # optional: overrides root regex
+    # scale: amax               # optional: overrides root scale
+    # algorithm: ldlq           # optional: overrides root algorithm
+    # options:                  # optional: format-specific options (see below)
+    #   # int8_tensorwise:
+    #   #   per_channel: true         # true (rowwise [N,1]) | false (scalar)
+    #   #   convrot: true             # true (256-wide ConvRot) | false
+    #   #   convrot_groupsize: 256    # power of 4 dividing K (4, 16, 64, 256, ...)
+    #   # convrot_w4a4:
+    #   #   convrot_groupsize: 256    # power of 4 dividing K
+    #   # w3a8_int8 / asym_w4a8_int8 / w5a8_int8 / w6a8_int8:
+    #   #   group_size: 16            # int (16 recommended for fast CUDA kernel)
+    #   #   convrot_groupsize: 256    # power of 4 dividing K
+    #   # nvfp4:
+    #   #   four_over_six: true       # true (E4M3_MAX_46=256) | false (legacy 448)
+    #   #   scale_sweep: true         # true (126-candidate FP8 Triton sweep) | false
+    #   #   input_scale: false        # false | true | "max" | positive float (e.g. 1.25)
+    #   #   awq: false                # false | true (AWQ-Lite pre_quant_scale smoothing)
+    #   # float8_e4m3fn / float8_e5m2:
+    #   #   input_scale: false        # false | true | "max" | positive float (e.g. 1.25)
+
+calibration: {}                 # see calibration.md (only read when PTQ / awq / input_scale is used)
+```
 
 ## Root keys
 
 | key | default | meaning |
 |---|---|---|
 | `container` | `comfy_quant` | how the per-layer format is stored. `comfy_quant` writes a `<layer>.comfy_quant` tensor per layer; `metadata` writes one `_quantization_metadata` blob into `__metadata__`. |
-| `downcast_fp32` | unset | `bf16` or `fp16`. Casts fp32 tensors that stay unquantized. Unset leaves them untouched. |
+| `downcast_fp32` | unset | `bf16` or `fp16`. Casts FP32 tensors that stay unquantized (kept weights, biases, norms). Unset leaves them untouched. |
 | `scope` | all | Substrings of layer names to consider. A layer outside the scope is copied as is. |
-| `skip` | embedding tables | Substrings that are never quantized, checked before `scope`. Default: `.embed`, `embed_tokens`, `word_embeddings`, `token_embedding`. |
 | `regex` | `false` | Treat `match` entries as regexes (searched, not anchored) instead of substrings. Rules can override it. |
 | `default` | `keep` | What an in-scope layer gets when no rule matches: `keep` (copy), `error` (fail the build), or any policy name. |
-| `scale` | `amax` | Scale search for every rule that does not override it. |
-| `algorithm` | `rtn` | Algorithm for every rule that does not override it. |
-| `rules` | `[]` | Ordered list; see below. |
-| `calibration` | `{}` | See below. |
+| `scale` | `amax` | Scale search for every rule that does not override it (`amax`, `mse`, `percentile`, `none`). |
+| `algorithm` | `rtn` | Algorithm for every rule that does not override it (`rtn`, `gptq`, `ldlq`, `gptaq`). |
+| `rules` | `[]` | Ordered list of per-layer rules; see below. |
+| `calibration` | `{}` | Sampling, mode, PTQ, GPTAQ and AWQ settings; see [calibration.md](calibration.md). |
 | `replace_names` | `{}` | Prefix → prefix renaming applied to every written tensor key. |
 
 ## Rules
 
-```yaml
-rules:
-  - match: ["blocks.0.", "blocks.27.", "adaln_modulation"]
-    policy: keep
-  - match: ["self_attn\\.(q|k|v|output)_proj"]
-    policy: convrot_w4a4
-    regex: true
-    algorithm: gptq
-  - match: [".mlp"]
-    policy: int8_tensorwise
-```
-
 | key | required | meaning |
 |---|---|---|
-| `policy` | yes | A policy name, or `keep`, or `error`. |
+| `policy` | yes | A policy name (see [formats.md](formats.md)), `keep`, or `error`. |
 | `match` | yes | Substrings (or regexes with `regex: true`) of layer names. Empty is rejected: a rule that can never apply is a bug. |
 | `regex` | no | Overrides the root `regex` for this rule. Compiled at load time. |
 | `scale` | no | Overrides the root `scale`. |
 | `algorithm` | no | Overrides the root `algorithm`. |
-| `options` | no | Free-form mapping passed to the format, e.g. a block size. |
+| `options` | no | Format-specific mapping validated strictly against the chosen policy's schema. |
 
 `keep` and `error` take no `scale`, `algorithm` or `options`.
 
-### Order
+### Per-format `options`
+
+Format-specific switches live on the rule (not as global CLI flags or top-level
+calibration keys) so mixed-precision configs can set them per policy without
+leaking across incompatible formats. Passing an option a format does not support
+fails immediately at validation.
+
+| policy | option | default | allowed values & meaning |
+|---|---|---|---|
+| `int8_tensorwise` | `per_channel` | `true` | `true` (rowwise `[N, 1]` scale) or `false` (single scalar scale). |
+| `int8_tensorwise` | `convrot` | `true` | `true` (block-diagonal ConvRot before quantization) or `false`. |
+| `int8_tensorwise` | `convrot_groupsize` | `256` | Power of 4 dividing `K` (`256` hits the fused CUDA kernel). |
+| `convrot_w4a4` | `convrot_groupsize` | `256` | Power of 4 dividing `K` (`quant_group_size` stays `64`). |
+| `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `group_size` | `16` | Group width (`16` hits the fast W4A8 decode GEMV kernel). |
+| `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `convrot_groupsize` | `256` | Power of 4 dividing `K`. |
+| `nvfp4` | `four_over_six` | `true` | `true` uses `E4M3_MAX_46 = 256` headroom (Four-Over-Six); `false` reproduces legacy `448`. |
+| `nvfp4` | `scale_sweep` | `true` | `true` runs the 126-candidate FP8 E4M3 Triton block-scale sweep (MSE for RTN, Local-Hessian / on-the-fly `D_jj` for PTQ); `false` reproduces legacy `amax_16 / 6 / s`. |
+| `nvfp4` / `float8_e4m3fn` / `float8_e5m2` | `input_scale` | `false` | Calibrate and store static `<layer>.input_scale` (FP32 `[1]`): `false` (dynamic runtime `amax`), `true`/`"max"` (`max_amax / format_max`), or a positive headroom multiplier (e.g. `1.25`). Reuses `meta["input_amax"]` from Hessian bundles when available, or runs a fast 0-Hessian pass. |
+| `nvfp4` | `awq` | `false` | `true` runs AWQ-Lite (`pre_quant_scale`) channel smoothing before weight quantization (works with both `rtn` at 0 Hessian VRAM and `ldlq`/`gptq`/`gptaq` by transforming `H' = diag(pqs) H diag(pqs)`). Tuning parameters live under `calibration.awq`. |
+
+### Matching order
 
 For each layer name, in this order:
 
-1. `skip` matched → copied, done.
-2. `scope` set and not matched → copied, done.
-3. Rules top to bottom; the first match wins.
-4. `default`.
+1. `scope` set and not matched → copied, done.
+2. Rules top to bottom; the first match wins.
+3. `default`.
 
-So a broad rule placed above a narrow one shadows it. Put `keep` rules for the
+So a broad rule placed above a narrow one shadows it. Put `keep` rules for
 sensitive layers first — that is what every preset does with `adaln_modulation`.
 
 Patterns match the layer name without the `.weight` suffix, as it appears in the
@@ -73,8 +154,8 @@ Everything else is a default that a rule can override:
 
 | default rule | keeps |
 |---|---|
-| not inside a numbered block | output heads, patch embedders, top-level adapters |
-| `denylist` | rope and position tables, embedders, gate/router logits, timestep MLPs, `adaln`/`modulation` branches, norms |
+| not inside a numbered block | output heads, patch embedders, top-level adapters, top-level token embeddings |
+| `denylist` | embedding tables (`embed`, `embed_tokens`, `word_embeddings`, `token_embedding`), rope and position tables, embedders, gate/router logits, timestep MLPs, `adaln`/`modulation` branches, norms |
 
 "A rule can override" means a rule that *names* the layer. `match: [""]` is how a
 preset says "everything", the same intent as `default:`, so it does not count as
@@ -110,65 +191,118 @@ per decision rather than one per layer a broad pattern happened to sweep up.
 
 ## Calibration
 
-Only read when some rule asks for a calibrated algorithm (`gptq`, `ldlq`,
-`gptaq`). The ComfyUI checkout is not part of it — it comes from `$COMFYUI_PATH`
-or `--comfyui`. [calibration.md](calibration.md) explains the two modes, what a
-run costs, and what the measurements say; this is the schema.
+`calibration:` is only read when a run needs real activations — either a
+calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a format rule option that
+calibrates activations (`nvfp4` `options.awq`, or `nvfp4`/`float8_*`
+`options.input_scale`). A plain `rtn` config without those options ignores
+`calibration:` completely and never imports ComfyUI.
 
-| key | default | meaning |
-|---|---|---|
-| `mode` | `global` | `global` collects the Hessians in one pass over the clean model; `sequential` collects them block by block, on the blocks already quantized. `gptaq` requires `sequential`. |
-| `sequential.per_block` | all prompts in the resolved file (`null` = auto) | Prompts per block in sequential mode. Omitted or `null` means every prompt in the resolved prompt file (N), so calibration costs about N times the `per_block: 1` arm. The sample count is `blocks x per_block x steps`. |
-| `cfg` | `5.0` | Classifier-free guidance used to collect the activations. Above 1 the sampler also runs the unconditional pass, so a step costs two model evaluations; a distilled checkpoint that always runs at cfg 1 should say `cfg: 1.0`. |
-| `clip.path`, `clip.type` | from the checkpoint | Text encoder and its ComfyUI CLIP type. |
-| `vae.path` | from the checkpoint | VAE, needed only when the comparison tools render images. |
-| `prompts` | bundled set | Text file, one prompt per line. A relative path is resolved next to the config first. |
-| `max_prompts` | unset (whole file) | Use only the first N prompts of the prompt file. |
-| `negative` | `worst quality, blurry, jittery, artifacts, distorted` | The unconditional prompt of the same run. Ignored at `cfg: 1.0`. |
-| `seed` | 39 | Noise seed for every calibration prompt (the same seed for each prompt). Part of the bundle key. |
-| `steps` | 30 | Sampling steps during calibration. |
-| `resolution` | 1024 | Calibration resolution in pixels. |
-| `sampler` | `euler` | ComfyUI sampler name. A name ComfyUI does not have fails when the sampler is built. |
-| `scheduler` | `simple` | ComfyUI scheduler name. |
-| `folders` | ComfyUI's own | Folder overrides for resolving model names. |
-| `global.hessian_dir` | unset | Directory of calibration bundles (`mode: global` only; sequential refuses it): reuse the base bundle this run's settings name (and its overlay for layers the config names past the base set), measure what is missing. Unset means a temporary file, removed when the run ends. |
-| `max_gb` | 8 | RAM cap for the Hessians; above it calibration splits into passes. Only applies when the accumulators cannot stay on the GPU. |
-| `groups` | auto | Number of passes, overriding the automatic split. |
-| `hessian_dtype` | `fp16` | Bundle storage. `fp32` doubles the file. |
-| `compute_dtype` | `auto` | Compute precision for FP32 layers/models and Hessian math: `auto` keeps FP32 checkpoints and FP32 layers in FP32/FP64 while using fast FP32 Cholesky (with automatic FP64 fallback) for BF16/FP16 layers; `fp32` forces FP64 Hessian factorization everywhere; `bf16` loads/computes FP32 checkpoints and layers in BF16 with a warning for lower VRAM/RAM. |
-| `damp` | 0.01 | Damping added to the Hessian diagonal. Raised automatically if the Cholesky fails. |
-| `actorder` | `false` | Quantize columns in Hessian order rather than left to right. |
-| `block` | 128 | Columns per group for GPTQ error feedback. |
-| `carry` | `true` | Carry the rounding error into the next group. |
-| `alpha` | 1.0 | GPTAQ correction strength; 1.0 is the exact solution of the proxy objective. The paper defines no default, the reference implementation ships 0.25. Ignored by other algorithms. |
-| `refit_channel` | `false` | Re-fit the per-channel scale after quantizing. |
-| `trust` | `true` | Use the trust-region path when solving with the Hessian. |
-| `rtn_frozen` | `false` | Keep the round-to-nearest solution instead of letting the algorithm move it. |
-
-Two keys belong to one mode only, so they are nested under it: `hessian_dir`
-under `global` (sequential measures its own Hessians and never reuses a
-bundle), `per_block` under `sequential` (global runs a single pass). The flat
-spelling — `calibration.per_block`, `calibration.hessian_dir` — is still read,
-for configs written before the blocks existed; naming one in both places is an
-error. Either way the mode block of the mode that is not running is ignored, so
-one file can be run both ways with `mode` or `--mode`.
+Calibration knobs are organized strictly by role into sub-blocks (`global:`,
+`sequential:`, `ptq:`, `gptaq:`, `awq:`) alongside common sampling settings
+(`clip`, `prompts`, `steps`, `cfg`, `resolution`, ...):
 
 ```yaml
 calibration:
-  mode: sequential
-  sequential:
-    per_block: 1
+  mode: global
+  clip: {path: qwen_3_06b_base.safetensors, type: qwen_image}
+  steps: 4
+  cfg: 1.0
   global:
-    hessian_dir: /srv/hessians   # ignored here, used with mode: global
+    hessian_dir: /srv/hessians
+  ptq:
+    damp: 0.01
+    actorder: false
 ```
+
+See **[calibration.md](calibration.md)** for the complete `calibration:` schema
+(with inline comments), `global` vs `sequential` modes, Hessian bundle caching,
+costs, and prompt handling.
+
+## Advanced examples
+
+### NVFP4 with AWQ-Lite + static `input_scale`
+
+Works with both `algorithm: rtn` (0 Hessian VRAM, ~19 s on a 1.2B model) and
+`algorithm: ldlq` (AWQ smoothing combined with Hessian error feedback):
+
+```yaml
+scale: amax
+algorithm: ldlq                 # or rtn for 0-Hessian fast AWQ-Lite
+rules:
+  - match: [""]
+    policy: nvfp4
+    options:
+      four_over_six: true
+      scale_sweep: true
+      awq: true
+      input_scale: true
+
+calibration:
+  mode: global
+  clip: {path: qwen_3_06b_base.safetensors, type: qwen_image}
+  cfg: 1.0
+  steps: 4
+  max_prompts: 16
+  global:
+    hessian_dir: /srv/hessians
+  awq:
+    alpha_step: 0.1
+    tokens_per_step: 128
+    max_calls: 16
+```
+
+### Complete mixed-precision config
+
+```yaml
+container: comfy_quant
+scope: ["model.diffusion_model.blocks."]
+default: keep
+scale: amax
+algorithm: ldlq
+
+rules:
+  # keep the modulation layers in original precision (highest sensitivity)
+  - match: ["adaln_modulation"]
+    policy: keep
+  # attention in 4-bit (scale: mse strongly beats amax at 4-bit), MLP in int8
+  - match: ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+            "self_attn.output_proj"]
+    policy: convrot_w4a4
+    scale: mse
+  - match: [".mlp"]
+    policy: int8_tensorwise
+
+calibration:
+  mode: global
+  clip:
+    path: qwen_3_06b_base.safetensors
+    type: qwen_image
+  vae:
+    path: qwen_image_vae.safetensors
+  prompts: prompts/anima-base-64.txt
+  cfg: 5.0
+  steps: 30
+  resolution: 1024
+  sampler: euler
+  scheduler: simple
+  global:
+    hessian_dir: /srv/hessians
+    hessian_dtype: fp16
+  ptq:
+    actorder: true
+```
+
+`--dump-resolved-config FILE` writes the config back out with every layer's
+resolved policy, which is the honest record of what a mixed build did.
 
 ## Provenance
 
 Every written checkpoint carries a `ditquant` entry in `__metadata__`: version,
 UTC timestamp, source file name (never a path), the scale and algorithm, the
-attention backend ComfyUI ran, the rules, and the calibration inputs (prompt
-file name, CLIP type, steps, resolution, cfg, sampler, scheduler, negative
-prompt, mode, per_block, damp, block, carry, trust, hessian_dtype, compute_dtype, alpha). It is enough to
+attention backend ComfyUI ran, the rules (including non-empty `options`), and
+the calibration inputs (prompt file name, CLIP type, steps, resolution, cfg,
+sampler, scheduler, negative prompt, mode, per_block, damp, block, carry,
+refit_channel, trust, hessian_dtype, compute_dtype, alpha). It is enough to
 reproduce a build without recording where the machine kept its files.
 `per_block` in that record is the integer actually used: with `per_block`
 omitted (`null`, auto) the sequential run writes the resolved prompt count N,
@@ -179,43 +313,3 @@ picks its kernel when it imports, and the choice is not numerically neutral:
 on Anima, `ck_int8` moves the Hessians of the layers behind attention by about
 4e-3 and the final latent by 3e-2. `null` means the build never loaded ComfyUI,
 so no attention ran.
-
-## A complete example
-
-```yaml
-container: comfy_quant
-scope: ["model.diffusion_model.blocks."]
-skip: [".embed", "embed_tokens"]
-default: keep
-scale: amax
-algorithm: gptq
-
-rules:
-  # the modulation layers are the most sensitive thing in the model
-  - match: ["adaln_modulation"]
-    policy: keep
-  # attention in a rotation format, MLP in int8
-  - match: ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
-            "self_attn.output_proj"]
-    policy: convrot_w4a4
-  - match: [".mlp"]
-    policy: int8_tensorwise
-
-calibration:
-  mode: global
-  clip:
-    path: qwen_3_06b_base.safetensors
-    type: qwen_image
-  prompts: prompts/anima-base-64.txt
-  cfg: 5.0
-  steps: 30
-  resolution: 1024
-  sampler: euler
-  scheduler: simple
-  actorder: true
-  global:
-    hessian_dir: /srv/hessians
-```
-
-`--dump-resolved-config FILE` writes this back out with every layer's resolved
-policy, which is the honest record of what a mixed build did.

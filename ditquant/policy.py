@@ -31,8 +31,6 @@ class Plan:
         return () if "" in rule.match else tuple(rule.match)
 
     def in_scope(self, layer: str) -> bool:
-        if any(s in layer for s in self.cfg.skip):
-            return False
         return not self.cfg.scope or any(s in layer for s in self.cfg.scope)
 
     def resolve(self, layer: str) -> tuple[QuantType | None, QuantContext | None, tuple[str, ...]]:

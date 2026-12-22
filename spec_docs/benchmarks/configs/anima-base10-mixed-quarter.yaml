@@ -15,6 +15,7 @@ calibration:
   steps: 8
   resolution: 1024
   max_gb: 16
-  actorder: false
+  ptq:
+    actorder: false
   global:
     hessian_dir: /ai/ditquant/hessians

@@ -17,7 +17,6 @@ from .config import (
     ConfigError,
     Rule,
     calibration_settings,
-    normalize_input_scale,
     normalize_refit_channel,
 )
 from .memory import (
@@ -83,9 +82,10 @@ def algorithm_block(cfg: Config, qtype: QuantType, ctx: QuantContext) -> int:
     off the block is the whole feedback horizon, and a format whose scale is
     per group must not let it cross a group boundary.
     """
-    block = int(cfg.calibration.get("block", 128))
+    cal = calibration_settings(cfg)
+    block = int(cal.get("block", 128))
     limit = qtype.block_limit(ctx)
-    if limit and not bool(cfg.calibration.get("carry", True)):
+    if limit and not bool(cal.get("carry", True)):
         block = min(block, limit)
     return block
 
@@ -172,32 +172,37 @@ def _quantize(
     state_cache: dict | None = None,
     canon_key: Any = None,
     cache_state: bool = False,
+    pre_quant_scale: torch.Tensor | None = None,
 ):
-    compute_dtype = str(cfg.calibration.get("compute_dtype", "auto"))
+    cal = calibration_settings(cfg)
+    compute_dtype = str(cal.get("compute_dtype", "auto"))
     with torch.no_grad():
         if compute_dtype == "bf16" and w.dtype == torch.float32:
             w = w.to(torch.bfloat16)
         orig_dtype = w.dtype
+        pqs_f = (
+            pre_quant_scale.to(device=w.device, dtype=torch.float32).clamp(min=1e-6)
+            if pre_quant_scale is not None
+            else None
+        )
+        w_in = w.float() / pqs_f[None, :] if pqs_f is not None else w
         if ctx.algorithm == "rtn":
-            if not bool(cfg.calibration.get("rtn_frozen", False)):
-                return qtype.quantize(w, ctx, orig_dtype=orig_dtype)
+            if not bool(cal.get("rtn_frozen", False)):
+                return qtype.quantize(w_in, ctx, orig_dtype=orig_dtype)
             # Round on the same grid the algorithms would use, with no ALS refit, so
             # an rtn-vs-gptq comparison isolates the feedback and nothing else.
             if qtype.freeze_needs_unrotated:
-                grid = qtype.freeze(w, ctx)
-                wr = qtype.rotate_weight(w, ctx)
+                grid = qtype.freeze(w_in, ctx)
+                wr = qtype.rotate_weight(w_in, ctx)
             else:
-                wr = qtype.rotate_weight(w, ctx)
+                wr = qtype.rotate_weight(w_in, ctx)
                 grid = qtype.freeze(wr, ctx, rotated=True)
             return qtype.quantize(wr, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
         from .ptq import algo
         from .ptq.algo.base import use_fp64_factor
         from .ptq.kernels.nvfp4_sweep import extract_diag_blocks
 
-        if qtype.freeze_needs_unrotated:
-            w_work = qtype.rotate_weight(w, ctx)
-        else:
-            w_work = qtype.rotate_weight(w, ctx)
+        w_work = qtype.rotate_weight(w_in, ctx)
         # Keep the working weight in FP32 through the algorithm loop and into
         # `qtype.quantize(..., prepared=True)` so BF16 round-trip rounding never
         # flips quantized codes after error feedback.
@@ -207,18 +212,18 @@ def _quantize(
         block = algorithm_block(cfg, qtype, ctx)
         algorithm = algo.get(
             ctx.algorithm,
-            damp=float(cfg.calibration.get("damp", 0.01)),
+            damp=float(cal.get("damp", 0.01)),
             block=block,
-            carry=bool(cfg.calibration.get("carry", True)),
-            actorder=bool(cfg.calibration.get("actorder", False)),
-            alpha=float(cfg.calibration.get("alpha", 1.0)),
-            trust=bool(cfg.calibration.get("trust", True)),
+            carry=bool(cal.get("carry", True)),
+            actorder=bool(cal.get("actorder", False)),
+            alpha=float(cal.get("alpha", 1.0)),
+            trust=bool(cal.get("trust", True)),
             compute_dtype=compute_dtype,
             weight_dtype=orig_dtype,
         )
         algorithm.layer = layer
 
-        refit_mode = normalize_refit_channel(cfg.calibration.get("refit_channel", False))
+        refit_mode = normalize_refit_channel(cal.get("refit_channel", False))
         refit = refit_mode is not None
         needs_h_freeze = qtype.freeze_needs_hessian(ctx)
         # Compact Hessian summaries for `freeze(..., H=...)` keep peak VRAM flat:
@@ -236,6 +241,7 @@ def _quantize(
         can_cache = (
             state_cache is not None
             and extra is None
+            and pqs_f is None
             and not refit
             and ctx.algorithm in ("ldlq", "gptq")
             and canon_key is not None
@@ -295,6 +301,16 @@ def _quantize(
                 # The cross product follows the weight to the device, and later through
                 # the rotation; a format without a rotation still needs the first step.
                 extra = {**extra, "dXXT": extra["dXXT"].to(w_work.device, non_blocking=True).float()}
+            if pqs_f is not None:
+                # AWQ-Lite activation scaling X' = X diag(pqs):
+                # H' = diag(pqs) H diag(pqs), dXXT' = diag(pqs) dXXT diag(pqs).
+                # Creates fresh tensors so any cached unscaled H stays intact.
+                H = H.float() * pqs_f[:, None] * pqs_f[None, :]
+                if extra and "dXXT" in extra:
+                    extra = {
+                        **extra,
+                        "dXXT": extra["dXXT"].float() * pqs_f[:, None] * pqs_f[None, :],
+                    }
             if qtype.rotation_block_size(ctx) is not None or qtype.rotation(w_work.shape[1], ctx) is not None:
                 H = qtype.rotate_matrix(H, ctx)
                 if extra and "dXXT" in extra:
@@ -314,13 +330,13 @@ def _quantize(
             H_for_freeze = _state_diag_weights(ctx.algorithm, state, w_work.device)
             freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
             if qtype.freeze_needs_unrotated:
-                grid = qtype.freeze(w, ctx, **freeze_kw)
+                grid = qtype.freeze(w_in, ctx, **freeze_kw)
             else:
                 grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
         else:
             freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
             if qtype.freeze_needs_unrotated:
-                grid = qtype.freeze(w, ctx, **freeze_kw)
+                grid = qtype.freeze(w_in, ctx, **freeze_kw)
             else:
                 grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
             if not cache_hit:
@@ -698,47 +714,71 @@ def run(
     cal_peak = tracker.vram() if needs_hessian(cfg) else None
     tracker.reset()
 
-    in_scale_mult = normalize_input_scale(cal.get("input_scale", False))
-    input_amax_map: dict[str, float] = {}
-    if in_scale_mult is not None:
-        in_targets: dict[str, tuple[int, ...]] = {}
-        with Source(srcs[0]) as s_scan:
-            for key in s_scan.weights():
-                if not key.endswith(".weight"):
-                    continue
-                layer = key[: -len(".weight")]
-                if layer in nonlinear or layer in unseen:
-                    continue
-                qtype, ctx, named = plan.resolve(layer)
-                if qtype is None or ctx is None or not qtype.supports_input_scale:
-                    continue
-                shape = tuple(s_scan.shape(key))
-                if quantizable(qtype, ctx, layer, shape, named) is None:
+    awq_targets: dict[str, tuple[int, ...]] = {}
+    in_targets: dict[str, tuple[int, ...]] = {}
+    with Source(srcs[0]) as s_scan:
+        for key in s_scan.weights():
+            if not key.endswith(".weight"):
+                continue
+            layer = key[: -len(".weight")]
+            if layer in nonlinear or layer in unseen:
+                continue
+            qtype, ctx, named = plan.resolve(layer)
+            if qtype is None or ctx is None:
+                continue
+            want_awq = qtype.uses_awq(ctx)
+            want_in = qtype.input_scale_multiplier(ctx) is not None
+            if not want_awq and not want_in:
+                continue
+            shape = tuple(s_scan.shape(key))
+            if quantizable(qtype, ctx, layer, shape, named) is None:
+                if want_awq:
+                    awq_targets[layer] = shape
+                if want_in:
                     in_targets[layer] = shape
-        if in_targets:
-            missing_in: dict[str, tuple[int, ...]] = {}
-            for layer, shape in in_targets.items():
-                val = hess.input_amax(layer) if (hess and hasattr(hess, "input_amax")) else None
-                if val is not None:
-                    input_amax_map[layer] = val
-                else:
-                    missing_in[layer] = shape
-            if missing_in:
-                from .ptq.calibration import calibrate_input_amax
 
-                log(
-                    f"input_scale: calibrating activation amax for {len(missing_in)} layer(s) "
-                    f"(multiplier={in_scale_mult:g})",
-                    quiet,
-                )
-                extra_amax, _ = calibrate_input_amax(cfg, srcs[0], missing_in, quiet=quiet)
-                input_amax_map.update(extra_amax)
+    awq_stats: dict[str, Any] = {}
+    input_amax_map: dict[str, float] = {}
+    if awq_targets:
+        from .ptq.calibration import calibrate_awq
+
+        log(
+            f"awq: calibrating activation stats for {len(awq_targets)} layer(s) "
+            f"(alpha_step={cal['awq']['alpha_step']:g})",
+            quiet,
+        )
+        awq_stats, _ = calibrate_awq(cfg, srcs[0], awq_targets, quiet=quiet)
+        for layer, st in awq_stats.items():
+            if layer in in_targets and st.act_amax_ch.numel():
+                input_amax_map[layer] = float(st.act_amax_ch.max().item())
+
+    if in_targets:
+        missing_in: dict[str, tuple[int, ...]] = {}
+        reused_bundle = 0
+        for layer, shape in in_targets.items():
+            if layer in input_amax_map:
+                continue
+            val = hess.input_amax(layer) if (hess and hasattr(hess, "input_amax")) else None
+            if val is not None:
+                input_amax_map[layer] = val
+                reused_bundle += 1
             else:
-                log(
-                    f"input_scale: reusing calibrated activation amax for {len(input_amax_map)} "
-                    f"layer(s) from bundle (multiplier={in_scale_mult:g})",
-                    quiet,
-                )
+                missing_in[layer] = shape
+        if missing_in:
+            from .ptq.calibration import calibrate_input_amax
+
+            log(
+                f"input_scale: calibrating activation amax for {len(missing_in)} layer(s)",
+                quiet,
+            )
+            extra_amax, _ = calibrate_input_amax(cfg, srcs[0], missing_in, quiet=quiet)
+            input_amax_map.update(extra_amax)
+        elif reused_bundle:
+            log(
+                f"input_scale: reusing calibrated activation amax for {reused_bundle} "
+                "layer(s) from bundle",
+                quiet,
+            )
 
     total = _count_weights(srcs, requantize)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -861,6 +901,22 @@ def run(
                                     if canon is not None and has_more_sibs and H_gpu is not None:
                                         h_cache_key = canon
                                         h_cache_val = H_gpu
+                            in_scale_mult = qtype.input_scale_multiplier(ctx)
+                            pqs_bf16 = None
+                            layer_awq = awq_stats.pop(layer, None) if qtype.uses_awq(ctx) else None
+                            if layer_awq is not None:
+                                from .ptq.awq import search_awq_pre_quant_scale
+
+                                cand_pqs, best_alpha = search_awq_pre_quant_scale(
+                                    w,
+                                    layer_awq,
+                                    qtype,
+                                    ctx,
+                                    alpha_step=float(cal["awq"]["alpha_step"]),
+                                    input_scale_mult=in_scale_mult,
+                                )
+                                if best_alpha > 0.0:
+                                    pqs_bf16 = cand_pqs
                             qt = _quantize(
                                 w,
                                 qtype,
@@ -874,19 +930,26 @@ def run(
                                 state_cache=state_cache,
                                 canon_key=canon,
                                 cache_state=has_more_sibs,
+                                pre_quant_scale=pqs_bf16,
                             )
-                            extra_tensors = None
-                            if (
-                                in_scale_mult is not None
-                                and qtype.supports_input_scale
-                                and layer in input_amax_map
-                            ):
-                                in_s = qtype.make_input_scale(
-                                    input_amax_map[layer] * in_scale_mult, ctx
-                                )
-                                if in_s is not None:
-                                    extra_tensors = {"input_scale": in_s}
-                            writer.add_quantized(layer, qt, qtype, extra_tensors=extra_tensors)
+                            extra_tensors: dict[str, torch.Tensor] = {}
+                            if pqs_bf16 is not None:
+                                extra_tensors["pre_quant_scale"] = pqs_bf16
+                            if in_scale_mult is not None:
+                                eff_amax: float | None = None
+                                if pqs_bf16 is not None and layer_awq is not None:
+                                    eff_amax = float(
+                                        (layer_awq.act_amax_ch * pqs_bf16.cpu().float()).amax().item()
+                                    )
+                                elif layer in input_amax_map:
+                                    eff_amax = input_amax_map[layer]
+                                if eff_amax is not None:
+                                    in_s = qtype.make_input_scale(eff_amax * in_scale_mult, ctx)
+                                    if in_s is not None:
+                                        extra_tensors["input_scale"] = in_s
+                            writer.add_quantized(
+                                layer, qt, qtype, extra_tensors=extra_tensors or None
+                            )
                             resolved[layer] = {
                                 "policy": qtype.name,
                                 "scale": ctx.scale,
@@ -894,6 +957,11 @@ def run(
                             }
                             if metrics_mode != "off":
                                 deq = qt.dequantize()
+                                if pqs_bf16 is not None:
+                                    deq = (
+                                        deq.float()
+                                        * pqs_bf16.to(device=deq.device, dtype=torch.float32)[None, :]
+                                    ).to(w.dtype)
                                 m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
                                 rows.append((layer, m))
                                 if metrics_mode == "layer":
@@ -901,7 +969,7 @@ def run(
                                 del deq
                             if not bar.enabled and done % PROGRESS_EVERY == 0:
                                 progress(done, total, layer)
-                            del w, qt, H_gpu
+                            del w, qt, H_gpu, pqs_bf16, layer_awq
                             if not has_more_sibs and canon is not None:
                                 if h_cache_key == canon:
                                     h_cache_key = None

@@ -563,3 +563,49 @@ activation block scales (4 exponent bits, `16,384×` normal range). All checkpoi
 | **`input_scale: true` (`max / 2688`)** | **7.88** (4.40 / **2.40**) | **0.8945** | 0.9332 | **14.79** | **0.6806** | **0.3053 (0.5471)** | **0.1258** (0.1858) | SNR 17/32 (`+0.10`), LPIPS 17/32 (`-0.0088`), DISTS 18/32, MS-SSIM 17/32 |
 | **`input_scale: 1.25` (`1.25·max / 2688`)** | **7.87** (4.51 / 1.72) | **0.8945** | **0.9380** | **14.80** | **0.6806** | 0.3076 (0.5896) | 0.1276 (**0.1666**) | **SNR 22/32 (`+0.09`), LPIPS 19/32 (`-0.0065`), MS-SSIM 21/32** |
 | `input_scale: mean` (`mean / 2688`) | 7.83 (**4.69** / 2.12) | **0.8959** | 0.9348 | 14.76 | **0.6836** | 0.3096 (0.5725) | 0.1277 (**0.1603**) | SNR 17/32 (`+0.05`), LPIPS 17/32 (`-0.0045`) |
+
+#### NVFP4 AWQ-Lite (`pre_quant_scale`) + `input_scale` A/B (`anima-turbo-1.2b` & `flux-2-klein-4b`, RTX 5090, 2026-12-23)
+
+Evaluates ModelOpt AWQ-Lite (`rules[].options.awq: true`) combined with Stage 1 NVFP4 (`4/6 + 126-sweep`) and static `input_scale` (`max / 2688`) across two distinct architectures:
+- **`anima-turbo-1.2b`** (280 layers, separate `q/k/v` projections, 32-sample `anima-eval32.json`): channel `amax` max/median = `med 4.5× / p90 15.9× / max 126.6×`; AWQ-Lite smoothed 265/280 layers (`mean_alpha = 0.374`, W4A4 output MSE `-13.6%`). 0-Hessian AWQ+RTN build = `12.8 s` collect + `6.2 s` quantize (**19.0 s total**).
+- **`flux-2-klein-4b`** (80 layers including fused `img_attn.qkv` `[9216, 3072]` and `linear1` `[27648, 3072]`, 16-sample eval, 4 steps): channel `amax` max/median = `med 14.2× / p90 34.6× / max 136.6×`; AWQ-Lite smoothed 80/80 layers (`mean_alpha = 0.361`, W4A4 output MSE `-8.6%`). Includes head-to-head comparison against the official `flux-2-klein-4b-nvfp4` checkpoint (2.3 GiB vs BF16 7.3 GiB). All fused-QKV checkpoints passed `tools/check_comfy_load.py` on stock ComfyUI.
+
+1. **`anima-turbo-1.2b` — 32-sample T2 quality (`--pixels final`, single paired run)**:
+
+| config (`anima-turbo-1.2b`, `nvfp4`) | Final SNR↑ (`p10` / `min`) | cos↑ | `var_rat` | PSNR↑ | MS-SSIM↑ (`min`) | LPIPS↓ (`max`) | DISTS↓ (`max`) | paired vs RTN (32 samples) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `nvfp4 (4/6 + sweep) / rtn / amax` *(dynamic)* | 7.06 (3.71 / 2.27) | 0.8807 | 0.9679 | 14.19 | 0.6500 (0.3808) | 0.3392 (0.5505) | 0.1462 (0.1858) | baseline |
+| `nvfp4 (AWQ + 4/6 + sweep) / rtn / amax + input_scale` | 7.60 (4.34 / 2.22) | 0.8890 | 0.9650 | 14.62 | 0.6731 (0.3525) | 0.3157 (0.5417) | 0.1295 (0.2198) | SNR 19/32 (`+0.53`), LPIPS 18/32 (`-0.0235`), DISTS 27/32 |
+| `nvfp4 (4/6 + H/OTF D_jj) / ldlq / amax` *(dynamic)* | 7.78 (4.34 / 1.53) | 0.8905 | 0.9364 | 14.70 | 0.6747 (0.3392) | 0.3141 (0.5882) | 0.1261 (0.1904) | SNR 21/32 (`+0.72`), LPIPS 20/32 (`-0.0251`), DISTS 26/32 |
+| `nvfp4 (4/6 + H/OTF D_jj) / ldlq / amax + input_scale` | 7.88 (4.40 / 2.40) | 0.8945 | 0.9332 | 14.79 | 0.6806 (0.3338) | 0.3053 (0.5471) | 0.1258 (0.1858) | SNR 19/32 (`+0.81`), LPIPS 21/32 (`-0.0339`), DISTS 27/32 |
+| **`nvfp4 (AWQ + 4/6 + H/OTF D_jj) / ldlq / amax + input_scale`** | **8.42 (5.75 / 2.90)** | **0.9129** | **0.9684** | **15.28** | **0.7076 (0.4299)** | **0.2829 (0.4903)** | **0.1139 (0.1735)** | **SNR 25/32 (`+1.35`), LPIPS 25/32 (`-0.0563`), DISTS 31/32** |
+
+- Against `nvfp4 (4/6) / ldlq + input_scale`, adding AWQ-Lite (`H' = diag(pqs) H diag(pqs)`) adds **+0.54 dB SNR (20/32)**, **+1.35 dB `snr_p10`**, **-0.0224 LPIPS (20/32)**, and **-0.0119 DISTS (25/32)**, lifting `var_ratio` from `0.9332 → 0.9684` and surpassing `convrot_w4a4 / ldlq / mse` (`8.17 dB / 0.2879 LPIPS`).
+- Inference overhead of `pre_quant_scale` on Anima (`cudaMallocAsync` / `native`, 8 steps): `ldlq + inscale` `0.896 / 0.764 s` (`1024 cfg=1`), `0.954 / 0.948 s` (`1024 cfg=5`), `1.473 / 1.472 s` (`1536 cfg=1`) vs `AWQ + ldlq + inscale` (`pqs=265`): `0.933 / 0.795 s` (`+4.1%`), `1.061 / 1.052 s` (`+11.2%`), `1.588 / 1.584 s` (`+7.8%`).
+
+2. **`flux-2-klein-4b` (80 fused layers) — 16-sample T2 quality vs official NVFP4 (`--pixels final`)**:
+
+| config (`flux-2-klein-4b`, `nvfp4`, 2.3 GiB) | T1 NMSE↓ | Final SNR↑ (`p10` / `min`) | cos↑ | `var_rat` | PSNR↑ | MS-SSIM↑ (`min`) | LPIPS↓ (`max`) | DISTS↓ (`max`) | paired vs official (16 samples) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `flux-2-klein-4b-nvfp4` *(official, in=80)* | 4.578e-03 | 3.70 (2.10 / 0.65) | 0.7790 | 1.0236 | 16.35 | 0.7873 (0.6395) | 0.1815 (0.3842) | 0.0834 (0.1369) | official baseline |
+| `nvfp4 (legacy) / rtn / amax` | 4.578e-03 | 4.03 (1.85 / 0.67) | 0.7916 | 1.0205 | 16.76 | 0.7974 (0.6221) | 0.1710 (0.4030) | 0.0789 (0.1430) | SNR 12/16 (`+0.33`), LPIPS 11/16 |
+| **`nvfp4 (4/6 + sweep) / rtn / amax + input_scale`** *(36.6 s, 2.2 GiB)* | **3.385e-03** | **4.73 (2.15** / 1.40) | **0.8158** | **1.0049** | **17.52** | **0.8124 (0.6458)** | **0.1556** (0.3334) | **0.0694** (0.1222) | **SNR 13/16 (`+1.04`), LPIPS 12/16 (`-0.0259`), DISTS 15/16** |
+| `nvfp4 (AWQ + 4/6 + sweep) / rtn / amax + input_scale` | — | 4.63 (1.93 / **1.84**) | 0.8077 | 0.9774 | 17.06 | 0.8002 (0.6138) | 0.1681 (0.3313) | 0.0732 (0.1439) | SNR 10/16 (`+0.93`), LPIPS 11/16, DISTS 11/16 |
+| `nvfp4 (4/6 + H/OTF D_jj) / ldlq / amax` *(dynamic)* | 7.337e-04 | 4.59 (1.97 / 1.44) | 0.8058 | 1.0155 | 16.59 | 0.7908 (0.6267) | 0.1831 (0.3935) | 0.0769 (0.1370) | SNR 9/16 (`+0.89`), LPIPS 7/16 |
+| `nvfp4 (4/6 + H/OTF D_jj) / ldlq / amax + input_scale` | — | 4.56 (1.37 / 0.41) | 0.8004 | 1.0128 | 16.77 | 0.7947 (0.5781) | 0.1770 (0.3997) | 0.0740 (0.1233) | SNR 11/16 (`+0.87`), LPIPS 10/16 |
+| `nvfp4 (AWQ + 4/6 + H/OTF D_jj) / ldlq / amax + input_scale` | — | 4.20 (2.02 / **1.85**) | 0.8004 | 1.0315 | 17.05 | 0.7961 (0.6297) | 0.1711 (**0.3024**) | 0.0723 (**0.1150**) | SNR 11/16 (`+0.50`), LPIPS 11/16, DISTS 12/16 (best worst-case tails) |
+
+3. **`flux-2-klein-4b` inference speed (RTX 5090, 4 steps, median of 3, `cudaMallocAsync` ≈ `native`)**:
+
+| config (`flux-2-klein-4b`) | file size | `1024×1024, cfg=1 (B=1)` | `1024×1024, cfg=5 (B=2)` | `1536×1536, cfg=1` |
+|---|---:|---:|---:|---:|
+| `bf16` original | 7.3 GiB | 0.868 s (1.00×) | 1.698 s (1.00×) | 2.129 s (1.00×) |
+| `flux-2-klein-4b-fp8` *(official)* | 3.8 GiB | 0.512 s (1.70×) | 1.009 s (1.68×) | 1.357 s (1.57×) |
+| `flux-2-klein-4b-nvfp4` *(official, in=80)* | 2.3 GiB | **0.395 s (2.20×)** | **0.785 s (2.16×)** | **1.120 s (1.90×)** |
+| `nvfp4 (4/6 + sweep) / ldlq` *(dynamic, in=0)* | 2.3 GiB | 0.413 s (2.10×) | 0.824 s (2.06×) | 1.166 s (1.83×) |
+| **`nvfp4 (4/6 + sweep) / ldlq + input_scale` *(in=80)*** | 2.3 GiB | **0.395 s (2.20×)** | **0.783 s (2.17×)** | **1.122 s (1.90×)** |
+| `nvfp4 (AWQ + 4/6 + sweep) / ldlq + input_scale` *(in=80, pqs=80)* | 2.3 GiB | 0.420 s (2.07×) | 0.828 s (2.05×) | 1.171 s (1.82×) |
+
+Takeaways on Klein 4B & AWQ-Lite:
+- **Fused QKV / `linear1` compatibility**: All 80 fused layers work out-of-the-box with 4/6, `input_scale`, and AWQ-Lite (`pre_quant_scale`) on stock ComfyUI — our `nvfp4 (4/6 + sweep) / rtn + input_scale` matches the official NVFP4's **2.20×** speed while cutting T1 NMSE by **-26.1%** and beating the official checkpoint by **+1.04 dB SNR (13/16), -0.0259 LPIPS (12/16), -0.0140 DISTS (15/16)** in 36.6 s with 0 Hessian VRAM!
+- **Why AWQ-Lite is opt-in (`options.awq: false` default)**: On Anima 1.2B (separate projections, strong input-channel variance), AWQ-Lite is a decisive win (`+0.54 dB / -0.0224 LPIPS` over LDLQ+inscale, `+0.53 dB` over RTN), whereas on Klein 4B (fused 27648-row `linear1` / 9216-row `qkv` sharing one `pre_quant_scale` across 3–4 sub-projections with only 4 steps), 4/6 + `input_scale` RTN already wins on mean metrics while AWQ-Lite mainly stabilizes worst-case tails (`lpips_max` `0.3997 → 0.3024`, `snr_min` `0.41 → 1.85 dB`) at `+6%` latency. Keeping `options.awq` opt-in lets each model preset pick the right trade-off.

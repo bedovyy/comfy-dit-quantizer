@@ -12,7 +12,8 @@ def _load(tmp_path, *extra):
         "calibration:\n"
         "  steps: 8\n"
         "  resolution: 1024\n"
-        "  actorder: false\n"
+        "  ptq:\n"
+        "    actorder: false\n"
         "  prompts: calib-tag.txt\n"
         "  clip: {path: qwen_3_06b_base.safetensors, type: qwen_image}\n"
         "rules:\n"
@@ -29,7 +30,7 @@ def _load(tmp_path, *extra):
 def test_the_preset_stands_on_its_own(tmp_path):
     cfg = _load(tmp_path)
     assert cfg.calibration["steps"] == 8
-    assert cfg.calibration["actorder"] is False
+    assert cfg.calibration["ptq"]["actorder"] is False
     assert cfg.calibration["clip"]["type"] == "qwen_image"
 
 
@@ -37,7 +38,8 @@ def test_flags_override_the_preset(tmp_path):
     cfg = _load(tmp_path, "--calib-steps", "4", "--calib-resolution", "768", "--actorder")
     assert cfg.calibration["steps"] == 4
     assert cfg.calibration["resolution"] == 768
-    assert cfg.calibration["actorder"] is True
+    assert cfg.calibration["ptq"]["actorder"] is True
+    assert "actorder" not in cfg.calibration
 
 
 def test_flags_extend_the_preset_without_erasing_it(tmp_path):
@@ -119,15 +121,16 @@ def test_hessian_flags_are_merged_into_the_config(tmp_path):
     cfg = _load(tmp_path, "--hessian-dir", "/tmp/h", "--hessian-dtype", "fp32",
                 "--calibration-groups", "3")
     assert cfg.calibration["global"]["hessian_dir"] == "/tmp/h"
-    assert "hessian_dir" not in cfg.calibration
-    assert cfg.calibration["hessian_dtype"] == "fp32"
-    assert cfg.calibration["groups"] == 3
+    assert cfg.calibration["global"]["hessian_dtype"] == "fp32"
+    assert cfg.calibration["global"]["groups"] == 3
+    for flat in ("hessian_dir", "hessian_dtype", "groups"):
+        assert flat not in cfg.calibration
 
 
-def test_a_flat_hessian_dir_is_replaced_not_duplicated(tmp_path):
-    cfg = tmp_path / "flat.yaml"
+def test_a_nested_hessian_dir_is_overridden_cleanly(tmp_path):
+    cfg = tmp_path / "nested.yaml"
     cfg.write_text(
-        "calibration:\n  hessian_dir: /old\n"
+        "calibration:\n  global:\n    hessian_dir: /old\n"
         "rules:\n  - {match: ['q_proj'], policy: int8_tensorwise}\n",
         encoding="utf-8",
     )
@@ -137,7 +140,6 @@ def test_a_flat_hessian_dir_is_replaced_not_duplicated(tmp_path):
     args = cli.build_parser().parse_args([str(cfg), str(src), str(dst), "--hessian-dir", "/new"])
     got = cli._load(args)[0]
     assert got.calibration["global"]["hessian_dir"] == "/new"
-    assert "hessian_dir" not in got.calibration
 
 
 def test_validate_only_sees_the_hessian_dir_conflict(tmp_path, capsys):

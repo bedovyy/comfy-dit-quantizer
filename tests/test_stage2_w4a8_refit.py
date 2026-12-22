@@ -23,12 +23,12 @@ def test_refit_channel_config_validation():
     assert normalize_refit_channel("unit_gain") == "unit_gain"
 
     for mode in (False, True, "ls", "energy", "unit_gain"):
-        cfg = parse({"calibration": {"refit_channel": mode}}, "t")
-        assert cfg.calibration["refit_channel"] == mode
+        cfg = parse({"calibration": {"ptq": {"refit_channel": mode}}}, "t")
+        assert cfg.calibration["ptq"]["refit_channel"] == mode
 
     for bad in ("yes", "mse", 1):
         with pytest.raises(ConfigError, match="refit_channel"):
-            parse({"calibration": {"refit_channel": bad}}, "t")
+            parse({"calibration": {"ptq": {"refit_channel": bad}}}, "t")
 
 
 def test_compute_channel_refit_modes_satisfy_exact_identities():
@@ -99,8 +99,9 @@ def test_pipeline_refit_channel_modes_run_across_rowwise_formats(policy, mode):
     ctx = QuantContext(scale="amax", algorithm="ldlq")
     cfg = types.SimpleNamespace(
         calibration={
-            "damp": 0.01, "block": 128, "carry": True, "actorder": False,
-            "alpha": 1.0, "trust": True, "refit_channel": mode, "compute_dtype": "auto",
+            "compute_dtype": "auto",
+            "ptq": {"damp": 0.01, "block": 128, "carry": True, "actorder": False, "refit_channel": mode},
+            "gptaq": {"alpha": 1.0, "trust": True},
         }
     )
     out = _quantize(w, qt, ctx, "L", {"L": H}, cfg, "cuda", True).dequantize().float()

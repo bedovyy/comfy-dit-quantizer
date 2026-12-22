@@ -6,7 +6,7 @@ from comfy_kitchen import dequantize_per_tensor_fp8, quantize_per_tensor_fp8
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreFP8Layout
 
 from ..scale import resolve
-from .base import QuantType, register
+from .base import QuantType, normalize_input_scale, register
 
 
 class _FP8(QuantType):
@@ -14,6 +14,7 @@ class _FP8(QuantType):
     maxval: float
     algorithms = frozenset({"rtn", "gptq"})
     supports_input_scale = True
+    option_types = {"input_scale": normalize_input_scale}
 
     def make_input_scale(self, amax: float, ctx) -> torch.Tensor | None:
         if amax <= 0.0:

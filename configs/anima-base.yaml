@@ -1,25 +1,21 @@
-# Anima base preset: int8_tensorwise, bf16 keep list (first/last block, adaLN, widening).
-# Reference measurement (15.46 dB, catch-all int8_tensorwise, 280 layers): sequential,
-# per_block 1, 8 steps, cfg 1.0, 1024 px — spec_docs/04-ptq.md. The sampling values
-# below are the base model's inference defaults (cfg 5.0, 30 steps), not the
-# measurement's; set cfg: 1.0 / steps: 8 to repeat the reference exactly.
 scale: amax
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
-  - {match: ["blocks.0.", "blocks.27.", "adaln_modulation", ".1.mlp", ".2.mlp", ".3.mlp"], policy: "keep"}  # bf16 exemptions
+  - {match: ["blocks.0.", "blocks.27.", "adaln_modulation", ".1.mlp", ".2.mlp", ".3.mlp"], policy: "keep"}
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_tensorwise"}
 algorithm: gptq
 calibration:
-  mode: sequential  # the measured arm; global gptq scores 16.17 dB on the same eval (64-prompt bundle)
-  sequential:
-    per_block: 1  # omit = all prompts in the file
+  mode: sequential
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image
   vae:
-    path: qwen_image_vae.safetensors  # eval decode only
-  cfg: 5.0  # base model's inference default; the quoted 15.46 dB was measured at cfg 1.0
-  steps: 30  # base model's inference default; the quoted 15.46 dB was measured at 8 steps
+    path: qwen_image_vae.safetensors
+  cfg: 5.0
+  steps: 30
   resolution: 1024
   max_gb: 16
-  actorder: true  # +0.7 dB at int8
+  sequential:
+    per_block: 1
+  ptq:
+    actorder: true

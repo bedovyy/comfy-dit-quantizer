@@ -168,7 +168,12 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                     "actorder": bool(cal.get("actorder")),
                     "attention": attention(),
                     "rules": [
-                        {"match": list(r.match), "policy": r.policy} for r in cfg.rules
+                        {
+                            "match": list(r.match),
+                            "policy": r.policy,
+                            **({"options": r.options} if r.options else {}),
+                        }
+                        for r in cfg.rules
                     ],
                 },
                 "calibration": {
@@ -188,6 +193,7 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                     "damp": cal.get("damp"),
                     "block": cal.get("block"),
                     "carry": cal.get("carry"),
+                    "refit_channel": cal.get("refit_channel"),
                     "trust": cal.get("trust"),
                     "hessian_dtype": cal.get("hessian_dtype"),
                     "compute_dtype": cal.get("compute_dtype"),

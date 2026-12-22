@@ -1,20 +1,20 @@
-# Flux 2 Klein preset: int8_tensorwise on both block families; final_layer/time_in/embedders stay bf16.
 scale: amax
 scope: ["double_blocks.", "single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
 rules:
-  - {match: ["double_blocks", "single_blocks"], policy: "int8_tensorwise"}  # fused qkv, attention and MLP linears
+  - {match: ["double_blocks", "single_blocks"], policy: "int8_tensorwise"}
 algorithm: gptq
 calibration:
-  mode: sequential  # as measured (spec_docs/benchmarks.md)
-  sequential:
-    per_block: 1  # omit = all prompts in the file
+  mode: sequential
   clip:
     path: qwen_3_4b.safetensors
     type: flux2
   vae:
-    path: flux2-vae.safetensors  # eval decode only
-  cfg: 1.0  # Klein's native schedule: 4 steps at cfg 1 (single pass)
+    path: flux2-vae.safetensors
+  cfg: 1.0
   steps: 4
   resolution: 1024
   max_gb: 16
-  actorder: true
+  sequential:
+    per_block: 1
+  ptq:
+    actorder: true

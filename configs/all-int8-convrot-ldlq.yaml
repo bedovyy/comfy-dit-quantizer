@@ -1,13 +1,10 @@
-# Any model: int8_tensorwise + LDLQ; one global pass (~45 s for 16p×4s or ~2 min at 64p on a 1.2B/5090).
-# `clip` is the only per-model line; measured ~1 dB above sequential/RTN on the 280-layer selection.
 scale: amax
 algorithm: ldlq
-scope: [""]
 rules:
   - {match: [""], policy: "int8_tensorwise"}
 calibration:
-  mode: global  # one pass over the clean model
-  cfg: 1.0  # measured CFG-free
+  mode: global
+  cfg: 1.0
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image

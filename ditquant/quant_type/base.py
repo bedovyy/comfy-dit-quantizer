@@ -1,6 +1,7 @@
 """QuantType contract: one file per comfy_kitchen storage format."""
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -25,6 +26,27 @@ class UnsupportedError(ValueError):
     """The requested format / scale / algorithm combination cannot be honored."""
 
 
+def normalize_input_scale(value: Any, where: str = "options.input_scale") -> float | None:
+    """Resolve `rules[].options.input_scale` to a positive amax multiplier or None.
+
+    Accepts:
+      - `false` / `null` -> `None` (dynamic per-step activation amax at inference)
+      - `true` / `"max"` -> `1.0` (exact calibrated max activation amax)
+      - positive float/int (e.g. `1.25`) -> headroom multiplier on calibrated max amax
+    """
+    if value is None or value is False:
+        return None
+    if value is True or value == "max":
+        return 1.0
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        if math.isfinite(f) and f > 0.0:
+            return f
+    raise UnsupportedError(
+        f"{where}: expected false, true, 'max', or a positive number (e.g. 1.25), got {value!r}"
+    )
+
+
 @dataclass(frozen=True)
 class QuantContext:
     scale: str = "amax"
@@ -42,9 +64,10 @@ class QuantType:
     algorithms: frozenset[str] = frozenset({"rtn"})
     offline: bool = False
     supports_input_scale: bool = False
-    #: Policy option names (`rules[].options`) and the type each accepts. An
-    #: option outside this table is a config error, not a silent default.
-    option_types: dict[str, type] = {}
+    supports_awq: bool = False
+    #: Policy option names (`rules[].options`) and the type or validator each accepts.
+    #: An option outside this table is a config error, not a silent default.
+    option_types: dict[str, Any] = {}
 
     # -- config time -------------------------------------------------------
     def check(self, ctx: QuantContext) -> None:
@@ -67,13 +90,28 @@ class QuantType:
             )
         for key, value in ctx.options.items():
             kind = self.option_types[key]
-            ok = isinstance(value, bool) if kind is bool else (
-                isinstance(value, kind) and not isinstance(value, bool)
-            )
-            if not ok:
-                raise UnsupportedError(
-                    f"{self.name}: option {key!r} expects {kind.__name__}, got {value!r}"
+            if isinstance(kind, type):
+                ok = isinstance(value, bool) if kind is bool else (
+                    isinstance(value, kind) and not isinstance(value, bool)
                 )
+                if not ok:
+                    raise UnsupportedError(
+                        f"{self.name}: option {key!r} expects {kind.__name__}, got {value!r}"
+                    )
+            elif callable(kind):
+                kind(value, f"{self.name}: option {key!r}")
+
+    def input_scale_multiplier(self, ctx: QuantContext) -> float | None:
+        """Resolved activation amax headroom multiplier from `rules[].options.input_scale`, or None."""
+        if not self.supports_input_scale:
+            return None
+        return normalize_input_scale(
+            ctx.opt("input_scale", False), f"{self.name}: option 'input_scale'"
+        )
+
+    def uses_awq(self, ctx: QuantContext) -> bool:
+        """Whether this rule requests AWQ-Lite (`pre_quant_scale`) smoothing."""
+        return bool(self.supports_awq and ctx.opt("awq", False))
 
     def supports_shape(self, n: int, k: int, ctx: QuantContext) -> bool:
         """Whether this format's kernel can take an (n, k) weight at all.

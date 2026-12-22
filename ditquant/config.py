@@ -3,6 +3,7 @@ tensor is touched, so impossible format/scale/algorithm pairs fail fast."""
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from .ptq.algo import names as algorithm_names
 from .quant_type import QuantContext
 from .quant_type import get as get_type
 from .quant_type import names as type_names
+from .quant_type.base import normalize_input_scale  # noqa: F401 (re-exported)
 
 CONTAINERS = ("comfy_quant", "metadata")
 DEFAULT = ("keep", "error")
@@ -20,7 +22,6 @@ TOP_KEYS = {
     "container",
     "downcast_fp32",
     "scope",
-    "skip",
     "regex",
     "default",
     "scale",
@@ -39,7 +40,9 @@ CALIBRATION_KEYS = {
     "mode",
     "global",
     "sequential",
-    "per_block",
+    "ptq",
+    "gptaq",
+    "awq",
     "cfg",
     "steps",
     "resolution",
@@ -53,18 +56,6 @@ CALIBRATION_KEYS = {
     "vae",
     "folders",
     "max_gb",
-    "groups",
-    "hessian_dir",
-    "damp",
-    "actorder",
-    "block",
-    "carry",
-    "alpha",
-    "refit_channel",
-    "input_scale",
-    "trust",
-    "rtn_frozen",
-    "hessian_dtype",
     "compute_dtype",
 }
 CALIBRATION_MODES = ("sequential", "global")
@@ -73,7 +64,7 @@ REFIT_CHANNEL_MODES = ("ls", "energy", "unit_gain")
 
 
 def normalize_refit_channel(value) -> str | None:
-    """Resolve `calibration.refit_channel` (bool or mode string) to `'ls'|'energy'|'unit_gain'|None`."""
+    """Resolve `calibration.ptq.refit_channel` (bool or mode string) to `'ls'|'energy'|'unit_gain'|None`."""
     if value is None or value is False:
         return None
     if value is True:
@@ -81,38 +72,24 @@ def normalize_refit_channel(value) -> str | None:
     if isinstance(value, str) and value in REFIT_CHANNEL_MODES:
         return value
     raise ConfigError(
-        f"calibration.refit_channel: expected true, false, or one of {list(REFIT_CHANNEL_MODES)}, got {value!r}"
+        f"calibration.ptq.refit_channel: expected true, false, or one of {list(REFIT_CHANNEL_MODES)}, got {value!r}"
     )
 
 
-def normalize_input_scale(value) -> float | None:
-    """Resolve `calibration.input_scale` to a positive amax multiplier or None.
-
-    Accepts:
-      - `false` / `null` -> `None` (dynamic per-step activation amax at inference)
-      - `true` / `"max"` -> `1.0` (exact calibrated max activation amax)
-      - positive float/int (e.g. `1.25`) -> headroom multiplier on calibrated max amax
-    """
-    import math
-
-    if value is None or value is False:
-        return None
-    if value is True or value == "max":
-        return 1.0
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        f = float(value)
-        if math.isfinite(f) and f > 0.0:
-            return f
-    raise ConfigError(
-        f"calibration.input_scale: expected false, true, 'max', or a positive number (e.g. 1.25), got {value!r}"
-    )
-
-# Two keys belong to one mode only: `sequential` measures its own Hessians block
-# by block so it has no bundle directory, and `global` runs one pass so it has
-# no prompts-per-block. Nesting them under the mode that reads them says so in
-# the file. The flat spelling is still read, for configs written before the
-# blocks existed; both at once is an error.
-MODE_KEYS = {"global": ("hessian_dir",), "sequential": ("per_block",)}
+# Keys scoped to a specific mode or algorithm family live strictly under their
+# own sub-block so a config file shows at a glance which phase reads each knob.
+SUBBLOCK_KEYS = {
+    "global": ("hessian_dir", "hessian_dtype", "groups"),
+    "sequential": ("per_block",),
+    "ptq": ("damp", "actorder", "block", "carry", "refit_channel", "rtn_frozen"),
+    "gptaq": ("alpha", "trust"),
+}
+AWQ_KEYS = ("alpha_step", "tokens_per_step", "max_calls")
+AWQ_DEFAULTS = {
+    "alpha_step": 0.1,
+    "tokens_per_step": 128,
+    "max_calls": 16,
+}
 
 CALIBRATION_DEFAULTS = {
     "mode": "global",
@@ -139,22 +116,11 @@ CALIBRATION_DEFAULTS = {
     "carry": True,
     "alpha": 1.0,
     "refit_channel": False,
-    "input_scale": False,
     "trust": True,
     "rtn_frozen": False,
     "hessian_dtype": "fp16",
     "compute_dtype": "auto",
 }
-
-# Embedding tables are not Linear: ComfyUI keeps them out of the quantized path,
-# and packed formats (nvfp4/asym_w4a8_int8) change their shape. Patterns match layer names
-# (no ".weight" suffix).
-DEFAULT_SKIP = (
-    ".embed",
-    "embed_tokens",
-    "word_embeddings",
-    "token_embedding",
-)
 
 
 class ConfigError(ValueError):
@@ -176,7 +142,6 @@ class Config:
     container: str = "comfy_quant"
     downcast_fp32: torch.dtype | None = None
     scope: tuple[str, ...] = ()
-    skip: tuple[str, ...] = DEFAULT_SKIP
     regex: bool = False
     default: str = "keep"
     scale: str = "amax"
@@ -200,7 +165,6 @@ class Config:
                 (k for k, v in DTYPES.items() if v is self.downcast_fp32), None
             ),
             "scope": list(self.scope),
-            "skip": list(self.skip),
             "regex": self.regex,
             "default": self.default,
             "scale": self.scale,
@@ -252,30 +216,64 @@ def _check_calibration(cal) -> None:
         raise ConfigError(
             f"calibration.mode: {mode!r} not in {list(CALIBRATION_MODES)}"
         )
-    for name, keys in MODE_KEYS.items():
+    blocks: dict[str, dict] = {}
+    for name, keys in SUBBLOCK_KEYS.items():
         block = cal.get(name)
         if block is None:
+            blocks[name] = {}
             continue
         if not isinstance(block, dict):
             raise ConfigError(
                 f"calibration.{name}: expected a mapping of {list(keys)}"
             )
         _unknown(f"calibration.{name}", block, keys)
-        for key in keys:
-            if key in block and key in cal:
+        blocks[name] = block
+
+    awq = cal.get("awq")
+    if awq is not None:
+        if not isinstance(awq, dict):
+            raise ConfigError(
+                f"calibration.awq: expected a mapping of {list(AWQ_KEYS)}"
+            )
+        _unknown("calibration.awq", awq, AWQ_KEYS)
+        if "alpha_step" in awq:
+            val = awq["alpha_step"]
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or not (0.0 < float(val) <= 1.0)
+            ):
                 raise ConfigError(
-                    f"calibration.{key}: set it under calibration.{name} or at the "
-                    "top level, not both"
+                    f"calibration.awq.alpha_step: expected a number in (0, 1], got {val!r}"
                 )
-    # The block only carries what a mode reads; the block for the other mode may
-    # stay, so one file can be run either way with `mode` or --mode.
-    per_block = _mode_value(cal, "per_block")
+        for k_int in ("tokens_per_step", "max_calls"):
+            if k_int in awq:
+                val = awq[k_int]
+                if not isinstance(val, int) or isinstance(val, bool) or val < 1:
+                    raise ConfigError(
+                        f"calibration.awq.{k_int}: expected an integer >= 1, got {val!r}"
+                    )
+
+    glob = blocks["global"]
+    seq = blocks["sequential"]
+    ptq = blocks["ptq"]
+    gptaq = blocks["gptaq"]
+
+    per_block = seq.get("per_block")
     if per_block is not None and (
         not isinstance(per_block, int) or isinstance(per_block, bool) or per_block < 1
     ):
         raise ConfigError(
-            "calibration.per_block: expected an integer >= 1, or null for all "
+            "calibration.sequential.per_block: expected an integer >= 1, or null for all "
             "prompts in the file (auto)"
+        )
+    groups = glob.get("groups")
+    if groups is not None and (
+        not isinstance(groups, int) or isinstance(groups, bool) or groups < 1
+    ):
+        raise ConfigError(
+            f"calibration.global.groups: expected an integer >= 1 or null, got {groups!r}"
         )
     max_prompts = cal.get("max_prompts")
     if max_prompts is not None and (
@@ -308,14 +306,45 @@ def _check_calibration(cal) -> None:
     seed = cal.get("seed", CALIBRATION_DEFAULTS["seed"])
     if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
         raise ConfigError(f"calibration.seed: expected an integer >= 0, got {seed!r}")
-    dtype = cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"])
+    dtype = glob.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"])
     if dtype not in ("fp16", "fp32"):
-        raise ConfigError(f"calibration.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']")
+        raise ConfigError(
+            f"calibration.global.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']"
+        )
     compute_dtype = cal.get("compute_dtype", CALIBRATION_DEFAULTS["compute_dtype"])
     if compute_dtype not in COMPUTE_DTYPES:
         raise ConfigError(
             f"calibration.compute_dtype: {compute_dtype!r} not in {list(COMPUTE_DTYPES)}"
         )
+    damp = ptq.get("damp", CALIBRATION_DEFAULTS["damp"])
+    if (
+        isinstance(damp, bool)
+        or not isinstance(damp, (int, float))
+        or not math.isfinite(float(damp))
+        or float(damp) < 0.0
+    ):
+        raise ConfigError(f"calibration.ptq.damp: expected a number >= 0, got {damp!r}")
+    block_sz = ptq.get("block", CALIBRATION_DEFAULTS["block"])
+    if not isinstance(block_sz, int) or isinstance(block_sz, bool) or block_sz < 1:
+        raise ConfigError(
+            f"calibration.ptq.block: expected an integer >= 1, got {block_sz!r}"
+        )
+    for key in ("rtn_frozen", "actorder", "carry"):
+        val = ptq.get(key, CALIBRATION_DEFAULTS[key])
+        if not isinstance(val, bool):
+            raise ConfigError(f"calibration.ptq.{key}: expected true or false")
+    normalize_refit_channel(ptq.get("refit_channel", CALIBRATION_DEFAULTS["refit_channel"]))
+    alpha = gptaq.get("alpha", CALIBRATION_DEFAULTS["alpha"])
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(float(alpha))
+        or float(alpha) < 0.0
+    ):
+        raise ConfigError(f"calibration.gptaq.alpha: expected a number >= 0, got {alpha!r}")
+    trust = gptaq.get("trust", CALIBRATION_DEFAULTS["trust"])
+    if not isinstance(trust, bool):
+        raise ConfigError("calibration.gptaq.trust: expected true or false")
     clip = cal.get("clip")
     if clip is not None:
         if not isinstance(clip, dict):
@@ -353,38 +382,27 @@ def _check_calibration(cal) -> None:
                 raise ConfigError(
                     f"calibration.folders.{kind}: expected a folder name or a list of names"
                 )
-    for key in ("rtn_frozen", "actorder", "carry", "trust"):
-        if key in cal and not isinstance(cal[key], bool):
-            raise ConfigError(f"calibration.{key}: expected true or false")
-    if "refit_channel" in cal:
-        normalize_refit_channel(cal["refit_channel"])
-    if "input_scale" in cal:
-        normalize_input_scale(cal["input_scale"])
-
-
-def _mode_value(cal: dict, key: str):
-    """A mode-block value if it has one, else the flat value."""
-    for name, keys in MODE_KEYS.items():
-        block = cal.get(name)
-        if isinstance(block, dict) and key in block:
-            return block[key]
-    return cal.get(key)
 
 
 def calibration_settings(cfg: Config) -> dict:
     """The calibration block with every documented default filled in.
 
-    The mode blocks are flattened: the pipeline reads `cal["per_block"]` and
-    `cal["hessian_dir"]` whichever spelling the file used.
+    Sub-blocks (`global`, `sequential`, `ptq`, `gptaq`) are flattened so the
+    pipeline reads `cal["per_block"]`, `cal["hessian_dir"]`, `cal["damp"]`,
+    `cal["alpha"]`, etc. `cal["awq"]` is always a dict with `AWQ_DEFAULTS`.
     """
     cal = dict(CALIBRATION_DEFAULTS)
     raw = dict(cfg.calibration or {})
-    for name, keys in MODE_KEYS.items():
+    awq_raw = raw.pop("awq", None) or {}
+    sub_vals = {}
+    for name, keys in SUBBLOCK_KEYS.items():
         block = raw.pop(name, None) or {}
         for key in keys:
             if key in block:
-                cal[key] = block[key]
+                sub_vals[key] = block[key]
     cal.update(raw)
+    cal.update(sub_vals)
+    cal["awq"] = {**AWQ_DEFAULTS, **awq_raw}
     return cal
 
 
@@ -444,7 +462,6 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
         container=container,
         downcast_fp32=DTYPES[down] if down else None,
         scope=_str_list(raw.get("scope"), "scope"),
-        skip=_str_list(raw["skip"], "skip") if "skip" in raw else DEFAULT_SKIP,
         regex=bool(raw.get("regex", False)),
         default=default,
         scale=raw.get("scale", "amax"),

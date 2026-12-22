@@ -87,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--hessian-dtype",
         choices=["fp16", "fp32"],
-        help="bundle storage dtype (overrides calibration.hessian_dtype)",
+        help="bundle storage dtype (overrides calibration.global.hessian_dtype)",
     )
     p.add_argument(
         "--compute-dtype",
@@ -106,14 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--actorder",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Hessian-ordered columns (overrides calibration.actorder)",
-    )
-    p.add_argument(
-        "--input-scale",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="calibrate and store static input_scale for formats that support it "
-             "(e.g. nvfp4; overrides calibration.input_scale)",
+        help="Hessian-ordered columns (overrides calibration.ptq.actorder)",
     )
     p.add_argument("--prompts", metavar="FILE",
                    help="calibration prompts, one per line (overrides calibration.prompts)")
@@ -128,7 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--calibration-groups",
         type=int,
         metavar="N",
-        help="split calibration into N passes; default auto when the Hessians do not fit in VRAM or RAM",
+        help="split calibration into N passes (overrides calibration.global.groups); "
+             "default auto when the Hessians do not fit in VRAM or RAM",
     )
     p.add_argument("--metrics", default="summary", choices=["summary", "layer", "off"],
                    help="summary prints totals (incl. w_err when calibrated) and worst layers; layer prints every one")
@@ -173,29 +167,27 @@ def _calibration_overrides(cfg, args):
     if args.mode:
         cal["mode"] = args.mode
     if args.per_block is not None:
-        # Write the canonical spelling: the key belongs to the sequential mode,
-        # and a flat one would collide with a config that nests it.
         seq = dict(cal.get("sequential") or {})
         seq["per_block"] = args.per_block
         cal["sequential"] = seq
-        cal.pop("per_block", None)
     if args.actorder is not None:
-        cal["actorder"] = args.actorder
-    if args.input_scale is not None:
-        cal["input_scale"] = args.input_scale
+        ptq = dict(cal.get("ptq") or {})
+        ptq["actorder"] = args.actorder
+        cal["ptq"] = ptq
     if args.hessian_dir:
-        # Same rule as per_block: write the canonical nested spelling, and drop
-        # a flat one so a config that spelled it flat does not hit "both".
         glob = dict(cal.get("global") or {})
         glob["hessian_dir"] = args.hessian_dir
         cal["global"] = glob
-        cal.pop("hessian_dir", None)
     if args.hessian_dtype:
-        cal["hessian_dtype"] = args.hessian_dtype
+        glob = dict(cal.get("global") or {})
+        glob["hessian_dtype"] = args.hessian_dtype
+        cal["global"] = glob
     if args.compute_dtype:
         cal["compute_dtype"] = args.compute_dtype
     if args.calibration_groups is not None:
-        cal["groups"] = args.calibration_groups
+        glob = dict(cal.get("global") or {})
+        glob["groups"] = args.calibration_groups
+        cal["global"] = glob
     return cal if cal != before else None
 
 

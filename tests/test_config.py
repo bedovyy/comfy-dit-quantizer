@@ -45,14 +45,23 @@ def test_calibration_mode_is_checked():
         parse({"calibration": {"mode": "blocks"}}, "t")
 
 
+def test_skip_key_is_rejected():
+    with pytest.raises(ConfigError, match="skip"):
+        parse({"skip": ["embed"]}, "t")
+
+
 def test_calibration_per_block_must_be_positive():
     for bad in (0, -1, True, 1.5, "2"):
         with pytest.raises(ConfigError):
-            parse({"calibration": {"per_block": bad}}, "t")
+            parse({"calibration": {"sequential": {"per_block": bad}}}, "t")
     # null is "auto": all prompts in the resolved prompt file.
-    cfg = parse({"calibration": {"per_block": None}}, "t")
-    assert cfg.calibration["per_block"] is None
-    assert parse({"calibration": {"per_block": 3}}, "t").calibration["per_block"] == 3
+    cfg = parse({"calibration": {"sequential": {"per_block": None}}}, "t")
+    assert cfg.calibration["sequential"]["per_block"] is None
+    assert (
+        parse({"calibration": {"sequential": {"per_block": 3}}}, "t")
+        .calibration["sequential"]["per_block"]
+        == 3
+    )
 
 
 def test_the_sampling_defaults_are_the_run_settings():
@@ -90,18 +99,10 @@ def test_mode_blocks_are_flattened():
     assert cal["hessian_dir"] == "/hess"
 
 
-def test_the_flat_spelling_is_still_read():
-    # Configs written before the mode blocks exist, benchmarks included.
-    cal = calibration_settings(
-        parse({"calibration": {"mode": "global", "hessian_dir": "/hess"}}, "t")
-    )
-    assert cal["hessian_dir"] == "/hess"
-
-
-def test_a_key_spelled_both_ways_is_refused():
-    for block, key in (("global", "hessian_dir"), ("sequential", "per_block")):
-        with pytest.raises(ConfigError, match="not both"):
-            parse({"calibration": {block: {key: 4}, key: 4}}, "t")
+def test_flat_subblock_keys_are_refused():
+    for key, val in (("hessian_dir", "/hess"), ("per_block", 4), ("actorder", True), ("damp", 0.01), ("alpha", 0.5)):
+        with pytest.raises(ConfigError, match=key):
+            parse({"calibration": {key: val}}, "t")
 
 
 def test_a_mode_block_takes_only_its_own_key():
@@ -112,16 +113,16 @@ def test_a_mode_block_takes_only_its_own_key():
 
 
 def test_rtn_frozen_is_a_calibration_key():
-    # pipeline.py reads it and both docs list it; it was missing from the
-    # schema, so setting it was an unknown-key error and the branch was dead.
-    cfg = parse({"calibration": {"rtn_frozen": True}}, "t")
+    cfg = parse({"calibration": {"ptq": {"rtn_frozen": True}}}, "t")
     assert calibration_settings(cfg)["rtn_frozen"] is True
 
 
 def test_calibration_booleans_are_checked():
-    for key in ("rtn_frozen", "actorder", "carry", "trust", "refit_channel"):
+    for key in ("rtn_frozen", "actorder", "carry", "refit_channel"):
         with pytest.raises(ConfigError, match=key):
-            parse({"calibration": {key: "yes"}}, "t")
+            parse({"calibration": {"ptq": {key: "yes"}}}, "t")
+    with pytest.raises(ConfigError, match="trust"):
+        parse({"calibration": {"gptaq": {"trust": "yes"}}}, "t")
 
 
 def test_unknown_policy():

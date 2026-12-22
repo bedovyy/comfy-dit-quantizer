@@ -36,7 +36,7 @@ from ..ptq.kernels.nvfp4_sweep import (
     nvfp4_sweep_mse,
 )
 from ..scale import resolve
-from .base import QuantType, UnsupportedError, register
+from .base import QuantType, UnsupportedError, normalize_input_scale, register
 
 F8_MAX = 448.0
 F8_MAX_46 = 256.0
@@ -118,7 +118,13 @@ class NVFP4(QuantType):
     comfy_format = "nvfp4"
     algorithms = frozenset({"rtn", "gptq"})
     supports_input_scale = True
-    option_types = {"four_over_six": bool, "scale_sweep": bool}
+    supports_awq = True
+    option_types = {
+        "four_over_six": bool,
+        "scale_sweep": bool,
+        "input_scale": normalize_input_scale,
+        "awq": bool,
+    }
     # Block scales are per 16 columns; a block-local (carry off) loop must stay
     # inside one block or a pushed column meets a scale that never saw it.
     algo_block = BLOCK

@@ -12,11 +12,11 @@ from ditquant.checkpoint import Writer
 from ditquant.ptq.calibration import _merge_input_amax
 from ditquant.ptq.hessian import Overlay, load_bundle, save_bundle
 from ditquant.ptq.hooks import HessianCollector, InputAmaxCollector
-from ditquant.quant_type import QuantContext, get as get_type
+from ditquant.quant_type import QuantContext, UnsupportedError, get as get_type
 from ditquant.source import Source
 
 
-def test_normalize_input_scale_and_config_validation():
+def test_normalize_input_scale_and_rule_options_validation():
     assert config.normalize_input_scale(False) is None
     assert config.normalize_input_scale(None) is None
     assert config.normalize_input_scale(True) == 1.0
@@ -25,28 +25,37 @@ def test_normalize_input_scale_and_config_validation():
     assert config.normalize_input_scale(2) == pytest.approx(2.0)
 
     for bad in ("p99", 0, -1.0, float("nan"), float("inf"), [1.0]):
-        with pytest.raises(config.ConfigError):
+        with pytest.raises(UnsupportedError):
             config.normalize_input_scale(bad)
 
-    cfg = config.parse(
-        {
-            "rules": [{"match": [""], "policy": "nvfp4"}],
-            "calibration": {"input_scale": 1.25},
-        }
-    )
-    assert config.calibration_settings(cfg)["input_scale"] == pytest.approx(1.25)
+    # input_scale belongs in rules[].options on formats that support it, NOT calibration:
+    with pytest.raises(config.ConfigError, match="input_scale"):
+        config.parse(
+            {
+                "rules": [{"match": [""], "policy": "nvfp4"}],
+                "calibration": {"input_scale": 1.25},
+            }
+        )
+
+    for pol in ("nvfp4", "float8_e4m3fn", "float8_e5m2"):
+        cfg = config.parse(
+            {"rules": [{"match": [""], "policy": pol, "options": {"input_scale": 1.25}}]}
+        )
+        qt = get_type(pol)
+        assert qt.input_scale_multiplier(cfg.context(cfg.rules[0])) == pytest.approx(1.25)
+
+    for pol in ("int8_tensorwise", "convrot_w4a4", "asym_w4a8_int8", "mxfp8"):
+        with pytest.raises(UnsupportedError, match="input_scale"):
+            config.parse(
+                {"rules": [{"match": [""], "policy": pol, "options": {"input_scale": True}}]}
+            )
 
 
-def test_cli_input_scale_override():
+def test_no_global_input_scale_or_awq_cli_flags():
     p = cli.build_parser()
-    base = config.single_policy("nvfp4", algorithm="ldlq")
-    args_on = p.parse_args(["--input-scale", "a.safetensors", "b.safetensors"])
-    cfg_on = cli._overrides(base, args_on)
-    assert cfg_on.calibration["input_scale"] is True
-
-    args_off = p.parse_args(["--no-input-scale", "a.safetensors", "b.safetensors"])
-    cfg_off = cli._overrides(cfg_on, args_off)
-    assert cfg_off.calibration["input_scale"] is False
+    for bad_flag in ("--input-scale", "--no-input-scale", "--awq"):
+        with pytest.raises(SystemExit):
+            p.parse_args([bad_flag, "a.safetensors", "b.safetensors"])
 
 
 def test_quant_type_make_input_scale_contract():

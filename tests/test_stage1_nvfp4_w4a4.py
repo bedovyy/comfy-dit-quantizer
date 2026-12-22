@@ -102,8 +102,9 @@ def test_nvfp4_four_over_six_and_sweep_beat_legacy_on_rtn_and_ldlq():
     qt = get_type("nvfp4")
     cfg = types.SimpleNamespace(
         calibration={
-            "damp": 0.01, "block": 128, "carry": True, "actorder": False,
-            "alpha": 1.0, "trust": True, "refit_channel": False, "compute_dtype": "auto",
+            "compute_dtype": "auto",
+            "ptq": {"damp": 0.01, "block": 128, "carry": True, "actorder": False, "refit_channel": False},
+            "gptaq": {"alpha": 1.0, "trust": True},
         }
     )
 
@@ -131,8 +132,9 @@ def test_convrot_w4a4_mse_beats_amax_on_rtn_and_ldlq():
     qt = get_type("convrot_w4a4")
     cfg = types.SimpleNamespace(
         calibration={
-            "damp": 0.01, "block": 128, "carry": True, "actorder": False,
-            "alpha": 1.0, "trust": True, "refit_channel": False, "compute_dtype": "auto",
+            "compute_dtype": "auto",
+            "ptq": {"damp": 0.01, "block": 128, "carry": True, "actorder": False, "refit_channel": False},
+            "gptaq": {"alpha": 1.0, "trust": True},
         }
     )
 

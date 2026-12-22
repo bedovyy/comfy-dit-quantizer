@@ -136,7 +136,11 @@ def test_settings_key_ignores_prompts_but_the_exact_key_does_not(tmp_path):
     assert four["prompt_hashes"] == _hashes(["a", "b", "c", "d"])
     # Still not in the key: tuning how the numbers are used.
     other = cal.bundle_identity(
-        _cfg(_prompts(tmp_path, "p4.txt", ["a", "b", "c", "d"]), damp=0.05, hessian_dtype="fp32"),
+        _cfg(
+            _prompts(tmp_path, "p4.txt", ["a", "b", "c", "d"]),
+            ptq={"damp": 0.05},
+            **{"global": {"hessian_dtype": "fp32"}},
+        ),
         str(src),
     )
     assert other["settings_key"] == four["settings_key"]

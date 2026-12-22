@@ -40,8 +40,10 @@ K, N, T = 256, 48, 256
 
 def _cfg(**cal):
     """The pipeline's calibration defaults, with the test's overrides on top."""
-    base = {"damp": 0.01, "block": 128, "carry": True, "actorder": False,
-            "alpha": 1.0, "trust": True, "refit_channel": False}
+    base = {
+        "ptq": {"damp": 0.01, "block": 128, "carry": True, "actorder": False, "refit_channel": False},
+        "gptaq": {"alpha": 1.0, "trust": True},
+    }
     base.update(cal)
     return types.SimpleNamespace(calibration=base)
 

@@ -21,6 +21,7 @@ import re
 
 DENY = re.compile(
     r"scale_shift|rope|rotary|rel_pos|pos_?embed|embedder|"
+    r"embed_tokens|word_embeddings|token_embedding|(?:^|_)embed(?:_|$)|"
     r"gate_logits|router|routing|logit|temperature|"
     r"(?:^|_)time|temb|t_emb|guidance|register|refiner_blocks|adapter|"
     r"adaln|modulation|"

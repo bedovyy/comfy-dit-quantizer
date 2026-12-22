@@ -127,7 +127,12 @@ def test_the_key_names_the_settings_that_change_the_matrices(tmp_path):
     base = _identity(src)["key"]
 
     # Tuning how the numbers are used must not cost a re-measurement.
-    for cal in ({"damp": 0.05}, {"max_gb": 24}, {"groups": 4}, {"hessian_dtype": "fp32"}):
+    for cal in (
+        {"ptq": {"damp": 0.05}},
+        {"max_gb": 24},
+        {"global": {"groups": 4}},
+        {"global": {"hessian_dtype": "fp32"}},
+    ):
         assert _identity(src, _cfg(**cal))["key"] == base, cal
 
     # Changing what is measured must.
