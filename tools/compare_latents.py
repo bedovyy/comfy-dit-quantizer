@@ -694,7 +694,7 @@ def main(argv=None) -> int:
                     bars.end()
                     bars.outer()
                     done += 1
-                    if not bars.enabled:
+                    if not bars.enabled and not bars.json_progress:
                         print("PROGRESS " + json.dumps({
                             "done": done, "total": total, "model": name,
                             "sample": s["name"], "seconds": round(time.time() - t0, 1),

@@ -44,8 +44,10 @@ ditquant/
     stages.py          gptaq dependency-stage inference (arch yaml or probe)
     progress.py        progress lines / tqdm bars
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
-webui/server.py        stdlib HTTP + SSE, invokes only the CLI
-webui/index.html       single-file UI
+webui/bridge.py        single CLI adapter boundary (dynamic schema, config inspect, argv builders, PROGRESS normalizer, T2 runs/images)
+webui/server.py        thin stdlib HTTP + SSE transport delegating to bridge.py
+webui/index.html       minimal UI shell (links static assets)
+webui/static/          api.js (HTTP/SSE client), style.css (dark/light theme tokens), app.js (contextual forms, telemetry, A/B split/diff viewer)
 tools/_pixel_metrics.py    shared persistent GPU pixel metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS + ref feature cache) & AsyncPngWriter
 tools/compare_weights.py   T1: GPU weight/Hessian-space NMSE (cold I/O, canonical H reuse, AWQ pre_quant_scale aware)
 tools/compare_latents.py   T2: latent + GPU pixel fidelity (SNR/p10/min, var_ratio, LPIPS/patch_lp/DISTS/MS-SSIM tails, paired win-rates)

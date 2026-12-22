@@ -1,681 +1,542 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>comfy-dit-quantizer</title>
-<style>
-:root{
-  --bg:#0d1117; --panel:#161b22; --panel2:#0b0f14; --border:#30363d;
-  --text:#c9d1d9; --muted:#8b949e; --accent:#58a6ff; --accent-dim:#1f6feb33;
-  --ok:#3fb950; --err:#f85149; --warn:#d29922;
-  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
-  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-}
-*{box-sizing:border-box}
-html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 var(--sans);
-  display:flex;flex-direction:column}
-header{display:flex;align-items:baseline;gap:12px;padding:10px 14px;flex:0 0 auto;
-  border-bottom:1px solid var(--border);background:var(--panel)}
-header h1{font-size:14px;margin:0;color:var(--accent)}
-header .env{color:var(--muted);font:11px var(--mono);overflow:hidden;
-  white-space:nowrap;text-overflow:ellipsis}
-nav#tabs{flex:0 0 auto;display:flex;gap:6px;padding:6px 12px 0;background:var(--panel);
-  border-bottom:1px solid var(--border)}
-button.tab{width:auto;flex:0 0 auto;padding:6px 14px;border-bottom:none;margin-bottom:-1px;
-  border-radius:6px 6px 0 0;color:var(--muted)}
-button.tab.active{color:var(--accent);border-color:var(--accent);background:var(--panel2)}
-main{display:grid;grid-template-columns:400px minmax(0,1fr);gap:12px;
-  padding:12px;flex:1 1 auto;min-height:0}
-.col{display:flex;flex-direction:column;gap:10px;min-height:0;overflow-y:auto}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:10px}
-.card h2{margin:0 0 8px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
-label{display:block;font-size:11px;color:var(--muted);margin:6px 0 2px}
-input,select,textarea,button{font:12px var(--mono);color:var(--text);
-  background:var(--panel2);border:1px solid var(--border);border-radius:4px;padding:5px 7px;width:100%}
-input[type=checkbox]{width:auto}
-select[multiple]{height:96px}
-textarea{height:150px;resize:vertical;line-height:1.4}
-.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
-.checks{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:8px}
-.checks label{display:flex;align-items:center;gap:5px;margin:0;color:var(--text);font-size:12px}
-button{cursor:pointer}
-button:hover:not(:disabled){border-color:var(--accent);background:var(--accent-dim)}
-button:disabled{opacity:.45;cursor:not-allowed}
-button.primary{border-color:var(--accent);color:var(--accent)}
-.btnbar{display:flex;gap:8px}
-.btnbar button{width:auto;flex:1;padding:7px 10px}
-pre.cmdpreview{margin:0;background:var(--panel2);border:1px solid var(--border);
-  border-radius:4px;padding:8px;font:11px/1.5 var(--mono);color:#9ecbff;
-  white-space:pre-wrap;word-break:break-all;max-height:120px;overflow:auto}
-/* right column */
-.rightcol{overflow:hidden}
-#summary{flex:0 0 auto;min-height:0;max-height:26vh;overflow:auto;display:none}
-#summary.ok{border-color:var(--ok)} #summary.err{border-color:var(--err)}
-#summary .verdict{font-weight:600} #summary .verdict.ok{color:var(--ok)} #summary .verdict.err{color:var(--err)}
-#summary ul{margin:4px 0;padding-left:18px;color:var(--err)}
-#summary pre{margin:6px 0 0;font:11px var(--mono);color:var(--muted);white-space:pre-wrap}
-.progwrap{flex:0 0 auto;padding:8px 10px}
-.progbar{height:10px;background:var(--panel2);border:1px solid var(--border);border-radius:5px;overflow:hidden}
-.progfill{height:100%;width:0%;background:linear-gradient(90deg,#1f6feb,#58a6ff);transition:width .2s}
-.progtext{font:11px var(--mono);color:var(--muted);margin-top:4px}
-.console{flex:1 1 auto;min-height:0;background:var(--panel2);border:1px solid var(--border);
-  border-radius:6px;padding:8px 10px;overflow-y:auto;font:11.5px/1.5 var(--mono);white-space:pre-wrap;word-break:break-all}
-.console .ln{color:var(--text)}
-.console .sys{color:var(--accent)} .console .err{color:var(--err)} .console .exit{color:var(--warn)}
-.exitline{flex:0 0 auto;font:12px var(--mono);color:var(--muted);min-height:18px}
-/* result tables / T2 */
-.tbl{width:100%;border-collapse:collapse;font:11.5px var(--mono)}
-.tbl th,.tbl td{border:1px solid var(--border);padding:3px 8px;text-align:left;white-space:nowrap}
-.tbl th{color:var(--muted);font-weight:600;background:var(--panel2)}
-.tbl td.num{text-align:right}
-.tbl tr.click{cursor:pointer}
-.tbl tr.click:hover td,.tbl tr.active td{background:var(--accent-dim)}
-.grp{margin:14px 0 4px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
-.muted{color:var(--muted);font:12px var(--mono);padding:3px 0}
-.imggrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;margin:4px 0 8px}
-.imggrid figure{margin:0}
-.imggrid img{width:100%;display:block;border:1px solid var(--border);border-radius:4px;background:var(--panel2)}
-.imggrid figcaption{font:10.5px var(--mono);color:var(--muted);margin-top:3px;word-break:break-all}
-@media (max-width:900px){main{grid-template-columns:1fr;height:auto}}
-</style>
+<link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<header>
-  <h1>comfy-dit-quantizer</h1>
-  <span class="env" id="envinfo">loading…</span>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-dot"></span>
+    <span>comfy-dit-quantizer</span>
+  </div>
+  <div class="env-strip" id="envStrip">
+    <span class="env-pill">loading environment…</span>
+  </div>
+  <div class="header-actions">
+    <button class="theme-btn" id="themeToggle" title="Toggle Dark / Light theme">☀ Light</button>
+  </div>
 </header>
-<nav id="tabs">
-  <button class="tab active" id="tabQuantize">Quantize</button>
-  <button class="tab" id="tabT2">T2 · latent comparison</button>
-</nav>
-<main id="viewQuantize">
-  <!-- ================= left: inputs ================= -->
-  <div class="col">
-    <div class="card">
-      <h2>Weights</h2>
-      <label>Models (multi-select)</label>
-      <select id="models" multiple></select>
-      <label>CLIP / text encoder</label>
-      <select id="clip"></select>
-      <label>Output path (under models dir)</label>
-      <input id="dst" placeholder="quantized/model.safetensors" spellcheck="false">
-    </div>
 
-    <div class="card">
-      <h2>Config</h2>
-      <select id="config"></select>
-      <label>Editor</label>
-      <textarea id="configText" spellcheck="false"></textarea>
-      <div class="btnbar" style="margin-top:8px">
-        <button id="saveCfg">Save</button>
-        <button id="reloadCfg">Reload</button>
+<div class="shell">
+  <nav class="sidebar" aria-label="Workspace navigation">
+    <button class="nav-item active" data-view="quantize" id="navQuantize">
+      <span class="nav-left"><span class="nav-icon">⚙</span><span class="nav-text">Quantize</span></span>
+      <span class="nav-badge hidden" id="badgeQuantize">RUN</span>
+    </button>
+    <button class="nav-item" data-view="compare" id="navCompare">
+      <span class="nav-left"><span class="nav-icon">⇄</span><span class="nav-text">Compare (T2)</span></span>
+      <span class="nav-badge hidden" id="badgeCompare">RUN</span>
+    </button>
+    <button class="nav-item" data-view="results" id="navResults">
+      <span class="nav-left"><span class="nav-icon">◫</span><span class="nav-text">Results &amp; Visual</span></span>
+      <span class="nav-badge" id="badgeResults">0</span>
+    </button>
+    <div class="sidebar-foot">
+      <div class="sidebar-status">
+        <span class="status-dot" id="globalDot"></span>
+        <span id="globalStatus">idle</span>
       </div>
+      <div id="sidebarHint">CLI-backed · single source of truth</div>
     </div>
+  </nav>
 
-    <div class="card">
-      <h2>CLI flags</h2>
-      <div class="row3">
-        <!-- /api/env replaces these with ditquant.catalog's names; the list is
-             here so a server that cannot import it still leaves a usable form. -->
-        <div><label>Scale</label>
-          <select id="scale"><option value="">default</option><option>amax</option>
-          <option>mse</option><option>percentile</option><option>none</option></select></div>
-        <div><label>Algorithm</label>
-          <select id="algorithm"><option value="">default</option><option>rtn</option>
-          <option>gptq</option><option>ldlq</option><option>gptaq</option></select></div>
+  <div class="workspace">
+    <!-- ==================== VIEW 1: QUANTIZE ==================== -->
+    <main class="view view-split active" id="viewQuantize">
+      <div class="col">
+        <!-- Config card -->
+        <section class="card card-accent">
+          <div class="card-head">
+            <h2>1 · Config</h2>
+            <div class="flex-row">
+              <button class="xs" id="reloadCfg" title="Reload from disk">Reload</button>
+              <button class="xs" id="saveCfg" title="Save to current config file">Save</button>
+              <button class="xs" id="saveAsCfg" title="Save as a new config file under configs/">Save As</button>
+            </div>
+          </div>
+          <select id="config"></select>
+          <div class="pills" id="cfgBadges"></div>
+          <details class="drawer" id="cfgEditorDrawer">
+            <summary>YAML / JSON Editor <span class="hint" id="cfgDirtyHint"></span></summary>
+            <div class="drawer-body">
+              <textarea id="configText" spellcheck="false"></textarea>
+            </div>
+          </details>
+        </section>
+
+        <!-- Checkpoint I/O card -->
+        <section class="card">
+          <div class="card-head">
+            <h2>2 · Checkpoints</h2>
+            <button class="xs" id="refreshModels" title="Refresh model list">Refresh</button>
+          </div>
+          <label class="field-lbl">
+            <span>Source model(s) <span class="req-star" id="srcReqStar">*</span></span>
+            <span class="hint" id="srcCountHint">0 selected</span>
+          </label>
+          <input id="modelFilter" placeholder="filter models…" spellcheck="false" style="margin-bottom:4px">
+          <select id="models" multiple></select>
+
+          <div id="dstWrap">
+            <label class="field-lbl">
+              <span>Output path (under models dir) <span class="req-star">*</span></span>
+              <button class="xs" id="autoDst" type="button" title="Suggest output filename">Auto name</button>
+            </label>
+            <input id="dst" placeholder="quantized/model.safetensors" spellcheck="false">
+          </div>
+          <div class="checks">
+            <label><input type="checkbox" id="calibrateOnly"> calibrate only (save Hessian bundle, no output file)</label>
+          </div>
+        </section>
+
+        <!-- Algorithm & Contextual Calibration card -->
+        <section class="card card-violet">
+          <div class="card-head">
+            <h2>3 · Algorithm &amp; Calibration</h2>
+            <span class="pill violet" id="effectiveAlgoPill">rtn</span>
+          </div>
+
+          <div class="grid2">
+            <div>
+              <label class="field-lbl"><span>Algorithm override</span><span class="hint" id="cfgAlgoHint"></span></label>
+              <select id="algorithm"><option value="">(from config)</option></select>
+            </div>
+            <div>
+              <label class="field-lbl"><span>Scale override</span><span class="hint" id="cfgScaleHint"></span></label>
+              <select id="scale"><option value="">(from config)</option></select>
+            </div>
+          </div>
+
+          <!-- Shown only when effective algorithm != rtn (or config uses awq/input_scale) -->
+          <div id="calibSection" class="hidden" style="margin-top:8px;padding-top:7px;border-top:1px solid var(--border)">
+            <div class="flex-row" style="justify-content:space-between;margin-bottom:4px">
+              <label style="display:flex;align-items:center;gap:5px;font:11.5px var(--sans);color:var(--text);cursor:pointer">
+                <input type="checkbox" id="calibAuto" checked>
+                <strong>Calibration: Auto (config defaults)</strong>
+              </label>
+              <span class="pill cyan" id="calibAutoBadge">read-only defaults</span>
+            </div>
+
+            <div class="grid2">
+              <div>
+                <label class="field-lbl"><span>Calibration mode</span></label>
+                <select id="calibMode"></select>
+              </div>
+              <div>
+                <label class="field-lbl"><span>Compute dtype</span></label>
+                <select id="computeDtype"></select>
+              </div>
+            </div>
+
+            <!-- Global mode fields -->
+            <div id="globalModeFields">
+              <label class="field-lbl"><span>Hessian cache dir</span><span class="hint">global mode</span></label>
+              <input id="hessianDir" placeholder="(none — temporary)" spellcheck="false">
+              <div class="grid2">
+                <div>
+                  <label class="field-lbl"><span>Hessian dtype</span></label>
+                  <select id="hessianDtype"></select>
+                </div>
+                <div>
+                  <label class="field-lbl"><span>Pass groups (-g)</span></label>
+                  <input id="calibGroups" type="number" min="1" placeholder="auto">
+                </div>
+              </div>
+            </div>
+
+            <!-- Sequential mode fields -->
+            <div id="seqModeFields" class="hidden">
+              <div class="grid2">
+                <div>
+                  <label class="field-lbl"><span>Prompts per block</span><span class="hint">sequential</span></label>
+                  <input id="perBlock" type="number" min="1" placeholder="auto (all)">
+                </div>
+                <div id="gptaqDefaultsBox" class="hidden">
+                  <label class="field-lbl"><span>GPTAQ (config)</span></label>
+                  <input id="gptaqInfo" disabled>
+                </div>
+              </div>
+            </div>
+
+            <!-- PTQ algorithm knobs (gptq / ldlq / gptaq) -->
+            <div id="ptqAlgoFields">
+              <div class="grid2">
+                <div>
+                  <label class="field-lbl"><span>Actorder</span><span class="hint">PTQ</span></label>
+                  <select id="actorder">
+                    <option value="">(config default)</option>
+                    <option value="true">true (Hessian-ordered)</option>
+                    <option value="false">false (sequential cols)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-lbl"><span>Steps / Res</span></label>
+                  <div class="flex-row">
+                    <input id="calibSteps" type="number" min="1" placeholder="steps">
+                    <input id="calibRes" type="number" min="16" step="64" placeholder="res">
+                  </div>
+                </div>
+              </div>
+              <label class="field-lbl"><span>Prompts file override</span></label>
+              <input id="calibPrompts" placeholder="(default prompts)" spellcheck="false">
+            </div>
+
+            <!-- Read-only config calibration context summary -->
+            <div class="pills" id="calibContextPills" style="margin-top:6px"></div>
+          </div>
+
+          <!-- Advanced collapsible drawer -->
+          <details class="drawer" id="advDrawer">
+            <summary>Advanced CLI options</summary>
+            <div class="drawer-body">
+              <div class="grid3">
+                <div>
+                  <label class="field-lbl"><span>Metrics</span></label>
+                  <select id="metrics"><option value="">default (summary)</option><option>summary</option><option>layer</option><option>off</option></select>
+                </div>
+                <div>
+                  <label class="field-lbl"><span>Downcast FP32</span></label>
+                  <select id="downcast"><option value="">none</option><option>bf16</option><option>fp16</option></select>
+                </div>
+                <div>
+                  <label class="field-lbl"><span>Fail-under</span></label>
+                  <input id="failUnder" placeholder="sqnr=30" spellcheck="false">
+                </div>
+              </div>
+              <div class="checks">
+                <label><input type="checkbox" id="requantize"> requantize</label>
+                <label><input type="checkbox" id="verify"> verify output</label>
+                <label><input type="checkbox" id="test"> dry-run (-t)</label>
+                <label><input type="checkbox" id="quiet"> quiet (-q)</label>
+                <label><input type="checkbox" id="verbose"> verbose (-v)</label>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <!-- Pre-flight check + Command preview + Actions -->
+        <div class="preflight ok" id="qPreflight">Ready to run</div>
+
+        <details class="drawer" open>
+          <summary>Command preview (exact CLI argv)</summary>
+          <div class="drawer-body">
+            <pre id="cmdpreview" class="cmdpreview"></pre>
+          </div>
+        </details>
+
+        <div class="btnbar">
+          <button id="validate">Validate &amp; Estimate</button>
+          <button id="run" class="primary">Run Quantize</button>
+          <button id="cancel" class="danger" disabled>Cancel</button>
+        </div>
       </div>
-      <div class="row3">
-        <div><label>Metrics</label>
-          <select id="metrics"><option value="">default</option><option>summary</option>
-          <option>layer</option><option>off</option></select></div>
-        <div><label>Downcast (-d)</label>
-          <select id="downcast"><option value="">none</option><option>bf16</option>
-          <option>fp16</option></select></div>
-        <div><label>Fail-under</label>
-          <input id="failUnder" placeholder="30" spellcheck="false"></div>
+
+      <!-- Right column: validation summary, live progress telemetry, console -->
+      <div class="col no-scroll">
+        <div class="card summary-box" id="summary"></div>
+
+        <section class="card telemetry" id="qTelemetry">
+          <div class="tel-top">
+            <div class="flex-row">
+              <span class="pill accent" id="qPhasePill">idle</span>
+              <span class="proglabel" id="qProgLabel">Waiting for run</span>
+            </div>
+            <div class="tel-stats">
+              <span><strong id="qPct">0%</strong> (<span id="qCount">0/0</span>)</span>
+              <span>Elapsed <strong id="qElapsed">0.0s</strong></span>
+              <span>ETA <strong id="qEta">–</strong></span>
+            </div>
+          </div>
+          <div>
+            <div class="progbar"><div class="progfill" id="progfill"></div></div>
+            <div class="progbar sub hidden" id="qSubWrap"><div class="progfill cal" id="qSubFill"></div></div>
+          </div>
+          <div class="kpi-strip hidden" id="qKpis"></div>
+        </section>
+
+        <div class="console" id="console"></div>
       </div>
-      <label>Hessian cache dir</label>
-      <input id="hessianDir" placeholder="(none)" spellcheck="false">
-      <div class="checks">
-        <label><input type="checkbox" id="requantize"> requantize</label>
-        <label><input type="checkbox" id="quiet"> quiet</label>
-        <label><input type="checkbox" id="test"> dry-run (-t)</label>
-        <label><input type="checkbox" id="verbose"> verbose</label>
+    </main>
+
+    <!-- ==================== VIEW 2: COMPARE (T2) ==================== -->
+    <main class="view view-split" id="viewCompare">
+      <div class="col">
+        <section class="card card-cyan">
+          <div class="card-head">
+            <h2>1 · Models to Compare</h2>
+            <button class="xs" id="t2RefreshModels">Refresh</button>
+          </div>
+          <label class="field-lbl"><span>Reference model (BF16 / original) <span class="req-star">*</span></span></label>
+          <select id="t2Ref"></select>
+
+          <label class="field-lbl">
+            <span>Candidate models (1st = head-to-head baseline, e.g. RTN) <span class="req-star">*</span></span>
+            <span class="hint" id="t2CandCount">0 selected</span>
+          </label>
+          <input id="t2ModelFilter" placeholder="filter candidate models…" spellcheck="false" style="margin-bottom:4px">
+          <select id="t2Cands" multiple></select>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>2 · Evaluation Settings</h2>
+          </div>
+          <label class="field-lbl">
+            <span>Sample spec (webui/samples/) <span class="req-star">*</span></span>
+            <div class="flex-row">
+              <button class="xs" id="saveSample">Save</button>
+              <button class="xs" id="saveAsSample">Save As</button>
+            </div>
+          </label>
+          <select id="t2Samples"></select>
+          <details class="drawer" id="sampleEditorDrawer">
+            <summary>Sample spec JSON <span class="hint" id="sampleInfoHint"></span></summary>
+            <div class="drawer-body">
+              <textarea id="t2SampleText" spellcheck="false"></textarea>
+            </div>
+          </details>
+
+          <div class="grid2" style="margin-top:6px">
+            <div>
+              <label class="field-lbl"><span>Pixel metrics (--pixels)</span></label>
+              <select id="t2Pixels">
+                <option value="final" selected>final (recommended)</option>
+                <option value="none">none (latent only)</option>
+                <option value="all">all steps</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl"><span>Save PNG steps</span></label>
+              <select id="t2ImagesSteps">
+                <option value="auto" selected>auto (final only)</option>
+                <option value="final">final</option>
+                <option value="all">all steps</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="checks">
+            <label><input type="checkbox" id="t2Images" checked> save decoded PNGs for A/B Visual Compare</label>
+          </div>
+
+          <label class="field-lbl"><span>Run name (optional)</span></label>
+          <input id="t2RunName" placeholder="(auto: YYYYmmdd-HHMMSS-models)" spellcheck="false">
+
+          <details class="drawer">
+            <summary>Sampling overrides (optional)</summary>
+            <div class="drawer-body">
+              <div class="grid3">
+                <div><label class="field-lbl"><span>Steps</span></label><input id="t2Steps" type="number" min="1" placeholder="spec"></div>
+                <div><label class="field-lbl"><span>Width</span></label><input id="t2Width" type="number" min="64" step="64" placeholder="spec"></div>
+                <div><label class="field-lbl"><span>Height</span></label><input id="t2Height" type="number" min="64" step="64" placeholder="spec"></div>
+              </div>
+              <div class="grid2">
+                <div><label class="field-lbl"><span>CFG</span></label><input id="t2Cfg" type="number" min="0" step="0.5" placeholder="spec"></div>
+                <div><label class="field-lbl"><span>Seed</span></label><input id="t2Seed" type="number" min="0" placeholder="spec"></div>
+              </div>
+              <div class="checks">
+                <label><input type="checkbox" id="t2Force"> overwrite existing run (--force)</label>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <div class="preflight ok" id="t2Preflight">Ready to compare</div>
+
+        <details class="drawer" open>
+          <summary>Command preview (exact CLI argv)</summary>
+          <div class="drawer-body">
+            <pre id="t2cmdpreview" class="cmdpreview"></pre>
+          </div>
+        </details>
+
+        <div class="btnbar">
+          <button id="t2Run" class="primary">Run Comparison</button>
+          <button id="t2Cancel" class="danger" disabled>Cancel</button>
+        </div>
       </div>
+
+      <div class="col no-scroll">
+        <div class="card hidden" id="t2DoneBanner" style="border-color:var(--ok);background:var(--ok-soft)">
+          <div class="flex-row" style="justify-content:space-between">
+            <span id="t2DoneText" style="font-weight:600;color:var(--ok)">Comparison finished</span>
+            <button class="sm primary" id="t2OpenResultBtn">Open in Results &amp; Visual →</button>
+          </div>
+        </div>
+
+        <section class="card telemetry">
+          <div class="tel-top">
+            <div class="flex-row">
+              <span class="pill cyan" id="t2PhasePill">idle</span>
+              <span class="proglabel" id="t2ProgLabel">Waiting for comparison</span>
+            </div>
+            <div class="tel-stats">
+              <span><strong id="t2Pct">0%</strong> (<span id="t2Count">0/0</span>)</span>
+              <span>Elapsed <strong id="t2Elapsed">0.0s</strong></span>
+              <span>ETA <strong id="t2Eta">–</strong></span>
+            </div>
+          </div>
+          <div>
+            <div class="progbar"><div class="progfill" id="t2progfill"></div></div>
+            <div class="progbar sub hidden" id="t2SubWrap"><div class="progfill cal" id="t2SubFill"></div></div>
+          </div>
+        </section>
+
+        <div class="console" id="t2console"></div>
+      </div>
+    </main>
+
+    <!-- ==================== VIEW 3: RESULTS & VISUAL COMPARE ==================== -->
+    <main class="view view-results" id="viewResults">
+      <!-- Left: saved runs list -->
+      <div class="col">
+        <section class="card" style="flex:1 1 auto;display:flex;flex-direction:column;min-height:0">
+          <div class="card-head">
+            <h2>Saved Runs</h2>
+            <button class="xs" id="refreshRuns">Refresh</button>
+          </div>
+          <input id="runFilter" placeholder="filter runs…" spellcheck="false" style="margin-bottom:6px">
+          <div id="runsList" style="flex:1 1 auto;overflow-y:auto"></div>
+        </section>
+      </div>
+
+      <!-- Right: metrics dashboard + interactive A/B visual compare -->
+      <div class="col" id="resultsPane">
+        <div class="card" id="resultsEmpty">
+          <div class="muted">Select a comparison run on the left, or run a new T2 comparison to inspect quality metrics and A/B split images.</div>
+        </div>
+
+        <div id="resultsContent" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+          <!-- Run header -->
+          <section class="card">
+            <div class="card-head" style="margin-bottom:3px">
+              <h2 id="resTitle" style="color:var(--text-strong);text-transform:none;font-size:13px;letter-spacing:0">Run</h2>
+              <div class="pills" id="resMetaPills" style="margin:0"></div>
+            </div>
+          </section>
+
+          <!-- Interactive A/B Image Split Viewer -->
+          <section class="card card-accent hidden" id="abSection">
+            <div class="card-head">
+              <h2>Visual A/B Comparison</h2>
+              <div class="flex-row">
+                <button class="xs active-toggle" id="abModeSplit">Split A/B</button>
+                <button class="xs" id="abModeSide">Side-by-Side</button>
+                <button class="xs" id="abModeDiff">5× Diff</button>
+                <span style="width:1px;height:14px;background:var(--border);margin:0 2px"></span>
+                <button class="xs active-toggle" id="abZoomFit">Fit</button>
+                <button class="xs" id="abZoom100">100%</button>
+                <button class="xs" id="abZoom200">200%</button>
+                <label style="display:inline-flex;align-items:center;gap:4px;font:11px var(--sans);margin-left:4px;cursor:pointer">
+                  <input type="checkbox" id="abHudToggle" checked> Overlay
+                </label>
+              </div>
+            </div>
+
+            <div class="ab-toolbar">
+              <span class="hint">Sort:</span>
+              <select id="abSortBy" title="Sort samples (worst first)">
+                <option value="patch_lpips">Worst patch_lp ↓</option>
+                <option value="lpips">Worst LPIPS ↓</option>
+                <option value="dists">Worst DISTS ↓</option>
+                <option value="snr">Worst SNR ↑</option>
+                <option value="name">Sample name</option>
+              </select>
+              <button class="xs" id="abPrevSample" title="Previous sample (←)">←</button>
+              <select id="abSample" title="Sample"></select>
+              <button class="xs" id="abNextSample" title="Next sample (→)">→</button>
+              <span class="hint">A:</span>
+              <select id="abModelA" title="Left / Reference model"></select>
+              <span class="hint">B:</span>
+              <select id="abModelB" title="Right / Candidate model"></select>
+              <span class="hint">Step:</span>
+              <select id="abStep" style="min-width:66px"></select>
+              <div class="flex-row" id="abSliderControls" style="margin-left:auto">
+                <span class="hint" id="abSplitPct">50%</span>
+                <input type="range" id="abRange" min="0" max="100" value="50" style="width:90px">
+              </div>
+            </div>
+
+            <div class="ab-stage-wrap">
+              <div class="ab-viewport" id="abViewport">
+                <!-- Split mode -->
+                <div class="ab-canvas" id="abSplitCanvas">
+                  <img id="abImgA" alt="Model A">
+                  <img id="abImgB" class="ab-img-b" alt="Model B">
+                  <div class="ab-divider" id="abDivider" style="left:50%">
+                    <div class="ab-handle">⇄</div>
+                  </div>
+                  <div class="ab-tag left" id="abTagA">A</div>
+                  <div class="ab-tag right" id="abTagB">B</div>
+                  <div class="ab-hud" id="abHud"></div>
+                </div>
+                <!-- Side-by-side mode -->
+                <div class="ab-side-grid hidden" id="abSideGrid">
+                  <div class="ab-side-pane">
+                    <img id="abSideImgA" alt="Model A">
+                    <div class="ab-tag left" id="abSideTagA">A</div>
+                  </div>
+                  <div class="ab-side-pane">
+                    <img id="abSideImgB" alt="Model B">
+                    <div class="ab-tag right" id="abSideTagB">B</div>
+                    <div class="ab-hud" id="abSideHud"></div>
+                  </div>
+                </div>
+                <!-- 5x Diff heatmap mode -->
+                <div class="ab-canvas hidden" id="abDiffWrap" style="cursor:default">
+                  <canvas id="abDiffCanvas"></canvas>
+                  <div class="ab-tag left" id="abDiffTag">5× |A − B|</div>
+                  <div class="ab-hud" id="abDiffHud"></div>
+                </div>
+              </div>
+
+              <!-- Side metric inspector card -->
+              <div class="ab-metrics-card" id="abMetricsCard"></div>
+            </div>
+          </section>
+
+          <!-- Quality metrics tables (evaluation.md reading order) -->
+          <section class="card" id="resTablesCard"></section>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- ==================== ERROR / MESSAGE MODAL ==================== -->
+<div class="modal-backdrop" id="errorModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="modal err">
+    <div class="modal-head">
+      <div class="flex-row">
+        <h3 id="modalTitle">Error</h3>
+        <span class="pill err hidden" id="modalCode"></span>
+      </div>
+      <button class="xs" id="modalCloseX">✕</button>
     </div>
-
-    <div class="card">
-      <h2>Command preview</h2>
-      <pre id="cmdpreview" class="cmdpreview"></pre>
+    <div class="modal-body">
+      <ul class="modal-err-list" id="modalErrors"></ul>
+      <div id="modalCmdWrap" class="hidden">
+        <label class="field-lbl"><span>Command</span></label>
+        <pre class="modal-pre" id="modalCmd"></pre>
+      </div>
+      <details class="drawer hidden" id="modalDetailWrap">
+        <summary>CLI Output / Details</summary>
+        <div class="drawer-body">
+          <pre class="modal-pre" id="modalDetail"></pre>
+        </div>
+      </details>
     </div>
-
-    <div class="btnbar">
-      <button id="validate">Validate</button>
-      <button id="run" class="primary">Run</button>
-      <button id="cancel" disabled>Cancel</button>
+    <div class="modal-foot">
+      <button class="sm" id="modalCopy">Copy details</button>
+      <button class="sm primary" id="modalOk">Close</button>
     </div>
   </div>
+</div>
 
-  <!-- ================= right: output ================= -->
-  <div class="col rightcol" id="right">
-    <div class="card" id="summary"></div>
-    <div class="card progwrap" id="progwrap">
-      <div class="progbar"><div class="progfill" id="progfill"></div></div>
-      <div class="progtext" id="progtext">idle</div>
-    </div>
-    <div class="console" id="console"></div>
-    <div class="exitline" id="exitline"></div>
-  </div>
-</main>
-
-<main id="viewT2" style="display:none">
-  <!-- ================= left: T2 inputs ================= -->
-  <div class="col">
-    <div class="card">
-      <h2>Comparison</h2>
-      <label>Reference model (compared against)</label>
-      <select id="t2Ref"></select>
-      <label>Candidate models (multi-select)</label>
-      <select id="t2Cands" multiple></select>
-      <label>Sample spec (webui/samples/)</label>
-      <select id="t2Samples"></select>
-      <label>Run name (optional)</label>
-      <input id="t2RunName" placeholder="(auto: t2-YYYYmmdd-HHMMSS)" spellcheck="false">
-      <div class="checks">
-        <label><input type="checkbox" id="t2Images" checked> images (decode via VAE)</label>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Command preview</h2>
-      <pre id="t2cmdpreview" class="cmdpreview"></pre>
-    </div>
-
-    <div class="btnbar">
-      <button id="t2Run" class="primary">Run comparison</button>
-    </div>
-  </div>
-
-  <!-- ================= right: T2 results ================= -->
-  <div class="col rightcol">
-    <div class="card" id="t2runs" style="flex:0 0 auto;max-height:32vh;overflow:auto"></div>
-    <div class="card" id="t2detail" style="flex:1 1 auto;min-height:0;overflow:auto"></div>
-    <div class="card progwrap">
-      <div class="progbar"><div class="progfill" id="t2progfill"></div></div>
-      <div class="progtext" id="t2progtext">idle</div>
-    </div>
-    <div class="console" id="t2console"></div>
-    <div class="exitline" id="t2exitline"></div>
-  </div>
-</main>
-
-<script>
-"use strict";
-const $ = (id) => document.getElementById(id);
-const els = {};
-for (const id of ["envinfo","models","clip","dst","config","configText","scale",
-  "algorithm","metrics","downcast","failUnder","hessianDir","requantize","quiet","test",
-  "verbose","cmdpreview","validate","run","cancel","saveCfg","reloadCfg","summary",
-  "progfill","progtext","console","exitline",
-  "tabQuantize","tabT2","viewQuantize","viewT2","t2Ref","t2Cands","t2Samples","t2RunName",
-  "t2Images","t2cmdpreview","t2Run","t2runs","t2detail","t2progfill","t2progtext",
-  "t2console","t2exitline"]) els[id] = $(id);
-
-let running = false, stickScroll = true, view = "quantize";
-function onConsoleScroll() {
-  stickScroll = this.scrollHeight - this.scrollTop - this.clientHeight < 40;
-}
-els.console.addEventListener("scroll", onConsoleScroll);
-els.t2console.addEventListener("scroll", onConsoleScroll);
-
-function log(text, cls) {
-  const box = view === "t2" ? els.t2console : els.console;
-  const d = document.createElement("div");
-  d.className = "ln " + (cls || "");
-  d.textContent = text;
-  box.appendChild(d);
-  if (stickScroll) box.scrollTop = box.scrollHeight;
-}
-
-// ---------- view tabs ----------
-function showView(v) {
-  view = v;
-  els.viewQuantize.style.display = v === "quantize" ? "" : "none";
-  els.viewT2.style.display = v === "t2" ? "" : "none";
-  els.tabQuantize.classList.toggle("active", v === "quantize");
-  els.tabT2.classList.toggle("active", v === "t2");
-}
-els.tabQuantize.addEventListener("click", () => showView("quantize"));
-els.tabT2.addEventListener("click", () => showView("t2"));
-
-// ---------- env / files / config ----------
-async function getJSON(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + " -> " + r.status); return r.json(); }
-
-async function loadEnv() {
-  try {
-    const e = await getJSON("/api/env");
-    els.envinfo.textContent = `${e.repo_root} · models: ${e.models_dir}` +
-      `${e.gpu ? " · gpu: " + e.gpu : ""} · ${e.configs.length} configs`;
-    fillSelect(els.config, e.configs, els.configText);
-    fillSelect(els.t2Samples, e.samples || []);
-    if (e.catalog) {
-      fillOptions(els.algorithm, e.catalog.algorithms);
-      fillOptions(els.scale, e.catalog.scales);
-    }
-    loadConfig(els.config.value);
-  } catch (err) { els.envinfo.textContent = "env error: " + err.message; }
-}
-
-// Keep the "default" entry and take the rest from ditquant.catalog, so a new
-// algorithm or scale shows up here without a second list to maintain.
-function fillOptions(sel, names) {
-  const keep = sel.querySelector('option[value=""]');
-  sel.innerHTML = "";
-  if (keep) sel.appendChild(keep);
-  for (const n of names) {
-    const o = document.createElement("option");
-    o.value = o.textContent = n;
-    sel.appendChild(o);
-  }
-}
-
-function fillSelect(sel, items, followText) {
-  sel.innerHTML = "";
-  for (const it of items) {
-    const o = document.createElement("option");
-    if (it && typeof it === "object") {
-      // models carry the path to hand back; the name is what fits in the box
-      o.value = it.path;
-      o.textContent = it.name;
-      o.title = it.path;
-    } else {
-      o.value = o.textContent = it;
-    }
-    sel.appendChild(o);
-  }
-  if (followText && items.length) followText.value = "";
-}
-
-// The config can add folders (calibration.folders), so the model lists are
-// asked for with it -- one place decides where models live.
-async function loadModels() {
-  const cfg = els.config.value;
-  const q = cfg ? "&config=" + encodeURIComponent(cfg) : "";
-  for (const [sel, kind] of [[els.models, "models"], [els.clip, "clip"],
-                             [els.t2Ref, "models"], [els.t2Cands, "models"]]) {
-    try {
-      fillSelect(sel, await getJSON("/api/files?kind=" + kind + q), null);
-    } catch (err) { log(`load ${kind} failed: ${err.message}`, "err"); }
-  }
-}
-
-async function loadFiles() {
-  try {
-    fillSelect(els.config, await getJSON("/api/files?kind=config"), els.configText);
-  } catch (err) { log(`load config failed: ${err.message}`, "err"); }
-  await loadModels();
-  if (els.config.value) loadConfig(els.config.value);
-  updatePreview();
-}
-
-async function loadConfig(name) {
-  if (!name) return;
-  try {
-    const r = await fetch("/api/config?name=" + encodeURIComponent(name));
-    els.configText.value = r.ok ? await r.text() : "(error " + r.status + ")";
-  } catch (err) { els.configText.value = "(fetch failed: " + err.message + ")"; }
-}
-
-els.config.addEventListener("change", () => {
-  loadConfig(els.config.value);
-  loadModels();
-  updatePreview();
-});
-
-els.saveCfg.addEventListener("click", async () => {
-  try {
-    const r = await fetch("/api/config", {method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({name: els.config.value, text: els.configText.value})});
-    const j = await r.json();
-    log(j.ok ? `saved ${j.path}` : "save failed: " + j.error, j.ok ? "sys" : "err");
-    // calibration.folders may have just changed: the server dropped its cache,
-    // so re-ask or the list on screen keeps showing the old folders.
-    if (j.ok) loadModels();
-  } catch (err) { log("save failed: " + err.message, "err"); }
-});
-els.reloadCfg.addEventListener("click", () => loadConfig(els.config.value));
-
-// ---------- flags / preview ----------
-function flags() {
-  return {
-    scale: els.scale.value, algorithm: els.algorithm.value,
-    metrics: els.metrics.value, downcast: els.downcast.value, fail_under: els.failUnder.value.trim(),
-    hessian_dir: els.hessianDir.value.trim(),
-    requantize: els.requantize.checked, quiet: els.quiet.checked,
-    test: els.test.checked, verbose: els.verbose.checked,
-  };
-}
-
-function srcList() {
-  const s = [...els.models.selectedOptions].map(o => o.value);
-  if (els.clip.value) s.push(els.clip.value);
-  return s;
-}
-
-let previewSeq = 0;
-let previewTimer = null;
-
-// The server builds this: build_flag_args() is the only place that knows how a
-// flag dict becomes argv, so the preview cannot drift from the run.
-async function updatePreview() {
-  const seq = ++previewSeq;
-  const body = {config: els.config.value, src: srcList(), dst: els.dst.value.trim(), flags: flags()};
-  try {
-    const r = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify(body)});
-    const data = await r.json();
-    if (seq !== previewSeq) return;                 // a newer keystroke already asked
-    els.cmdpreview.textContent = (data.argv || []).join(" ") || "(preview unavailable)";
-  } catch (err) {
-    if (seq === previewSeq) els.cmdpreview.textContent = "(preview unavailable: " + err.message + ")";
-  }
-}
-
-function schedulePreview() {
-  clearTimeout(previewTimer);
-  previewTimer = setTimeout(updatePreview, 120);
-}
-
-document.querySelectorAll("input,select,textarea").forEach(el =>
-  el.addEventListener("input", schedulePreview));
-
-// ---------- validate ----------
-els.validate.addEventListener("click", async () => {
-  els.validate.disabled = true;
-  setSummary("validating…", null);
-  try {
-    const r = await fetch("/api/validate", {method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({config: els.config.value, overrides: flags()})});
-    setSummary(await r.json());
-  } catch (err) { setSummary({ok:false, errors:[err.message]}); }
-  els.validate.disabled = false;
-});
-
-function setSummary(res, text) {
-  const box = els.summary;
-  box.style.display = "block";
-  box.className = "card";
-  if (text) { box.innerHTML = `<span class="verdict">${escapeHtml(text)}</span>`; return; }
-  box.classList.add(res.ok ? "ok" : "err");
-  let html = `<span class="verdict ${res.ok ? "ok" : "err"}">${res.ok ? "VALID" : "INVALID"}` +
-             ` <span style="color:var(--muted)">(exit ${res.exit_code})</span></span>`;
-  if (res.errors && res.errors.length)
-    html += "<ul>" + res.errors.map(e => `<li>${escapeHtml(String(e))}</li>`).join("") + "</ul>";
-  if (res.ok && res.config)
-    html += "<pre>" + escapeHtml(JSON.stringify(res.config, null, 2).slice(0, 4000)) + "</pre>";
-  box.innerHTML = html;
-}
-
-function escapeHtml(s) { return s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
-
-// ---------- run / SSE over fetch stream ----------
-els.run.addEventListener("click", async () => {
-  if (running) return;
-  const payload = {config: els.config.value, src: srcList(), dst: els.dst.value.trim(), flags: flags()};
-  if (!payload.src.length) { log("select at least one model", "err"); return; }
-  if (!payload.dst) { log("output path is required", "err"); return; }
-  setRunning(true);
-  els.progfill.style.width = "0%";
-  els.progtext.textContent = "starting…";
-  els.exitline.textContent = "";
-  log("── run", "sys");
-  try {
-    const res = await fetch("/api/run", {method:"POST",
-      headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload)});
-    if (res.status === 409) { log("server: a run is already in progress", "err"); setRunning(false); return; }
-    if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      log("server: " + (j.error || res.status), "err"); setRunning(false); return;
-    }
-    await readSSE(res.body);
-  } catch (err) { log("stream error: " + err.message, "err"); }
-  setRunning(false);
-});
-
-async function readSSE(body, onFrame) {
-  const handle = onFrame || handleFrame;
-  const reader = body.getReader(), dec = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const {done, value} = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, {stream: true});
-    let i;
-    while ((i = buf.indexOf("\n\n")) >= 0) {
-      handle(buf.slice(0, i));
-      buf = buf.slice(i + 2);
-    }
-  }
-}
-
-function parseFrame(frame) {
-  let ev = "message", data = [];
-  for (const line of frame.split("\n")) {
-    if (line.startsWith("event:")) ev = line.slice(6).trim();
-    else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-  }
-  const text = data.join("\n");
-  let obj = null;
-  try { obj = JSON.parse(text); } catch (_) {}
-  return {ev, text, obj};
-}
-
-function handleFrame(frame) {
-  const {ev, text, obj} = parseFrame(frame);
-  if (ev === "log") log(obj !== null ? obj : text);
-  else if (ev === "cmd" && obj) els.cmdpreview.textContent = (obj.argv || []).join(" ");
-  else if (ev === "progress" && obj) {
-    const pct = obj.n ? Math.min(100, Math.round(100 * obj.i / obj.n)) : 0;
-    els.progfill.style.width = pct + "%";
-    els.progtext.textContent = `${pct}%  ${obj.i}/${obj.n}  ${obj.layer || ""}`;
-  }
-  else if (ev === "done") {
-    const code = obj ? obj.exit_code : "?";
-    els.exitline.textContent = "exit code: " + code;
-    els.progtext.textContent = code === 0 ? "done" : "finished with errors";
-    log(`── process exited with code ${code}`, code === 0 ? "sys" : "exit");
-  }
-}
-
-els.cancel.addEventListener("click", async () => {
-  try { await fetch("/api/cancel", {method:"POST"}); log("cancel requested", "sys"); }
-  catch (err) { log("cancel failed: " + err.message, "err"); }
-});
-
-function setRunning(on) {
-  running = on;
-  els.run.disabled = on;
-  els.t2Run.disabled = on;
-  els.cancel.disabled = !on;
-  els.config.disabled = on;
-}
-
-// ---------- T2: number formatting ----------
-const isNil = (v) => v === null || v === undefined || !Number.isFinite(Number(v));
-const sci = (v) => isNil(v) ? "–" :
-  Number(v).toExponential(2).replace(/e([+-])(\d)$/, "e$10$2");
-const fix = (v, d) => isNil(v) ? "–" : Number(v).toFixed(d);
-const FMT = {mse: sci, mae: sci, max: sci, rel_rmse: sci,
-  snr_db: (v) => fix(v, 2), cos: (v) => fix(v, 6),
-  var_ratio: (v) => fix(v, 3), outlier_pct: (v) => fix(v, 4)};
-const METRICS_COLS = ["mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outlier_pct"];
-const metricTds = (row, cols) => cols.map(c => `<td class="num">${FMT[c](row[c])}</td>`).join("");
-
-// ---------- T2: run / SSE ----------
-const t2State = {runs: [], selected: null};
-
-els.t2Run.addEventListener("click", async () => {
-  if (running) return;
-  if (!els.t2Ref.value) { log("select a reference model", "err"); return; }
-  const cands = [...els.t2Cands.selectedOptions].map(o => o.value);
-  if (!cands.length) { log("select at least one candidate model", "err"); return; }
-  if (!els.t2Samples.value) { log("select a sample spec", "err"); return; }
-  const payload = {models: [els.t2Ref.value, ...cands],
-    input: "webui/samples/" + els.t2Samples.value, images: els.t2Images.checked};
-  const runName = els.t2RunName.value.trim();
-  if (runName) payload.run = runName;
-  setRunning(true);
-  els.t2progfill.style.width = "0%";
-  els.t2progtext.textContent = "starting…";
-  els.t2exitline.textContent = "";
-  log("── t2 run: POST /api/t2 " + JSON.stringify(payload), "sys");
-  try {
-    const res = await fetch("/api/t2", {method:"POST",
-      headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload)});
-    if (res.status === 409) { log("server: a run is already in progress", "err"); setRunning(false); return; }
-    if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      log("server: " + (j.error || res.status), "err"); setRunning(false); return;
-    }
-    await readSSE(res.body, t2Frame);
-  } catch (err) { log("stream error: " + err.message, "err"); }
-  setRunning(false);
-});
-
-function t2Frame(frame) {
-  const {ev, text, obj} = parseFrame(frame);
-  if (ev === "log") log(obj !== null ? obj : text);
-  else if (ev === "cmd" && obj) els.t2cmdpreview.textContent = (obj.argv || []).join(" ");
-  else if (ev === "progress" && obj) {
-    const pct = obj.total ? Math.min(100, Math.round(100 * obj.done / obj.total)) : 0;
-    els.t2progfill.style.width = pct + "%";
-    els.t2progtext.textContent = `${pct}%  ${obj.done}/${obj.total}  ${obj.model || ""}/${obj.sample || ""}` +
-      `${obj.seconds !== undefined ? "  " + obj.seconds + "s" : ""}`;
-  }
-  else if (ev === "done") {
-    const code = obj ? obj.exit_code : "?";
-    els.t2exitline.textContent = "exit code: " + code;
-    els.t2progtext.textContent = code === 0 ? "done" : "finished with errors";
-    log(`── t2 process exited with code ${code}`, code === 0 ? "sys" : "exit");
-    if (code === 0) loadT2Runs();
-  }
-}
-
-// ---------- T2: runs list + result rendering ----------
-async function loadT2Runs() {
-  try { t2State.runs = await getJSON("/api/t2/runs"); }
-  catch (err) { t2State.runs = []; log("load t2 runs failed: " + err.message, "err"); }
-  renderT2Runs();
-}
-
-function renderT2Runs() {
-  const box = els.t2runs;
-  const cols = ["mse", "rel_rmse", "snr_db", "cos"];
-  let html = "<h2>Runs</h2>";
-  if (!t2State.runs.length) {
-    box.innerHTML = html + '<div class="muted">no runs yet — start a comparison to populate this table.</div>';
-    return;
-  }
-  html += '<table class="tbl"><thead><tr><th>run</th><th>created</th><th>models</th>' +
-    cols.map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
-  for (const r of t2State.runs) {
-    const sm = (r.summary && r.summary.length) ? r.summary : [{}];
-    const active = r.name === t2State.selected ? " active" : "";
-    sm.forEach((s, i) => {
-      html += `<tr class="click${active}" data-run="${escapeHtml(String(r.name))}">`;
-      if (i === 0) {
-        html += `<td rowspan="${sm.length}">${escapeHtml(String(r.name))}` +
-          (r.has_images ? ' <span class="muted">+img</span>' : "") + "</td>" +
-          `<td rowspan="${sm.length}">${escapeHtml(String(r.created || ""))}</td>` +
-          `<td rowspan="${sm.length}">${escapeHtml((r.models || []).map(String).join(", "))}</td>`;
-      }
-      html += cols.map(c => `<td class="num">${FMT[c](s[c])}</td>`).join("") + "</tr>";
-    });
-  }
-  html += "</tbody></table>";
-  box.innerHTML = html;
-  box.querySelectorAll("tr.click").forEach(tr =>
-    tr.addEventListener("click", () => selectT2Run(tr.dataset.run)));
-}
-
-function selectT2Run(name) {
-  t2State.selected = name;
-  renderT2Runs();
-  loadT2Result(name);
-}
-
-async function loadT2Result(name) {
-  els.t2detail.innerHTML = '<div class="muted">loading ' + escapeHtml(name) + "…</div>";
-  let res;
-  try { res = await getJSON("/api/t2/result?name=" + encodeURIComponent(name)); }
-  catch (err) {
-    els.t2detail.innerHTML = '<div class="muted">load failed: ' + escapeHtml(err.message) + "</div>";
-    return;
-  }
-  els.t2detail.innerHTML = renderT2Result(name, res);
-  els.t2detail.scrollTop = 0;
-}
-
-const stepOf = (f) => { const m = /s(\d+)\.png$/i.exec(String(f)); return m ? Number(m[1]) : -1; };
-
-function renderT2Result(name, res) {
-  let h = `<h2>${escapeHtml(name)}</h2>`;
-  h += `<div class="muted">vs reference ${escapeHtml(String(res.reference || "?"))}` +
-    ` · created ${escapeHtml(String(res.created || "?"))}` +
-    ` · ${(res.samples || []).length} sample(s)` +
-    ` · skipped ${res.identical_steps || 0} identical step(s)</div>`;
-
-  if ((res.summary || []).length) {
-    h += '<div class="grp">Summary (mean over steps)</div><table class="tbl"><thead><tr><th>model</th>' +
-      METRICS_COLS.map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
-    for (const s of res.summary)
-      h += `<tr><td>${escapeHtml(String(s.model))}</td>${metricTds(s, METRICS_COLS)}</tr>`;
-    h += "</tbody></table>";
-  } else h += '<div class="muted">no summary metrics.</div>';
-
-  const rows = (res.rows || []).slice().sort((a, b) =>
-    String(a.model).localeCompare(String(b.model)) ||
-    String(a.sample).localeCompare(String(b.sample)) || Number(a.step) - Number(b.step));
-  h += '<div class="grp">Per-sample / per-step</div>';
-  if (!rows.length) h += '<div class="muted">no per-step rows.</div>';
-  else {
-    h += '<table class="tbl"><thead><tr><th>model</th><th>sample</th><th>step</th>' +
-      METRICS_COLS.map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
-    for (const r of rows)
-      h += `<tr><td>${escapeHtml(String(r.model))}</td><td>${escapeHtml(String(r.sample))}</td>` +
-        `<td>${escapeHtml(String(r.step))}</td>${metricTds(r, METRICS_COLS)}</tr>`;
-    h += "</tbody></table>";
-  }
-
-  const imgs = res.images || {};
-  for (const model of Object.keys(imgs).sort()) {
-    for (const sample of Object.keys(imgs[model]).sort()) {
-      const files = (imgs[model][sample] || []).slice()
-        .sort((a, b) => stepOf(a) - stepOf(b) || String(a).localeCompare(String(b)));
-      if (!files.length) continue;
-      h += `<div class="grp">${escapeHtml(model)} / ${escapeHtml(sample)}</div><div class="imggrid">`;
-      for (const f of files) {
-        const m = /s(\d+)\.png$/i.exec(String(f));
-        const cap = `${model} / ${sample} / step ${m ? Number(m[1]) : "?"}`;
-        const e = escapeHtml(cap);
-        h += `<figure><img src="/api/t2/image?run=${encodeURIComponent(name)}&file=${encodeURIComponent(f)}"` +
-          ` loading="lazy" alt="${e}"><figcaption>${e}</figcaption></figure>`;
-      }
-      h += "</div>";
-    }
-  }
-  return h;
-}
-
-// ---------- boot ----------
-loadEnv();
-loadFiles();
-updatePreview();
-loadT2Runs();
-els.t2cmdpreview.textContent = "POST /api/t2 — argv appears here once the run starts";
-</script>
+<script src="/static/api.js"></script>
+<script src="/static/app.js"></script>
 </body>
 </html>

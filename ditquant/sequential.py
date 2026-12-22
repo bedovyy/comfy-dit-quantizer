@@ -578,7 +578,7 @@ def run_sequential(
                             f"{time.time() - started:.0f}s elapsed",
                             quiet,
                         )
-                        if not bars.enabled:
+                        if not bars.enabled and not bars.json_progress:
                             progress(gi + 1, len(order), name)
                         end_block()
                         continue
@@ -660,7 +660,7 @@ def run_sequential(
                         f"{time.time() - started:.0f}s elapsed",
                         quiet,
                     )
-                    if not bars.enabled:
+                    if not bars.enabled and not bars.json_progress:
                         progress(gi + 1, len(order), name)
                     end_block()
                 bars.close()

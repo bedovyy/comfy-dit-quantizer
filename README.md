@@ -126,7 +126,12 @@ what resolves to what.
 python webui/server.py --port 8765 --comfyui /opt/ComfyUI --models-dir /ai/data/sd/models
 ```
 
-Only calls the CLI as a subprocess. Form → validation → run-log streaming.
+Thin stdlib UI over the CLI (`webui/bridge.py` is the single adapter to `quantize.py`
+and `tools/compare_latents.py`; `webui/static/{api.js,app.js,style.css}` holds the
+frontend). Features dark/light themes, contextual algorithm/calibration controls with
+auto-default preview, pre-flight checks + CLI error modal, live phase/ETA telemetry,
+and a Results & Visual tab with full perceptual metrics + A/B split-slider / 5× diff
+heatmap comparison.
 
 ### Documentation
 

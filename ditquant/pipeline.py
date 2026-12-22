@@ -967,7 +967,7 @@ def run(
                                 if metrics_mode == "layer":
                                     log(f"  {layer}: {m.row()}", quiet)
                                 del deq
-                            if not bar.enabled and done % PROGRESS_EVERY == 0:
+                            if not bar.enabled and not bar.json_progress and done % PROGRESS_EVERY == 0:
                                 progress(done, total, layer)
                             del w, qt, H_gpu, pqs_bf16, layer_awq
                             if not has_more_sibs and canon is not None:
