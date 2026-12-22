@@ -9,7 +9,7 @@ import torch
 
 from . import paths
 from .checkpoint import Writer
-from .config import Config, ConfigError, calibration_settings
+from .config import Config, ConfigError, calibration_settings, normalize_input_scale
 from .metrics import measure, storage_bits
 from .policy import Plan
 from .ptq.comfy_env import ComfyEnv, install_quantized_weight
@@ -28,7 +28,14 @@ def resolve_per_block(per_block: int | None, prompts: list) -> int:
 
 
 def stage_hessian(
-    stage, model, native, sample, max_bytes: int, device=None, compute_dtype: str = "auto"
+    stage,
+    model,
+    native,
+    sample,
+    max_bytes: int,
+    device=None,
+    compute_dtype: str = "auto",
+    input_amax_out: dict[str, float] | None = None,
 ):
     """GPTAQ's per-stage pair, measured in one pass on the quantized-side input.
 
@@ -49,7 +56,9 @@ def stage_hessian(
     collector.attach(model)
     sample()
     dXXT = collector.take_delta()
-    H = collector.finish()
+    H = collector.finish(allow_unseen=True)
+    if input_amax_out is not None:
+        input_amax_out.update(collector.input_amax)
     return H, dXXT
 
 
@@ -86,13 +95,26 @@ def _stage_canon_key(H, layer: str):
 
 
 def _quantize_stage(
-    stage, s, H, extra, cfg, device, quiet, writer, resolved, rows, metrics_mode, model
+    stage,
+    s,
+    H,
+    extra,
+    cfg,
+    device,
+    quiet,
+    writer,
+    resolved,
+    rows,
+    metrics_mode,
+    model,
+    input_amax: dict[str, float] | None = None,
 ):
     from .pipeline import _quantize, log
     from .ptq.hooks import resolve_modules
 
     modules = resolve_modules(model, {layer: shape for (layer, _, _, _, shape) in stage})
     compute_dtype = str(cfg.calibration.get("compute_dtype", "auto"))
+    in_scale_mult = normalize_input_scale(cfg.calibration.get("input_scale", False))
     fp32_bf16_count = 0
 
     # Group siblings sharing the same in-memory Hessian storage when no per-layer
@@ -170,7 +192,17 @@ def _quantize_stage(
                 canon_key=ck,
                 cache_state=has_more_sibs,
             )
-            writer.add_quantized(layer, qt, qtype)
+            extra_tensors = None
+            if (
+                in_scale_mult is not None
+                and qtype.supports_input_scale
+                and input_amax
+                and layer in input_amax
+            ):
+                in_s = qtype.make_input_scale(input_amax[layer] * in_scale_mult, ctx)
+                if in_s is not None:
+                    extra_tensors = {"input_scale": in_s}
+            writer.add_quantized(layer, qt, qtype, extra_tensors=extra_tensors)
             resolved[layer] = {
                 "policy": qtype.name,
                 "scale": ctx.scale,
@@ -423,7 +455,19 @@ def run_sequential(
                         sample_block(gi)
                         H = collector.finish_packed("fp32", allow_unseen=True)
                         fp32_bf16_layers += _quantize_stage(
-                            group, s, H, None, cfg, device, quiet, writer, resolved, rows, metrics_mode, model
+                            group,
+                            s,
+                            H,
+                            None,
+                            cfg,
+                            device,
+                            quiet,
+                            writer,
+                            resolved,
+                            rows,
+                            metrics_mode,
+                            model,
+                            input_amax=collector.input_amax,
                         )
                         del H, collector
                         if device.type == "cuda":
@@ -461,6 +505,7 @@ def run_sequential(
                         )
                     any_delta = False
                     for stage in stages_list:
+                        stage_amax: dict[str, float] = {}
                         H, dXXT = stage_hessian(
                             stage,
                             model,
@@ -468,6 +513,7 @@ def run_sequential(
                             lambda: sample_block(gi),
                             max_bytes,
                             compute_dtype=compute_dtype,
+                            input_amax_out=stage_amax,
                         )
                         if not any_delta and any(bool(v.abs().any()) for v in dXXT.values()):
                             any_delta = True
@@ -484,6 +530,7 @@ def run_sequential(
                             rows,
                             metrics_mode,
                             model,
+                            input_amax=stage_amax,
                         )
                         del H, dXXT
                         if device.type == "cuda":

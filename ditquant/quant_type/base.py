@@ -41,6 +41,7 @@ class QuantType:
     scales: frozenset[str] = frozenset({"amax", "mse", "percentile"})
     algorithms: frozenset[str] = frozenset({"rtn"})
     offline: bool = False
+    supports_input_scale: bool = False
     #: Policy option names (`rules[].options`) and the type each accepts. An
     #: option outside this table is a config error, not a silent default.
     option_types: dict[str, type] = {}
@@ -84,6 +85,10 @@ class QuantType:
         return True
 
     # -- runtime -----------------------------------------------------------
+    def make_input_scale(self, amax: float, ctx: QuantContext) -> torch.Tensor | None:
+        """Convert calibrated activation `amax` to a static `input_scale` tensor, or None."""
+        return None
+
     def make_scale(
         self, w: torch.Tensor, ctx: QuantContext, H: torch.Tensor | None = None
     ) -> torch.Tensor:

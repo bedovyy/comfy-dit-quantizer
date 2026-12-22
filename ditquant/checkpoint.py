@@ -75,9 +75,19 @@ class Writer:
     def add_plain(self, key: str, tensor: torch.Tensor) -> None:
         self._put(key, tensor)
 
-    def add_quantized(self, layer: str, qt: QuantizedTensor, qtype: QuantType) -> None:
+    def add_quantized(
+        self,
+        layer: str,
+        qt: QuantizedTensor,
+        qtype: QuantType,
+        *,
+        extra_tensors: dict[str, torch.Tensor] | None = None,
+    ) -> None:
         for key, tensor in qtype.state_dict(qt, f"{layer}.weight").items():
             self._put(key, tensor)
+        if extra_tensors:
+            for suffix, tensor in extra_tensors.items():
+                self._put(f"{layer}.{suffix}", tensor)
         conf = qtype.comfy_conf(qt)
         if self.container == "metadata":
             self.layers[self._renamed(layer)] = conf

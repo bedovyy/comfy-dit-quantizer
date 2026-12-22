@@ -22,6 +22,7 @@ SIDECARS = (
     ".weight_codebook",
     ".weight_correction",
     ".weight_zeros",
+    ".input_scale",
     ".comfy_quant",
 )
 

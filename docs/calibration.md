@@ -172,6 +172,7 @@ Everything below lives under `calibration:` and every key is optional.
 | `carry` | `true` | Carry the rounding error into the next group. |
 | `alpha` | `1.0` | GPTAQ correction strength; 1.0 is the exact solution of the proxy objective, the paper defines no default and the reference implementation ships 0.25. Ignored by other algorithms. |
 | `refit_channel` | `false` | Post-quantization per-channel FP32 scale refit under the calibration Gram `H`: `false` (default), `true`/`ls` (least-squares `(w H wqᵀ)/(wq H wqᵀ)`), `energy` (variance-preserving `√((w H wᵀ)/(wq H wqᵀ))`), or `unit_gain` (average of `ls` and `energy`). Supported on `w3a8~w6a8`, `convrot_w4a4`, and rowwise `int8_tensorwise`. Leave `false` unless a model shows variance collapse (`var_ratio < 0.95`). |
+| `input_scale` | `false` | Calibrate and store static per-layer `<layer>.input_scale` (FP32 `[1]`) for formats that support it (`nvfp4`, `float8_e4m3fn`, `float8_e5m2`; CLI `--input-scale` / `--no-input-scale`). Accepts `false`, `true`/`"max"` (`max_amax / format_max`), or a positive headroom multiplier (e.g. `1.25`). On `nvfp4` (especially short-step/distilled models), dynamic per-16 FP8 activation block scales absorb timestep spread cleanly while skipping runtime `abs+amax`, yielding **6–12% faster inference** (`1.93×–1.97×` over BF16 at `cfg=5`) with zero quality loss (`+0.10 dB` SNR, `-0.0088` LPIPS on Anima). Recorded automatically as `meta["input_amax"]` in new Hessian bundles; legacy bundles or `rtn` runs fall back to a fast amax-only pass (~0 extra VRAM). |
 | `trust` | `true` | Use the trust-region path when solving with the Hessian. |
 | `rtn_frozen` | `false` | Keep the round-to-nearest solution instead of letting the algorithm move it. |
 
@@ -377,6 +378,7 @@ error.
 | `layers` | every layer the config quantizes must be present — **error**, naming the first one missing |
 | `nonlinear` | base layers the model runs as something other than a linear; they stay plain and are not expected to have a Hessian |
 | `unseen` | optional list of hooked layers that received 0 tokens during calibration (dormant branches); they are omitted from `H` and automatically kept in original precision |
+| `input_amax` | optional map (`layer -> float`) of calibrated maximum input activation magnitudes recorded alongside `H`; reused by `calibration.input_scale` with zero recalibration |
 | `clip` | name, size, hash and `type` of the text encoder — **error** if the config names another |
 | `steps`, `resolution`, `cfg`, `seed`, `sampler`, `scheduler`, `negative`, `prompts` | **note** only: they are part of the key, so a mismatch means the file was renamed or edited |
 | `compute_dtype` | non-`auto` values (`fp32`, `bf16`) are part of the key so FP32 vs BF16 calibration runs do not collide |

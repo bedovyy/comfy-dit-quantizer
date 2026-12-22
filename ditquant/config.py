@@ -61,6 +61,7 @@ CALIBRATION_KEYS = {
     "carry",
     "alpha",
     "refit_channel",
+    "input_scale",
     "trust",
     "rtn_frozen",
     "hessian_dtype",
@@ -81,6 +82,29 @@ def normalize_refit_channel(value) -> str | None:
         return value
     raise ConfigError(
         f"calibration.refit_channel: expected true, false, or one of {list(REFIT_CHANNEL_MODES)}, got {value!r}"
+    )
+
+
+def normalize_input_scale(value) -> float | None:
+    """Resolve `calibration.input_scale` to a positive amax multiplier or None.
+
+    Accepts:
+      - `false` / `null` -> `None` (dynamic per-step activation amax at inference)
+      - `true` / `"max"` -> `1.0` (exact calibrated max activation amax)
+      - positive float/int (e.g. `1.25`) -> headroom multiplier on calibrated max amax
+    """
+    import math
+
+    if value is None or value is False:
+        return None
+    if value is True or value == "max":
+        return 1.0
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        if math.isfinite(f) and f > 0.0:
+            return f
+    raise ConfigError(
+        f"calibration.input_scale: expected false, true, 'max', or a positive number (e.g. 1.25), got {value!r}"
     )
 
 # Two keys belong to one mode only: `sequential` measures its own Hessians block
@@ -115,6 +139,7 @@ CALIBRATION_DEFAULTS = {
     "carry": True,
     "alpha": 1.0,
     "refit_channel": False,
+    "input_scale": False,
     "trust": True,
     "rtn_frozen": False,
     "hessian_dtype": "fp16",
@@ -333,6 +358,8 @@ def _check_calibration(cal) -> None:
             raise ConfigError(f"calibration.{key}: expected true or false")
     if "refit_channel" in cal:
         normalize_refit_channel(cal["refit_channel"])
+    if "input_scale" in cal:
+        normalize_input_scale(cal["input_scale"])
 
 
 def _mode_value(cal: dict, key: str):

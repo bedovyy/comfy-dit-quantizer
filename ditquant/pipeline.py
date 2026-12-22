@@ -12,7 +12,14 @@ import torch
 
 from . import provenance
 from .checkpoint import Writer
-from .config import Config, ConfigError, Rule, calibration_settings, normalize_refit_channel
+from .config import (
+    Config,
+    ConfigError,
+    Rule,
+    calibration_settings,
+    normalize_input_scale,
+    normalize_refit_channel,
+)
 from .memory import (
     PeakTracker,
     check_memory,
@@ -691,6 +698,48 @@ def run(
     cal_peak = tracker.vram() if needs_hessian(cfg) else None
     tracker.reset()
 
+    in_scale_mult = normalize_input_scale(cal.get("input_scale", False))
+    input_amax_map: dict[str, float] = {}
+    if in_scale_mult is not None:
+        in_targets: dict[str, tuple[int, ...]] = {}
+        with Source(srcs[0]) as s_scan:
+            for key in s_scan.weights():
+                if not key.endswith(".weight"):
+                    continue
+                layer = key[: -len(".weight")]
+                if layer in nonlinear or layer in unseen:
+                    continue
+                qtype, ctx, named = plan.resolve(layer)
+                if qtype is None or ctx is None or not qtype.supports_input_scale:
+                    continue
+                shape = tuple(s_scan.shape(key))
+                if quantizable(qtype, ctx, layer, shape, named) is None:
+                    in_targets[layer] = shape
+        if in_targets:
+            missing_in: dict[str, tuple[int, ...]] = {}
+            for layer, shape in in_targets.items():
+                val = hess.input_amax(layer) if (hess and hasattr(hess, "input_amax")) else None
+                if val is not None:
+                    input_amax_map[layer] = val
+                else:
+                    missing_in[layer] = shape
+            if missing_in:
+                from .ptq.calibration import calibrate_input_amax
+
+                log(
+                    f"input_scale: calibrating activation amax for {len(missing_in)} layer(s) "
+                    f"(multiplier={in_scale_mult:g})",
+                    quiet,
+                )
+                extra_amax, _ = calibrate_input_amax(cfg, srcs[0], missing_in, quiet=quiet)
+                input_amax_map.update(extra_amax)
+            else:
+                log(
+                    f"input_scale: reusing calibrated activation amax for {len(input_amax_map)} "
+                    f"layer(s) from bundle (multiplier={in_scale_mult:g})",
+                    quiet,
+                )
+
     total = _count_weights(srcs, requantize)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     log(f"input: {len(srcs)} file(s), {total} weights, container={cfg.container}, device={device}", quiet)
@@ -826,7 +875,18 @@ def run(
                                 canon_key=canon,
                                 cache_state=has_more_sibs,
                             )
-                            writer.add_quantized(layer, qt, qtype)
+                            extra_tensors = None
+                            if (
+                                in_scale_mult is not None
+                                and qtype.supports_input_scale
+                                and layer in input_amax_map
+                            ):
+                                in_s = qtype.make_input_scale(
+                                    input_amax_map[layer] * in_scale_mult, ctx
+                                )
+                                if in_s is not None:
+                                    extra_tensors = {"input_scale": in_s}
+                            writer.add_quantized(layer, qt, qtype, extra_tensors=extra_tensors)
                             resolved[layer] = {
                                 "policy": qtype.name,
                                 "scale": ctx.scale,

@@ -117,6 +117,7 @@ class NVFP4(QuantType):
     name = "nvfp4"
     comfy_format = "nvfp4"
     algorithms = frozenset({"rtn", "gptq"})
+    supports_input_scale = True
     option_types = {"four_over_six": bool, "scale_sweep": bool}
     # Block scales are per 16 columns; a block-local (carry off) loop must stay
     # inside one block or a pushed column meets a scale that never saw it.
@@ -130,6 +131,12 @@ class NVFP4(QuantType):
 
     def _maxval(self, ctx) -> float:
         return (F8_MAX_46 if self._four_over_six(ctx) else F8_MAX) * F4_MAX
+
+    def make_input_scale(self, amax: float, ctx) -> torch.Tensor | None:
+        if amax <= 0.0:
+            return None
+        # ComfyUI's quantize_nvfp4 divides activation blocks by F8_MAX * F4_MAX (448 * 6 = 2688).
+        return torch.tensor([float(amax) / (F8_MAX * F4_MAX)], dtype=torch.float32)
 
     def _qd(self, w, scale):
         wp, pad = _pad(w)

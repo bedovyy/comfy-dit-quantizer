@@ -479,43 +479,87 @@ FP32 Hessian bundle `h_dq_m16_p0p1` so calibration time is 0 s; `anima-eval32.js
    Replaces PyTorch per-group `fit_group` with a single fused Triton kernel (~10× kernel speedup,
    **2.5–2.8× faster end-to-end**) and adds `refit_channel: ls | energy | unit_gain` (`false` kept default).
 
-| model | build time | peak VRAM / RSS | size | T1 NMSE↓ | Final SNR↑ (`p10` / `min`) | `var_rat` | PSNR↑ | MS-SSIM↑ | LPIPS↓ (`max`) | DISTS↓ |
+| config (`anima-turbo-1.2b`, 280 layers, 16p×4s FP32 H) | build time | peak VRAM / RSS | size | T1 NMSE↓ | Final SNR↑ (`p10` / `min`) | `var_rat` | PSNR↑ | MS-SSIM↑ | LPIPS↓ (`max`) | DISTS↓ |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `ditquant_ldlq_m16_p0p1` (INT8 ref) | 12.4 s | 2.46 / 1.95 GiB | 2.26 GiB | 5.543e-06 | 16.79 (10.75 / 8.79) | 0.9969 | 22.40 | 0.9141 | 0.0841 (0.2217) | 0.0384 |
-| `anima_nvfp4_rtn_legacy` | 6.2 s | 1.05 / 1.25 GiB | 1.54 GiB | 3.526e-03 | 6.85 (4.21 / 2.98) | 0.9432 | 13.98 | 0.6422 | 0.3578 (0.5570) | 0.1728 |
-| **`anima_nvfp4_rtn_s1`** (4/6 + sweep) | 6.7 s | 1.14 / 1.44 GiB | 1.54 GiB | **2.619e-03 (-25.7%)** | **7.06** (3.71 / 2.27) | **0.9679** | **14.19** | **0.6500** | **0.3392** (0.5505) | **0.1462** |
-| `anima_nvfp4_ldlq_legacy` | 12.6 s | 2.21 / 2.03 GiB | 1.54 GiB | 7.739e-04 | 7.58 (4.53 / 3.45) | 0.9395 | 14.50 | 0.6719 | 0.3161 (0.5125) | 0.1310 |
-| **`anima_nvfp4_ldlq_s1`** (4/6 + H/OTF `D_jj`) | 20.8 s | 2.24 / 2.04 GiB | 1.54 GiB | **5.143e-04 (-33.5%)** | **8.18 (4.82 / 3.76)** | 0.9306 | **15.09** | **0.6949** | **0.2985 (0.4514)** | **0.1226** |
-| `anima_w4a4_rtn_amax` | 6.3 s | 1.02 / 1.26 GiB | 1.44 GiB | 9.247e-03 | 5.76 (3.28 / 1.99) | 0.8147 | 13.13 | 0.5697 | 0.4590 (0.6586) | 0.3138 |
-| **`anima_w4a4_rtn_mse`** (L2 MSE) | 7.2 s | 1.17 / 1.55 GiB | 1.44 GiB | **5.228e-03 (-43.5%)** | **5.97** (2.59 / 2.02) | **0.9039** | 13.13 | **0.5921** | **0.4001 (0.5838)** | **0.1906** |
-| `anima_w4a4_ldlq_amax` | 12.8 s | 2.43 / 1.98 GiB | 1.44 GiB | 1.477e-03 | 7.09 (3.87 / 1.89) | 0.9625 | 14.26 | 0.6468 | 0.3382 (0.5591) | 0.1282 |
-| **`anima_w4a4_ldlq_mse`** (Stage 3 `D_jj` MSE) | **13.9 s** | **2.43 / 2.04 GiB** | **1.44 GiB** | **7.899e-04 (-46.5%)** | **8.17 (4.30 / 0.92)** | **0.9864** | **15.01** | **0.6934** | **0.2879** (0.6130) | **0.1053** |
-| `anima_w4a4_ldlq_mse_energy` | 15.4 s | 2.43 / 2.10 GiB | 1.44 GiB | 7.885e-04 | 8.14 (4.23 / 0.91) | 0.9863 | 14.97 | 0.6917 | 0.2889 (0.6138) | 0.1057 |
-| `anima_w4a8_rtn` (reused) | 7.4 s | 1.11 / 1.39 GiB | 1.54 GiB | 2.161e-03 | 7.72 (4.37 / 3.73) | 0.9635 | 14.57 | 0.6769 | 0.3061 (0.4881) | 0.1136 |
-| `anima_w4a8_ldlq_p2a` (PyTorch OTF, reused) | 52.6 s | 2.68 / 2.10 GiB | 1.54 GiB | 3.508e-04 | 9.58 (6.78 / 2.45) | 0.9858 | 16.16 | 0.7530 | 0.2320 (0.5586) | 0.0870 |
-| **`anima_w4a8_ldlq_s2_tri`** (Triton + `D_jj`) | **18.5 s (2.84×)** | 2.86 / 2.12 GiB | 1.54 GiB | 3.509e-04 | 9.26 (5.19 / **3.76**) | **0.9934** | 16.03 | 0.7458 | 0.2404 (**0.4383**) | 0.0876 |
-| `anima_w4a8_ldlq_s2_energy` | 19.1 s | 2.89 / 2.15 GiB | 1.54 GiB | 3.502e-04 | 9.14 (5.30 / 2.86) | 0.9903 | 15.91 | 0.7377 | 0.2469 (0.4816) | 0.0897 |
-| `anima_w4a8_ldlq_s2_ug` (`unit_gain`) | 19.9 s | 2.89 / 2.11 GiB | 1.54 GiB | 3.505e-04 | 9.25 (5.19 / **3.98**) | 0.9916 | 16.03 | 0.7434 | 0.2427 (0.4446) | **0.0872** |
-| `anima_w6a8_rtn` (reused) | 7.7 s | 1.20 / 1.48 GiB | 1.95 GiB | 1.734e-04 | 11.42 (6.97 / 4.97) | 0.9929 | 17.92 | 0.8111 | 0.1823 (0.4100) | 0.0688 |
-| `anima_w6a8_ldlq_p2a` (PyTorch OTF, reused) | 47.7 s | 2.86 / 2.12 GiB | 1.95 GiB | 3.017e-05 | 13.73 (9.03 / 4.19) | 0.9965 | 19.81 | 0.8633 | 0.1325 (0.3778) | 0.0531 |
-| **`anima_w6a8_ldlq_s2_tri`** (Triton + `D_jj`) | **18.9 s (2.52×)** | 3.14 / 2.12 GiB | 1.95 GiB | **3.017e-05** | **13.78 (9.04** / 4.15) | 0.9953 | 19.80 | **0.8690** | **0.1275 (0.3709)** | **0.0521** |
+| `int8_tensorwise (rowwise, convrot) / ldlq / amax` *(INT8 ref)* | 12.4 s | 2.46 / 1.95 GiB | 2.26 GiB | 5.543e-06 | 16.79 (10.75 / 8.79) | 0.9969 | 22.40 | 0.9141 | 0.0841 (0.2217) | 0.0384 |
+| `nvfp4 (legacy: 4/6=off, sweep=off) / rtn / amax` | 6.2 s | 1.05 / 1.25 GiB | 1.54 GiB | 3.526e-03 | 6.85 (4.21 / 2.98) | 0.9432 | 13.98 | 0.6422 | 0.3578 (0.5570) | 0.1728 |
+| **`nvfp4 (4/6 + 126-sweep) / rtn / amax`** | 6.7 s | 1.14 / 1.44 GiB | 1.54 GiB | **2.619e-03 (-25.7%)** | **7.06** (3.71 / 2.27) | **0.9679** | **14.19** | **0.6500** | **0.3392** (0.5505) | **0.1462** |
+| `nvfp4 (legacy: 4/6=off, sweep=off) / ldlq / amax` | 12.6 s | 2.21 / 2.03 GiB | 1.54 GiB | 7.739e-04 | 7.58 (4.53 / 3.45) | 0.9395 | 14.50 | 0.6719 | 0.3161 (0.5125) | 0.1310 |
+| **`nvfp4 (4/6 + H-sweep + OTF D_jj) / ldlq / amax`** | 20.8 s | 2.24 / 2.04 GiB | 1.54 GiB | **5.143e-04 (-33.5%)** | **8.18 (4.82 / 3.76)** | 0.9306 | **15.09** | **0.6949** | **0.2985 (0.4514)** | **0.1226** |
+| `convrot_w4a4 / rtn / amax` | 6.3 s | 1.02 / 1.26 GiB | 1.44 GiB | 9.247e-03 | 5.76 (3.28 / 1.99) | 0.8147 | 13.13 | 0.5697 | 0.4590 (0.6586) | 0.3138 |
+| **`convrot_w4a4 / rtn / mse (L2)`** | 7.2 s | 1.17 / 1.55 GiB | 1.44 GiB | **5.228e-03 (-43.5%)** | **5.97** (2.59 / 2.02) | **0.9039** | 13.13 | **0.5921** | **0.4001 (0.5838)** | **0.1906** |
+| `convrot_w4a4 / ldlq / amax` | 12.8 s | 2.43 / 1.98 GiB | 1.44 GiB | 1.477e-03 | 7.09 (3.87 / 1.89) | 0.9625 | 14.26 | 0.6468 | 0.3382 (0.5591) | 0.1282 |
+| **`convrot_w4a4 / ldlq / mse (D_jj)`** | **13.9 s** | **2.43 / 2.04 GiB** | **1.44 GiB** | **7.899e-04 (-46.5%)** | **8.17 (4.30 / 0.92)** | **0.9864** | **15.01** | **0.6934** | **0.2879** (0.6130) | **0.1053** |
+| `convrot_w4a4 / ldlq / mse (D_jj) + refit=energy` | 15.4 s | 2.43 / 2.10 GiB | 1.44 GiB | 7.885e-04 | 8.14 (4.23 / 0.91) | 0.9863 | 14.97 | 0.6917 | 0.2889 (0.6138) | 0.1057 |
+| `asym_w4a8_int8 / rtn / amax` *(reused)* | 7.4 s | 1.11 / 1.39 GiB | 1.54 GiB | 2.161e-03 | 7.72 (4.37 / 3.73) | 0.9635 | 14.57 | 0.6769 | 0.3061 (0.4881) | 0.1136 |
+| `asym_w4a8_int8 (PyTorch OTF) / ldlq / amax` *(reused)* | 52.6 s | 2.68 / 2.10 GiB | 1.54 GiB | 3.508e-04 | 9.58 (6.78 / 2.45) | 0.9858 | 16.16 | 0.7530 | 0.2320 (0.5586) | 0.0870 |
+| **`asym_w4a8_int8 (Triton OTF D_jj) / ldlq / amax`** | **18.5 s (2.84×)** | 2.86 / 2.12 GiB | 1.54 GiB | 3.509e-04 | 9.26 (5.19 / **3.76**) | **0.9934** | 16.03 | 0.7458 | 0.2404 (**0.4383**) | 0.0876 |
+| `asym_w4a8_int8 (Triton OTF D_jj) / ldlq / amax + refit=energy` | 19.1 s | 2.89 / 2.15 GiB | 1.54 GiB | 3.502e-04 | 9.14 (5.30 / 2.86) | 0.9903 | 15.91 | 0.7377 | 0.2469 (0.4816) | 0.0897 |
+| `asym_w4a8_int8 (Triton OTF D_jj) / ldlq / amax + refit=unit_gain` | 19.9 s | 2.89 / 2.11 GiB | 1.54 GiB | 3.505e-04 | 9.25 (5.19 / **3.98**) | 0.9916 | 16.03 | 0.7434 | 0.2427 (0.4446) | **0.0872** |
+| `w6a8_int8 / rtn / amax` *(reused)* | 7.7 s | 1.20 / 1.48 GiB | 1.95 GiB | 1.734e-04 | 11.42 (6.97 / 4.97) | 0.9929 | 17.92 | 0.8111 | 0.1823 (0.4100) | 0.0688 |
+| `w6a8_int8 (PyTorch OTF) / ldlq / amax` *(reused)* | 47.7 s | 2.86 / 2.12 GiB | 1.95 GiB | 3.017e-05 | 13.73 (9.03 / 4.19) | 0.9965 | 19.81 | 0.8633 | 0.1325 (0.3778) | 0.0531 |
+| **`w6a8_int8 (Triton OTF D_jj) / ldlq / amax`** | **18.9 s (2.52×)** | 3.14 / 2.12 GiB | 1.95 GiB | **3.017e-05** | **13.78 (9.04** / 4.15) | 0.9953 | 19.80 | **0.8690** | **0.1275 (0.3709)** | **0.0521** |
 
 Paired 32-sample head-to-head highlights:
-- `anima_nvfp4_rtn_s1` vs legacy: **-25.7% T1 NMSE**, **+0.22 dB SNR (18/32)**, **-0.0186 LPIPS (19/32)**, **-0.0265 DISTS (31/32)**.
-- `anima_nvfp4_ldlq_s1` vs legacy: **-33.5% T1 NMSE**, **+0.59 dB SNR (18/32)**, **-0.0176 LPIPS (`lpips_max` 0.5125 → 0.4514)**, **+0.0230 MS-SSIM (19/32)**, **-0.0084 DISTS (21/32)**; vs RTN S1: **+1.11 dB SNR (24/32)**, **-0.0407 LPIPS (23/32)**, **-0.0236 DISTS (29/32)**.
-- `anima_w4a4_rtn_mse` vs `amax`: **-43.5% T1 NMSE**, **`var_ratio` 0.8147 → 0.9039**, **-0.0589 LPIPS (30/32)**, **-0.1232 DISTS (32/32)**.
-- `anima_w4a4_ldlq_mse` vs `amax`: **-46.5% T1 NMSE**, **+1.09 dB SNR (21/32)**, **-0.0503 LPIPS (24/32)**, **-0.0228 DISTS (25/32)**, **+0.0466 MS-SSIM (23/32)** at `+1.1 s` and `+0.00 GiB` VRAM.
-- `anima_w4a4_ldlq_mse` vs `anima_nvfp4_ldlq_s1`: ties mean SNR (`8.17 vs 8.18 dB`, W4A4 wins 20/32), wins LPIPS (`0.2879 vs 0.2985`, 20/32), wins DISTS (`0.1053 vs 0.1226`, 24/32), smaller file (`1.44 vs 1.54 GiB`), faster build (`13.9 vs 20.8 s`), and faster inference on Anima 1.2B (`0.73 vs 1.02 s`).
-- `anima_w4a8_ldlq_s2_tri` / `anima_w6a8_ldlq_s2_tri` vs PyTorch P2-a: **2.84× / 2.52× faster build** (`52.6 → 18.5 s`, `47.7 → 18.9 s`), matching T1 NMSE; `w6a8` improves all T2 metrics (`LPIPS 0.1325 → 0.1275`), while `w4a8` raises worst-case `snr_min` (`2.45 → 3.76 dB`), cuts `lpips_max` (`0.5586 → 0.4383`), and lifts `var_ratio` (`0.9858 → 0.9934`).
+- `nvfp4 (4/6 + sweep) / rtn` vs `nvfp4 (legacy) / rtn`: **-25.7% T1 NMSE**, **+0.22 dB SNR (18/32)**, **-0.0186 LPIPS (19/32)**, **-0.0265 DISTS (31/32)**.
+- `nvfp4 (4/6 + H/OTF D_jj) / ldlq` vs `nvfp4 (legacy) / ldlq`: **-33.5% T1 NMSE**, **+0.59 dB SNR (18/32)**, **-0.0176 LPIPS (`lpips_max` 0.5125 → 0.4514)**, **+0.0230 MS-SSIM (19/32)**, **-0.0084 DISTS (21/32)**; vs `nvfp4 / rtn`: **+1.11 dB SNR (24/32)**, **-0.0407 LPIPS (23/32)**, **-0.0236 DISTS (29/32)**.
+- `convrot_w4a4 / rtn / mse` vs `amax`: **-43.5% T1 NMSE**, **`var_ratio` 0.8147 → 0.9039**, **-0.0589 LPIPS (30/32)**, **-0.1232 DISTS (32/32)**.
+- `convrot_w4a4 / ldlq / mse (D_jj)` vs `amax`: **-46.5% T1 NMSE**, **+1.09 dB SNR (21/32)**, **-0.0503 LPIPS (24/32)**, **-0.0228 DISTS (25/32)**, **+0.0466 MS-SSIM (23/32)** at `+1.1 s` and `+0.00 GiB` VRAM.
+- `convrot_w4a4 / ldlq / mse` vs `nvfp4 (4/6 + sweep) / ldlq`: ties mean SNR (`8.17 vs 8.18 dB`, W4A4 wins 20/32), wins LPIPS (`0.2879 vs 0.2985`, 20/32), wins DISTS (`0.1053 vs 0.1226`, 24/32), smaller file (`1.44 vs 1.54 GiB`), faster build (`13.9 vs 20.8 s`).
+- `asym_w4a8_int8` / `w6a8_int8` Triton OTF `D_jj` vs PyTorch OTF: **2.84× / 2.52× faster build** (`52.6 → 18.5 s`, `47.7 → 18.9 s`), matching T1 NMSE; `w6a8` improves all T2 metrics (`LPIPS 0.1325 → 0.1275`), while `w4a8` raises worst-case `snr_min` (`2.45 → 3.76 dB`), cuts `lpips_max` (`0.5586 → 0.4383`), and lifts `var_ratio` (`0.9858 → 0.9934`).
 - `refit_channel: energy` / `unit_gain`: neutral on already well-scaled 4-bit models (`var_ratio >= 0.986`); `false` stays default.
 
-#### End-to-End Inference Speed (`tools/time_inference.py`, Anima 1.2B, RTX 5090, 8 steps, 1024 px, median of 3, warmup 1)
+#### End-to-End Inference Speed & NVFP4 Kernel Profiling (`anima-turbo-1.2b`, RTX 5090, 8 steps, median of 3, warmup 1)
 
-| model | format | file size | median (s) | min–max (s) | speedup vs BF16 | it/s |
-|---|---|---:|---:|---:|---:|---:|
-| `anima-turbo-v1.2b` | BF16 orig | 3.90 GiB | 0.98 | 0.98–0.98 | 1.00× | 8.17 |
-| `ditquant_ldlq_m16_p0p1` | `int8_tensorwise` | 2.26 GiB | **0.64** | 0.64–0.64 | **1.52×** | 12.44 |
-| `anima_w6a8_ldlq_s2_tri` | `w6a8_int8` | 1.95 GiB | **0.68** | 0.68–0.69 | **1.43×** | 11.70 |
-| `anima_w4a8_ldlq_s2_tri` | `asym_w4a8_int8` | 1.54 GiB | **0.69** | 0.69–0.69 | **1.42×** | 11.58 |
-| `anima_w4a4_ldlq_mse` | `convrot_w4a4` | 1.44 GiB | **0.73** | 0.72–0.73 | **1.35×** | 11.03 |
-| `anima_nvfp4_ldlq_s1` | `nvfp4` | 1.54 GiB | 1.02 | 1.02–1.02 | 0.96× | 7.81 |
+1. **`tools/time_inference.py` (`1024×1024, cfg=1.0`, `cudaMallocAsync` default vs `native` allocator)**:
+
+| config (`anima-turbo-1.2b`) | file size | `cudaMallocAsync` (s / speedup) | `native` allocator (s / speedup) | `Self CUDA` GPU time (`torch.profiler`) |
+|---|---:|---:|---:|---:|
+| `bf16` original | 3.90 GiB | 0.98 s (1.00×) | 0.98 s (1.00×) | 911.0 ms (GEMM 608.6 ms) |
+| `int8_tensorwise (rowwise, convrot) / ldlq / amax` | 2.26 GiB | **0.64 s (1.52×)** | **0.61 s (1.61×)** | 521.2 ms (`int8_linear` 222.2 ms) |
+| `w6a8_int8 (Triton D_jj) / ldlq / amax` | 1.95 GiB | **0.68 s (1.43×)** | — | — |
+| `asym_w4a8_int8 (Triton D_jj) / ldlq / amax` | 1.54 GiB | **0.69 s (1.42×)** | — | — |
+| `convrot_w4a4 / ldlq / mse` | 1.44 GiB | **0.73 s (1.35×)** | — | — |
+| `nvfp4 (4/6 + sweep) / ldlq / amax` *(no `input_scale`)* | 1.54 GiB | 1.02 s (0.96×) | 0.80 s (1.21×) | **453.7 ms** (FP4 GEMM **98.1 ms**, `dequantize=0`) |
+
+2. **Workload scaling (`native` allocator, `anima-turbo-1.2b`, 8 steps)**:
+
+| config (`anima-turbo-1.2b`) | `1024×1024, cfg=1 (B=1)` | `1024×1024, cfg=5 (B=2)` | `1536×1536, cfg=1` |
+|---|---:|---:|---:|
+| `bf16` original | 0.964 s (1.00×) | 1.830 s (1.00×) | 2.415 s (1.00×) |
+| `int8_tensorwise (rowwise, convrot) / ldlq / amax` | **0.607 s (1.59×)** | 1.160 s (1.58×) | 1.717 s (1.41×) |
+| `nvfp4 (4/6 + sweep) / ldlq / amax` *(dynamic `amax`)* | 0.793 s (1.22×) | **1.019 s (1.80×)** | **1.547 s (1.56×)** |
+| `nvfp4 (4/6 + sweep) / ldlq / amax` *(static `input_scale` probe)* | 0.755 s (1.28×) | **0.916 s (2.00×)** | **1.430 s (1.69×)** |
+
+Profiler findings on NVFP4:
+- All 2,240 linear calls (`280 layers × 8 steps`) execute native Blackwell CUDA kernels (`comfy_kitchen.backends.cuda.quantize_nvfp4` + `scaled_mm_nvfp4`, `cutlass3x_sm120_bstensorop_s16864gemm`, **0 `dequantize_nvfp4` calls**), achieving the lowest GPU time (**453.7 ms** vs INT8 521.2 ms and BF16 911.0 ms; FP4 GEMM alone is **98.1 ms**, 6.2× faster than BF16).
+- At `1024 px, cfg=1 (B=1)` on a 1.2B model, wall time is CPU-dispatch bound because ComfyUI's `QUANT_ALGOS["nvfp4"]` uses `quantize_input=True` (2 Python→nanobind→DLPack roundtrips + ~6–7 short-lived tensor allocations per layer, amplifying `cudaMallocAsync` overhead by `+0.22 s` and dynamic `abs+amax` overhead by `+0.04–0.12 s`). Once GPU compute exceeds CPU dispatch (`cfg=5` / `1536 px` / larger models), NVFP4 overtakes `int8_tensorwise` (**1.80×** dynamic, **1.93×–1.97×** with calibrated `input_scale`).
+
+#### NVFP4 Calibrated `input_scale` A/B Validation (`anima-turbo-1.2b`, RTX 5090, 2026-12-22)
+
+Activation `max/min amax` spread across the 16p×4s calibration pass (64 forward calls, 280 layers)
+is **median 1.48× / p90 2.65× / max 7.74×** — easily absorbed by NVFP4's dynamic per-16 FP8 E4M3
+activation block scales (4 exponent bits, `16,384×` normal range). All checkpoints passed
+`tools/check_comfy_load.py` with 280 loaded `input_scale` tensors (`float32`, shape `[1]`).
+
+1. **Inference speed (`anima-turbo-1.2b`, 8 steps, median of 3, warmup 1)**:
+
+| allocator | config (`anima-turbo-1.2b`) | `1024×1024, cfg=1 (B=1)` | `1024×1024, cfg=5 (B=2)` | `1536×1536, cfg=1` |
+|---|---|---:|---:|---:|
+| `cudaMallocAsync` *(ComfyUI default)* | `bf16` original | 0.970 s (1.00×) | 1.837 s (1.00×) | 2.419 s (1.00×) |
+| `cudaMallocAsync` | `int8_tensorwise (rowwise, convrot) / ldlq / amax` | **0.653 s (1.49×)** | 1.165 s (1.58×) | 1.720 s (1.41×) |
+| `cudaMallocAsync` | `nvfp4 (4/6 + sweep) / ldlq / amax` *(dynamic)* | 1.006 s (0.96×) | 1.031 s (1.78×) | 1.548 s (1.56×) |
+| `cudaMallocAsync` | **`nvfp4 (4/6 + sweep) / ldlq / amax + input_scale=max`** | **0.890 s (1.09×, -11.5%)** | **0.952 s (1.93×, -7.7%)** | **1.468 s (1.65×, -5.2%)** |
+| `native` *(`--disable-cuda-malloc`)* | `bf16` original | 0.980 s (1.00×) | 1.856 s (1.00×) | 2.444 s (1.00×) |
+| `native` | `int8_tensorwise (rowwise, convrot) / ldlq / amax` | **0.611 s (1.60×)** | 1.175 s (1.58×) | 1.732 s (1.41×) |
+| `native` | `nvfp4 (4/6 + sweep) / ldlq / amax` *(dynamic)* | 0.809 s (1.21×) | 1.024 s (1.81×) | 1.555 s (1.57×) |
+| `native` | **`nvfp4 (4/6 + sweep) / ldlq / amax + input_scale=max`** | **0.758 s (1.29×, -6.3%)** | **0.944 s (1.97×, -7.8%)** | **1.467 s (1.67×, -5.7%)** |
+
+2. **32-sample T2 quality (`anima-eval32.json`, `--pixels final`, single paired run)**:
+
+| config (`anima-turbo-1.2b`, `nvfp4 4/6 + sweep / ldlq / amax`) | Final SNR↑ (`p10` / `min`) | cos↑ | `var_rat` | PSNR↑ | MS-SSIM↑ | LPIPS↓ (`max`) | DISTS↓ (`max`) | paired vs dynamic (32 samples) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `input_scale: false` *(dynamic `amax`)* | 7.78 (4.34 / 1.53) | 0.8905 | 0.9364 | 14.70 | 0.6747 | 0.3141 (0.5882) | 0.1261 (0.1904) | baseline |
+| **`input_scale: true` (`max / 2688`)** | **7.88** (4.40 / **2.40**) | **0.8945** | 0.9332 | **14.79** | **0.6806** | **0.3053 (0.5471)** | **0.1258** (0.1858) | SNR 17/32 (`+0.10`), LPIPS 17/32 (`-0.0088`), DISTS 18/32, MS-SSIM 17/32 |
+| **`input_scale: 1.25` (`1.25·max / 2688`)** | **7.87** (4.51 / 1.72) | **0.8945** | **0.9380** | **14.80** | **0.6806** | 0.3076 (0.5896) | 0.1276 (**0.1666**) | **SNR 22/32 (`+0.09`), LPIPS 19/32 (`-0.0065`), MS-SSIM 21/32** |
+| `input_scale: mean` (`mean / 2688`) | 7.83 (**4.69** / 2.12) | **0.8959** | 0.9348 | 14.76 | **0.6836** | 0.3096 (0.5725) | 0.1277 (**0.1603**) | SNR 17/32 (`+0.05`), LPIPS 17/32 (`-0.0045`) |

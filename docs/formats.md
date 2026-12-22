@@ -100,13 +100,18 @@ Measured on `anima-turbo-v1.2b` (RTX 5090, 8 steps, 1024 px, median of 3,
 `tools/time_inference.py`, `spec_docs/benchmarks.md`):
 
 - `bf16` original: **0.98 s** (1.00×)
-- `int8_tensorwise` (2.26 GiB): **0.64 s** (**1.52×**)
+- `int8_tensorwise` (2.26 GiB): **0.64 s** (**1.52×**; `0.61 s` native allocator)
 - `w6a8_int8` (1.95 GiB): **0.68 s** (**1.43×**)
 - `asym_w4a8_int8` (1.54 GiB): **0.69 s** (**1.42×**)
 - `convrot_w4a4` (`scale: mse`, 1.44 GiB): **0.73 s** (**1.35×**)
-- `nvfp4` (`4/6 + sweep`, 1.54 GiB): **1.02 s** (0.96× — on a 1.2B model, online
-  FP4 activation quantization/blocking outweighs bandwidth savings at batch 1;
-  larger models benefit more from Blackwell FP4 Tensor Cores)
+- `nvfp4` (`4/6 + sweep`, 1.54 GiB): **0.80 s** (**1.21×** native allocator;
+  `1.02 s` under `cudaMallocAsync` at `1024 px, cfg=1`, where the 1.2B model is
+  CPU-dispatch bound despite **453.7 ms** GPU time — at `cfg=5 (B=2)` or
+  `1536 px` it reaches **1.80× / 1.56×**, overtaking `int8_tensorwise`).
+  Enabling `calibration.input_scale: true` (`--input-scale`) removes runtime
+  `abs+amax` and accelerates `nvfp4` by a further **6–12%** (`0.89 s`
+  `cudaMallocAsync` / `0.76 s` native at `1024 cfg=1`; **1.93×–1.97×** at
+  `cfg=5`) with zero quality regression on Anima.
 
 4-bit formats primarily buy **VRAM / file size** (1.44–1.54 GiB vs 2.26 GiB for
 int8), while `asym_w4a8_int8` and `convrot_w4a4` still run **1.35×–1.42× faster

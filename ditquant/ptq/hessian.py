@@ -288,6 +288,12 @@ class Bundle:
     def keys(self) -> list[str]:
         return sorted(self._layers)
 
+    def input_amax(self, layer: str) -> float | None:
+        raw = self.meta.get("input_amax")
+        if isinstance(raw, dict) and layer in raw:
+            return float(raw[layer])
+        return None
+
 
 def load_bundle(path: str | Path) -> Bundle:
     return Bundle(path)
@@ -334,6 +340,13 @@ class Overlay:
         if self.extra is not None:
             out.update(self.extra.keys())
         return sorted(out)
+
+    def input_amax(self, layer: str) -> float | None:
+        if self.extra is not None:
+            hit = self.extra.input_amax(layer)
+            if hit is not None:
+                return hit
+        return self.base.input_amax(layer)
 
     def close(self) -> None:
         self.base.close()

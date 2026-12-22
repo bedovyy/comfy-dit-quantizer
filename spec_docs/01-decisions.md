@@ -58,7 +58,7 @@ Settled for the v2 design. This document takes precedence over the code; when ch
 | 30 | Hessian bundles are format-independent → content-addressed cache, skip Phase 0 on a key hit (`--hessian-dir`) |
 | 31 | Hessian memory cap defaults to 8GB; abort when exceeded |
 | 32 | ~~Sequential propagation (block mode) excluded from v1~~ done: `calibration.mode: sequential` (default stays `global`) |
-| 33 | `input_scale` dropped — ComfyUI handles it with online activation amax, and per-step differences are too large for a fixed gain |
+| 33 | `input_scale` is **off by default** (`calibration.input_scale: false`), keeping online activation `amax` as the safe universal default; opt-in static calibrated `input_scale` (`true`/`"max"` or headroom float e.g. `1.25`, CLI `--input-scale`) is supported for `nvfp4` and `float8_*` (`meta["input_amax"]` in bundles, or fast `InputAmaxCollector` pass for `rtn`/legacy bundles). On `nvfp4`, per-16 dynamic FP8 block scales absorb timestep variation cleanly, delivering **-6% to -12% latency** with slight quality gain (`+0.10 dB` SNR, `-0.0088` LPIPS on `anima-turbo-1.2b`) |
 | 34 | Default prompts come from `ditquant/data/prompts.txt`; `load_prompts()` reads the file (no built-in constants) |
 | 35 | `tests/` holds unit tests that run without a model; `tools/` holds tools that need a model/GPU |
 | 36 | Hessian bundles are lower-triangular + fp16 by default (switch with `--hessian-dtype fp32`); bf16 excluded for poor tail quality |

@@ -24,7 +24,7 @@ from ..source import Source
 from . import cumulative, inputs
 from .comfy_env import ComfyEnv
 from .hessian import PackedTriangle, file_sha16, load_bundle, read_manifest, save_bundle
-from .hooks import HessianCollector, gpu_budget, model_reserve
+from .hooks import HessianCollector, InputAmaxCollector, gpu_budget, model_reserve
 from .kernels import packed_tile_bytes, triton_available
 
 
@@ -386,6 +386,117 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         )
 
 
+def _merge_input_amax(maps: list[dict[str, float] | None]) -> dict[str, float] | None:
+    """Elementwise max of per-layer `input_amax` dicts across merged prompt subsets.
+
+    Returns None if any merged piece lacked `input_amax` (e.g. a legacy bundle),
+    so the merged bundle never advertises a partial/underestimated amax.
+    """
+    if not maps or any(not isinstance(m, dict) or not m for m in maps):
+        return None
+    out: dict[str, float] = {}
+    for m in maps:
+        assert m is not None
+        for k, v in m.items():
+            fv = float(v)
+            if k not in out or fv > out[k]:
+                out[k] = fv
+    return out
+
+
+def calibrate_input_amax(
+    cfg: Config,
+    src: str,
+    shapes: dict[str, tuple[int, ...]],
+    *,
+    quiet: bool = False,
+) -> tuple[dict[str, float], list[str]]:
+    """Collect per-layer activation amax without allocating Hessian accumulators.
+
+    Used for `rtn` runs with `calibration.input_scale` enabled and as a fast
+    fallback when reusing a cached Hessian bundle that predates `input_amax`.
+    """
+    if not shapes:
+        return {}, []
+    cal = calibration_settings(cfg)
+    try:
+        comfyui = paths.comfyui_root()
+    except FileNotFoundError as exc:
+        raise ConfigError(str(exc)) from exc
+    prompts = inputs.calibration_prompts(cal)
+    sampling = inputs.sampling(cal)
+    compute_dtype = str(cal.get("compute_dtype", "auto"))
+    log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
+
+    with ComfyEnv(comfyui, cal.get("folders")) as env:
+        model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
+        from .hooks import linear_shapes
+
+        lin_shapes, _ = linear_shapes(model, shapes)
+        if not lin_shapes:
+            del model
+            env.unload()
+            return {}, []
+
+        clip = None
+        if cal.get("clip"):
+            clip = env.load_clip(
+                cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
+            )
+        if clip is not None:
+            encoded_cache: dict[str, object] = {}
+
+            def _enc(text: str):
+                if text not in encoded_cache:
+                    encoded_cache[text] = inputs.encode(clip, text)
+                return encoded_cache[text]
+
+            negative = _enc(sampling["negative"])
+            positives = [_enc(p) for p in prompts]
+            env.unload_clip(clip)
+            clip = None
+        else:
+            negative = None
+            positives = None
+
+        collector = InputAmaxCollector(lin_shapes)
+        collector.attach(model)
+        from .progress import Bars
+
+        bars = Bars(len(prompts), sampling["steps"], desc="input_scale")
+        try:
+            with torch.inference_mode():
+                for n in range(len(prompts)):
+                    latent = inputs.empty_latent(model, sampling["resolution"])
+                    positive = positives[n] if positives is not None else None
+                    bars.begin()
+                    inputs.sample(
+                        model,
+                        positive,
+                        negative,
+                        latent,
+                        sampling["steps"],
+                        seed=sampling["seed"],
+                        cfg=sampling["cfg"],
+                        sampler=sampling["sampler"],
+                        scheduler=sampling["scheduler"],
+                        callback=bars.callback,
+                        disable_pbar=True,
+                    )
+                    bars.end()
+                    bars.outer()
+                    bars.reset_inner()
+            amax = collector.finish(allow_unseen=True)
+            unseen = list(collector.unseen_layers)
+        finally:
+            bars.close()
+        del model
+        env.unload()
+    if unseen:
+        log(f"  input_scale: {len(unseen)} layer(s) unseen during calibration (skipped)")
+    return amax, unseen
+
+
 def _collect(
     cfg: Config,
     src: str,
@@ -427,6 +538,7 @@ def _collect(
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     packed_dtype = str(cal.get("hessian_dtype", "fp16"))
     unseen: list[str] = []
+    input_amax: dict[str, float] = {}
     with ComfyEnv(comfyui, cal.get("folders")) as env:
         model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
         from .hooks import linear_shapes
@@ -508,6 +620,7 @@ def _collect(
                             log(f"  prompt {n + 1}/{len(prompts)}")
                     aliased = collector.aliased_layers
                     H.update(collector.finish_packed(dtype=packed_dtype, allow_unseen=True))
+                    input_amax.update(collector.input_amax)
                     if collector.unseen_layers:
                         unseen.extend(collector.unseen_layers)
                     del collector
@@ -527,7 +640,9 @@ def _collect(
     if unseen:
         unseen = sorted(set(unseen))
         log(f"  keep {len(unseen)} layer(s): never executed during calibration (e.g. {unseen[0]})")
-    return H, _manifest(cfg, identity, H, nonlinear, len(prompts), extra=extra, unseen=unseen)
+    return H, _manifest(
+        cfg, identity, H, nonlinear, len(prompts), extra=extra, unseen=unseen, input_amax=input_amax
+    )
 
 
 def _manifest(
@@ -539,6 +654,7 @@ def _manifest(
     *,
     extra: bool = False,
     unseen=None,
+    input_amax: dict[str, float] | None = None,
 ) -> dict:
     """The record a bundle carries for these matrices and settings."""
     cal = calibration_settings(cfg)
@@ -568,6 +684,8 @@ def _manifest(
         meta["nonlinear"] = list(nonlinear)
     if unseen:
         meta["unseen"] = sorted(set(unseen))
+    if input_amax:
+        meta["input_amax"] = {k: float(v) for k, v in sorted(input_amax.items())}
     if extra:
         meta["base_key"] = identity["key"]
         meta["extras"] = identity["extras"]
@@ -770,6 +888,7 @@ def prepare_bundle(
         return exact
 
     base_H = None
+    base_amax: dict[str, float] | None = None
     missing = list(range(len(prompts)))
     picked: list[tuple[Path, list[int]]] = []
     target = cum
@@ -788,6 +907,7 @@ def prepare_bundle(
                 )
             log(f"extending {cum.name} with {len(gap)} prompt(s) ({len(run_hashes)} total)")
             base_H = _sum_bundles([cum])
+            base_amax = meta.get("input_amax") if isinstance(meta.get("input_amax"), dict) else None
             missing = gap
         else:
             log(
@@ -800,6 +920,7 @@ def prepare_bundle(
         label = "calibrating extras" if extra else "calibrating"
         if picked:
             base_H = _sum_bundles([path for path, _ in picked])
+            base_amax = _merge_input_amax([read_manifest(path).get("input_amax") for path, _ in picked])
             parts = [f"{len(idxs)} from {path.name}" for path, idxs in picked]
             if missing:
                 parts.append(f"{len(missing)} new")
@@ -821,6 +942,12 @@ def prepare_bundle(
             prompts=[prompts[i] for i in missing],
         )
         H = cumulative.merge(base_H, new_H) if base_H is not None else new_H
+        if base_H is not None:
+            merged_amax = _merge_input_amax([base_amax, meta.get("input_amax")])
+            if merged_amax:
+                meta["input_amax"] = merged_amax
+            else:
+                meta.pop("input_amax", None)
     else:
         assert base_H is not None
         H = base_H
@@ -828,8 +955,10 @@ def prepare_bundle(
         nonlinear = sorted({n for m in metas for n in (m.get("nonlinear") or [])})
         unseen_sets = [set(m.get("unseen") or []) for m in metas]
         unseen_merged = sorted(set.intersection(*unseen_sets)) if unseen_sets else []
+        merged_amax = _merge_input_amax([m.get("input_amax") for m in metas])
         meta = _manifest(
-            cfg, identity, H, nonlinear, len(run_hashes), extra=extra, unseen=unseen_merged
+            cfg, identity, H, nonlinear, len(run_hashes), extra=extra,
+            unseen=unseen_merged, input_amax=merged_amax,
         )
     meta = dict(meta)
     meta["prompts"] = cumulative.hashes_hash(run_hashes)

@@ -13,6 +13,12 @@ class _FP8(QuantType):
     dtype: torch.dtype
     maxval: float
     algorithms = frozenset({"rtn", "gptq"})
+    supports_input_scale = True
+
+    def make_input_scale(self, amax: float, ctx) -> torch.Tensor | None:
+        if amax <= 0.0:
+            return None
+        return torch.tensor([float(amax) / self.maxval], dtype=torch.float32)
 
     def _qd(self, w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
         q = quantize_per_tensor_fp8(w, scale, self.dtype)

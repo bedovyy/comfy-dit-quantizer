@@ -36,7 +36,7 @@ ditquant/
     comfy_env.py       sys.path insertion, args_parsing=False, load/unload
     inputs.py          empty_latent / sample / encode (via comfy.sample)
     hooks.py           forward_pre_hook → packed lower-triangle SYRK + shared-input
-                       dedup + ref-counted `comfy_force_forward`; NativeCapture
+                       dedup + ref-counted `comfy_force_forward` + `input_amax`; `InputAmaxCollector`; `NativeCapture`
     hessian.py         bundle save/load with `aliases` dedup, PackedTriangle, GPU/CPU triangle pack/unpack
     dedup.py           Copy-on-Divergence shared-input Hessian deduplication (Q/K/V, gate/up)
     kernels/           Triton kernels: syrk.py (packed SYRK & GPU pack/unpack), ptq_block.py (in-register deterministic GPTQ/LDLQ/GPTAQ), nvfp4_sweep.py (126-candidate FP8 E4M3 MSE/diag/Hessian sweep), w4a8_fit.py (fused 2-step D_jj ALS + ±1 ULP FP8 s_rel)
@@ -81,10 +81,12 @@ class QuantType:
     option_types: dict[str, type]  # rules[].options: name -> bool/int; unknown keys fail
     algo_block: int | None         # block cap for block-local (carry off) runs; block_limit(ctx) overrides
     offline: bool                  # offline calibration required → error
+    supports_input_scale: bool     # whether ComfyUI accepts static <layer>.input_scale (nvfp4, fp8)
 
     def check(ctx)                          # config validation (with error messages)
     def check_options(ctx)                  # unknown option key / wrong type → UnsupportedError
     def block_limit(ctx) -> int | None      # algo_block, or the option-derived group size
+    def make_input_scale(amax, ctx) -> Tensor | None  # optional static FP32 [1] input_scale
     def make_scale(w, ctx, H=None) -> Tensor      # scalar or [N,1] (optional 1-D D_jj or 2-D H)
     def freeze_needs_hessian(ctx) -> bool         # True when freeze() uses H (scale: mse or nvfp4 sweep)
     def freeze(w, ctx, *, rotated=False, H=None) -> grid  # freeze the grid before the loop

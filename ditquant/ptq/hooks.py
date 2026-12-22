@@ -484,6 +484,11 @@ class HessianCollector:
         self._handles = []
         self._forced_modules = []
         self.unseen_layers: list[str] = []
+        # Per-layer activation amax kept on the activation's device (no CPU sync
+        # during forward); converted to Python floats once inside finish*().
+        self._amax_tensors: dict[str, torch.Tensor] = {}
+        self._last_owner_amax: dict[str, torch.Tensor] = {}
+        self.input_amax: dict[str, float] = {}
 
     def _alloc_h(self, name: str) -> torch.Tensor:
         k = self.k[name]
@@ -552,6 +557,29 @@ class HessianCollector:
                 self._forced_modules.append(module)
             self._handles.append(module.register_forward_pre_hook(self._hook(name)))
 
+    def _update_amax(self, name: str, val: torch.Tensor) -> None:
+        cur = self._amax_tensors.get(name)
+        if cur is None:
+            self._amax_tensors[name] = val
+        else:
+            if cur.device != val.device:
+                val = val.to(cur.device)
+            self._amax_tensors[name] = torch.maximum(cur, val)
+
+    def _finalize_input_amax(self, active_layers) -> None:
+        out: dict[str, float] = {}
+        for name in active_layers:
+            t = self._amax_tensors.get(name)
+            if t is not None:
+                out[name] = float(t.item())
+        if self._tracker is not None:
+            for name, owner in self._tracker.alias_of.items():
+                if name in active_layers and name not in out and owner in out:
+                    out[name] = out[owner]
+        self.input_amax = out
+        self._amax_tensors.clear()
+        self._last_owner_amax.clear()
+
     def _hook(self, name: str):
         want = self.k[name]
         D = self.dXXT[name] if self.dXXT is not None else None
@@ -573,7 +601,17 @@ class HessianCollector:
                             name, raw_x, x, self.H, self.tokens, self._accum_h
                         )
                         if deduped:
+                            owner = tracker.alias_of.get(name)
+                            owner_amax = self._last_owner_amax.get(owner) if owner is not None else None
+                            if owner_amax is not None:
+                                self._update_amax(name, owner_amax)
+                            elif x.numel() > 0:
+                                self._update_amax(name, x.abs().amax().float())
                             return
+                        if x.numel() > 0:
+                            v_amax = x.abs().amax().float()
+                            self._update_amax(name, v_amax)
+                            self._last_owner_amax[name] = v_amax
                         if name not in self.H:
                             self.H[name] = self._alloc_h(name)
                         self._accum_h(name, x, alpha=1.0)
@@ -581,9 +619,14 @@ class HessianCollector:
                         tracker.record_owner(name, raw_x, x, sig, x.shape[0], self.tokens[name])
                         return
 
+                    if x.numel() > 0:
+                        self._update_amax(name, x.abs().amax().float())
                     self._accum_h(name, x, alpha=1.0)
                     self.tokens[name] += x.shape[0]
                     return
+
+                if x.numel() > 0:
+                    self._update_amax(name, x.abs().amax().float())
 
                 # GPTAQ path (with native reference inputs for dXXT)
                 nat = None
@@ -684,7 +727,10 @@ class HessianCollector:
             for name, owner in self._tracker.alias_of.items():
                 if owner is not None and owner in out:
                     out[name] = out[owner].clone()
+            self._finalize_input_amax(out)
             self._tracker.clear_all()
+        else:
+            self._finalize_input_amax(out)
         self.H = {}
         self.dXXT = None
         return out
@@ -730,7 +776,78 @@ class HessianCollector:
                 if owner is not None and owner in out:
                     ref = out[owner]
                     out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k)
+            self._finalize_input_amax(out)
             self._tracker.clear_all()
+        else:
+            self._finalize_input_amax(out)
         self.H = {}
         self.dXXT = None
+        return out
+
+
+class InputAmaxCollector:
+    """Lightweight activation amax tracker (0 Hessian VRAM) for static `input_scale`.
+
+    Used when `calibration.input_scale` is enabled on an `rtn` run or when
+    reusing a legacy Hessian bundle whose manifest predates `input_amax`.
+    """
+
+    def __init__(self, shapes: dict[str, tuple[int, ...]]):
+        self.shapes = dict(shapes)
+        self.k = {n: s[-1] for n, s in shapes.items()}
+        self.tokens = {n: 0 for n in self.k}
+        self._amax_tensors: dict[str, torch.Tensor] = {}
+        self._handles = []
+        self._forced_modules = []
+        self.unseen_layers: list[str] = []
+
+    def attach(self, model) -> None:
+        for name, module in resolve_modules(model, self.shapes).items():
+            if enable_force_forward(module):
+                self._forced_modules.append(module)
+            self._handles.append(module.register_forward_pre_hook(self._hook(name)))
+
+    def _hook(self, name: str):
+        want = self.k[name]
+
+        def hook(_module, args):
+            raw_x = args[0]
+            if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want or raw_x.numel() == 0:
+                return
+            with _pause_malloc_graph():
+                val = raw_x.detach().abs().amax().float()
+                cur = self._amax_tensors.get(name)
+                if cur is None:
+                    self._amax_tensors[name] = val
+                else:
+                    if cur.device != val.device:
+                        val = val.to(cur.device)
+                    self._amax_tensors[name] = torch.maximum(cur, val)
+                self.tokens[name] += raw_x.numel() // want
+
+        return hook
+
+    def detach(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+        for module in self._forced_modules:
+            disable_force_forward(module)
+        self._forced_modules.clear()
+
+    def finish(self, *, allow_unseen: bool = True) -> dict[str, float]:
+        self.detach()
+        empty = sorted(n for n, t in self.tokens.items() if t == 0)
+        if empty and (not allow_unseen or len(empty) == len(self.tokens)):
+            raise RuntimeError(
+                f"no activations captured for {len(empty)} layer(s): {empty[:5]} "
+                "-- the sampler never ran them; input_scale cannot be calibrated"
+            )
+        self.unseen_layers = empty
+        out = {
+            name: float(t.item())
+            for name, t in self._amax_tensors.items()
+            if self.tokens.get(name, 0) > 0
+        }
+        self._amax_tensors.clear()
         return out

@@ -108,6 +108,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Hessian-ordered columns (overrides calibration.actorder)",
     )
+    p.add_argument(
+        "--input-scale",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="calibrate and store static input_scale for formats that support it "
+             "(e.g. nvfp4; overrides calibration.input_scale)",
+    )
     p.add_argument("--prompts", metavar="FILE",
                    help="calibration prompts, one per line (overrides calibration.prompts)")
     p.add_argument("--calib-steps", type=int, metavar="N",
@@ -174,6 +181,8 @@ def _calibration_overrides(cfg, args):
         cal.pop("per_block", None)
     if args.actorder is not None:
         cal["actorder"] = args.actorder
+    if args.input_scale is not None:
+        cal["input_scale"] = args.input_scale
     if args.hessian_dir:
         # Same rule as per_block: write the canonical nested spelling, and drop
         # a flat one so a config that spelled it flat does not hit "both".
