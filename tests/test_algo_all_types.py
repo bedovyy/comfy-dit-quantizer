@@ -171,3 +171,29 @@ def test_nvfp4_zero_weight_stays_zero():
     frozen = qtype.quantize(w, ctx, scale=grid, prepared=True).dequantize()
     for got in (plain, frozen):
         assert torch.isfinite(got).all() and float(got.abs().max()) == 0.0
+
+
+def test_mxfp8_direct_pack_fp32_and_zero_blocks():
+    """MXFP8 direct packing handles FP32 weights, non-32 row padding, and zero blocks."""
+    qtype = get_type("mxfp8")
+    ctx = QuantContext(scale="amax", algorithm="rtn")
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(7)
+    # N=48 tests 32-row padding; include an all-zero block and tiny sub-fp16 values.
+    w = torch.randn(48, 256, dtype=torch.float32, device=dev) * 0.05
+    w[0:4, 0:32] = 0.0
+    w[4:8, 32:64] = 1e-6  # would underflow FP16 if cast through FP16
+
+    grid = qtype.freeze(w, ctx)
+    qt_prep = qtype.quantize(w, ctx, scale=grid, prepared=True, orig_dtype=torch.float32)
+    qt_fp32 = qtype.quantize(w, ctx, orig_dtype=torch.float32)
+
+    deq_prep = qt_prep.dequantize()
+    deq_fp32 = qt_fp32.dequantize()
+    assert deq_prep.shape == (48, 256)
+    assert deq_fp32.shape == (48, 256)
+    assert torch.isfinite(deq_prep).all()
+    assert torch.equal(deq_prep, deq_fp32)
+    assert float(deq_prep[0:4, 0:32].abs().max()) == 0.0
+    # Tiny 1e-6 block survived exact FP32 E8M0 packing (not flushed to zero).
+    assert float(deq_prep[4:8, 32:64].abs().mean()) > 5e-7

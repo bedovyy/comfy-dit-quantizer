@@ -109,3 +109,13 @@ def test_summary_includes_w_err_only_when_calibrated():
     cal_s = summary([("l0", cal_m)])
     assert "w_err" not in rtn_s
     assert "mean_w_err=" in cal_s and "max_w_err=" in cal_s
+
+
+def test_weighted_handles_fp16_nullspace_negative_roundoff():
+    """Slightly negative tr(d H d^T) from FP16 Hessian round-off must clamp to 0.0."""
+    W = torch.ones(4, 4)
+    deq = W.clone()
+    deq[:, 0] += 0.1
+    # Indefinite tiny negative eigenvalue on channel 0 (simulates FP16 unpack noise).
+    H = torch.diag(torch.tensor([-1e-6, 1.0, 1.0, 1.0]))
+    assert weighted(W, deq, H) == 0.0

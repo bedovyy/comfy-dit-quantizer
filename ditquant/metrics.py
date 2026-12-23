@@ -90,7 +90,7 @@ def weighted(orig: torch.Tensor, deq: torch.Tensor, H: torch.Tensor) -> float:
         torch.sum((d @ hf) * d),
         torch.sum((w @ hf) * w),
     )).tolist()
-    return math.sqrt(num / den) if den > 0 else 0.0
+    return math.sqrt(max(0.0, num) / den) if den > 0 else 0.0
 
 
 def measure(orig: torch.Tensor, deq: torch.Tensor, bits: float, H=None) -> Metrics:

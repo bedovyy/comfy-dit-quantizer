@@ -50,7 +50,8 @@ and `te_gemma-4-nvfp4` writes `container: metadata`, the older layout.
 | `all-int8-convrot.yaml` | Everything `int8_tensorwise` (rowwise + 256-wide ConvRot), RTN. No ComfyUI, no prompts, no Hessian (~6 s on 1.2B). |
 | `all-int8-convrot-ldlq.yaml` | Same selection quantized with global LDLQ (~45 s for 16p×4s on 1.2B). |
 | `all-fp8.yaml` | Everything FP8. Safe starting point for an unfamiliar model. |
-| `all-mxfp8.yaml` | Everything MXFP8. |
+| `all-mxfp8.yaml` | Everything MXFP8 (RTN). |
+| `all-mxfp8-ldlq.yaml` | Everything MXFP8 quantized with global LDLQ + `actorder: true` (best MXFP8 quality on both Anima and Flux 2 Klein 4B). |
 | `all-nvfp4.yaml` | Everything NVFP4 (default 4/6 + 126-candidate FP8 sweep). |
 
 Calibrated presets set `calibration.mode` explicitly (`global` for fast bundle-reusable

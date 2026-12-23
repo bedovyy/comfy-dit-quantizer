@@ -609,3 +609,64 @@ Evaluates ModelOpt AWQ-Lite (`rules[].options.awq: true`) combined with Stage 1 
 Takeaways on Klein 4B & AWQ-Lite:
 - **Fused QKV / `linear1` compatibility**: All 80 fused layers work out-of-the-box with 4/6, `input_scale`, and AWQ-Lite (`pre_quant_scale`) on stock ComfyUI — our `nvfp4 (4/6 + sweep) / rtn + input_scale` matches the official NVFP4's **2.20×** speed while cutting T1 NMSE by **-26.1%** and beating the official checkpoint by **+1.04 dB SNR (13/16), -0.0259 LPIPS (12/16), -0.0140 DISTS (15/16)** in 36.6 s with 0 Hessian VRAM!
 - **Why AWQ-Lite is opt-in (`options.awq: false` default)**: On Anima 1.2B (separate projections, strong input-channel variance), AWQ-Lite is a decisive win (`+0.54 dB / -0.0224 LPIPS` over LDLQ+inscale, `+0.53 dB` over RTN), whereas on Klein 4B (fused 27648-row `linear1` / 9216-row `qkv` sharing one `pre_quant_scale` across 3–4 sub-projections with only 4 steps), 4/6 + `input_scale` RTN already wins on mean metrics while AWQ-Lite mainly stabilizes worst-case tails (`lpips_max` `0.3997 → 0.3024`, `snr_min` `0.41 → 1.85 dB`) at `+6%` latency. Keeping `options.awq` opt-in lets each model preset pick the right trade-off.
+
+---
+
+## MXFP8 Optimization Study (Anima 1.2B & Flux 2 Klein 4B, RTX 5090)
+
+Systematic evaluation of MXFP8 (`float8_e4m3fn` + per-32 `float8_e8m0fnu` block scales) optimization techniques against stock ComfyUI `TensorCoreMXFP8Layout` and NVIDIA ModelOpt. All runs quantized **`blocks.0` included** (no first-block exemption) to isolate pure algorithmic differences.
+
+### Format-level micro-benchmark (Anima, 15 layers / 2,031,616 blocks)
+
+| Method | Weight SNR | Delta | Stock ComfyUI | Notes |
+|---|---:|---:|---|---|
+| MXFP8 RCEIL (baseline / ModelOpt) | 31.4166 dB | — | ✅ | Subnormal fraction = `0.0086%` |
+| 2-way E8M0 (`2^k` vs `2^{k-1}`) | 31.4166 dB | `+0.000000 dB` | ✅ | Floor wins on only `14 / 2,031,616` (`0.0007%`) blocks — E4M3's 15 normal binades keep identical mantissa rounding points under `2^-1` scaling |
+| Block-32 Hadamard RHT | 31.5055 dB | `+0.089 dB` | ❌ | Needs runtime activation rotation kernel |
+| Two-Level Global FP32 Scale (MOSS) | 31.8484 dB | `+0.432 dB` | ❌ | Needs `weight_scale_2` epilogue (`TensorCoreMXFP8Layout` / `scaled_mm_mxfp8` unsupported) |
+| E8M0 `+1` headroom during LDLQ | — | `+0.000 dB` | ✅ | Identical H-SNR on both Anima (`40.639 dB`) and Klein 4B (`40.924 dB`) |
+
+### End-to-End Model Comparison (16 prompts, 1024×1024, `blocks.0` quantized)
+
+#### Anima Turbo v1.2b (`blocks.0..27` = 280 layers, `adaln_modulation` kept, 8 steps, `samples/anima-danbooru-64.json[:16]`)
+- **Inference speed (steady)**: BF16 `1.00 s/img (8.00 it/s)` → MXFP8 **`0.77 s/img (10.41 it/s)`** (**1.30× faster**).
+
+| Variant | Build | Peak VRAM | Final SNR | SNR min | PSNR | MS-SSIM | MS min | LPIPS | LPIPS max | PatchLP | vs RTN |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `mxfp8-rtn` | 4.3s | 0.3 GiB | 10.79 dB | 3.29 dB | 18.12 | 0.8119 | 0.5013 | 0.1875 | 0.4356 | 0.4714 | baseline |
+| `mxfp8-glob-ldlq` (`ao=0`, 32p) | 46.1s | 4.9 GiB | 12.89 dB | 4.45 dB | 19.92 | 0.8604 | 0.5418 | 0.1430 | 0.3735 | 0.3950 | 14/16 (`+2.10 dB`) |
+| **`mxfp8-glob-ldlq` (`ao=1`, 32p)** | **13.2s\*** | **2.3 GiB** | **13.05 dB** | **8.32 dB** | **19.90** | **0.8731** | **0.7888** | **0.1315** | **0.2746** | **0.3798** | **12/16 (`+2.26 dB`)** |
+| `mxfp8-glob-ldlq` (`ao=1`, `damp=0.10`) | 10.6s\* | 2.3 GiB | 13.59 dB | 6.20 dB | 20.56 | 0.8769 | 0.6799 | 0.1239 | 0.2620 | 0.3775 | 15/16 (`+2.80 dB`) |
+| `mxfp8-glob-ldlq` (`ao=1`, `+cd1`) | 73.9s\* | 2.3 GiB | 13.19 dB | 4.48 dB | 20.12 | 0.8618 | 0.5449 | 0.1369 | 0.3666 | 0.3928 | 13/16 (`+2.40 dB`) |
+| `mxfp8-seq-ldlq` (`pb=1`, `aq=off`) | 35.7s | 2.3 GiB | 12.31 dB | 2.94 dB | 19.47 | 0.8430 | 0.4523 | 0.1582 | 0.4734 | 0.4047 | 11/16 (`+1.52 dB`) |
+| `mxfp8-seq-ldlq` (`pb=1`, `aq=on`) | 35.6s | 1.5 GiB | 12.16 dB | 2.95 dB | 19.25 | 0.8473 | 0.4559 | 0.1559 | 0.4666 | 0.4451 | 11/16 (`+1.37 dB`) |
+| `mxfp8-seq-gptaq` (`pb=1`, 12× `grid_step`, `aq=off`) | 142.0s | 2.5 GiB | 10.67 dB | 3.25 dB | 17.88 | 0.8063 | 0.4697 | 0.1950 | 0.4505 | 0.4761 | 8/16 (`-0.12 dB`) |
+| `mxfp8-seq-gptaq` (`pb=1`, 12× `grid_step`, `aq=on`) | 150.9s | 1.8 GiB | 9.72 dB | 2.55 dB | 16.90 | 0.7832 | 0.4099 | 0.2145 | 0.5090 | 0.5108 | 7/16 (`-1.07 dB`) |
+
+*\*Reusing cached 32-prompt Hessian bundle (first run with calibration: 46s).*
+
+#### Flux 2 Klein 4B (`double_blocks.0..4` + `single_blocks.0..19` = 80 layers, 4 steps, `samples/dit-natural-64.json[:16]`)
+- **Inference speed (steady)**: BF16 `0.87 s/img (4.57 it/s)` → MXFP8 **`0.53 s/img (7.53 it/s)`** (**1.65× faster**).
+
+| Variant | Build | Peak VRAM | Final SNR | SNR min | PSNR | MS-SSIM | MS min | LPIPS | LPIPS max | PatchLP | vs RTN |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `mxfp8-rtn` | 9.6s | 1.0 GiB | 10.71 dB | 5.05 dB | 23.24 | 0.9170 | 0.7698 | 0.0765 | 0.1534 | 0.2258 | baseline |
+| `mxfp8-glob-ldlq` (`ao=0`, 32p) | 91.0s | 8.6 GiB | 11.58 dB | 7.56 dB | 24.29 | 0.9334 | 0.8656 | 0.0638 | 0.1092 | 0.2140 | 12/16 (`+0.87 dB`) |
+| **`mxfp8-glob-ldlq` (`ao=1`, 32p)** | **33.6s\*** | **5.1 GiB** | **11.60 dB** | **7.96 dB** | **24.06** | **0.9349** | **0.8827** | **0.0640** | **0.1080** | **0.2060** | **12/16 SNR, 14/16 MS-SSIM (`+0.89 dB`)** |
+| `mxfp8-glob-ldlq` (`ao=1`, `damp=0.10`) | 32.6s\* | 3.5 GiB | 11.20 dB | 7.49 dB | 23.66 | 0.9235 | 0.8671 | 0.0727 | 0.1203 | 0.2240 | 9/16 (`+0.49 dB`) |
+| `mxfp8-seq-ldlq` (`pb=1`, `aq=off`) | 61.2s | 3.5 GiB | 10.32 dB | 5.60 dB | 22.99 | 0.9120 | 0.8025 | 0.0816 | 0.1390 | 0.2400 | 4/16 (`-0.39 dB`) |
+| `mxfp8-seq-ldlq` (`pb=1`, `aq=on`) | 58.5s | 3.5 GiB | 10.61 dB | 6.44 dB | 22.97 | 0.9185 | 0.8360 | 0.0769 | 0.1307 | 0.2264 | 8/16 (`-0.11 dB`) |
+| `mxfp8-seq-gptaq` (`pb=1`, 12× `grid_step`, `aq=off`) | 151.0s | 4.0 GiB | 9.41 dB | 5.21 dB | 21.74 | 0.8943 | 0.7737 | 0.0969 | 0.1575 | 0.2775 | 4/16 (`-1.30 dB`) |
+| `mxfp8-seq-gptaq` (`pb=1`, 12× `grid_step`, `aq=on`) | 156.9s | 4.0 GiB | 7.40 dB | 4.83 dB | 19.95 | 0.8406 | 0.7474 | 0.1433 | 0.1987 | 0.3413 | 0/16 (`-3.31 dB`) |
+
+*\*Reusing cached 32-prompt Hessian bundle (first run with calibration: 91s).*
+
+### Takeaways & Decisions
+- **Adopted**:
+  1. Direct FP32-safe packing (`MXFP8._pack()`) preserving exact frozen E8M0 exponents with zero BF16/FP16 round-trip and clean 32-row padding.
+  2. `metrics.weighted()` negative-roundoff clamp (`max(0.0, num)`) preventing `ValueError: math domain error` when FP16 Hessian nullspace eigenvalues go slightly negative under high-accuracy `ldlq + actorder`.
+  3. **`configs/all-mxfp8-ldlq.yaml`** (`global` `ldlq` + `actorder: true`, `damp: 0.01`): consistent #1 across both models — especially lifting worst-case tails (`snr_min` `+5.03 dB` on Anima, `+2.91 dB` on Klein 4B; `ms_min` `0.501 → 0.789` / `0.770 → 0.883`).
+- **Rejected (reverted / not shipped)**:
+  1. `act_quant` in sequential GPTAQ: uncorrelated activation quantization noise $\epsilon$ makes `dXXT ≈ -εᵀε` negative-definite, compounding Wiener weight shrinkage across blocks (`var_rat 0.955` on Anima, `0/16` wins on Klein 4B). In sequential LDLQ, `per_block=1` still trails 32-prompt `global` LDLQ by ~`0.9–1.0 dB` on both models regardless of `act_quant`. Follow-up A/B on **Anima NVFP4 (W4A4)** (`blocks.0..27`, `per_block=4`, 16 samples, 1024px) also confirmed `act_quant=on` hurts W4A4 LDLQ under both `actorder=false` (`7.84 → 7.56 dB`, LPIPS `0.2971 → 0.3093`, build `90.2s` / `92.3s`) and `actorder=true` (`8.34 → 7.70 dB`, LPIPS `0.2734 → 0.3005`, build `78.2s` / `82.1s`), because injecting isotropic 4-bit activation quantization noise $\Sigma_\epsilon$ into $H_q = X_q^\top X_q$ corrupts the clean activation subspace and diverges late-block calibration trajectories. By contrast, `actorder=true` (without `act_quant`) improved NVFP4 in both `global 32p` (`8.07 → 8.39 dB`, LPIPS `0.2868 → 0.2814`) and `seq pb=4` (`7.84 → 8.34 dB`, LPIPS `0.2971 → 0.2734`, MS-SSIM `0.7033 → 0.7207`, PatchLP `0.5601 → 0.5379`).
+  2. Loosening `MXFP8.grid_step()` by 12×: allowed `per_block=1` GPTAQ shifts to overfit calibration prompts (`mean_sqnr -2 dB`, test SNR worse than RTN on both models). Reverted to `scale.mean()`.
+  3. `damp=0.10` (helped Anima but hurt Klein 4B → kept default `0.01`), Coordinate Descent (overfit calibration `H`, worse LPIPS & tail at 7× build time), 2-way E8M0 (`+0.000000 dB`), and E8M0 `+1` headroom (`+0.000 dB`).

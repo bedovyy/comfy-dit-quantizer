@@ -1,7 +1,9 @@
-"""MXFP8: 8-bit codes with E8M0 per-32 block scales chosen by the kernel."""
+"""MXFP8: 8-bit E4M3 codes with per-32 E8M0 (power-of-2) block scales."""
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
+from comfy_kitchen.float_utils import roundup, to_blocked
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreMXFP8Layout
 
 from .base import QuantType, UnsupportedError, register
@@ -12,7 +14,7 @@ MAXV = 448.0  # largest E4M3 value
 
 
 def _exponents(amax: torch.Tensor) -> torch.Tensor:
-    """E8M0 exponents covering amax, mirroring comfy_kitchen's eager kernel."""
+    """E8M0 exponents covering amax (RCEIL), mirroring comfy_kitchen's kernel."""
     needed = (amax.float() / MAXV).clamp(min=2.0**-127)
     exp = torch.ceil(torch.log2(needed)).to(torch.int32) + 127
     exp = exp.clamp(0, 254)
@@ -70,13 +72,49 @@ class MXFP8(QuantType):
         s = _scale_of(grid[:, b])
         return (w.float() / s).clamp_(-MAXV, MAXV).to(torch.float8_e4m3fn).float() * s
 
+    def _pack(self, w: torch.Tensor, exp: torch.Tensor, orig_dtype=None) -> QuantizedTensor:
+        """Pack FP32/BF16/FP16 weights directly onto E8M0 block exponents without dtype round-trip."""
+        n, k = w.shape
+        n_pad, k_pad = roundup(n, BLOCK), roundup(k, BLOCK)
+        if (n_pad, k_pad) != (n, k):
+            wp = F.pad(w.float(), (0, k_pad - k, 0, n_pad - n))
+        else:
+            wp = w.float()
+        exp_u8 = exp.to(device=w.device, dtype=torch.uint8)
+        nb = k_pad // BLOCK
+        if exp_u8.shape != (n_pad, nb):
+            exp_pad = torch.zeros((n_pad, nb), device=w.device, dtype=torch.uint8)
+            exp_pad[: exp_u8.shape[0], : exp_u8.shape[1]] = exp_u8
+        else:
+            exp_pad = exp_u8
+        inv = _inv_scale_of(exp_pad)
+        scaled = (wp.reshape(n_pad, nb, BLOCK) * inv.unsqueeze(-1)).clamp_(-MAXV, MAXV)
+        qdata = scaled.reshape(n_pad, k_pad).to(torch.float8_e4m3fn).contiguous()
+        block_scale = to_blocked(exp_pad, flatten=False)
+        if E8M0 is not None:
+            block_scale = block_scale.view(E8M0)
+        params = TensorCoreMXFP8Layout.Params(
+            scale=block_scale,
+            orig_dtype=w.dtype if orig_dtype is None else orig_dtype,
+            orig_shape=(n, k),
+        )
+        return QuantizedTensor(qdata, "TensorCoreMXFP8Layout", params)
+
     def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
-        # Re-quantizing the GPTQ result with ck is exact: its values already sit on
-        # the frozen block grid, so the kernel lands on the same scales and codes.
-        # comfy_kitchen's CUDA MXFP8 kernel only accepts fp16/bf16; bf16's 7-bit
-        # mantissa exceeds E4M3's 3-bit mantissa without overflowing fp32 range.
+        odt = w.dtype if orig_dtype is None else orig_dtype
+        if prepared:
+            if isinstance(scale, dict) and "exp" in scale:
+                return self._pack(w, scale["exp"], orig_dtype=odt)
+            if torch.is_tensor(scale):
+                return self._pack(w, scale, orig_dtype=odt)
+            raise UnsupportedError("mxfp8: prepared=True expects the grid from freeze()")
+        # Pack directly on FP32 weights so we never lose precision through an
+        # intermediate BF16/FP16 cast (and avoid FP16 exponent underflow).
         if w.dtype == torch.float32:
-            w = w.to(orig_dtype if orig_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16)
+            k_pad = roundup(w.shape[1], BLOCK)
+            wp = F.pad(w, (0, k_pad - w.shape[1])) if k_pad != w.shape[1] else w
+            amax = wp.reshape(w.shape[0], k_pad // BLOCK, BLOCK).abs().amax(-1)
+            return self._pack(w, _exponents(amax), orig_dtype=odt)
         q, params = TensorCoreMXFP8Layout.quantize(w)
         if orig_dtype is not None and params.orig_dtype != orig_dtype:
             from dataclasses import replace

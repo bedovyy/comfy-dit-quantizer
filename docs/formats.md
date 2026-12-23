@@ -13,7 +13,7 @@ activation width is what the kernel does with them.
 | `float8_e4m3fn` | `float8_e4m3fn` | 8/8 | amax, mse, percentile | rtn, gptq | FP8 with 3 mantissa bits; the safer of the two FP8s. |
 | `float8_e5m2` | `float8_e5m2` | 8/8 | amax, mse, percentile | rtn, gptq | FP8 with 2 mantissa bits; more range, less precision. |
 | `int8_tensorwise` | `int8_tensorwise` | 8/8 | amax, mse, percentile | rtn, gptq | Rowwise scale plus a 256-wide ConvRot: the fastest thing measured on Anima. |
-| `mxfp8` | `mxfp8` | 8/8 | amax, none | rtn, gptq | MXFP8: 8-bit with a shared exponent per 32 values. |
+| `mxfp8` | `mxfp8` | 8/8 | amax, none | rtn, gptq | MXFP8: FP8 E4M3 with per-32 E8M0 power-of-2 block scales (Blackwell native W8A8). Best with `global` `ldlq` + `actorder: true`. |
 | `nvfp4` | `nvfp4` | 4/4 | amax, mse, percentile | rtn, gptq | NVFP4: 4-bit E2M1 with FP8 scale per 16 values. Defaults to Four-Over-Six (`E4M3_MAX_46=256`) + 126-candidate FP8 Triton scale sweep (100% stock ComfyUI compatible). |
 | `w3a8_int8` | `w3a8_int8` | 3/8 | amax, none | rtn, gptq | 3-bit codes on an 8-level Lloyd-Max codebook, int8 activations. |
 | `asym_w4a8_int8` | `asym_w4a8_int8` | 4/8 | amax, none | rtn, gptq | 4-bit codes on a 16-level codebook, int8 activations. |
@@ -78,6 +78,18 @@ naive `amax_16 / 6 / s` baseline.
 Under `rtn`, `scale: mse` searches 25 clipping ratios (`0.40..1.00`) in L2 space;
 under `ldlq`/`gptq`, it minimizes exact `D_jj`-weighted MSE at zero extra VRAM,
 substantially improving 4-bit fidelity (`+1.09 dB` SNR, `-0.0503` LPIPS on Anima).
+
+`mxfp8` uses RCEIL E8M0 block scales (`2^ceil(log2(amax / 448))`) matching
+`comfy_kitchen` and NVIDIA ModelOpt, packing directly from FP32/BF16/FP16 weights
+without an intermediate dtype cast. Because E4M3 already spans 15 normal binades
+(`[2^-6, 448]`), 2-way E8M0 (`2^k` vs `2^{k-1}`) scale search yields `+0.000 dB`
+on real weights (shifting by `2^-1` preserves every normal E4M3 mantissa grid
+point). Instead, MXFP8's quality is governed by E4M3's 3-bit mantissa ceiling and
+dynamic W8A8 activation quantization: **`global` `ldlq` with `actorder: true`**
+consistently beats RTN and `sequential` (`per_block: 1`) on both Anima 1.2B
+(`+2.26 dB` SNR, `snr_min 3.29 → 8.32 dB`, `-30%` LPIPS) and Flux 2 Klein 4B
+(`+0.89 dB` SNR, `snr_min 5.05 → 7.96 dB`, `-16%` LPIPS) while running
+**1.30×–1.65× faster** than BF16 on Blackwell (see `spec_docs/benchmarks.md`).
 
 ## Reserved names
 
