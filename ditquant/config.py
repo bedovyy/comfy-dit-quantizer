@@ -127,6 +127,20 @@ class ConfigError(ValueError):
     pass
 
 
+def is_slash_regex(pattern: str) -> bool:
+    """Return True when *pattern* uses inline `/regex/` syntax (case-sensitive)."""
+    return len(pattern) >= 3 and pattern.startswith("/") and pattern.endswith("/")
+
+
+def split_rule_pattern(pattern: str, force_regex: bool = False) -> tuple[bool, str]:
+    """Return `(is_regex, body)` for one `rules[].match` entry."""
+    if force_regex:
+        return True, pattern
+    if is_slash_regex(pattern):
+        return True, pattern[1:-1]
+    return False, pattern
+
+
 @dataclass(frozen=True)
 class Rule:
     match: tuple[str, ...]
@@ -419,12 +433,13 @@ def _parse_rule(raw: dict, idx: int, base: Config) -> Rule:
     policy = raw["policy"]
     _check_policy(policy, where)
     regex = bool(raw.get("regex", base.regex))
-    if regex:
-        import re
+    import re
 
-        for pat in match:
+    for pat in match:
+        is_re, body = split_rule_pattern(pat, force_regex=regex)
+        if is_re:
             try:
-                re.compile(pat)
+                re.compile(body)
             except re.error as exc:
                 raise ConfigError(f"{where}.match: bad regex {pat!r}: {exc}") from None
     scale = raw.get("scale")
@@ -516,14 +531,23 @@ def load(path: str | Path) -> Config:
         raise ConfigError(f"{path}: expected .yaml/.yml/.json")
     raw = raw or {}
     # A prompt file named next to the config is meant to be found there, so a
-    # shipped config and its prompt set can travel together.
+    # shipped config and its prompt set can travel together; otherwise check the
+    # repo's `prompts/` directory so configs work regardless of working directory.
     cal = raw.get("calibration") or {}
     prompts = cal.get("prompts")
     if prompts and not Path(prompts).expanduser().is_absolute():
-        beside = path.parent / str(prompts)
-        if beside.is_file():
-            cal["prompts"] = str(beside)
-            raw["calibration"] = cal
+        p_rel = Path(str(prompts))
+        repo_root = Path(__file__).resolve().parent.parent
+        for cand in (
+            path.parent / p_rel,
+            repo_root / p_rel,
+            repo_root / "prompts" / p_rel,
+            repo_root / "prompts" / f"{p_rel}.txt",
+        ):
+            if cand.is_file():
+                cal["prompts"] = str(cand)
+                raw["calibration"] = cal
+                break
     return parse(raw, source=str(path))
 
 

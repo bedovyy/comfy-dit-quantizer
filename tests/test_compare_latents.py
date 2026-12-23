@@ -246,3 +246,188 @@ def test_aggregate_and_pairwise_tail_metrics():
     assert m["px_lpips"]["wins"] == 2 and m["px_lpips"]["mean_delta"] == pytest.approx(-0.05)
     assert m["px_dists"]["wins"] == 1 and m["px_dists"]["mean_delta"] == pytest.approx(-0.015)
     assert m["px_ms_ssim"]["wins"] == 1 and m["px_ms_ssim"]["mean_delta"] == pytest.approx(0.065)
+
+
+def test_run_sample_reports_one_based_steps(monkeypatch):
+    """0-based ComfyUI sampler callbacks (0..7) must be exported as 1-based steps (1..8)."""
+    monkeypatch.setattr(cl.inputs, "empty_latent", lambda model, size: torch.zeros(1, 4, 4, 4))
+
+    def fake_sample(model, pos, neg, latent, steps, seed, callback=None, **kwargs):
+        for i in range(steps):
+            callback(i, None, torch.full((1, 4, 4, 4), float(i)), steps)
+        return torch.full((1, 4, 4, 4), 99.0)
+
+    monkeypatch.setattr(cl.inputs, "sample", fake_sample)
+    sample = {
+        "name": "s0", "prompt": "p", "negative": "", "seed": 1,
+        "steps": 8, "cfg": 1.0, "sampler": "euler", "width": 64, "height": 64,
+    }
+    out = cl.run_sample(None, None, None, sample)
+    assert sorted(out.keys()) == [1, 2, 3, 4, 5, 6, 7, 8]
+    # Final step holds the sampler return value, not the pre-denoise callback tensor.
+    assert float(out[8].mean()) == pytest.approx(99.0)
+    assert float(out[1].mean()) == pytest.approx(0.0)
+
+
+# -- shared content-addressed compare_cache & refcount GC --
+
+
+def test_compare_cache_keys_roundtrip_and_refcounts(tmp_path):
+    from PIL import Image
+    from tools import compare_cache as cc
+
+    sample_a = {
+        "name": "s0", "prompt": "a red fox", "negative": "blurry",
+        "seed": 42, "steps": 8, "cfg": 1.0, "sampler": "euler", "width": 512, "height": 512,
+    }
+    sample_renamed = {**sample_a, "name": "fox-renamed"}
+    sample_seed = {**sample_a, "seed": 43}
+    clip_a = {"path": "/models/clip/qwen_3_06b_base.safetensors", "type": "qwen_image"}
+    clip_bare = {"path": "qwen_3_06b_base.safetensors", "type": "qwen_image"}
+    clip_b = {"path": "qwen_3_4b.safetensors", "type": "flux2"}
+
+    # Renaming the sample or changing CLIP directory keeps the exact same key;
+    # changing seed or CLIP changes the key.
+    k_a = cc.sample_cache_key(sample_a, clip_a)
+    assert k_a == cc.sample_cache_key(sample_renamed, clip_bare)
+    assert k_a != cc.sample_cache_key(sample_seed, clip_a)
+    assert k_a != cc.sample_cache_key(sample_a, clip_b)
+
+    # VAE ID normalizes basename and separates PNGs from latents.
+    v1 = cc.vae_cache_id({"path": "/a/b/qwen_image_vae.safetensors"})
+    v2 = cc.vae_cache_id({"path": "qwen_image_vae.safetensors"})
+    v3 = cc.vae_cache_id({"path": "flux2-vae.safetensors"})
+    assert v1 == v2 and v1 != v3 and cc.vae_cache_id({}) == "novae"
+
+    # Latent save/load: default keeps final step in fp32; keep_all_steps keeps every step.
+    cache_dir = tmp_path / "compare_cache"
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+    steps = {1: torch.ones(1, 4, 8, 8), 8: torch.full((1, 4, 8, 8), 3.25)}
+    rel_lat, _ = cc.save_cached_latents(cache_dir, "aaaa1111bbbb2222", k_a, steps, keep_all_steps=False)
+    loaded_final = cc.load_cached_latents(cache_dir, "aaaa1111bbbb2222", k_a)
+    assert loaded_final is not None and list(loaded_final.keys()) == [8]
+    assert float(loaded_final[8].mean()) == pytest.approx(3.25)
+    # Requesting all steps against a final-only entry misses so caller upgrades it.
+    assert cc.load_cached_latents(
+        cache_dir, "aaaa1111bbbb2222", k_a, need_all_steps=True, expected_steps=2
+    ) is None
+
+    cc.save_cached_latents(cache_dir, "aaaa1111bbbb2222", k_a, steps, keep_all_steps=True)
+    loaded_all = cc.load_cached_latents(
+        cache_dir, "aaaa1111bbbb2222", k_a, need_all_steps=True, expected_steps=2
+    )
+    assert loaded_all is not None and sorted(loaded_all.keys()) == [1, 8]
+
+    # Refcount test: Run 1 uses sample_a (shared); Run 2 uses sample_a + sample_seed.
+    k_b = cc.sample_cache_key(sample_seed, clip_a)
+    rel_lat_b, _ = cc.save_cached_latents(cache_dir, "aaaa1111bbbb2222", k_b, steps)
+    rel_img_a = cc.image_rel_path("aaaa1111bbbb2222", v1, k_a, 8)
+    rel_img_b = cc.image_rel_path("aaaa1111bbbb2222", v1, k_b, 8)
+    for rel in (rel_img_a, rel_img_b):
+        p = cache_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (8, 8), (12, 34, 56)).save(p)
+    cc.update_model_meta(cache_dir, "aaaa1111bbbb2222", name="demo-model", size_bytes=1234)
+
+    (res_dir / "run1.json").write_text(json.dumps({
+        "images_storage": "cache",
+        "images": {"orig": {"s0": [rel_img_a]}},
+        "cache_refs": [rel_lat, rel_img_a],
+    }), encoding="utf-8")
+    (res_dir / "run2.json").write_text(json.dumps({
+        "images_storage": "cache",
+        "images": {"orig": {"s0": [rel_img_a], "s1": [rel_img_b]}},
+        "cache_refs": [rel_lat, rel_img_a, rel_lat_b, rel_img_b],
+    }), encoding="utf-8")
+
+    # Deleting run2 only orphans sample_seed (k_b), keeping sample_a (k_a) shared with run1!
+    prev = cc.preview_delete_orphans(res_dir, cache_dir, ["run2"])
+    assert set(prev["orphan_files"]) == {rel_lat_b, rel_img_b}
+    assert prev["latent_count"] == 1 and prev["image_count"] == 1
+    assert prev["orphan_models"] == []
+
+    # Deleting both runs orphans everything and marks the model unused.
+    prev_both = cc.preview_delete_orphans(res_dir, cache_dir, ["run1", "run2"])
+    assert set(prev_both["orphan_files"]) == {rel_lat, rel_img_a, rel_lat_b, rel_img_b}
+    assert prev_both["orphan_models"] == ["aaaa1111bbbb2222"]
+
+
+def test_compare_latents_full_cache_hit_skips_comfyenv_and_vae(tmp_path, monkeypatch):
+    """When all latents and PNGs exist in --cache-dir, ComfyEnv must never be entered."""
+    from PIL import Image
+    from tools import compare_cache as cc
+
+    from safetensors.torch import save_file
+
+    orig_p = tmp_path / "orig.safetensors"
+    cand_p = tmp_path / "cand.safetensors"
+    save_file({"w": torch.zeros(2, 2)}, str(orig_p))
+    save_file({"w": torch.ones(2, 2)}, str(cand_p))
+    spec_p = tmp_path / "spec.json"
+    sample = {
+        "name": "s0", "prompt": "a red fox", "negative": "",
+        "seed": 1, "steps": 4, "cfg": 1.0, "sampler": "euler", "width": 64, "height": 64,
+    }
+    spec_p.write_text(json.dumps({
+        "clip": {"path": "qwen_3_06b_base.safetensors", "type": "qwen_image"},
+        "vae": {"path": "qwen_image_vae.safetensors"},
+        "samples": [sample],
+    }), encoding="utf-8")
+
+    cache_dir = tmp_path / "compare_cache"
+    clip_spec = {"path": "qwen_3_06b_base.safetensors", "type": "qwen_image"}
+    vae_spec = {"path": "qwen_image_vae.safetensors"}
+    skey = cc.sample_cache_key(sample, clip_spec)
+    vid = cc.vae_cache_id(vae_spec)
+
+    id_orig = cc.model_cache_id(orig_p)
+    id_cand = cc.model_cache_id(cand_p)
+    assert id_orig != id_cand
+    cc.save_cached_latents(cache_dir, id_orig, skey, {4: torch.ones(1, 4, 8, 8)})
+    cc.save_cached_latents(cache_dir, id_cand, skey, {4: torch.full((1, 4, 8, 8), 1.05)})
+    cc.update_model_meta(
+        cache_dir, id_orig, name="orig", size_bytes=orig_p.stat().st_size,
+        sample_timings={skey: {"name": "s0", "sec": 1.25, "warmup": False, "steps": 4}},
+    )
+    cc.update_model_meta(
+        cache_dir, id_cand, name="cand", size_bytes=cand_p.stat().st_size,
+        sample_timings={skey: {"name": "s0", "sec": 0.75, "warmup": False, "steps": 4}},
+    )
+    for mid, color in ((id_orig, (100, 120, 140)), (id_cand, (105, 122, 138))):
+        img_p = cache_dir / cc.image_rel_path(mid, vid, skey, 4)
+        img_p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 64), color).save(img_p)
+
+    # Explode if ComfyEnv is ever constructed — proving 100% cache hit skips ComfyUI + VAE!
+    def _forbid_comfy(*a, **kw):
+        raise AssertionError("ComfyEnv should not be loaded on 100% cache hit")
+
+    monkeypatch.setattr(cl, "ComfyEnv", _forbid_comfy)
+    monkeypatch.setattr(
+        cl,
+        "_build_pixel_metrics_with_fallback",
+        lambda keys, dev: (["px_psnr", "px_cos"], cl.build_pixel_metrics(["px_psnr", "px_cos"], "cpu")),
+    )
+
+    out_json = tmp_path / "run.json"
+    rc = cl.main([
+        str(orig_p), str(cand_p),
+        "--input", str(spec_p),
+        "--comfyui", str(tmp_path / "unused_comfy"),
+        "--cache-dir", str(cache_dir),
+        "--pixels", "final",
+        "--images", "cache",
+        "--json", str(out_json),
+        "-q",
+    ])
+    assert rc == 0
+    res = json.loads(out_json.read_text(encoding="utf-8"))
+    assert res["images_storage"] == "cache"
+    assert res["models"][0]["sha16"] == id_orig
+    assert res["models"][1]["sha16"] == id_cand
+    assert res["timing"]["orig"]["steady_mean_sec"] == pytest.approx(1.25)
+    assert res["timing"]["cand"]["steady_mean_sec"] == pytest.approx(0.75)
+    assert res["timing"]["orig"]["cached"] is True
+    assert len(res["cache_refs"]) == 4  # 2 latents + 2 PNGs
+    assert len(res["pixel_summary"]) == 1 and res["pixel_summary"][0]["px_psnr"] > 20.0

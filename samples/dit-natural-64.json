@@ -1,0 +1,329 @@
+{
+  "steps": 8,
+  "width": 1024,
+  "height": 1024,
+  "cfg": 1,
+  "sampler": "euler",
+  "samples": [
+    {
+      "name": "portrait-00",
+      "prompt": "A sharp natural-light close-up portrait of a middle-aged botanist examining a pressed fern leaf through a silver magnifying glass inside a sunlit timber greenhouse, fine laugh lines around dark brown eyes, faint soil smudges on her thumb, and dewy glass panels softly blurred behind her.",
+      "seed": 100
+    },
+    {
+      "name": "crowd-01",
+      "prompt": "A wide candid photograph of a busy Sunday flower market beneath steel-and-glass arches in Amsterdam, shoppers carrying kraft-paper bouquets of tulips and eucalyptus while vendors arrange galvanized buckets on wet cobblestones glistening under diffused overcast skies.",
+      "seed": 101
+    },
+    {
+      "name": "wildlife-02",
+      "prompt": "A telephoto nature photograph of a snow leopard resting on a jagged granite ledge above a cloud-filled Himalayan valley at sunrise, dense spotted winter coat dusted with frost as golden morning light illuminates its pale grey-green eyes and long curling tail.",
+      "seed": 102
+    },
+    {
+      "name": "arch-03",
+      "prompt": "An atmospheric architectural photograph of a grand circular reading room with tiered oak galleries and green glass desk lamps, soft northern daylight pouring from a ribbed oculus dome onto long curved tables lined with open reference volumes.",
+      "seed": 103
+    },
+    {
+      "name": "text-04",
+      "prompt": "A crisp daytime street photograph of an antique watch repair shopfront painted deep navy blue with sharp cream-gold gilded lettering across the lintel reading \"HOROLOGY & PRECISION CLOCKS · EST. 1928\" above a window displaying brass pendulums.",
+      "seed": 104
+    },
+    {
+      "name": "material-05",
+      "prompt": "A studio macro still life of hand-hammered copper kettles, woven rattan coasters, cracked cinnamon sticks, and star anise arranged on a dark oiled walnut counter, warm directional key light accentuating oxidized metallic highlights and fine wood pores.",
+      "seed": 105
+    },
+    {
+      "name": "lighting-06",
+      "prompt": "A cinematic twilight photograph of a neon-lit gas station standing alone beside a wet desert highway after a thunderstorm, vibrant emerald and coral fluorescent tubes reflecting across wide rain puddles beneath towering indigo anvil clouds.",
+      "seed": 106
+    },
+    {
+      "name": "art-07",
+      "prompt": "A rich watercolor and sepia-ink storybook illustration of a traveling astronomer's wooden caravan parked on a heather moor beneath a swirling aurora sky, warm candlelight glowing from tiny brass lanterns and delicate hand-drawn star charts pinned inside the open door.",
+      "seed": 107
+    },
+    {
+      "name": "portrait-08",
+      "prompt": "An intimate documentary portrait of a retired fisherman repairing a turquoise nylon net on a wooden dock at golden hour, deeply tanned hands looping twine with practiced precision while salt-streaked grey hair blows across his weathered wool sweater.",
+      "seed": 108
+    },
+    {
+      "name": "crowd-09",
+      "prompt": "An energetic wide shot of an outdoor summer jazz concert in a tree-lined city park at dusk, families seated on checkered picnic blankets listening to a brass quintet under warm string lights while twilight turns the skyline deep cobalt behind the oaks.",
+      "seed": 109
+    },
+    {
+      "name": "wildlife-10",
+      "prompt": "A crisp wildlife photograph of a great blue heron standing motionless in mirror-calm golden marsh water at dawn, fine neck plumes ruffled by a gentle breeze as concentric ripples circle its long legs amid silhouetted cattails and rising mist.",
+      "seed": 110
+    },
+    {
+      "name": "arch-11",
+      "prompt": "A clean architectural photograph of a minimalist Japanese concrete tea pavilion floating over a dark basalt reflection pond surrounded by crimson autumn maples, warm cedar interior glowing softly through sliding shoji screens at blue hour.",
+      "seed": 111
+    },
+    {
+      "name": "text-12",
+      "prompt": "A sharp close-up photograph of a linen-bound vinyl record sleeve leaning against a warm brick wall, featuring crisp retro Swiss typography reading \"AUTUMN QUARTET · LIVE IN ZURICH\" in bold vermilion and charcoal letters over geometric diagonal stripes.",
+      "seed": 112
+    },
+    {
+      "name": "material-13",
+      "prompt": "An overhead gastronomic still life of handmade saffron ravioli dusted with coarse semolina flour on a scratched marble pastry slab beside a wooden rolling pin, bruised sage leaves, and a stoneware crock of cracked black peppercorns.",
+      "seed": 113
+    },
+    {
+      "name": "lighting-14",
+      "prompt": "A dramatic sunlit photograph inside an ancient sandstone canyon in Utah where a single narrow shaft of midday sunlight slices vertically through suspended orange dust, illuminating undulating sculpted rock striations in luminous amber and violet shadow.",
+      "seed": 114
+    },
+    {
+      "name": "art-15",
+      "prompt": "A bold impasto oil painting of an old harbor tugboat steaming through icy chop at sunrise, vigorous palette-knife strokes of cadmium orange, slate grey, and seafoam green building thick physical paint texture across visible raw linen weave.",
+      "seed": 115
+    },
+    {
+      "name": "portrait-16",
+      "prompt": "A studio editorial portrait of a young classical dancer pausing by a tall frosted rehearsal window, perspiration glistening faintly along her collarbone as loose strands of braided black hair catch cool silver side light against a pale plaster wall.",
+      "seed": 116
+    },
+    {
+      "name": "crowd-17",
+      "prompt": "A documentary wide view of a bustling morning fish auction inside an industrial harbor warehouse, workers in yellow rubber aprons inspecting glistening silver tuna laid in neat rows on crushed ice while auctioneers gesture beneath harsh overhead lamps.",
+      "seed": 117
+    },
+    {
+      "name": "wildlife-18",
+      "prompt": "A sweeping wide landscape of rugged Dolomite limestone spires piercing a sea of rosy dawn clouds above emerald alpine pastures dotted with weathered timber hay barns and winding white gravel paths.",
+      "seed": 118
+    },
+    {
+      "name": "arch-19",
+      "prompt": "An atmospheric street photograph of a steep cobblestone hillside lane in Lisbon where a bright yellow vintage tram rounds a tight corner beneath overhanging laundry lines, glazed azulejo tile facades, and warm terracotta rooftops.",
+      "seed": 119
+    },
+    {
+      "name": "text-20",
+      "prompt": "A clean photograph of a rustic painted wooden trailhead signpost standing in a pine clearing with crisp routed white letters reading \"SUMMIT RIDGE 4.2 KM · LAKE OVERLOOK 1.8 KM\" pointed toward snowy peaks under clear morning light.",
+      "seed": 120
+    },
+    {
+      "name": "material-21",
+      "prompt": "A detailed macro photograph of an open antique leather sewing box overflowing with mother-of-pearl buttons, tarnished brass thimbles, rolled silk ribbons in muted jewel tones, and fine steel embroidery scissors on raw oak.",
+      "seed": 121
+    },
+    {
+      "name": "lighting-22",
+      "prompt": "An evocative night photograph looking down a rain-drenched subway stairwell from street level, crisp sodium-amber streetlights blending with cool fluorescent platform glow below while droplets cascade down brushed stainless-steel handrails.",
+      "seed": 122
+    },
+    {
+      "name": "art-23",
+      "prompt": "A traditional woodblock print in the shin-hanga style portraying a quiet stone lantern beside snow-laden cedar boughs overlooking a harbor village at dusk, warm glowing paper windows contrasting against deep indigo water and softly falling snow.",
+      "seed": 123
+    },
+    {
+      "name": "portrait-24",
+      "prompt": "A candid medium portrait of a glassblower lifting a glowing molten amber gather from a furnace with a long steel blowpipe, intense orange radiance lighting his safety spectacles, furrowed brow, and sweat-dampened cotton shirt inside a dim workshop.",
+      "seed": 124
+    },
+    {
+      "name": "crowd-25",
+      "prompt": "A rich street-level scene of spectators lining both sides of a narrow mountain village road during a cycling race, blurred riders in vivid jerseys leaning into a hairpin turn as cheering locals wave flags from stone walls.",
+      "seed": 125
+    },
+    {
+      "name": "wildlife-26",
+      "prompt": "A close-up wildlife photograph of a pair of Atlantic puffins standing nose-to-nose on a lichen-crusted cliff edge above misty grey swells, brightly striped orange beaks gripping shimmering sand eels while delicate white cheek feathers catch cool sea spray.",
+      "seed": 126
+    },
+    {
+      "name": "arch-27",
+      "prompt": "A wide interior shot of a restored Art Deco cinema lobby featuring stepped brass chandeliers, geometric black-and-cream terrazzo flooring, fluted walnut ticket booths, and warm amber cove lighting reflecting off polished marble columns.",
+      "seed": 127
+    },
+    {
+      "name": "text-28",
+      "prompt": "A crisp studio product photograph of a kraft-paper roasted coffee bag standing upright beside whole dark espresso beans, featuring sharp embossed lettering reading \"ETHIOPIA YIRGACHEFFE · WASHED LIGHT ROAST\" in clean sans-serif type.",
+      "seed": 128
+    },
+    {
+      "name": "material-29",
+      "prompt": "A high-detail macro study of freshly cut amethyst geode halves resting on dark slate, hundreds of faceted violet quartz crystals catching delicate rim light beside banded agate layers and rough volcanic basalt crust.",
+      "seed": 129
+    },
+    {
+      "name": "lighting-30",
+      "prompt": "A serene winter morning photograph of low silver fog weaving through a birch forest as bright golden sunbeams filter diagonally between pale bark trunks, long crisp blue shadows stretching across sparkling frost-covered ferns.",
+      "seed": 130
+    },
+    {
+      "name": "art-31",
+      "prompt": "A crisp retro screenprint travel poster of a terraced Mediterranean coastal village clinging to ochre cliffs above deep ultramarine waves, stylized white sailboats, bold flat color blocks, slight misregistration texture, and warm paper border.",
+      "seed": 131
+    },
+    {
+      "name": "portrait-32",
+      "prompt": "A warm natural-light portrait of a smiling street baker dusting powdered sugar over warm brioche rolls at an open wooden window, flour clinging to her forearms and rolled denim sleeves as soft morning sun backlights the rising steam.",
+      "seed": 132
+    },
+    {
+      "name": "crowd-33",
+      "prompt": "A lively candid scene inside a vintage bowling alley on a Friday night, players laughing near retro orange fiberglass seating while polished maple lanes reflect glowing turquoise overhead signage and distant crashing white pins.",
+      "seed": 133
+    },
+    {
+      "name": "wildlife-34",
+      "prompt": "A serene landscape photograph of a winding glacial river braided across dark volcanic gravel plains in New Zealand, milky turquoise channels catching golden late-afternoon light beneath snow-capped Southern Alps peaks.",
+      "seed": 134
+    },
+    {
+      "name": "arch-35",
+      "prompt": "An architectural exterior view of an old brick textile mill converted into sunlit artists' lofts along a calm canal, tall multipane industrial steel windows reflecting drifting cumulus clouds and brick chimneys against a crisp blue sky.",
+      "seed": 135
+    },
+    {
+      "name": "text-36",
+      "prompt": "A sharp documentary photograph of a vintage enameled street plaque mounted on a weathered limestone corner in Paris reading \"RUE DES ARCHIVES · 4E ARR.\" in white serif capitals framed by a green-and-navy border.",
+      "seed": 136
+    },
+    {
+      "name": "material-37",
+      "prompt": "A close-up still life of glazed celadon tea bowls, a dark cast-iron tetsubin teapot, and folded raw hemp cloth arranged on a charred cedar tray, delicate crackle patterns in the jade glaze catching soft overcast window light.",
+      "seed": 137
+    },
+    {
+      "name": "lighting-38",
+      "prompt": "A dramatic macro photograph of iridescent soap bubbles drifting above dark damp moss in a shaded garden, swirling bands of magenta, cyan, and gold distorting miniature curved reflections of surrounding pine canopies.",
+      "seed": 138
+    },
+    {
+      "name": "art-39",
+      "prompt": "A detailed pen-and-watercolor architectural fantasy illustration of a vertical cliffside library town connected by brass funiculars and arched stone viaducts, delicate crosshatched ink shadows washed with warm terracotta and cobalt pigments.",
+      "seed": 139
+    },
+    {
+      "name": "portrait-40",
+      "prompt": "A quiet close-up portrait of a calligrapher grinding an inkstick across a dark slate inkstone, slender fingers poised delicately above damp rice paper while natural window light highlights wet ink sheen and neat stacks of bamboo brushes.",
+      "seed": 140
+    },
+    {
+      "name": "crowd-41",
+      "prompt": "A colorful documentary photograph of travelers waiting on a misty rural railway platform in northern India at dawn, steaming clay cups of chai passing from a vendor's tray as warm headlights of an approaching locomotive pierce the fog.",
+      "seed": 141
+    },
+    {
+      "name": "wildlife-42",
+      "prompt": "An intimate macro wildlife shot of a metallic emerald tree frog clinging to a wet elephant-ear leaf during a tropical shower, glistening raindrops clinging to its translucent toes and bright golden eyes with vertical pupils.",
+      "seed": 142
+    },
+    {
+      "name": "arch-43",
+      "prompt": "A sweeping interior photograph of an ancient vaulted stone wine cellar lined with stacked oak barrels and cobwebbed bottles, warm flickering wall lanterns casting long glowing reflections along damp flagstone aisles.",
+      "seed": 143
+    },
+    {
+      "name": "text-44",
+      "prompt": "A crisp photograph of a hand-painted hanging wooden pub sign swaying gently against a cloudy English sky, ornate gold serif text reading \"THE COPPER COMPASS · INN\" beneath an illustrated brass sextant motif.",
+      "seed": 144
+    },
+    {
+      "name": "material-45",
+      "prompt": "An overhead studio photograph of freshly baked flaky croissants, bruised blackberries, honeycomb dripping golden nectar, and a fluted ceramic butter dish laid out on a crumpled oatmeal linen tablecloth in crisp morning sunlight.",
+      "seed": 145
+    },
+    {
+      "name": "lighting-46",
+      "prompt": "A moody interior photograph of late-afternoon sunlight projecting vivid ruby, sapphire, and amber stained-glass rose patterns across worn limestone cathedral steps and carved oak pew ends amid gentle floating dust.",
+      "seed": 146
+    },
+    {
+      "name": "art-47",
+      "prompt": "A luminous anime background-art painting of a deserted coastal train station platform during golden hour, wild green grasses pushing through cracked concrete beside a vending machine glowing softly against an immense cloud-filled ocean sky.",
+      "seed": 147
+    },
+    {
+      "name": "portrait-48",
+      "prompt": "A sharp outdoor portrait of a beekeeper lifting a wooden honeycomb frame from a white cedar hive in a wildflower meadow, lifted mesh veil revealing a warm focused expression as backlit honeybees hover in golden late-day sun.",
+      "seed": 148
+    },
+    {
+      "name": "crowd-49",
+      "prompt": "A wide documentary photograph of a sunlit ice-skating rink in the center of a historic European square surrounded by snow-trimmed gables, skaters carving arcs across scuffed translucent ice as warm café lights twinkle under pale dusk.",
+      "seed": 149
+    },
+    {
+      "name": "wildlife-50",
+      "prompt": "A majestic wildlife photograph of a herd of wild horses galloping across shallow coastal tidal flats at sunset, silver water plumes bursting beneath their hooves while warm orange sky reflections blaze across the wet sand.",
+      "seed": 150
+    },
+    {
+      "name": "arch-51",
+      "prompt": "A crisp modern architectural shot of a soaring timber-and-glass ferry terminal overlooking a misty fjord, exposed laminated spruce trusses echoing the surrounding pine ridges while calm dark water reflects warm interior lights.",
+      "seed": 151
+    },
+    {
+      "name": "text-52",
+      "prompt": "A detailed close-up photograph of an antique brass mechanical departure board in an old train hall displaying crisp white flip-card letters reading \"08:45 · EXPRESS TO MILAN · TRACK 7\" with soft station bokeh behind.",
+      "seed": 152
+    },
+    {
+      "name": "material-53",
+      "prompt": "A rich close-up still life of raw hand-carved luthier violin plates, maple curl shavings, hide-glue jars, and tiny brass finger planes arranged across a sunlit maple workbench showing delicate wood grain ripples.",
+      "seed": 153
+    },
+    {
+      "name": "lighting-54",
+      "prompt": "A dramatic high-contrast photograph looking up through a rain-streaked glass skylight in a dense city courtyard, dark wet steel mullions framing glowing neon reflections and swirling storm clouds lit from below.",
+      "seed": 154
+    },
+    {
+      "name": "art-55",
+      "prompt": "A whimsical handcrafted claymation miniature scene of a tiny hedgehog clockmaker repairing a pocket watch inside a hollowed oak stump workshop filled with miniature brass gears, tiny glass bottles, and warm glowing Edison bulbs.",
+      "seed": 155
+    },
+    {
+      "name": "portrait-56",
+      "prompt": "A candid window-lit portrait of an elderly accordion player seated on a wooden stool inside a narrow courtyard doorway, weathered fingers resting on pearl buttons as soft diffused daylight picks out every stitch of his wool vest.",
+      "seed": 156
+    },
+    {
+      "name": "crowd-57",
+      "prompt": "A vibrant wide-angle photograph of a traditional lantern festival beside a calm river at night, hundreds of glowing warm paper lanterns drifting gently downstream while crowds in dark coats watch from arched stone bridges.",
+      "seed": 157
+    },
+    {
+      "name": "wildlife-58",
+      "prompt": "A dramatic nature landscape of towering red cedar trees veiled in coastal rainforest mist along the Pacific Northwest, emerald sword ferns blanketing mossy fallen logs beside a foaming tannin-tinted mountain creek.",
+      "seed": 158
+    },
+    {
+      "name": "arch-59",
+      "prompt": "A warm sunlight-drenched photograph of a quiet cobbled courtyard in Seville lined with whitewashed arches, cobalt ceramic wall tiles, and fragrant bitter-orange trees heavy with bright fruit beside a trickling marble basin.",
+      "seed": 159
+    },
+    {
+      "name": "text-60",
+      "prompt": "A clean editorial photograph of a vintage mint-green tin first-aid cabinet mounted on a tiled clinic wall, bold crimson enamel lettering reading \"FIRST AID · EMERGENCY SUPPLIES\" framed by worn brass latches.",
+      "seed": 160
+    },
+    {
+      "name": "material-61",
+      "prompt": "A tactile macro photograph of layered puff pastry tarts topped with caramelized pear slices, toasted hazelnuts, and a fine dusting of icing sugar resting on a dark hand-thrown stoneware plate with crispy flaky edges.",
+      "seed": 161
+    },
+    {
+      "name": "lighting-62",
+      "prompt": "An atmospheric night photograph of a lone red lighthouse beam sweeping across dense coastal sea fog, luminous white light cone cutting sharply above dark granite rocks and glowing wet tide-pool reflections.",
+      "seed": 162
+    },
+    {
+      "name": "art-63",
+      "prompt": "An elegant botanical gouache painting on dark indigo cotton paper illustrating night-blooming jasmine vines, pale luna moths, and tiny golden constellations with crisp fine-brush petal highlights and matte opaque brushwork.",
+      "seed": 163
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+# Default calibration prompts for modern DiT text-to-image models (64 prompts, 8 categories x 8).
+# One prompt per line. Blank lines and lines starting with '#' are ignored.
+# Written in rich, multi-clause natural language suited for Flux, Z-Image, Qwen-Image, Lumina2, and SD3.5.
+# Swap presets via `--prompts <file>` or the WebUI Calibration Set selector.
+
+# 1. Close-up portraits, faces, expressions, and intricate hands
+A warm natural-light close-up portrait of a weathered shipwright in his late sixties inspecting a freshly planed cedar plank, fine sawdust resting in the creases around his hazel eyes and silver stubble as his callused fingers trace the curved grain inside a sunlit wooden boathouse.
+An intimate studio portrait of a young ceramicist wiping wet terracotta slip from her cheek with the back of her wrist, stray wisps of dark curly hair framing a candid half-smile while soft window light catches the damp clay on her fingernails and linen apron.
+A tight editorial photograph of an elderly watchmaker peering through a brass loupe clipped to his wire-rimmed glasses, steady weathered hands holding tiny steel tweezers over an exposed mechanical movement laid out on a worn green leather workbench.
+A candid outdoor portrait of a smiling woman in her thirties wearing a chunky mustard knit scarf on a crisp autumn morning, faint breath visible in the cool air as golden low-angle sunlight illuminates individual eyelashes, light freckles across her nose, and windblown auburn hair.
+A documentary close-up of a violinist's hands and profile during rehearsal in a dimly lit conservatory, rosined horsehair gliding across spruce wood while bent knuckles press down on steel strings, warm tungsten stage light catching fine dust motes in the air.
+A dramatic high-detail portrait of a mountaineer pausing near a snowy ridge at dawn, frost clinging to his wool balaclava and eyebrows, wind-chapped cheeks reflecting pale pink alpine light while gloved fingers adjust a scratched aluminum carabiner on his harness.
+A gentle window-lit portrait of a grandmother teaching her young granddaughter to fold origami cranes at a scarred oak kitchen table, both pairs of hands focused on crisp indigo paper creases while afternoon sunbeams stripe the wallpaper behind them.
+A crisp street portrait of a jazz trumpeter catching his breath outside a brick club after a rain shower, beads of water glistening on his dark wool coat and the brass bell of his horn as neon magenta and amber reflections ripple across the wet sidewalk behind him.
+
+# 2. Multi-person interactions, groups, and bustling crowds
+A wide documentary shot of a lively night market in Taipei packed with diners and vendors beneath glowing paper lanterns, wisps of steam rising from iron woks as a cook hands a bowl of noodle soup across a tiled counter to a laughing couple holding paper umbrellas.
+A golden-hour candid photograph of four teenage friends sitting along a weathered stone seawall eating ice cream cones, gulls wheeling overhead against a pastel harbor sky while long shadows stretch behind their sneakers and bicycles leaning on the railing.
+A richly detailed street scene of commuters crossing a rain-slicked Tokyo intersection at dusk under dozens of translucent vinyl umbrellas, glowing storefronts and zebra crosswalk stripes reflecting across the asphalt as red taillights blur in the distance.
+A sunlit courtyard scene of an artisan bakery staff pulling crusty sourdough loaves from a brick deck oven on long wooden peels, flour hanging softly in diagonal shafts of morning light while two apprentices stack cooling racks along the whitewashed wall.
+An atmospheric photograph of a community orchestra rehearsing inside a vaulted historic hall, violin bows angled in unison across music stands lit by warm clip-on lamps while the conductor raises both hands in mid-gesture at the center podium.
+A vibrant festival parade winding down a narrow cobblestone alley in southern Spain, dancers in embroidered crimson dresses swirling past onlookers leaning from wrought-iron balconies draped with terracotta flowerpots under strings of warm bulbs.
+A cozy coffeehouse interior on a snowy afternoon where patrons read hardcover books, sketch in notebooks, and converse across mismatched walnut tables while a barista steams milk behind a copper espresso machine and frost feathers the arched windows.
+An expansive editorial photograph of hikers resting along a grassy mountain pass overlooking jagged misty peaks, colorful technical jackets dotting the rocky trail as two companions unfold a topographic paper map on a flat boulder.
+
+# 3. Animals, wildlife, and natural landscapes
+A telephoto wildlife photograph of a red fox paused mid-stride across a snow-covered pine meadow at sunrise, frost dusting the dark tips of its ears and bushy tail while low amber sunlight casts a crisp blue shadow over untouched powder.
+A dramatic wide-angle landscape of basalt sea stacks rising from churning turquoise surf along the Icelandic coast under brooding storm clouds, a narrow break in the sky pouring silver light across wet black sand and foaming tide pools.
+An ultra-sharp macro wildlife shot of a kingfisher perched on a mossy willow twig above a quiet creek, iridescent cobalt and burnt-orange plumage glistening with water droplets while soft bokeh blurs reed beds in the early morning mist.
+A majestic nature photograph of a snowy owl gliding silently just above frost-rimed tundra grass at twilight, wide barred wings fully extended against a deep indigo mountain horizon with crisp feathers catching the last violet glow.
+A serene landscape of terraced emerald rice paddies curving down a misty valley in northern Vietnam just after dawn, flooded basins mirroring pale peach clouds while narrow earthen footpaths wind past scattered thatched huts and bamboo groves.
+A detailed wildlife portrait of an old silverback gorilla seated among damp ferns in a mountain rainforest, raindrops beaded across dark coarse fur and deep-set amber eyes looking calmly sideways through a veil of rising jungle fog.
+A sweeping desert vista at sunset showing wind-sculpted apricot sand dunes snaking toward distant purple mesas, razor-sharp ripples catching warm raking light on one slope and deep velvety shadow on the opposite face.
+An intimate underwater photograph of a green sea turtle swimming gracefully above a sunlit coral reef, caustic light ribbons dancing across its patterned olive shell while tiny golden anthias fish scatter through clear cyan water.
+
+# 4. Architecture, urban environments, and detailed interiors
+An architectural photograph of a sunlit Scandinavian library atrium built from pale ash timber and sweeping concrete curves, multi-story bookshelves wrapping around a spiral staircase while skylights wash reading tables in crisp diffused daylight.
+A richly atmospheric photograph of an old Venetian canal at blue hour, crumbling ochre plaster facades and peeling green wooden shutters reflecting in rippling dark water beside moored gondolas and warm glowing wall sconces.
+A wide interior view of an abandoned Victorian botanical conservatory with towering rusted iron arches and missing glass panes, wild ivy and giant monstera leaves spilling across cracked checkerboard marble tiles in hazy golden shafts of sun.
+A clean modern architectural shot of a cantilevered glass and board-formed concrete house perched above a misty redwood canyon at twilight, warm interior wood ceilings glowing softly against the cool slate-blue forest outside.
+An intricate street-level view of a narrow Kyoto alleyway after dusk, dark cedar machiya townhouses lined with glowing paper noren curtains, damp flagstone paving stones, and potted Japanese maples framing a distant pagoda silhouette.
+A bustling grand train station concourse photographed from an upper balcony, monumental arched windows pouring dramatic diagonal rays of sunlight through subtle morning haze onto polished terrazzo floors and tiny rushing travelers below.
+An evocative interior photograph of a cluttered antique bookshop with floor-to-ceiling mahogany shelves, rolling wooden ladders, stacked leather volumes on Persian rugs, and brass banker lamps casting pools of emerald-tinted light.
+A stark geometric photograph of a brutalist concrete museum facade under harsh midday sun, deep triangular shadow wedges cutting across textured raw concrete walls and narrow recessed windows overlooking a minimalist gravel courtyard.
+
+# 5. Legible text, signage, typography, and graphic details
+A crisp street-level photograph of a vintage neon bakery sign reading "GOLDEN CRUST BAKERY" in glowing warm amber and turquoise glass tubes mounted against weathered red brick above a display window full of braided pastries at dusk.
+A clean overhead flat-lay photograph of an open artisan coffee menu printed on thick cream cotton paper with dark serif headings reading "SINGLE ORIGIN POUR OVER" and neat price columns beside a ceramic cup of latte art and a brass spoon.
+A detailed photograph of a weathered enamelled railway station sign mounted on a painted steel post reading "PLATFORM 4 — NORTHBOUND EXPRESS" in bold white sans-serif lettering on deep navy blue, chipped slightly at the bolt holes with autumn trees blurred behind.
+A sunlit storefront photograph of a charming Parisian bookshop whose dark forest-green wooden fascia bears hand-painted gold leaf lettering reading "LIBRAIRIE DU MATIN" above crates of paperback novels and striped canvas awnings.
+A close-up product shot of an apothecary amber glass bottle resting on pale travertine stone, featuring a minimalist textured cream label printed clearly with "CEDAR & BERGAMOT" in sharp black capitals beside fresh eucalyptus sprigs.
+A bright daytime photograph of a classic movie theater marquee protruding over a downtown avenue, backlit plastic letters spelling out "MIDNIGHT CINEMA FESTIVAL" framed by rows of warm incandescent bulbs against a clear blue sky.
+A high-resolution studio shot of a neatly arranged wooden chalkboard menu outside a coastal seafood shack with crisp hand-lettered white chalk text reading "FRESH CATCH TODAY — CLAM CHOWDER & GRILLED TROUT" bordered by simple drawn wave motifs.
+A sharp documentary photograph of a vintage brass plaque bolted to a weathered granite bridge pillar inscribed in engraved capital letters "BUILT 1894 · OLD HARBOR CROSSING", green verdigris settling in the carved grooves under soft overcast light.
+
+# 6. Materials, micro-textures, food, and still-life surfaces
+A studio macro still life of freshly forged Damascus steel chef knives resting on a charred cedar cutting board beside flaky sea salt crystals, halved Meyer lemons, and coarse woven linen, crisp side lighting revealing swirling folded steel layers.
+An intricate close-up photograph of hand-blown Venetian glass goblets in cobalt, amber, and emerald lined up along a sunlit stone sill, overlapping colored caustics and bright specular highlights projecting sharply across pale plaster behind them.
+A richly textured overhead food photograph of a rustic cast-iron skillet filled with blistered wood-fired sourdough pizza topped with torn buffalo mozzarella, charred basil leaves, glistening olive oil, and cracked black pepper on a dark slate table.
+A detailed still life of vintage brass astronomy instruments, a leather-bound star atlas, and a tarnished copper astrolabe arranged beside dried lavender on dark crushed velvet, soft window light picking up fine hairline scratches and oxidized patina.
+A crisp macro photograph of overlapping autumn maple leaves coated in morning hoarfrost resting on wet dark slate, translucent ice crystals tracing every serrated edge and crimson vein against a shallow blurred forest floor.
+A luxury watchmaker's macro study of an intricate tourbillon wristwatch lying on raw unbleached silk, polished blued-steel screws, brushed titanium bevels, and sapphire crystal reflections rendered with tack-sharp precision.
+An artisanal textile close-up showing folded stacks of hand-dyed indigo wool, raw undyed linen, and gold-embroidered brocade laid out on a sunlit weaver's bench with wooden shuttles and spools of twisted cotton thread.
+A tactile studio still life of freshly picked heirloom tomatoes, figs split open to reveal ruby seeds, a wedge of aged crumbly Parmesan, and crusty country bread arranged in a shallow stoneware bowl under directional chiaroscuro lighting.
+
+# 7. Complex lighting, reflections, shadows, and atmospheric effects
+A cinematic rain-soaked night photograph looking through a steamed café window streaked with glowing droplets, blurred amber streetlamps and crimson brake lights refracting through the water while a warm tungsten pendant lamp reflects faintly on the inside glass.
+A dramatic chiaroscuro architectural shot of afternoon sun streaming through ornate Moroccan mashrabiya lattice screens, projecting razor-sharp geometric lace patterns across cool cobalt zellige tiles and a shallow central courtyard fountain.
+A serene dawn photograph of a glassy alpine lake reflecting snow-dusted granite peaks with near-perfect mirror symmetry, broken only by delicate concentric ripples radiating from a lone wooden rowboat tied to a weathered cedar pier.
+A moody cyber-noir alleyway illuminated by volumetric fog drifting through twin beams of cyan and hot-pink neon signage, puddles of motor oil and rainwater casting iridescent rainbow reflections across wet corrugated metal doors.
+A luminous backlit photograph of translucent sea waves curling just before breaking at golden hour, bright turquoise sunlight glowing right through the thin crest as white spray explodes into sparkling backlit mist droplets.
+A theatrical studio photograph of a crystal prism resting on a matte white plinth splitting a single narrow beam of sunlight into a vivid rainbow spectrum fanning across a textured plaster wall alongside crisp double shadows.
+An evocative twilight photograph of warm firelight spilling from a rustic log cabin's paned windows onto deep snowdrifts outside, glowing golden-orange squares contrasting vividly against the cold cobalt dusk and pale rising chimney smoke.
+A delicate early-morning photograph of dewdrops strung like microscopic glass beads across an orb-weaver spiderweb suspended between dry meadow grasses, golden sunrise bokeh spheres floating behind each glowing water sphere.
+
+# 8. Non-photographic illustration, painting, and graphic art styles
+A lush Studio-style gouache and watercolor storybook illustration of a clockwork airship moored beside a hillside windmill village above billowing cumulus clouds, visible cold-press paper grain, soft ink outlines, and warm sunlit pastel washes.
+An expressive impasto oil painting of stormy Atlantic waves crashing against a solitary stone lighthouse at dusk, thick palette-knife ridges of Prussian blue, ochre, and titanium white catching directional canvas texture and glowing lantern light.
+A traditional Japanese ukiyo-e woodblock print depicting travelers in straw raincoats crossing an arched wooden bridge over a misty carp river beneath weeping willow boughs, crisp sumi ink keylines, flat mineral pigments, and subtle bokashi sky gradients.
+A crisp mid-century editorial vector poster illustration of a retro streamlined locomotive speeding through terraced red-rock canyons under a stylized cream sun, bold geometric shapes, clean limited screenprint colors, and fine halftone grain.
+A richly detailed fantasy ink-and-wash concept illustration of a floating citadel carved into an ancient mossy cliffside connected by rope bridges and cascading waterfalls, fine crosshatched stonework tinted with luminous teal and amber watercolor glazes.
+A vibrant modern cel-shaded anime key visual of a young courier standing on a sunlit rooftop overlooking a sprawling coastal terraced town, wind billowing her white shirt and messenger bag straps against towering summer thunderheads.
+A tactile stop-motion miniature diorama crafted from felted wool, balsa wood, and tiny glowing LEDs depicting a cozy badger's underground study packed with miniature books, brass teapots, and knitted rugs lit with shallow macro depth of field.
+An intricate Art Nouveau decorative lithograph portraying a serene botanical spirit framed by swirling gold-foil iris stems, crescent moons, and flowing emerald drapery with elegant sinuous black contour lines and muted sage-and-ochre flat tones.

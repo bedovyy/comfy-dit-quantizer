@@ -1,0 +1,255 @@
+/**
+ * Shared application state, pure formatting utilities, DOM helpers, and
+ * cross-module hook registry (avoids circular imports between feature modules).
+ */
+
+export const $ = (id) => document.getElementById(id);
+
+export const state = {
+  env: null,
+  schema: null,
+  view: "quantize",
+  running: false,
+  runningKind: null, // "quantize" | "compare"
+  models: [],
+  clips: [],
+  vaes: [],
+  prompts: [],
+  activePromptFile: "default-64.txt",
+  promptDirty: false,
+  qSelectedModel: "",
+  modelLayers: null,
+  layerCache: new Map(),
+  qLastBuild: null,
+  qRightTab: "editor", // "editor" | "prompts" | "output"
+  qCfgMode: "gui",     // "gui" | "raw"
+  cmpCandidates: [],
+  cmpCustomSelected: null, // Set<string> when selection order === "custom", else null
+  cmpModelHints: null,
+  cmpRightTab: "editor",
+  cmpSpecMode: "gui",  // "gui" | "raw"
+  sampleSpec: null,
+  sampleDirty: false,
+  sampleParseErr: null,
+  cfgInfo: null,
+  cfgObj: null,
+  cfgDirty: false,
+  cfgDumpPending: false,
+  runs: [],
+  checkedRuns: new Set(),
+  runCache: new Map(),
+  selectRunSeq: 0,
+  abLoadSeq: 0,
+  selectedRun: null,
+  selectedResult: null,
+  lastRunCmd: "",
+  lastLogTail: [],
+  cmpLastFinishedRun: null,
+  ab: {
+    view: "overview", // "overview" | "compare"
+    mode: "split",    // "split" | "side" | "diff"
+    fullscreen: false,
+    fitMode: true,
+    scale: 1.0,       // true 1:1 natural pixel ratio
+    panX: 0,
+    panY: 0,
+    spaceDown: false,
+    panning: false,
+    panStartX: 0,
+    panStartY: 0,
+    panOrigX: 0,
+    panOrigY: 0,
+    splitPct: 50,
+    sample: "",
+    modelA: "",
+    modelB: "",
+    step: null,
+    dragging: false,
+  },
+};
+
+/**
+ * Cross-module callbacks registered once during `main.js` boot so feature
+ * modules (`quantize.js`, `compare.js`, `results.js`, `jobs.js`, `modals.js`)
+ * stay cleanly decoupled.
+ */
+export const hooks = {
+  showView: () => {},
+  showQuantizeRightTab: () => {},
+  showCompareRightTab: () => {},
+  updateQuantizeUI: () => {},
+  updateCompareUI: () => {},
+  loadModels: async () => {},
+  loadCompareRuns: async () => {},
+  selectCompareRun: async () => {},
+  refreshHessiansBadge: async () => {},
+  openHessianModal: async () => {},
+  refreshCompareCacheBadge: async () => {},
+  openCompareCacheModal: async () => {},
+  checkHessianCache: () => {},
+};
+
+// ---------------------------------------------------------------------------
+// Formatting & parsing helpers
+// ---------------------------------------------------------------------------
+export const esc = (s) =>
+  String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+export const isNil = (v) => v === null || v === undefined || !Number.isFinite(Number(v));
+export const fix = (v, d = 2) => (isNil(v) ? "–" : Number(v).toFixed(d));
+export const sci = (v) => (isNil(v) ? "–" : Number(v).toExponential(2).replace(/e([+-])(\d)$/, "e$10$2"));
+
+export function fmtDur(sec) {
+  if (isNil(sec) || sec < 0) return "–";
+  const s = Math.round(Number(sec));
+  if (s < 60) return `${Number(sec).toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m < 60) return `${m}m ${String(r).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+export function fmtGiB(bytes) {
+  if (isNil(bytes) || bytes <= 0) return "–";
+  return `${(Number(bytes) / (1024 ** 3)).toFixed(2)} GiB`;
+}
+
+export function fmtBytes(bytes) {
+  const b = Number(bytes || 0);
+  if (!Number.isFinite(b) || b <= 0) return "0 B";
+  if (b >= 1024 ** 3) return `${(b / (1024 ** 3)).toFixed(2)} GiB`;
+  if (b >= 1024 ** 2) return `${(b / (1024 ** 2)).toFixed(1)} MiB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KiB`;
+  return `${b} B`;
+}
+
+export function stepOf(filename) {
+  const m = /s(\d+)\.png$/i.exec(String(filename || ""));
+  return m ? Number(m[1]) : -1;
+}
+
+// ---------------------------------------------------------------------------
+// Shared DOM helpers
+// ---------------------------------------------------------------------------
+export function fillSelectOptions(sel, items, { keepFirst = false, preserveValue = true } = {}) {
+  const prev = preserveValue ? sel.value : "";
+  const prevMulti = preserveValue && sel.multiple
+    ? new Set([...sel.selectedOptions].map((o) => o.value))
+    : null;
+  const first = keepFirst ? sel.querySelector("option:first-child") : null;
+  sel.innerHTML = "";
+  if (first) sel.appendChild(first);
+  for (const it of items || []) {
+    const o = document.createElement("option");
+    if (it && typeof it === "object") {
+      o.value = it.path ?? it.value ?? "";
+      o.textContent = it.name ?? it.label ?? o.value;
+      if (it.path) o.title = it.path;
+    } else {
+      o.value = o.textContent = String(it);
+    }
+    if (prevMulti && prevMulti.has(o.value)) o.selected = true;
+    sel.appendChild(o);
+  }
+  if (!sel.multiple && preserveValue && prev && [...sel.options].some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+export function fillNamedFileSelect(sel, items, currentVal, emptyLabel = "(none)") {
+  const val = String(currentVal || "").trim();
+  sel.innerHTML = "";
+  const opt0 = document.createElement("option");
+  opt0.value = "";
+  opt0.textContent = emptyLabel;
+  sel.appendChild(opt0);
+
+  const names = new Set();
+  for (const it of items || []) {
+    const n = (it && typeof it === "object") ? it.name : String(it);
+    if (!n || names.has(n)) continue;
+    names.add(n);
+    const o = document.createElement("option");
+    o.value = n;
+    o.textContent = n;
+    if (it && it.path) o.title = it.path;
+    sel.appendChild(o);
+  }
+  if (val && !names.has(val)) {
+    const custom = document.createElement("option");
+    custom.value = val;
+    custom.textContent = `${val} (custom)`;
+    sel.insertBefore(custom, sel.children[1] || null);
+  }
+  sel.value = val;
+}
+
+export function renderPreflight(box, errs, warns, okText) {
+  if (errs.length) {
+    box.className = "preflight err";
+    box.innerHTML = `<strong>Pre-flight check (${errs.length} issue${errs.length > 1 ? "s" : ""})</strong><ul>` +
+      errs.map((e) => `<li>${esc(e)}</li>`).join("") + "</ul>";
+  } else if (warns.length) {
+    box.className = "preflight warn";
+    box.innerHTML = `<strong>Ready with note${warns.length > 1 ? "s" : ""}</strong><ul>` +
+      warns.map((w) => `<li>${esc(w)}</li>`).join("") + "</ul>";
+  } else {
+    box.className = "preflight ok";
+    box.innerHTML = `<strong>✓ ${esc(okText)}</strong>`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Console output helpers
+// ---------------------------------------------------------------------------
+const stickMap = { quantize: true, compare: true };
+
+export function bindConsoleScroll(el, key) {
+  el.addEventListener("scroll", () => {
+    stickMap[key] = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  });
+}
+
+export function appendLog(kind, text, cls = "") {
+  const box = kind === "compare" ? $("cmpConsole") : $("console");
+  const div = document.createElement("div");
+  let lineCls = cls;
+  if (!lineCls) {
+    if (/^(error:|traceback|.*Error:)/i.test(text)) lineCls = "err";
+    else if (/^(warning:|note:)/i.test(text)) lineCls = "warn";
+  }
+  div.className = "ln " + lineCls;
+  div.textContent = text;
+  box.appendChild(div);
+  if (box.childElementCount > 3000) box.removeChild(box.firstChild);
+  if (stickMap[kind]) box.scrollTop = box.scrollHeight;
+}
+
+/**
+ * Copy text to clipboard (modern Clipboard API with execCommand fallback for HTTP localhost).
+ * Returns true if copied directly, false if caller should show manual copy fallback modal.
+ */
+export async function copyTextToClipboard(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch (_) {
+    return false;
+  }
+}

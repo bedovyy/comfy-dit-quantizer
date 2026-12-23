@@ -225,8 +225,8 @@ refuses a non-empty `global.hessian_dir` because sequential never reuses bundles
 > for examples. Common calibration flags can override a config for one run:
 >
 > ```bash
-> python quantize.py my.yaml model.safetensors out.safetensors \
->     --mode global --calib-steps 4 --hessian-dir hessians/
+> python main.py quantize my.yaml model.safetensors out.safetensors \
+>     --mode global --calib-steps 4 --hessian-dir output/hessians/
 > ```
 
 ## The bundle cache
@@ -238,12 +238,12 @@ run looks for the bundle its settings name:
 
 ```bash
 # first run: nothing matches, so it measures and keeps the bundle
-python quantize.py w4a4.yaml model.safetensors out-w4a4.safetensors \
-    --hessian-dir hessians/
+python main.py quantize w4a4.yaml model.safetensors out-w4a4.safetensors \
+    --hessian-dir output/hessians/
 
 # later runs: same model, same calibration settings, no re-measurement
-python quantize.py w4a8.yaml model.safetensors out-asym_w4a8_int8.safetensors \
-    --hessian-dir hessians/
+python main.py quantize w4a8.yaml model.safetensors out-asym_w4a8_int8.safetensors \
+    --hessian-dir output/hessians/
 ```
 
 The second run reads the file the first one wrote, because nothing that changes
@@ -309,7 +309,7 @@ for GPTQ) derived directly from the Cholesky state at zero extra `[K, K]` VRAM.
 Measuring without quantizing is the same command:
 
 ```bash
-python quantize.py w4a4.yaml model.safetensors --calibrate-only --hessian-dir hessians/
+python main.py quantize w4a4.yaml model.safetensors --calibrate-only --hessian-dir output/hessians/
 ```
 
 `--calibrate-only` needs `global.hessian_dir` (or `--hessian-dir`) and writes

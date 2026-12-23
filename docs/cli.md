@@ -1,7 +1,10 @@
 # Command line
 
 ```
-quantize.py [CONFIG] SRC... DST [options]
+python main.py quantize [CONFIG] SRC... DST [options]
+# Also available as `python -m ditquant quantize ...` or `ditquant quantize ...`
+# Other subcommands: `webui` (alias `server`), `compare`, `compare-weights`, `compare-images`,
+# `contact-sheet`, `inspect-bundle`, `fetch-captions`, `check-load`, `time-inference`, `profile`.
 ```
 
 The config comes first and is optional. Everything after it is positional: one
@@ -46,7 +49,7 @@ model on real prompts and records the second moment of each linear layer's input
 | `--compute-dtype {auto,fp32,bf16}` | compute precision for FP32 layers/models and Hessian math (overrides `calibration.compute_dtype`). `auto` (default) preserves FP32 checkpoints and layers while using fast FP32 Cholesky with FP64 fallback for BF16/FP16 layers; `bf16` downcasts FP32 models/layers with a warning. |
 | `--hessian-dir DIR` | directory of bundles: reuse the base bundle this run's calibration settings name (and its overlay for layers the config names past the base set), measure what is missing. Overrides `calibration.global.hessian_dir`. |
 | `-g, --calibration-groups N` | split calibration into N passes (overrides `calibration.global.groups`). Default is automatic when the Hessians fit in neither VRAM nor RAM. |
-| `--prompts FILE` | calibration prompts: a text file, one per line. Blank lines and `#` comments are skipped. |
+| `--prompts FILE` | calibration prompts: a text file (or preset name under `prompts/`, default `prompts/default-64.txt`), one per line. Blank lines and `#` comments are skipped. |
 | `--calib-steps N` | sampling steps used during calibration. |
 | `--calib-resolution N` | calibration resolution in pixels. |
 | `--comfyui DIR` | ComfyUI checkout for this run. Sets `COMFYUI_PATH`, which the calibration, the tools and the WebUI all read. |
@@ -114,28 +117,28 @@ progress as one-line `PROGRESS {...}` JSON, which the WebUI follows.
 
 ```bash
 # int8 with a rotation, everything else left alone
-python quantize.py --policy int8_tensorwise model.safetensors out.safetensors
+python main.py quantize --policy int8_tensorwise model.safetensors out.safetensors
 
 # LDLQ on a preset: one global calibration pass, then the quantization
-python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
+python main.py quantize configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
 
 # the same, block by block, with two prompts per block
-python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors \
+python main.py quantize configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors \
     --mode sequential --per-block 2
 
 # keep the Hessians, then reuse them across builds
-python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors \
-    --calibrate-only --hessian-dir hessians/
-python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors \
-    --hessian-dir hessians/
+python main.py quantize configs/all-int8-convrot-ldlq.yaml model.safetensors \
+    --calibrate-only --hessian-dir output/hessians/
+python main.py quantize configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors \
+    --hessian-dir output/hessians/
 
 # which models ComfyUI can see, with their absolute paths
-python quantize.py --dump-paths
+python main.py quantize --dump-paths
 
 # fail a batch job on a quality floor
-python quantize.py configs/anima-turbo.yaml model.safetensors out.safetensors \
+python main.py quantize configs/anima-turbo.yaml model.safetensors out.safetensors \
     --fail-under sqnr=32 --metrics-json out.json
 
 # see what the config actually resolves to, without loading a model
-python quantize.py configs/anima-turbo.yaml --validate-only
+python main.py quantize configs/anima-turbo.yaml --validate-only
 ```

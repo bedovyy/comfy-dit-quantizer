@@ -27,11 +27,14 @@ single-line PROGRESS / PIXELS JSON instead.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import gc
 import json
 import math
 import os
+import random
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -54,6 +57,7 @@ from tools._pixel_metrics import (  # noqa: E402
     build_engine_with_fallback,
     tensor_to_uint8_hwc,
 )
+from tools import compare_cache as cc  # noqa: E402
 from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 
 METRICS = ("mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outlier_pct")
@@ -120,7 +124,7 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
         samples.append({
             "name": str(raw.get("name") or f"s{i}"),
             "prompt": str(raw["prompt"]),
-            "negative": str(raw.get("negative", "")),
+            "negative": str(raw.get("negative", spec.get("negative", ""))),
             "seed": int(raw.get("seed", i)),
             "steps": int(raw.get("steps", spec.get("steps", 8))),
             "cfg": float(raw.get("cfg", spec.get("cfg", 1.0))),
@@ -129,6 +133,39 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
             "height": int(raw.get("height", spec.get("height", 512))),
         })
     return spec, samples
+
+
+def select_samples(
+    samples: list[dict],
+    max_samples: int | None = None,
+    order: str = "sequential",
+    seed: int = 0,
+    only_names: list[str] | None = None,
+) -> list[dict]:
+    """Select samples by explicit names, or slice to at most *max_samples*."""
+    if only_names:
+        wanted = [n.strip() for n in only_names if n.strip()]
+        by_name = {s["name"]: s for s in samples}
+        missing = [n for n in wanted if n not in by_name]
+        if missing:
+            raise SystemExit(
+                f"--samples: unknown sample name(s): {', '.join(missing[:5])}"
+                + (" ..." if len(missing) > 5 else "")
+            )
+        seen: set[str] = set()
+        picked: list[dict] = []
+        for n in wanted:
+            if n not in seen:
+                seen.add(n)
+                picked.append(by_name[n])
+        if not picked:
+            raise SystemExit("--samples: no samples selected")
+        return picked
+    if max_samples is None or max_samples <= 0 or max_samples >= len(samples):
+        return list(samples)
+    if order == "random":
+        return random.Random(seed).sample(list(samples), max_samples)
+    return list(samples[:max_samples])
 
 
 def check_leak(samples: list[dict], calib_path: str) -> None:
@@ -206,7 +243,9 @@ def run_sample(model, positive, negative, s: dict, bars=None) -> dict[int, torch
     steps_dev: dict[int, torch.Tensor] = {}
 
     def callback(step, x0, x, total):
-        steps_dev[int(step)] = x.detach().clone()
+        # ComfyUI's sampler callback passes 0-based indices (0..steps-1);
+        # record 1-based step numbers (1..steps) so 8 steps ends at step 8.
+        steps_dev[int(step) + 1] = x.detach().clone()
         if bars is not None:
             bars.callback(step, x0, x, total)
 
@@ -562,9 +601,16 @@ def main(argv=None) -> int:
     ap.add_argument("quant", nargs="+", help="models to compare against the reference")
     ap.add_argument("--input", required=True, metavar="FILE", help="sample spec JSON")
     ap.add_argument("--comfyui", required=True, help="ComfyUI checkout to import")
+    ap.add_argument("--clip", metavar="FILE", help="override CLIP / text encoder filename or path")
+    ap.add_argument("--clip-type", metavar="TYPE", help="override ComfyUI CLIP type (e.g. qwen_image, flux2)")
+    ap.add_argument("--vae", metavar="FILE", help="override VAE filename or path")
     ap.add_argument("--json", metavar="FILE", help="also write the result table to this file")
     ap.add_argument("--force", action="store_true", help="overwrite an existing result file")
-    ap.add_argument("--images", metavar="DIR", help="decode latents to PNG here (needs 'vae')")
+    ap.add_argument(
+        "--images",
+        metavar="DIR",
+        help="decode latents to PNG here (needs 'vae'; pass 'cache' with --cache-dir to store in shared cache)",
+    )
     ap.add_argument(
         "--images-steps",
         choices=("auto", "final", "all"),
@@ -580,14 +626,42 @@ def main(argv=None) -> int:
     )
     add_sampling_overrides(ap)
     ap.add_argument(
+        "--max-samples",
+        type=int,
+        default=None,
+        metavar="N",
+        help="run only the first N (or N randomly chosen) samples from the input spec",
+    )
+    ap.add_argument(
+        "--sample-order",
+        choices=("sequential", "random"),
+        default="sequential",
+        help="how --max-samples selects from the spec (default: sequential; random uses --seed or 0)",
+    )
+    ap.add_argument(
+        "--samples",
+        metavar="NAMES",
+        help="comma-separated sample names to run from the spec (overrides --max-samples/--sample-order)",
+    )
+    ap.add_argument(
         "--calib-prompts",
         metavar="FILE",
         help="warn when an eval prompt also appears in this calibration set",
     )
     ap.add_argument(
+        "--cache-dir",
+        metavar="DIR",
+        help="shared content-addressed per-model cache directory (reuses latents & PNGs across runs)",
+    )
+    ap.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="bypass reading existing --cache-dir entries and re-sample / re-decode fresh",
+    )
+    ap.add_argument(
         "--latents",
         metavar="FILE",
-        help="cache the sampled latents here; reuse them when the file exists",
+        help="legacy single-file latent cache; reuse sampled tensors when the file exists",
     )
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)
@@ -598,7 +672,16 @@ def main(argv=None) -> int:
     if dest is not None:
         ensure_writable(dest, args.force)
 
-    spec, samples = load_spec(args.input)
+    spec, all_samples = load_spec(args.input)
+    seed_val = getattr(args, "seed", None)
+    only_names = [s.strip() for s in args.samples.split(",") if s.strip()] if args.samples else None
+    samples = select_samples(
+        all_samples,
+        max_samples=args.max_samples,
+        order=args.sample_order,
+        seed=int(seed_val) if seed_val is not None else 0,
+        only_names=only_names,
+    )
     samples = apply_overrides(samples, args)
     if args.calib_prompts:
         check_leak(samples, args.calib_prompts)
@@ -607,24 +690,83 @@ def main(argv=None) -> int:
     if len(set(names)) != len(names):
         raise SystemExit("model names collide; rename the files")
 
-    # A spec may leave these out: the checkpoint records which encoder and VAE
-    # built it, and inheriting them is what keeps a comparison honest.
+    # Precedence: CLI flags > sample spec JSON > quantized checkpoint metadata.
     inherited_clip, inherited_vae = inherited_model_facts(models)
-    clip_spec = spec.get("clip") or inherited_clip
-    vae_spec = spec.get("vae") or inherited_vae
+    clip_spec = dict(spec.get("clip") or inherited_clip or {})
+    if args.clip:
+        clip_spec["path"] = args.clip
+    if args.clip_type:
+        clip_spec["type"] = args.clip_type
+    vae_spec = dict(spec.get("vae") or inherited_vae or {})
+    if args.vae:
+        vae_spec["path"] = args.vae
     if (args.images or args.pixels != "none") and not vae_spec.get("path"):
         flag = "--images" if args.images else "--pixels"
         raise SystemExit(
-            f"{flag} needs a VAE: name one in the input file, or point at a "
+            f"{flag} needs a VAE: pass --vae, set one in the input file, or point at a "
             "checkpoint whose metadata records it"
         )
 
+    cache_dir = Path(args.cache_dir).expanduser().resolve() if args.cache_dir else None
+    use_cache_read = cache_dir is not None and not args.no_cache
+    images_in_cache = bool(args.images and str(args.images).strip().lower() == "cache")
+    if images_in_cache and cache_dir is None:
+        raise SystemExit("--images cache requires --cache-dir")
+
     log = (lambda *a: None) if args.quiet else progress.write
+    images_steps = (
+        ("all" if args.pixels == "all" else "final")
+        if args.images_steps == "auto"
+        else args.images_steps
+    )
+    need_all_steps = args.pixels == "all" or (bool(args.images) and images_steps == "all")
+
+    def _file_size(p: str) -> int | None:
+        try:
+            return Path(p).stat().st_size if Path(p).is_file() else None
+        except OSError:
+            return None
+
+    model_ids: dict[str, str] = {}
+    sample_keys: dict[str, str] = {}
+    vae_id = cc.vae_cache_id(vae_spec)
+    cache_refs: set[str] = set()
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        for name, path in models:
+            model_ids[name] = cc.model_cache_id(path)
+        for s in samples:
+            sample_keys[s["name"]] = cc.sample_cache_key(s, clip_spec)
+
     captured: dict[tuple[str, str], dict[int, torch.Tensor]] = {}
     if args.latents and Path(args.latents).is_file():
         # Sampling is the expensive half; a second pass over the same latents
         # with different metrics should not repeat it.
         captured.update(torch.load(args.latents, map_location="cpu", weights_only=False))
+
+    if use_cache_read and cache_dir is not None:
+        for name, _ in models:
+            mid = model_ids[name]
+            hits = 0
+            for s in samples:
+                sname = s["name"]
+                if (name, sname) in captured:
+                    continue
+                skey = sample_keys[sname]
+                loaded = cc.load_cached_latents(
+                    cache_dir,
+                    mid,
+                    skey,
+                    need_all_steps=need_all_steps,
+                    expected_steps=int(s["steps"]),
+                )
+                if loaded is not None:
+                    captured[(name, sname)] = loaded
+                    cache_refs.add(cc.latent_rel_path(mid, skey))
+                    hits += 1
+            if hits:
+                log(f"[{name}] latent cache hit: {hits}/{len(samples)} (sha16={mid})")
+
     pixel_rows: list[dict] = []
     pixel_summary: list[dict] = []
     pixel_keys: list[str] = []
@@ -635,11 +777,19 @@ def main(argv=None) -> int:
     ]
     total = len(runs)
 
-    with ComfyEnv(args.comfyui) as env:
+    with ExitStack() as env_stack:
+        _env_box: list[ComfyEnv | None] = [None]
+
+        def ensure_env() -> ComfyEnv:
+            if _env_box[0] is None:
+                _env_box[0] = env_stack.enter_context(ComfyEnv(args.comfyui))
+            return _env_box[0]
+
         positive: dict[str, object] = {}
         negative: dict[str, object] = {}
         needed = {s["name"] for _, s in runs}
         if needed and clip_spec:
+            env = ensure_env()
             clip = env.load_clip(
                 clip_spec["path"], clip_spec.get("type", "stable_diffusion")
             )
@@ -661,6 +811,7 @@ def main(argv=None) -> int:
                     negative[s["name"]] = _encode_cached(s["negative"])
             env.unload_clip(clip)
             clip = None
+
         def _save_latents_cache() -> None:
             if not args.latents:
                 return
@@ -671,37 +822,102 @@ def main(argv=None) -> int:
             os.replace(tmp_lat, dest_lat)
 
         sampling_sec: dict[str, float] = {}
+        timing: dict[str, dict] = {}
         # ComfyUI's own per-call bar is off: one bar over sample runs, one over
         # the steps of the run that is going, both reused in place.
         bars = Bars(total, max((s["steps"] for _, s in runs), default=1), desc="samples")
         try:
+            use_cuda_sync = torch.cuda.is_available()
             for name, path in models:
                 missing = [s for s in samples if (name, s["name"]) not in captured]
+                cached_samples = [s for s in samples if (name, s["name"]) in captured]
+                cached_records = (
+                    cc.lookup_cached_timing_records(
+                        cc.read_model_meta(cache_dir, model_ids[name]),
+                        [(s, sample_keys[s["name"]]) for s in cached_samples],
+                    )
+                    if cache_dir is not None and cached_samples
+                    else []
+                )
                 if not missing:
-                    log(f"[{name}] cached")
+                    t_sum, s_sec = cc.build_timing_summary(cached_records, cached=True)
+                    if t_sum is not None and s_sec is not None:
+                        timing[name] = t_sum
+                        sampling_sec[name] = s_sec
+                        log(
+                            f"[{name}] cached ({len(samples)}/{len(samples)}; "
+                            f"recorded steady {s_sec:.2f} s/img, {t_sum['steady_it_per_sec']:.2f} it/s)"
+                        )
+                    else:
+                        log(f"[{name}] cached ({len(samples)}/{len(samples)})")
                     continue
+                env = ensure_env()
                 log(f"[{name}] {path}")
                 model = env.load_diffusion_model(path)
+                new_records: list[tuple[str, float, int, bool]] = []
+                new_meta_timings: dict[str, dict] = {}
                 m_t0 = time.perf_counter()
-                for s in missing:
-                    t0 = time.time()
+                for idx, s in enumerate(missing):
+                    if use_cuda_sync:
+                        torch.cuda.synchronize()
+                    t0 = time.perf_counter()
                     bars.set_desc(f"{name}/{s['name']}")
                     bars.reset_inner(s["steps"])
                     bars.begin()
-                    captured[(name, s["name"])] = run_sample(
+                    lat_dict = run_sample(
                         model, positive.get(s["name"]), negative.get(s["name"]), s, bars
                     )
+                    captured[(name, s["name"])] = lat_dict
+                    if use_cuda_sync:
+                        torch.cuda.synchronize()
+                    dt = time.perf_counter() - t0
+                    is_warmup = idx == 0 and len(missing) >= 2
+                    new_records.append((s["name"], dt, int(s["steps"]), is_warmup))
+                    if cache_dir is not None:
+                        mid = model_ids[name]
+                        skey = sample_keys[s["name"]]
+                        rel_lat, _ = cc.save_cached_latents(
+                            cache_dir, mid, skey, lat_dict, keep_all_steps=need_all_steps
+                        )
+                        cache_refs.add(rel_lat)
+                        new_meta_timings[skey] = {
+                            "name": s["name"],
+                            "sec": round(dt, 3),
+                            "warmup": is_warmup,
+                            "steps": int(s["steps"]),
+                        }
                     bars.end()
                     bars.outer()
                     done += 1
                     if not bars.enabled and not bars.json_progress:
                         print("PROGRESS " + json.dumps({
                             "done": done, "total": total, "model": name,
-                            "sample": s["name"], "seconds": round(time.time() - t0, 1),
+                            "sample": s["name"], "seconds": round(dt, 2),
                         }), flush=True)
                 elapsed = time.perf_counter() - m_t0
-                sampling_sec[name] = round(elapsed / max(1, len(missing)), 3)
-                log(f"  [{name}] {len(missing)} sample(s) in {elapsed:.1f}s ({sampling_sec[name]:.2f} s/img)")
+                if cache_dir is not None:
+                    cc.update_model_meta(
+                        cache_dir,
+                        model_ids[name],
+                        name=Path(path).stem,
+                        size_bytes=_file_size(path),
+                        sample_timings=new_meta_timings,
+                    )
+                t_sum, s_sec = cc.build_timing_summary(
+                    cached_records + new_records, cached=False
+                )
+                if t_sum is not None and s_sec is not None:
+                    timing[name] = t_sum
+                    sampling_sec[name] = s_sec
+                    wu = (
+                        f"; warmup {t_sum['warmup_sec']:.2f}s"
+                        if t_sum.get("warmup_sec") is not None and len(new_records) >= 2
+                        else ""
+                    )
+                    log(
+                        f"  [{name}] {len(missing)} sample(s) in {elapsed:.1f}s "
+                        f"(steady {s_sec:.2f} s/img, {t_sum['steady_it_per_sec']:.2f} it/s{wu})"
+                    )
                 del model
                 env.unload()
                 # Incremental cache save after each model protects long sweeps.
@@ -736,6 +952,60 @@ def main(argv=None) -> int:
         summary = aggregate_latents(final_rows, names)
         trajectory = aggregate_latents(rows, names)
 
+        images_out = Path(args.images) if (args.images and not images_in_cache) else None
+        if images_out is not None:
+            images_out.mkdir(parents=True, exist_ok=True)
+
+        def _cache_img_info(model_name: str, sample_name: str, step: int) -> tuple[Path | None, str | None]:
+            if cache_dir is None:
+                return None, None
+            rel = cc.image_rel_path(model_ids[model_name], vae_id, sample_keys[sample_name], step)
+            return cache_dir / rel, rel
+
+        def _has_cached_png(model_name: str, sample_name: str, step: int) -> bool:
+            if not use_cache_read or cache_dir is None:
+                return False
+            cpath, _ = _cache_img_info(model_name, sample_name, step)
+            return cpath is not None and cpath.is_file()
+
+        # Plan pixel pairs & image exports first so we can skip loading the VAE
+        # entirely when every required PNG is already present in compare_cache.
+        sample_plans: list[tuple[dict, list[tuple[int, list[str]]]]] = []
+        total_pixel_pairs = 0
+        needed_image_triples: set[tuple[str, str, int]] = set()
+        if args.pixels != "none":
+            for s in samples:
+                sname = s["name"]
+                ref_steps = captured[(ref, sname)]
+                step_models: dict[int, list[str]] = {}
+                for name in names[1:]:
+                    mine = captured[(name, sname)]
+                    steps = sorted(set(ref_steps) & set(mine))
+                    if args.pixels == "final":
+                        steps = steps[-1:]  # the step that decides the image
+                    for step in steps:
+                        step_models.setdefault(step, []).append(name)
+                ordered = sorted(step_models.items())
+                total_pixel_pairs += sum(len(ms) for _, ms in ordered)
+                sample_plans.append((s, ordered))
+                for step, model_names in ordered:
+                    needed_image_triples.add((ref, sname, step))
+                    for name in model_names:
+                        needed_image_triples.add((name, sname, step))
+
+        export_image_triples: list[tuple[str, str, int]] = []
+        if args.images:
+            for name, _ in models:
+                for s in samples:
+                    sname = s["name"]
+                    steps = captured.get((name, sname)) or {}
+                    wanted_steps = sorted(steps)
+                    if images_steps == "final" and wanted_steps:
+                        wanted_steps = wanted_steps[-1:]
+                    for step in wanted_steps:
+                        export_image_triples.append((name, sname, step))
+                        needed_image_triples.add((name, sname, step))
+
         vae = None
         # Decode where the weights are. `env.device()` answers for ComfyUI's
         # model management, which can report cpu while everything it loaded sits
@@ -743,44 +1013,62 @@ def main(argv=None) -> int:
         # pass on the CPU, eight times slower.
         pixel_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
         if args.pixels != "none" or args.images:
-            # Free what the sampler left behind (clip included) before the VAE
-            # goes on the card: the untiled decoder is a 30 GB customer at
-            # 1024 px on flux2.
-            env.unload()
-            vae = env.load_vae(vae_spec["path"])
+            cached_png_hits = sum(
+                1 for (m, sn, st) in needed_image_triples if _has_cached_png(m, sn, st)
+            )
+            missing_pngs = len(needed_image_triples) - cached_png_hits
+            if cached_png_hits:
+                log(f"[images] PNG cache hit: {cached_png_hits}/{len(needed_image_triples)}")
+            if missing_pngs > 0:
+                # Free what the sampler left behind (clip included) before the VAE
+                # goes on the card: the untiled decoder is a 30 GB customer at
+                # 1024 px on flux2.
+                env = ensure_env()
+                env.unload()
+                vae = env.load_vae(vae_spec["path"])
+            elif needed_image_triples:
+                log("[vae] all required PNGs cached — skipping VAE load")
 
-        images_out = Path(args.images) if args.images else None
-        images_steps = (
-            ("all" if args.pixels == "all" else "final")
-            if args.images_steps == "auto"
-            else args.images_steps
-        )
-        if images_out is not None:
-            images_out.mkdir(parents=True, exist_ok=True)
-        saved_images: set[tuple[str, str, int]] = set()
-        png_writer = AsyncPngWriter() if images_out is not None else None
+        saved_cache_pngs: set[tuple[str, str, int]] = set()
+        saved_out_pngs: set[tuple[str, str, int]] = set()
+        png_writer = AsyncPngWriter() if (images_out is not None or cache_dir is not None) else None
+
+        def _obtain_pixels(
+            model_name: str,
+            sample_name: str,
+            step: int,
+            latent: torch.Tensor,
+            save_to_out: bool,
+        ) -> torch.Tensor:
+            cpath, crel = _cache_img_info(model_name, sample_name, step)
+            if use_cache_read and cpath is not None and cpath.is_file():
+                if crel:
+                    cache_refs.add(crel)
+                saved_cache_pngs.add((model_name, sample_name, step))
+                if save_to_out and images_out is not None and (model_name, sample_name, step) not in saved_out_pngs:
+                    fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}.png"
+                    shutil.copy2(cpath, images_out / fn)
+                    saved_out_pngs.add((model_name, sample_name, step))
+                return cc.load_png_tensor(cpath, pixel_device)
+
+            pix = decode_pixels(vae, latent, pixel_device)
+            if cpath is not None and (model_name, sample_name, step) not in saved_cache_pngs:
+                cpath.parent.mkdir(parents=True, exist_ok=True)
+                _save_pixels_png(pix, cpath, writer=png_writer)
+                saved_cache_pngs.add((model_name, sample_name, step))
+                if crel:
+                    cache_refs.add(crel)
+            if save_to_out and images_out is not None and (model_name, sample_name, step) not in saved_out_pngs:
+                fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}.png"
+                _save_pixels_png(pix, images_out / fn, writer=png_writer)
+                saved_out_pngs.add((model_name, sample_name, step))
+            return pix
 
         try:
             if args.pixels != "none":
                 # Build persistent GPU pixel metrics once (caching DISTS VGG16 &
                 # AlexNet ref features across all models for each sample).
                 pixel_keys, fns = _build_pixel_metrics_with_fallback(list(PIXEL_METRICS), pixel_device)
-                sample_plans: list[tuple[dict, list[tuple[int, list[str]]]]] = []
-                total_pixel_pairs = 0
-                for s in samples:
-                    ref_steps = captured[(ref, s["name"])]
-                    step_models: dict[int, list[str]] = {}
-                    for name in names[1:]:
-                        mine = captured[(name, s["name"])]
-                        steps = sorted(set(ref_steps) & set(mine))
-                        if args.pixels == "final":
-                            steps = steps[-1:]  # the step that decides the image
-                        for step in steps:
-                            step_models.setdefault(step, []).append(name)
-                    ordered = sorted(step_models.items())
-                    total_pixel_pairs += sum(len(ms) for _, ms in ordered)
-                    sample_plans.append((s, ordered))
-
                 pbar = Bar(total_pixel_pairs, desc="pixels")
                 try:
                     for s, ordered in sample_plans:
@@ -791,21 +1079,15 @@ def main(argv=None) -> int:
                             save_this_step = images_out is not None and (
                                 images_steps == "all" or step == last_step
                             )
-                            a = decode_pixels(vae, ref_steps[step], pixel_device)
-                            if save_this_step and (ref, sname, step) not in saved_images:
-                                fn = f"{safe(ref)}__{safe(sname)}__s{step:03d}.png"
-                                _save_pixels_png(a, images_out / fn, writer=png_writer)
-                                saved_images.add((ref, sname, step))
+                            a = _obtain_pixels(ref, sname, step, ref_steps[step], save_this_step)
                             ref_feats = (
                                 fns.encode_ref(a) if isinstance(fns, PixelMetricEngine) else None
                             )
                             for name in model_names:
                                 pbar.set_desc(f"{name}/{sname} s{step}")
-                                b = decode_pixels(vae, captured[(name, sname)][step], pixel_device)
-                                if save_this_step and (name, sname, step) not in saved_images:
-                                    fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
-                                    _save_pixels_png(b, images_out / fn, writer=png_writer)
-                                    saved_images.add((name, sname, step))
+                                b = _obtain_pixels(
+                                    name, sname, step, captured[(name, sname)][step], save_this_step
+                                )
                                 if torch.equal(a, b):
                                     del b
                                     pbar.step()
@@ -815,7 +1097,7 @@ def main(argv=None) -> int:
                                     {"model": name, "sample": sname, "step": step, **row}
                                 )
                                 del b
-                                if not pbar.enabled:
+                                if not pbar.enabled and not pbar.json_progress:
                                     print("PIXELS " + json.dumps({
                                         "done": len(pixel_rows), "sample": sname, "model": name,
                                     }), flush=True)
@@ -827,29 +1109,47 @@ def main(argv=None) -> int:
                 pixel_summary = aggregate_pixels(pixel_rows, names, pixel_keys)
 
             images: dict[str, dict[str, list[str]]] = {}
-            if images_out is not None:
+            if args.images:
                 img_plan: list[tuple[str, str, int, torch.Tensor]] = []
-                for name, _ in models:
-                    for s in samples:
-                        sname = s["name"]
-                        steps = captured.get((name, sname)) or {}
-                        wanted_steps = sorted(steps)
-                        if images_steps == "final" and wanted_steps:
-                            wanted_steps = wanted_steps[-1:]
-                        files = images.setdefault(name, {}).setdefault(sname, [])
-                        for step in wanted_steps:
-                            fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
-                            files.append(fn)
-                            if (name, sname, step) not in saved_images:
-                                img_plan.append((name, sname, step, steps[step]))
+                for name, sname, step in export_image_triples:
+                    files = images.setdefault(name, {}).setdefault(sname, [])
+                    cpath, crel = _cache_img_info(name, sname, step)
+                    if images_in_cache and crel is not None:
+                        files.append(crel)
+                        cache_refs.add(crel)
+                        if (name, sname, step) not in saved_cache_pngs:
+                            if use_cache_read and cpath is not None and cpath.is_file():
+                                saved_cache_pngs.add((name, sname, step))
+                            else:
+                                img_plan.append((name, sname, step, captured[(name, sname)][step]))
+                    elif images_out is not None:
+                        fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
+                        files.append(fn)
+                        if (name, sname, step) not in saved_out_pngs:
+                            if use_cache_read and cpath is not None and cpath.is_file():
+                                shutil.copy2(cpath, images_out / fn)
+                                saved_out_pngs.add((name, sname, step))
+                                if crel:
+                                    cache_refs.add(crel)
+                            else:
+                                img_plan.append((name, sname, step, captured[(name, sname)][step]))
                 if img_plan:
                     ibar = Bar(len(img_plan), desc="images")
                     try:
                         for name, sname, step, lat in img_plan:
-                            fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
                             ibar.set_desc(f"{name}/{sname} s{step}")
-                            save_png(vae, lat, images_out / fn, pixel_device, writer=png_writer)
-                            saved_images.add((name, sname, step))
+                            pix = _decode(vae, lat, pixel_device)
+                            cpath, crel = _cache_img_info(name, sname, step)
+                            if cpath is not None and (name, sname, step) not in saved_cache_pngs:
+                                cpath.parent.mkdir(parents=True, exist_ok=True)
+                                _save_pixels_png(pix, cpath, writer=png_writer)
+                                saved_cache_pngs.add((name, sname, step))
+                                if crel:
+                                    cache_refs.add(crel)
+                            if images_out is not None and (name, sname, step) not in saved_out_pngs:
+                                fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
+                                _save_pixels_png(pix, images_out / fn, writer=png_writer)
+                                saved_out_pngs.add((name, sname, step))
                             ibar.step()
                     finally:
                         ibar.close()
@@ -858,13 +1158,34 @@ def main(argv=None) -> int:
                 png_writer.close()
         if vae is not None:
             del vae
-            env.unload()
+            if _env_box[0] is not None:
+                _env_box[0].unload()
+
+    # Keep model meta.json fresh even when only PNGs were added for cached models.
+    if cache_dir is not None:
+        for name, path in models:
+            mid = model_ids[name]
+            if not cc.meta_file_path(cache_dir, mid).is_file():
+                cc.update_model_meta(
+                    cache_dir,
+                    mid,
+                    name=Path(path).stem,
+                    size_bytes=_file_size(path),
+                )
 
     result = {
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "comfyui": str(args.comfyui),
         "reference": ref,
-        "models": [{"name": n, "path": str(p)} for n, p in models],
+        "models": [
+            {
+                "name": n,
+                "path": str(p),
+                "size_bytes": _file_size(p),
+                **({"sha16": model_ids[n]} if n in model_ids else {}),
+            }
+            for n, p in models
+        ],
         "samples": samples,
         "metrics": list(METRICS),
         "rows": rows,
@@ -873,8 +1194,15 @@ def main(argv=None) -> int:
         "summary": summary,
         "trajectory_summary": trajectory,
     }
+    if clip_spec.get("path"):
+        cname, ctype = cc.clip_cache_identity(clip_spec)
+        result["clip"] = {"path": cname, "type": ctype}
+    if vae_spec.get("path"):
+        result["vae"] = {"path": Path(str(vae_spec["path"])).name, "id": vae_id}
     if sampling_sec:
         result["sampling_sec_per_img"] = sampling_sec
+    if timing:
+        result["timing"] = timing
     if pixel_summary:
         result["pixels"] = args.pixels
         result["pixel_metrics"] = pixel_keys
@@ -885,7 +1213,11 @@ def main(argv=None) -> int:
         result["pairwise"] = pairwise
     if images:
         result["images"] = images
-        result["images_dir"] = str(args.images)
+        result["images_dir"] = str(cache_dir) if images_in_cache else str(args.images)
+        if images_in_cache:
+            result["images_storage"] = "cache"
+    if cache_dir is not None and cache_refs:
+        result["cache_refs"] = sorted(cache_refs)
     if dest is not None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(result, indent=2), encoding="utf-8")

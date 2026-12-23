@@ -1,0 +1,343 @@
+/**
+ * Live job telemetry, SSE streaming handlers, cancel, and page-reload reconnect.
+ */
+import { api } from "../api.js";
+import { $, appendLog, esc, fmtDur, hooks, state } from "./state.js";
+import { showErrorModal } from "./modals.js";
+
+const PHASE_LABELS = {
+  prompts: ["calibrating prompts", "violet"],
+  input_scale: ["calibrating input_scale", "violet"],
+  awq: ["calibrating AWQ", "violet"],
+  blocks: ["sequential PTQ", "violet"],
+  quantize: ["quantizing weights", "accent"],
+  samples: ["sampling latents", "cyan"],
+  pixels: ["scoring pixels (GPU)", "violet"],
+  images: ["saving PNGs", "accent"],
+};
+
+export function setGlobalRunning(on, kind = null) {
+  state.running = on;
+  state.runningKind = on ? kind : null;
+  $("globalDot").classList.toggle("busy", on);
+  const statusText = on ? `${kind} running…` : "idle";
+  $("globalStatus").textContent = statusText;
+  const stEl = $("sidebarStatus");
+  if (stEl) stEl.title = `Status: ${statusText}`;
+  $("badgeQuantize").classList.toggle("hidden", !(on && kind === "quantize"));
+  $("badgeQuantize").classList.toggle("live", on && kind === "quantize");
+  $("badgeCompare").classList.toggle("hidden", !(on && kind === "compare"));
+  $("badgeCompare").classList.toggle("live", on && kind === "compare");
+  $("cancel").disabled = !on;
+  $("cmpCancel").disabled = !on;
+  $("config").disabled = on;
+  hooks.updateQuantizeUI();
+  hooks.updateCompareUI();
+}
+
+export function updateProgressUI(prefix, p) {
+  const pillEl = $(prefix + "PhasePill");
+  const lblEl = $(prefix + "ProgLabel");
+  const pctEl = $(prefix + "Pct");
+  const cntEl = $(prefix + "Count");
+  const elapEl = $(prefix + "Elapsed");
+  const etaEl = $(prefix + "Eta");
+  const fillEl = prefix === "q" ? $("progfill") : $("cmpProgFill");
+  const subWrap = $(prefix + "SubWrap");
+  const subFill = $(prefix + "SubFill");
+
+  const [phaseText, pillCls] = PHASE_LABELS[p.phase] || [p.phase || "running", "accent"];
+  pillEl.textContent = phaseText;
+  pillEl.className = "pill " + pillCls;
+  lblEl.textContent = p.label || phaseText;
+
+  const pct = Math.max(0, Math.min(100, Number(p.pct || 0)));
+  pctEl.textContent = `${pct.toFixed(pct < 10 && pct > 0 ? 1 : 0)}%`;
+  cntEl.textContent = `${p.i ?? 0}/${p.n ?? 0}`;
+  fillEl.style.width = `${pct}%`;
+  fillEl.className = "progfill" + (pillCls === "violet" ? " cal" : "");
+
+  if (p.elapsed_s !== null && p.elapsed_s !== undefined) elapEl.textContent = fmtDur(p.elapsed_s);
+  etaEl.textContent = p.eta_s !== null && p.eta_s !== undefined ? fmtDur(p.eta_s) : "–";
+
+  if (p.steps && p.steps > 1 && p.step !== null && p.step !== undefined) {
+    subWrap.classList.remove("hidden");
+    subFill.style.width = `${Math.min(100, Math.round((100 * p.step) / p.steps))}%`;
+  } else {
+    subWrap.classList.add("hidden");
+  }
+}
+
+export function extractBuildKpis(line, kpis) {
+  const sqnr = /mean_sqnr[=:\s]+([\d.]+)/i.exec(line) || /sqnr\s+([\d.]+)\s*dB/i.exec(line);
+  if (sqnr) kpis["Mean SQNR"] = `${Number(sqnr[1]).toFixed(2)} dB`;
+  const werr = /mean_w_err[=:\s]+([\d.]+%?)/i.exec(line) || /w_err\s+([\d.]+%)/i.exec(line);
+  if (werr) kpis["Mean w_err"] = werr[1];
+  const vram = /peak\s+vram[:=\s]+([\d.]+\s*[GM]i?B)/i.exec(line);
+  if (vram) kpis["Peak VRAM"] = vram[1];
+  const ram = /peak\s+ram[:=\s]+([\d.]+\s*[GM]i?B)/i.exec(line);
+  if (ram) kpis["Peak RAM"] = ram[1];
+  const saved = /wrote\s+.+\(([\d.]+\s*[GM]i?B)\)/i.exec(line);
+  if (saved) kpis["Output Size"] = saved[1];
+}
+
+export function renderKpis(kpis) {
+  const keys = Object.keys(kpis);
+  const box = $("qKpis");
+  if (!keys.length) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  box.innerHTML = keys
+    .map((k) => `<div class="kpi"><span class="k">${esc(k)}</span><span class="v">${esc(kpis[k])}</span></div>`)
+    .join("");
+}
+
+export function resetQuantizeOutput(phaseText = "idle", label = "Waiting for run") {
+  $("qDoneBanner").classList.add("hidden");
+  $("qPhasePill").textContent = phaseText;
+  $("qPhasePill").className = "pill accent";
+  $("qProgLabel").textContent = label;
+  $("qPct").textContent = "0%";
+  $("qCount").textContent = "0/0";
+  $("qElapsed").textContent = "0.0s";
+  $("qEta").textContent = "–";
+  $("progfill").style.width = "0%";
+  $("progfill").className = "progfill";
+  $("qSubWrap").classList.add("hidden");
+  renderKpis({});
+  $("console").innerHTML = "";
+}
+
+export function resetCompareOutput() {
+  $("cmpDoneBanner").classList.add("hidden");
+  $("cmpPhasePill").textContent = "starting";
+  $("cmpPhasePill").className = "pill cyan";
+  $("cmpProgLabel").textContent = "Loading ComfyUI & models…";
+  $("cmpPct").textContent = "0%";
+  $("cmpCount").textContent = "0/0";
+  $("cmpElapsed").textContent = "0.0s";
+  $("cmpEta").textContent = "–";
+  $("cmpProgFill").style.width = "0%";
+  $("cmpProgFill").className = "progfill";
+  $("cmpSubWrap").classList.add("hidden");
+  $("cmpConsole").innerHTML = "";
+}
+
+function makeQuantizeHandlers(kpis, { srcPath = "", dstInfo = null, dstNorm = "", flags = {} } = {}) {
+  return {
+    onCmd: ({ argv }) => {
+      state.lastRunCmd = (argv || []).join(" ");
+      $("cmdpreview").textContent = state.lastRunCmd;
+    },
+    onProgress: (p) => updateProgressUI("q", p),
+    onLog: (line) => {
+      appendLog("quantize", line);
+      state.lastLogTail.push(line);
+      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+      extractBuildKpis(line, kpis);
+      renderKpis(kpis);
+    },
+    onDone: async ({ exit_code, dst }) => {
+      const ok = exit_code === 0;
+      $("qPhasePill").textContent = ok ? "completed" : `failed (${exit_code})`;
+      $("qPhasePill").className = "pill " + (ok ? "ok" : "err");
+      $("progfill").style.width = ok ? "100%" : $("progfill").style.width;
+      $("progfill").className = "progfill " + (ok ? "ok" : "err");
+      $("qEta").textContent = "0.0s";
+      $("qSubWrap").classList.add("hidden");
+      appendLog("quantize", `── exited with code ${exit_code}`, ok ? "ok" : "err");
+      if (ok) {
+        await Promise.all([
+          hooks.loadModels({ refresh: true }),
+          hooks.refreshHessiansBadge(),
+        ]);
+        const shownDst = (dstInfo && dstInfo.normalized) || dstNorm || dst || "";
+        if (!flags.test && !flags.calibrate_only && shownDst) {
+          const resolvedPath = (dstInfo && dstInfo.path) || (state.models.find((m) => m.name === shownDst)?.path) || "";
+          state.qLastBuild = { src: srcPath, dstPath: resolvedPath };
+          $("qDoneText").textContent = `✓ Saved ${shownDst}`;
+          $("qGoCompareBtn").classList.toggle("hidden", !(state.env && state.env.comfyui && resolvedPath));
+          $("qDoneBanner").classList.remove("hidden");
+        }
+      } else {
+        const errLines = state.lastLogTail.filter((l) => /^error:|Error:|Traceback/i.test(l));
+        showErrorModal({
+          title: "Quantization failed",
+          code: exit_code,
+          errors: errLines.length ? errLines.slice(-6) : [`CLI exited with status ${exit_code}`],
+          cmd: state.lastRunCmd,
+          detail: state.lastLogTail.join("\n"),
+        });
+      }
+    },
+  };
+}
+
+function makeCompareHandlers() {
+  return {
+    onCmd: ({ argv }) => {
+      state.lastRunCmd = (argv || []).join(" ");
+      $("cmpCmdPreview").textContent = state.lastRunCmd;
+    },
+    onMeta: ({ run }) => {
+      if (run) state.cmpLastFinishedRun = run;
+    },
+    onProgress: (p) => updateProgressUI("cmp", p),
+    onLog: (line) => {
+      appendLog("compare", line);
+      state.lastLogTail.push(line);
+      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+    },
+    onDone: async ({ exit_code, run }) => {
+      const ok = exit_code === 0;
+      const runName = run || state.cmpLastFinishedRun;
+      $("cmpPhasePill").textContent = ok ? "completed" : `failed (${exit_code})`;
+      $("cmpPhasePill").className = "pill " + (ok ? "ok" : "err");
+      $("cmpProgFill").style.width = ok ? "100%" : $("cmpProgFill").style.width;
+      $("cmpProgFill").className = "progfill " + (ok ? "ok" : "err");
+      $("cmpEta").textContent = "0.0s";
+      $("cmpSubWrap").classList.add("hidden");
+      appendLog("compare", `── exited with code ${exit_code}`, ok ? "ok" : "err");
+      if (ok) {
+        await Promise.all([
+          hooks.loadCompareRuns({ clearCache: true }),
+          hooks.refreshCompareCacheBadge(),
+        ]);
+        if (runName) {
+          state.cmpLastFinishedRun = runName;
+          $("cmpDoneText").textContent = `✓ Finished run: ${runName}`;
+          $("cmpDoneBanner").classList.remove("hidden");
+        }
+      } else {
+        const errLines = state.lastLogTail.filter((l) => /^error:|Error:|Traceback/i.test(l));
+        showErrorModal({
+          title: "Model comparison failed",
+          code: exit_code,
+          errors: errLines.length ? errLines.slice(-6) : [`CLI exited with status ${exit_code}`],
+          cmd: state.lastRunCmd,
+          detail: state.lastLogTail.join("\n"),
+        });
+      }
+    },
+  };
+}
+
+export async function runQuantizeJob(payload, { checkedDst = null } = {}) {
+  hooks.showQuantizeRightTab("output");
+  resetQuantizeOutput("starting", "Launching CLI…");
+  $("summary").classList.remove("show");
+  setGlobalRunning(true, "quantize");
+  const kpis = {};
+  state.lastLogTail = [];
+  state.lastRunCmd = "";
+  const t0 = performance.now();
+  const tick = setInterval(() => {
+    $("qElapsed").textContent = fmtDur((performance.now() - t0) / 1000);
+  }, 500);
+
+  updateProgressUI("q", { phase: "starting", i: 0, n: 0, pct: 0, label: "Launching CLI…" });
+  appendLog("quantize", "── starting main.py quantize", "sys");
+
+  try {
+    await api.runQuantize(
+      payload,
+      makeQuantizeHandlers(kpis, {
+        srcPath: (payload.src && payload.src[0]) || "",
+        dstInfo: checkedDst,
+        dstNorm: payload.dst || "",
+        flags: payload.flags || {},
+      })
+    );
+  } catch (err) {
+    appendLog("quantize", `error: ${err.message}`, "err");
+    showErrorModal({ title: "Quantization request failed", errors: [err.message], cmd: state.lastRunCmd });
+  } finally {
+    clearInterval(tick);
+    setGlobalRunning(false);
+  }
+}
+
+export async function runCompareJob(payload) {
+  hooks.showCompareRightTab("output");
+  resetCompareOutput();
+  setGlobalRunning(true, "compare");
+  state.lastLogTail = [];
+  state.lastRunCmd = "";
+  state.cmpLastFinishedRun = null;
+
+  const t0 = performance.now();
+  const tick = setInterval(() => {
+    $("cmpElapsed").textContent = fmtDur((performance.now() - t0) / 1000);
+  }, 500);
+
+  updateProgressUI("cmp", { phase: "samples", i: 0, n: 0, pct: 0, label: "Loading ComfyUI & models…" });
+  appendLog("compare", "── starting main.py compare", "sys");
+
+  try {
+    await api.runCompare(payload, makeCompareHandlers());
+  } catch (err) {
+    appendLog("compare", `error: ${err.message}`, "err");
+    showErrorModal({ title: "Comparison request failed", errors: [err.message], cmd: state.lastRunCmd });
+  } finally {
+    clearInterval(tick);
+    setGlobalRunning(false);
+  }
+}
+
+/**
+ * Re-attach to an in-flight server job if the browser tab was refreshed or reopened mid-run.
+ */
+export async function reconnectActiveJob() {
+  let st;
+  try {
+    st = await api.getJobStatus();
+  } catch (_) {
+    return;
+  }
+  if (!st || !st.active || !st.kind) return;
+
+  const kind = st.kind === "compare" ? "compare" : "quantize";
+  const prefix = kind === "compare" ? "cmp" : "q";
+  hooks.showView(kind);
+  if (kind === "compare") {
+    hooks.showCompareRightTab("output");
+    resetCompareOutput();
+  } else {
+    hooks.showQuantizeRightTab("output");
+    resetQuantizeOutput("running", "Reconnected to running job…");
+    $("summary").classList.remove("show");
+  }
+  setGlobalRunning(true, kind);
+  state.lastLogTail = [];
+  state.lastRunCmd = Array.isArray(st.argv) ? st.argv.join(" ") : "";
+  appendLog(kind, `── reconnected to active ${kind} job #${st.id}`, "sys");
+  if (st.progress) updateProgressUI(prefix, st.progress);
+
+  const startedMs = st.started_at ? st.started_at * 1000 : Date.now();
+  const elapId = kind === "compare" ? "cmpElapsed" : "qElapsed";
+  const tick = setInterval(() => {
+    $(elapId).textContent = fmtDur(Math.max(0, (Date.now() - startedMs) / 1000));
+  }, 500);
+
+  const kpis = {};
+  const handlers = kind === "compare"
+    ? makeCompareHandlers()
+    : makeQuantizeHandlers(kpis, { dstNorm: (st.meta && st.meta.dst) || "" });
+
+  try {
+    await api.streamJob(0, handlers);
+  } catch (err) {
+    appendLog(kind, `reconnect stream error: ${err.message}`, "warn");
+  } finally {
+    clearInterval(tick);
+    setGlobalRunning(false);
+  }
+}
+
+export async function handleCancel() {
+  try {
+    await api.cancelRun();
+    appendLog(state.runningKind || "quantize", "── cancel requested", "warn");
+  } catch (err) {
+    showErrorModal({ title: "Cancel failed", errors: [err.message] });
+  }
+}

@@ -244,3 +244,22 @@ def test_max_prompts_slices_the_prompt_file():
     cut = inputs.calibration_prompts({"prompts": None, "max_prompts": 8})
     assert len(full) > 8
     assert cut == full[:8]
+
+
+def test_inline_slash_regex_mixed_with_substrings():
+    from ditquant.policy import Plan
+
+    cfg = parse({
+        "rules": [
+            {"match": ["blocks.0", r"/.*mlp.*[0-9]/"], "policy": "keep"},
+            {"match": [""], "policy": "int8_tensorwise"},
+        ]
+    })
+    plan = Plan(cfg)
+    assert plan.resolve("net.blocks.0.self_attn.q_proj")[0] is None  # substring match -> keep
+    assert plan.resolve("net.blocks.5.mlp.fc1")[0] is None  # /regex/ match -> keep
+    assert plan.resolve("net.blocks.5.mlp.fc_out")[0].name == "int8_tensorwise"  # no digit -> falls through
+    assert plan.resolve("net.blocks.5.MLP.fc1")[0].name == "int8_tensorwise"  # case-sensitive
+
+    with pytest.raises(ConfigError, match="bad regex"):
+        parse({"rules": [{"match": ["/[unclosed/"], "policy": "keep"}]})

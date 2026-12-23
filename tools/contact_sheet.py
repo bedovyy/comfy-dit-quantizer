@@ -201,12 +201,16 @@ def main(argv=None) -> int:
     sample_names = [s["name"] if isinstance(s, dict) else str(s) for s in raw_samples]
     if args.step >= 0:
         step = args.step
+    elif meta.get("final_rows"):
+        step = max(int(r.get("step", 0)) for r in meta["final_rows"])
+    elif meta.get("pixel_rows"):
+        step = max(int(r.get("step", 0)) for r in meta["pixel_rows"])
     elif raw_samples and isinstance(raw_samples[0], dict) and "steps" in raw_samples[0]:
-        step = max(int(s["steps"]) for s in raw_samples) - 1
+        step = max(int(s["steps"]) for s in raw_samples)
     elif meta.get("steps"):
         step = max(int(st) for st in meta["steps"])
     else:
-        step = max((int(r.get("step", 0)) for r in (meta.get("pixel_rows") or [])), default=0)
+        step = 0
     lat_map, px_map = _index_metrics(meta, step)
 
     wanted = [s for s in args.samples.split(",") if s] or sample_names
@@ -226,13 +230,30 @@ def main(argv=None) -> int:
     resample = getattr(Image, "Resampling", Image).LANCZOS
     tile_w = args.width
 
-    # Preload & resize needed PNGs in parallel.
+    # Preload & resize needed PNGs in parallel (supports both flat dirs and compare_cache).
+    images_root = images
+    if not args.images and meta.get("images_dir"):
+        cand_root = Path(meta["images_dir"])
+        if cand_root.is_dir():
+            images_root = cand_root
+    meta_images = meta.get("images") if isinstance(meta.get("images"), dict) else {}
     needed_models = set(models) | ({ref} if args.diff else set())
     paths_to_load: list[tuple[str, str, Path]] = []
     for sample in wanted:
         for m in needed_models:
-            path = images / f"{safe(m)}__{safe(sample)}__s{step:03d}.png"
-            if path.exists():
+            path = None
+            listed = ((meta_images.get(m) or {}).get(sample)) or []
+            if isinstance(listed, list) and listed:
+                suffix = f"s{step:03d}.png"
+                chosen = next((f for f in listed if str(f).endswith(suffix)), listed[-1])
+                cand = images_root / str(chosen)
+                if cand.is_file():
+                    path = cand
+            if path is None:
+                fallback = images_root / f"{safe(m)}__{safe(sample)}__s{step:03d}.png"
+                if fallback.is_file():
+                    path = fallback
+            if path is not None:
                 paths_to_load.append((m, sample, path))
 
     def _load_resized(item: tuple[str, str, Path]) -> tuple[str, str, Image.Image]:

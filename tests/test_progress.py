@@ -102,3 +102,40 @@ def test_a_piped_quantize_bar_is_off_and_writes_plain_lines():
     bar.close()
     assert bar.done == 0
     assert "a line" in out.getvalue()
+
+
+def test_json_progress_bars_outer_resets_inner_step_without_jump(monkeypatch):
+    """Progress percentage must stay monotonically non-decreasing across `end() -> outer() -> next`."""
+    import json
+
+    monkeypatch.setenv("DITQUANT_PROGRESS_JSON", "1")
+    out = io.StringIO()
+    bars = Bars(total=3, steps=3, desc="samples", stream=out)
+    for i in range(3):
+        bars.reset_inner(3)
+        bars.begin()
+        for st in range(3):
+            bars.callback(st, None, None, 3)
+        bars.end()
+        bars.outer()
+    bars.close()
+
+    events = [
+        json.loads(ln[len("PROGRESS "):])
+        for ln in out.getvalue().splitlines()
+        if ln.startswith("PROGRESS ")
+    ]
+    assert len(events) >= 4
+    fracs = []
+    for ev in events:
+        if ev["i"] < ev["n"]:
+            frac = (ev["i"] + ev["step"] / max(1, ev["steps"])) / ev["n"]
+        else:
+            frac = 1.0
+        fracs.append(frac)
+    # Never jumps ahead past the next unit and rewinds!
+    for prev, cur in zip(fracs, fracs[1:]):
+        assert cur >= prev - 1e-9, f"progress rewound: {prev} -> {cur} in {events}"
+    # Outer completion resets step to 0 before the next unit starts
+    outer1 = next(ev for ev in events if ev["i"] == 1)
+    assert outer1["step"] == 0

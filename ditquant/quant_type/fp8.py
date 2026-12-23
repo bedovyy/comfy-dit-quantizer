@@ -15,6 +15,7 @@ class _FP8(QuantType):
     algorithms = frozenset({"rtn", "gptq"})
     supports_input_scale = True
     option_types = {"input_scale": normalize_input_scale}
+    option_defaults = {"input_scale": False}
 
     def make_input_scale(self, amax: float, ctx) -> torch.Tensor | None:
         if amax <= 0.0:

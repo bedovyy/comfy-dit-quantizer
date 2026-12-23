@@ -15,6 +15,9 @@ def add_sampling_overrides(ap: argparse.ArgumentParser) -> argparse.ArgumentPars
     ap.add_argument("--cfg", type=float, help="override the CFG scale")
     ap.add_argument("--sampler", help="override the sampler name, e.g. euler")
     ap.add_argument("--size", type=int, metavar="PX", help="override width and height")
+    ap.add_argument("--width", type=int, metavar="PX", help="override width for every sample")
+    ap.add_argument("--height", type=int, metavar="PX", help="override height for every sample")
+    ap.add_argument("--seed", type=int, help="override base seed (also seeds --sample-order random)")
     return ap
 
 
@@ -25,7 +28,7 @@ def apply_overrides(samples: list[dict], args) -> list[dict]:
     distilled model, 30 at cfg 4.5 for a base one -- so the spec carries its own
     defaults, and these flags let a run be retuned without editing it.
     """
-    for s in samples:
+    for i, s in enumerate(samples):
         if args.steps is not None:
             s["steps"] = args.steps
         if args.cfg is not None:
@@ -34,4 +37,10 @@ def apply_overrides(samples: list[dict], args) -> list[dict]:
             s["sampler"] = args.sampler
         if args.size is not None:
             s["width"] = s["height"] = args.size
+        if getattr(args, "width", None) is not None:
+            s["width"] = args.width
+        if getattr(args, "height", None) is not None:
+            s["height"] = args.height
+        if getattr(args, "seed", None) is not None:
+            s["seed"] = args.seed + i
     return samples

@@ -62,7 +62,35 @@ def test_importing_the_cli_does_not_pull_in_torch():
 
 def test_help_prints_every_policy_count():
     """The list is truncated on purpose; the count has to be right."""
-    out = subprocess.run([sys.executable, str(ROOT / "quantize.py"), "--help"],
+    out = subprocess.run([sys.executable, str(ROOT / "main.py"), "quantize", "--help"],
                          capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert f"({len(catalog.POLICIES)} total)" in out.stdout
+
+
+def test_main_top_level_help_does_not_import_torch():
+    out = subprocess.run([sys.executable, str(ROOT / "main.py"), "--help"],
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    for cmd in ("quantize", "webui", "compare"):
+        assert cmd in out.stdout
+
+
+def test_format_option_specs_match_the_registry():
+    """Catalog option metadata must match every QuantType's live option_schema()."""
+    from ditquant.quant_type import get
+
+    assert set(catalog.FORMAT_OPTION_SPECS) == set(catalog.POLICIES)
+    for name in catalog.POLICIES:
+        assert catalog.FORMAT_OPTION_SPECS[name] == get(name).option_schema(), name
+
+
+def test_all_shipped_configs_validate():
+    """Every YAML preset shipped under configs/ must pass v2 schema validation."""
+    from ditquant import config
+
+    yamls = sorted((ROOT / "configs").glob("*.yaml"))
+    assert yamls, "expected preset YAML files in configs/"
+    for path in yamls:
+        cfg = config.load(path)
+        assert cfg.source == str(path)

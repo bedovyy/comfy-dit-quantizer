@@ -43,7 +43,7 @@ def _choices(names, shown=4):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="quantize.py",
+        prog="main.py quantize",
         description="Quantize a ComfyUI diffusion model for comfy_kitchen kernels.",
         formatter_class=_Help,
     )

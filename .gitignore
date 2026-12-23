@@ -1,6 +1,8 @@
 __pycache__
+output/
 out/
 hessians/
+compare-latents-results/
 *.safetensors
 configs/_*.yaml
 .pytest_cache/

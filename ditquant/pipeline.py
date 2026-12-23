@@ -543,6 +543,25 @@ def validate_plan(
                 "column permutation mixes scale groups inside one block; set carry: true "
                 "(the default) or actorder: false"
             )
+    # If COMFYUI_PATH (--comfyui or env) is explicitly set and this plan needs ComfyUI,
+    # fail fast here before scanning checkpoints or printing "calibrating -> ...".
+    import os
+    from . import paths as pathsmod
+
+    env_comfy = os.environ.get("COMFYUI_PATH")
+    needs_comfy = bool(
+        calibrate_only
+        or needs_hessian(cfg)
+        or any(
+            (r.options or {}).get("awq") or (r.options or {}).get("input_scale") not in (None, False)
+            for r in cfg.rules
+        )
+    )
+    if env_comfy and needs_comfy:
+        try:
+            pathsmod.comfyui_root()
+        except FileNotFoundError as exc:
+            raise ConfigError(str(exc)) from None
 
 
 def run(

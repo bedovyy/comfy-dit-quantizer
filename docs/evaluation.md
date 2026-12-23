@@ -3,7 +3,7 @@
 Mean latent SNR alone is a noisy way to judge a quantized diffusion checkpoint:
 one high-SNR prompt (e.g. 27 dB vs 16 dB, both visually near-identical) or one
 chaotic trajectory flip can swing a 16-sample arithmetic mean by a full dB.
-`tools/compare_latents.py --pixels final` and `quantize.py --metrics summary`
+`main.py compare --pixels final` and `main.py quantize --metrics summary`
 report several complementary metrics so you can separate real visual gains from
 single-prompt noise.
 
@@ -14,25 +14,61 @@ model: `compare_latents.py` uses that first quantized entry as the baseline for
 its `paired head-to-head` table.
 
 ```bash
-python tools/compare_latents.py \
+python main.py compare \
     orig.safetensors rtn.safetensors ldlq.safetensors gptq.safetensors \
     --comfyui "$COMFYUI_PATH" \
-    --input eval16.json \
+    --input samples/dit-natural-64.json \
+    --clip qwen_3_4b.safetensors --clip-type flux2 --vae flux2-vae.safetensors \
+    --max-samples 12 --sample-order sequential \
     --pixels final \
-    --images eval16_images/ \
-    --json eval16_res.json
+    --cache-dir output/compare_cache \
+    --images cache \
+    --json output/results/eval_res.json
 ```
+
+Sample presets under `samples/` are model-agnostic (they omit `clip` and `vae`). Pass
+`--clip` / `--clip-type` / `--vae` at run time — or omit them when comparing quantized
+checkpoints built by this tool, whose embedded `ditquant` metadata supplies the encoder
+and VAE automatically. The JSON output also records per-model file size (`size_bytes`)
+and GPU-synchronized per-sample timing (`timing`, including steady-state mean/median
+`s/img` and `it/s` excluding the first warmup sample).
 
 Use `--pixels final` (not `none`) whenever a VAE is available: latent numbers
 alone can disagree with decoded image quality, and the final denoising step is
 what decides the image (the trajectory mean mixes in early 60+ dB steps and is
 only kept for comparison with older logs).
 
-When `--images DIR` is set, `--images-steps` defaults to `auto`, which saves
-only the final step unless `--pixels all` is requested (pass `--images-steps all`
-to explicitly dump intermediate steps). PNGs are converted to `uint8` on GPU and
-compressed asynchronously on background threads, and `--latents CACHE.pt` writes
-incrementally after each model finishes so interrupted runs don't lose work.
+### Shared Compare Cache (`--cache-dir`)
+
+Passing `--cache-dir output/compare_cache` (enabled automatically by the WebUI,
+configurable via `--compare-cache-dir`) caches each model's final-step `fp32`
+latents (`~1 MiB` per 1024 px sample), decoded PNGs, and per-sample timings
+under `<cache_dir>/<model_sha16>/`:
+
+- **Content-addressed keys**: checkpoints are keyed by their 16-hex SHA-256
+  (`file_sha16`), samples by a canonical hash of prompt + sampling parameters +
+  CLIP identity, and PNGs additionally by VAE ID — overwriting a checkpoint or
+  changing a prompt never serves stale data, while swapping only the VAE still
+  reuses cached latents.
+- **Fast re-runs**: models that already have all requested samples cached skip
+  diffusion sampling completely (and restore their recorded steady-state
+  speed). When all required PNGs are also cached, the VAE is never loaded.
+- **No duplicate `.images/` folders**: pass `--images cache` with `--cache-dir`
+  to store shared PNGs directly inside `<cache_dir>/<model_sha16>/images/` and
+  reference them from the result JSON (`images_storage: "cache"`, `cache_refs`).
+- **Fresh re-measurement**: pass `--no-cache` to bypass reading cached latents
+  and PNGs when you want a fresh timing run (fresh results still update the
+  cache).
+- **Safe cleanup**: the WebUI tracks logical reference counts across
+  `output/results/*.json` — deleting a run defaults to **Keep Cache** (with an
+  optional remembered checkbox to also remove newly unreferenced files), and
+  the top-bar **Compare Cache** manager lets you inspect or prune unused files
+  at any time without breaking remaining saved runs.
+
+When `--images DIR` is given an explicit directory instead of `cache`,
+`--images-steps` defaults to `auto` (final step only unless `--pixels all` is
+requested; pass `--images-steps all` for intermediate steps). PNGs are converted
+to `uint8` on GPU and compressed asynchronously on background threads.
 
 ## Reading order (what to check first)
 
@@ -65,7 +101,7 @@ incrementally after each model finishes so interrupted runs don't lose work.
    - `var_ratio` (`var(quant) / var(orig)`) should stay close to **1.00**
      (`0.99–1.01`). Drift below `0.98` indicates contrast/saturation loss; drift
      above `1.02` indicates oversharpening or noise amplification.
-5. **Build-time weight metrics (`quantize.py --metrics summary`)** — fast sanity
+5. **Build-time weight metrics (`main.py quantize --metrics summary`)** — fast sanity
    check, **not** a substitute for rendered evaluation.
    - Look at `mean_w_err` / `max_w_err` (`‖(W − Ŵ)X‖ / ‖WX‖`, shown for
      calibrated runs): this is the actual Hessian-weighted objective GPTQ/LDLQ

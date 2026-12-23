@@ -68,6 +68,34 @@ class QuantType:
     #: Policy option names (`rules[].options`) and the type or validator each accepts.
     #: An option outside this table is a config error, not a silent default.
     option_types: dict[str, Any] = {}
+    #: Default values for user-configurable policy options (used to derive UI/catalog schemas).
+    option_defaults: dict[str, Any] = {}
+    #: Option keys accepted by the parser for validation/error messages but fixed (not UI-editable).
+    option_hidden: frozenset[str] = frozenset()
+
+    @classmethod
+    def option_schema(cls) -> list[dict[str, Any]]:
+        """Machine-readable schema for this format's user-configurable rule options."""
+        out: list[dict[str, Any]] = []
+        for key, kind in cls.option_types.items():
+            if key in cls.option_hidden:
+                continue
+            if kind is bool:
+                type_name = "bool"
+            elif kind is int:
+                type_name = "int"
+            elif kind is float:
+                type_name = "float"
+            elif kind is normalize_input_scale:
+                type_name = "input_scale"
+            else:
+                type_name = "str"
+            out.append({
+                "key": key,
+                "type": type_name,
+                "default": cls.option_defaults.get(key),
+            })
+        return out
 
     # -- config time -------------------------------------------------------
     def check(self, ctx: QuantContext) -> None:

@@ -155,8 +155,13 @@ class Bars:
         outer = self._outer
         if outer is not None:
             outer.update(1)
-        elif self.json_progress:
-            self._emit(force=True)
+        else:
+            # Reset inner step counter before emitting so `(outer_n + inner/total)/N`
+            # never momentarily jumps a full unit ahead before `reset_inner()` runs.
+            self._inner_n = 0
+            self._base = 0
+            if self.json_progress:
+                self._emit(force=True)
 
     def set_desc(self, desc: str) -> None:
         """Name what is running now (sequential mode: the block)."""

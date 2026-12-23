@@ -37,7 +37,7 @@ calibration:
 ```
 
 ```bash
-python quantize.py my.yaml model.safetensors out.safetensors
+python main.py quantize my.yaml model.safetensors out.safetensors
 ```
 
 ## Schema at a glance
@@ -99,8 +99,8 @@ calibration: {}                 # see calibration.md (only read when PTQ / awq /
 | key | required | meaning |
 |---|---|---|
 | `policy` | yes | A policy name (see [formats.md](formats.md)), `keep`, or `error`. |
-| `match` | yes | Substrings (or regexes with `regex: true`) of layer names. Empty is rejected: a rule that can never apply is a bug. |
-| `regex` | no | Overrides the root `regex` for this rule. Compiled at load time. |
+| `match` | yes | Substrings of layer names, or inline `/regex/` patterns (case-sensitive, searched; e.g. `["blocks.0", "/.*mlp.*[0-9]/"]`). Empty is rejected: a rule that can never apply is a bug. |
+| `regex` | no | Overrides the root `regex` for this rule (treats all `match` entries as regexes without needing `/.../`). Compiled at load time. |
 | `scale` | no | Overrides the root `scale`. |
 | `algorithm` | no | Overrides the root `algorithm`. |
 | `options` | no | Format-specific mapping validated strictly against the chosen policy's schema. |

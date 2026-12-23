@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .config import Config, ConfigError, Rule
+from .config import Config, ConfigError, Rule, split_rule_pattern
 from .quant_type import QuantContext, QuantType
 from .quant_type import get as get_type
 
@@ -14,10 +14,19 @@ class Plan:
         self._rules = [(self._matcher(r), r) for r in cfg.rules]
 
     def _matcher(self, rule: Rule):
-        if rule.regex:
-            pats = [re.compile(p) for p in rule.match]
-            return lambda layer: any(p.search(layer) for p in pats)
-        return lambda layer: any(m in layer for m in rule.match)
+        compiled: list[re.Pattern] = []
+        substrings: list[str] = []
+        for pat in rule.match:
+            is_re, body = split_rule_pattern(pat, force_regex=rule.regex)
+            if is_re:
+                compiled.append(re.compile(body))
+            else:
+                substrings.append(body)
+        if compiled and substrings:
+            return lambda layer: any(s in layer for s in substrings) or any(p.search(layer) for p in compiled)
+        if compiled:
+            return lambda layer: any(p.search(layer) for p in compiled)
+        return lambda layer: any(s in layer for s in substrings)
 
     @staticmethod
     def _named(rule: Rule) -> tuple[str, ...]:

@@ -188,6 +188,8 @@ class _W4A8(QuantType):
     scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
     option_types = {"group_size": int, "convrot_groupsize": int, "symmetric": bool}
+    option_defaults = {"group_size": GROUP, "convrot_groupsize": ROT}
+    option_hidden = frozenset({"symmetric"})
     freeze_needs_unrotated = False
 
     # Experimental knobs; the defaults are the measured configuration.

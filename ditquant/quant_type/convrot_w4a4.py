@@ -28,6 +28,7 @@ class ConvRotW4A4(QuantType):
     scales = frozenset({"amax", "mse", "percentile", "none"})
     algorithms = frozenset({"rtn", "gptq"})
     option_types = {"convrot_groupsize": int}
+    option_defaults = {"convrot_groupsize": ROT}
 
     def rotation_block_size(self, ctx):
         return self._rot(ctx)

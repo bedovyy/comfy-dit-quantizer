@@ -1,0 +1,330 @@
+{
+  "steps": 8,
+  "width": 1024,
+  "height": 1024,
+  "cfg": 1.0,
+  "sampler": "euler",
+  "negative": "worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts",
+  "samples": [
+    {
+      "name": "solo_female-00",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, 39, alternate costume, aqua eyes, aqua hair, aqua neckerchief, arms behind back, belt, black belt, black footwear, black socks, blending, breast pocket, brown shirt, long hair, looking at viewer, neckerchief, pink skirt, pocket, shirt, shirt tucked in, shoes, short sleeves, skirt, socks, solo, standing, very long hair, wide shot",
+      "seed": 1000
+    },
+    {
+      "name": "solo_male-01",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, black hair, black shirt, blue eyes, grey eyes, hair between eyes, heterochromia, holding, holding knife, holding weapon, knife, looking at viewer, male focus, medium hair, parted lips, reverse grip, shirt, simple background, solo, sweat, sweatdrop, weapon, white background",
+      "seed": 1001
+    },
+    {
+      "name": "multi_person-02",
+      "prompt": "masterpiece, best quality, score_7, safe, 2boys, 2girls, :d, black eyes, black hair, blunt bangs, blunt ends, bob cut, food, french fries, husband and wife, makeup, mother and daughter, multiple boys, multiple girls, orange hair, red hair, shaded face, short hair, smile, teeth",
+      "seed": 1002
+    },
+    {
+      "name": "scenery_bg-03",
+      "prompt": "masterpiece, best quality, score_7, safe, gun, holding, holding gun, holding weapon, launching, looking to the side, mecha, navy, no humans, open hand, rifle, robot, science fiction, sniper rifle, space, space station, visor, weapon",
+      "seed": 1003
+    },
+    {
+      "name": "animals_creatures-04",
+      "prompt": "masterpiece, best quality, score_7, safe, character name, dress, full body, fusion, green eyes, hammer, long hair, looking at viewer, pokemon (creature), short dress, solo, standing, tongue, tongue out, very long hair",
+      "seed": 1004
+    },
+    {
+      "name": "interior_still-05",
+      "prompt": "masterpiece, best quality, score_7, safe, +_+, 1girl, :p, blonde hair, burger, chibi, food, grey eyes, long hair, simple background, solo, star-shaped pupils, star (symbol), symbol-shaped pupils, tongue, tongue out, white background",
+      "seed": 1005
+    },
+    {
+      "name": "action_fantasy-06",
+      "prompt": "masterpiece, best quality, score_7, safe, 2girls, armor, blue hair, breastplate, dancing, flower, grey shorts, holding hands, long hair, multiple girls, orange shirt, pink flower, pink hair, ponytail, shirt, shorts, side ponytail, smile",
+      "seed": 1006
+    },
+    {
+      "name": "lighting_style-07",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, covering mouth, curtained hair, dutch angle, eye focus, grey eyes, grey hair, grey nails, grey theme, hand on own face, looking at viewer, loose hair strand, nail polish, portrait, solo, white background, yoneyama mai (style)",
+      "seed": 1007
+    },
+    {
+      "name": "solo_female-08",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, belt, black belt, black nails, black pants, black shirt, blue eyes, blue hair, blue shirt, collared shirt, grey jacket, heart, heart hands, jacket, jewelry, mole, mole under mouth, nail polish, one eye closed, pants, ring, shirt, short hair, smile, solo, striped, striped jacket, tomboy, vertical-striped jacket, vertical stripes, virtual youtuber",
+      "seed": 1008
+    },
+    {
+      "name": "solo_male-09",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, black eyes, black hair, black jacket, character name, closed mouth, collared shirt, copyright name, cropped torso, empty eyes, gloves, hair ornament, hair stick, holding, jacket, long hair, long sleeves, looking at viewer, male focus, pale skin, portrait, shirt, simple background, solo, tuxedo, white background, white gloves, white shirt, wing collar",
+      "seed": 1009
+    },
+    {
+      "name": "multi_person-10",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, 1girl, black hair, blue eyes, blue jacket, eyewear on headwear, hand in pocket, holding, holding umbrella, jacket, light brown hair, looking at viewer, pleated skirt, rain, red headwear, skirt, smile, split mouth, sunglasses, umbrella",
+      "seed": 1010
+    },
+    {
+      "name": "scenery_bg-11",
+      "prompt": "masterpiece, best quality, score_7, safe, 1other, black pants, blue theme, diving mask, full body, glowing, glowing eyes, goggles, jacket, light rays, long sleeves, looking up, no humans, orange jacket, pants, pokemon (creature), shadow, size difference, underwater, very wide shot",
+      "seed": 1011
+    },
+    {
+      "name": "animals_creatures-12",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, blush, bob cut, colored skin, flat chest, gradient background, green hair, green skin, hair over one eye, half-closed eyes, hands up, heart, heart-shaped pupils, interlocked fingers, multicolored skin, one eye covered, open mouth, outline, own hands together, pink background, pink outline, pokemon (creature), red eyes, short hair, solo, symbol-shaped pupils, two-tone skin, upper body, white skin",
+      "seed": 1012
+    },
+    {
+      "name": "interior_still-13",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, animal ears, blue dress, blue eyes, blue hair, bow, cat ears, cat girl, cat tail, closed mouth, dress, eyebrows hidden by hair, flower, heart, holding, holding stuffed toy, long hair, long sleeves, looking away, one side up, puffy long sleeves, puffy sleeves, shirt, sleeves past wrists, smile, solo, stuffed animal, stuffed cat, stuffed toy, tail, vase, very long hair, white bow, white flower, white shirt",
+      "seed": 1013
+    },
+    {
+      "name": "action_fantasy-14",
+      "prompt": "masterpiece, best quality, score_7, safe, 2boys, angel, angel wings, annoyed, arm support, bandaid, bandaid on face, bandaid on nose, black hair, blue eyes, bottle, feathered wings, heart, laurel crown, male focus, multiple boys, one eye closed, red eyes, short hair, siblings, smile, twins, w, wings",
+      "seed": 1014
+    },
+    {
+      "name": "lighting_style-15",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, aria company uniform, blue bow, blue bowtie, blue ribbon, bow, bowtie, capelet, gold trim, green eyes, hair intakes, hair tubes, hat, hat ribbon, high collar, looking at viewer, parted bangs, pink hair, portrait, ribbon, sailor collar, sailor hat, shirt, short hair with long locks, sidelocks, sky, solo, star (sky), starry sky, white headwear",
+      "seed": 1015
+    },
+    {
+      "name": "solo_female-16",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, :d, blue dress, bow, cat hair ornament, dress, gloves, green eyes, green hair, hair bow, hair ornament, halloween, halloween costume, hand up, hat, long hair, looking at viewer, neck ribbon, official alternate costume, open mouth, purple ribbon, ribbon, smile, solo, upper body, white bow, white gloves",
+      "seed": 1016
+    },
+    {
+      "name": "solo_male-17",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, black necktie, black pants, chainsaw, collared shirt, male focus, monster boy, necktie, pants, sharp teeth, shirt, shirt tucked in, sleeves rolled up, teeth, white shirt",
+      "seed": 1017
+    },
+    {
+      "name": "multi_person-18",
+      "prompt": "masterpiece, best quality, score_7, safe, 2girls, arm behind back, beat shooter (idolmaster), belt, black hair, blue shirt, closed mouth, crop top, eyeliner, eyeshadow, green shirt, grey eyes, grey pants, half updo, lipstick, long hair, makeup, medium hair, multicolored shirt, multiple girls, orange hair, orange shirt, pants, parted lips, pink lips, shirt, short sleeves, smile, striped, striped shirt, watch, wristwatch, yellow eyes",
+      "seed": 1018
+    },
+    {
+      "name": "scenery_bg-19",
+      "prompt": "masterpiece, best quality, score_7, safe, beam rifle, beam saber, blue eyes, brown background, character name, energy gun, flying, gun, holding, holding gun, holding sword, holding weapon, mecha, no humans, robot, science fiction, solo, sword, v-fin, weapon",
+      "seed": 1019
+    },
+    {
+      "name": "animals_creatures-20",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, armor, closed eyes, crescent moon, flute, holding flute, instrument, japanese armor, japanese clothes, kote, long hair, moon, night, night sky, open mouth, playing flute, pokemon (creature), sandogasa, sky, starry moon, tanzaku, twintails, very long hair",
+      "seed": 1020
+    },
+    {
+      "name": "interior_still-21",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, bare arms, black eyes, black hair, book, building, chair, cup, day, drink, fence, holding, long hair, looking at viewer, looking back, outdoors, pen, reflection, shirt, shoes, sitting, skirt, sleeveless, sleeveless shirt, solo, teacup, tree, water",
+      "seed": 1021
+    },
+    {
+      "name": "action_fantasy-22",
+      "prompt": "masterpiece, best quality, score_7, safe, 2boys, animal collar, blonde hair, cardigan, collar, collared shirt, demon wings, grin, leash, long sleeves, looking at viewer, male focus, multiple boys, orange eyes, pointy ears, red collar, shirt, short hair, smile, teeth, wings, yaoi, yellow cardigan",
+      "seed": 1022
+    },
+    {
+      "name": "lighting_style-23",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, black hair, blush, bow, collarbone, hair between eyes, hair bow, jewelry, long hair, looking at viewer, necklace, open mouth, portrait, shirt, solo, sunset, wavy mouth, white bow, yellow shirt",
+      "seed": 1023
+    },
+    {
+      "name": "solo_female-24",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, :d, black jacket, black neckerchief, blonde hair, blue sailor collar, buttons, double-breasted, dress, feet out of frame, green eyes, hat, jacket, long hair, looking at viewer, neckerchief, parted bangs, puffy short sleeves, puffy sleeves, sailor collar, sailor hat, short sleeves, smile, solo, white dress, white headwear",
+      "seed": 1024
+    },
+    {
+      "name": "solo_male-25",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, black eyes, blonde hair, cloud, day, empty eyes, hand up, head rest, looking at viewer, male focus, medium hair, open mouth, outdoors, shirt, short sleeves, smile, solo, sunglasses, upper body, white shirt",
+      "seed": 1025
+    },
+    {
+      "name": "multi_person-26",
+      "prompt": "masterpiece, best quality, score_7, safe, 2girls, architecture, black hair, brown eyes, double-parted bangs, east asian architecture, grey eyes, grey hair, hair ornament, japanese clothes, lantern, long hair, multiple girls, outdoors, paper lantern, wide sleeves",
+      "seed": 1026
+    },
+    {
+      "name": "scenery_bg-27",
+      "prompt": "masterpiece, best quality, score_7, safe, alternate color, animal focus, closed eyes, fins, full body, looking at another, no humans, open mouth, pokemon (creature), refraction, shell, shiny and normal, shiny pokemon, swimming",
+      "seed": 1027
+    },
+    {
+      "name": "animals_creatures-28",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, :d, arm up, character name, coat, day, grass, male focus, open mouth, outdoors, pants, pokemon (creature), sandals, shirt, short hair, sleeves rolled up, smile, sparkle, standing, water, waterfall",
+      "seed": 1028
+    },
+    {
+      "name": "interior_still-29",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, 1other, ambiguous gender, bedroom, black hair, bob cut, clutching head, curtains, facing away, futon, grey pajamas, hands up, head on pillow, horror (theme), indoors, long sleeves, looking inside, lying, on floor, on side, pajamas, silhouette, static, tissue box, under covers, window",
+      "seed": 1029
+    },
+    {
+      "name": "action_fantasy-30",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, belt, black jacket, brown eyes, capelet, closed mouth, cowboy shot, feathers, from side, grey hair, grey skirt, head wings, holding, holding lantern, jacket, lantern, layered skirt, lens flare, long hair, looking at viewer, looking to the side, painting (object), pink skirt, scar, scar across eye, scar on face, skirt, solo, very long hair, white capelet, wings",
+      "seed": 1030
+    },
+    {
+      "name": "lighting_style-31",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, bearded collie, blue flower, blush, child, flower, green eyes, hairpods, hug, long sleeves, medium hair, one eye closed, pink flower, pink hair, traditional media, white dog, yellow flower",
+      "seed": 1031
+    },
+    {
+      "name": "solo_female-32",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, aqua hair, aqua nails, aqua necktie, aqua trim, bare shoulders, beamed eighth notes, beamed sixteenth notes, boots, closed eyes, collared shirt, colorful, detached sleeves, eighth note, headphones, long hair, multicolored hair, musical note, nail polish, necktie, open mouth, quarter note, shirt, skirt, smile, thigh boots, very long hair",
+      "seed": 1032
+    },
+    {
+      "name": "solo_male-33",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, animification, blush, character name, eyelashes, flower, glasses, looking at viewer, male focus, old, old man, pun, real life insert, rose, simple background, smile, solo, sparkle, white background, white hair",
+      "seed": 1033
+    },
+    {
+      "name": "multi_person-34",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, 1girl, ^_^, black jacket, blonde hair, bridal veil, closed eyes, couple, hetero, holding person, jacket, jewelry, long hair, long sleeves, looking at another, necklace, necktie, open mouth, pink hair, plaid, plaid skirt, profile, red eyes, red necktie, red skirt, shirt, short hair, short sleeves, skirt, smile, upper body, veil, white shirt",
+      "seed": 1034
+    },
+    {
+      "name": "scenery_bg-35",
+      "prompt": "masterpiece, best quality, score_7, safe, bush, claws, day, evolutionary line, fangs, fence, grass, green eyes, no humans, open mouth, outdoors, pokemon (creature), sign, tile floor, tiles, tongue, tongue out",
+      "seed": 1035
+    },
+    {
+      "name": "animals_creatures-36",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, brown eyes, brown hair, cabbie hat, hat, hood, hood down, long hair, nail polish, pink nails, pokemon (creature), shirt, simple background, twintails, upper body, white background, white headwear",
+      "seed": 1036
+    },
+    {
+      "name": "interior_still-37",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, :>, aged down, alternate color, animal ears, blush, closed eyes, closed mouth, eyebrows, floral background, floral print, food, fox ears, fox tail, full body, grey background, hair ornament, leaf, leaf hair ornament, leaf on head, multiple tails, pink hair, pink theme, plate, sakura mochi, simple background, smile, solo, standing, tail, two tails, wagashi, white background, wide sleeves",
+      "seed": 1037
+    },
+    {
+      "name": "action_fantasy-38",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, belt, black necktie, blue eyes, bow, breasts, earrings, excalibur academy uniform, hair bow, holding, holding sword, holding weapon, jewelry, large breasts, long hair, looking at viewer, miniskirt, necktie, red bow, shirt, skirt, sword, thighhighs, uniform, weapon, white belt, white hair, white shirt",
+      "seed": 1038
+    },
+    {
+      "name": "lighting_style-39",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, baggy clothes, blonde hair, earth (planet), floating, from behind, glowing, light particles, light trail, male focus, mars (planet), neptune (planet), planet, robe, scarf, shooting star, short hair, short sleeves, sky, solar system, solo, space, star (sky), starry background, starry sky, sun, uranus (planet), venus (planet), wide shot, yellow scarf",
+      "seed": 1039
+    },
+    {
+      "name": "solo_female-40",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, black footwear, black skirt, blending, copyright name, electric guitar, gibson les paul, guitar, instrument, jacket, long hair, pants, pink hair, pink jacket, pink pants, pink theme, pink track suit, pleated skirt, profile, school uniform, shadow, shoes, shuka high school uniform, skirt, sleeves past wrists, solo, standing, wide shot",
+      "seed": 1040
+    },
+    {
+      "name": "solo_male-41",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, 1other, blue hair, couple, facial hair, facing away, goatee, golden arms, hand on another's arm, hand on another's head, hug, lab coat, liquid, long sleeves, moon uniform (houseki no kuni), short hair, short sleeves, sideburns, simple background, white background, white hair, wide sleeves",
+      "seed": 1041
+    },
+    {
+      "name": "multi_person-42",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, 1girl, blue eyes, breasts, brown hair, carrying, gloves, jacket, long sleeves, medium breasts, medium hair, necktie, orange hair, princess carry, short hair, short sleeves, white gloves, white jacket, white necktie",
+      "seed": 1042
+    },
+    {
+      "name": "scenery_bg-43",
+      "prompt": "masterpiece, best quality, score_7, safe, black sclera, bright pupils, claws, cloud, colored sclera, day, flying, from side, mega pokemon, no humans, orange eyes, outdoors, pokemon (creature), sky, solo, white pupils",
+      "seed": 1043
+    },
+    {
+      "name": "animals_creatures-44",
+      "prompt": "masterpiece, best quality, score_7, safe, armor, bird, black background, blonde hair, blue armor, blue eyes, eagle, gold armor, imperium of man, laurel crown, male focus, power armor, primarch, purity seal, short hair, simple background, ultramarines",
+      "seed": 1044
+    },
+    {
+      "name": "interior_still-45",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, black eyes, blue dress, blush, bouquet, closed mouth, cowboy shot, dress, earrings, flower, holding, holding bouquet, jewelry, petals, pinafore dress, shirt, short hair, short sleeves, simple background, single earring, sleeveless, sleeveless dress, smile, solo, tareme, white background, white hair, white shirt",
+      "seed": 1045
+    },
+    {
+      "name": "action_fantasy-46",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, aura, bara, claws, dark aura, demon, demon boy, demon horns, demon wings, fangs, heart, heart hands, horns, looking at viewer, male focus, solo, white background, wings, yellow eyes",
+      "seed": 1046
+    },
+    {
+      "name": "lighting_style-47",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, arm strap, armlet, armpit crease, backlighting, bare shoulders, blush, bob cut, breasts, collarbone, dot nose, dress, earrings, flower, green dress, green hair, hair flower, hair ornament, jewelry, looking at viewer, parted lips, pinky swear, red eyes, scrunchie, short hair, simple background, small breasts, smile, solo, two-tone bowtie",
+      "seed": 1047
+    },
+    {
+      "name": "solo_female-48",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, blue skirt, box, box of chocolates, breasts, dragon girl, long hair, skirt, small breasts, smile, sparkle background, valentine, white hair, yellow eyes",
+      "seed": 1048
+    },
+    {
+      "name": "solo_male-49",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, black eyes, black hair, black jacket, black necktie, chain, character name, collared shirt, copyright name, cropped shoulders, jacket, looking at viewer, male focus, necktie, parted lips, portrait, sanpaku, shirt, simple background, solo, tuxedo, white background, white shirt, wing collar",
+      "seed": 1049
+    },
+    {
+      "name": "multi_person-50",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, 1girl, aged down, bare shoulders, black hair, blonde hair, blue eyes, blush, brown footwear, chibi, dress, floral background, full body, holding hands, long hair, looking at another, low ponytail, ponytail, sandals, shirt, sleeveless, sleeveless dress, smile, spiked hair, t-shirt",
+      "seed": 1050
+    },
+    {
+      "name": "scenery_bg-51",
+      "prompt": "masterpiece, best quality, score_7, safe, 3girls, back bow, blonde hair, blue dress, bow, capelet, cave, closed mouth, crescent, crescent hat ornament, dress, from behind, gate, hair bow, hairband, hat, hat ornament, long dress, long hair, long sleeves, makai (touhou), multiple girls, pink headwear, purple eyes, purple hair, red bow, red hairband, scenery, stalactite, stalagmite, torch, white capelet",
+      "seed": 1051
+    },
+    {
+      "name": "animals_creatures-52",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, beret, bird, closed eyes, detached sleeves, earrings, fire, hat, jewelry, mini chef hat, mini hat, orange hair, orange headwear, orange vest, pokemon (creature), short hair, vest, virtual youtuber, white sleeves",
+      "seed": 1052
+    },
+    {
+      "name": "interior_still-53",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, bag, blonde hair, blue sky, coat, doughnut, earrings, food, hair between eyes, jewelry, male focus, paper bag, pink doughnut, prosthesis, prosthetic arm, red coat, short hair, single earring, sky, solo, sunglasses, teeth",
+      "seed": 1053
+    },
+    {
+      "name": "action_fantasy-54",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, archery, arrow (projectile), barefoot, black eyes, black hair, blurry, bow (weapon), faux traditional media, full body, gloves, hakama, hakama skirt, holding, holding weapon, indoors, japanese clothes, kyuudou, long hair, looking at viewer, muneate, partially fingerless gloves, photorealistic, real life insert, realistic, single glove, skirt, solo, standing, weapon, yugake, yumi (bow)",
+      "seed": 1054
+    },
+    {
+      "name": "lighting_style-55",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, ahoge, black serafuku, blue eyes, blush, braid, breasts, brown hair, fingerless gloves, gloves, graphite (medium), hair between eyes, hair flaps, hair ornament, looking at viewer, marker (medium), medium breasts, neckerchief, red neckerchief, sailor collar, school uniform, serafuku, short sleeves, sidelocks, single braid, smile, solo, traditional media",
+      "seed": 1055
+    },
+    {
+      "name": "solo_female-56",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, bandaged ear, bandages, black sweater, blue hair, blunt bangs, blush, collared shirt, gauze, hand up, heterochromia, holding, holding weapon, light blush, long hair, long sleeves, mole, mole under eye, nautilus (splatoon), pointy ears, qr code, red background, red eyes, shirt, simple background, solo, standing, sweater, tentacle hair, tentacles, twintails, upper body, v-shaped eyebrows, weapon, white shirt, yellow eyes",
+      "seed": 1056
+    },
+    {
+      "name": "solo_male-57",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, black eyes, closed mouth, disembodied eye, extra eyes, eyeball, eyes visible through hair, long hair, long sleeves, looking back, male focus, monster, parted bangs, pink hair, red pupils, shirt, solo, splatter, upper body, white shirt",
+      "seed": 1057
+    },
+    {
+      "name": "multi_person-58",
+      "prompt": "masterpiece, best quality, score_7, safe, 2boys, araki hirohiko (style), bowler hat, cane, character name, formal, green lips, hat, male focus, multiple boys, necktie, official style, rokakaka, stand (jojo), suit, vest",
+      "seed": 1058
+    },
+    {
+      "name": "scenery_bg-59",
+      "prompt": "masterpiece, best quality, score_7, safe, brown background, flying, from above, gun, holding, holding gun, holding weapon, mecha, mobile suit, no humans, robot, science fiction, solo, v-fin, weapon",
+      "seed": 1059
+    },
+    {
+      "name": "animals_creatures-60",
+      "prompt": "masterpiece, best quality, score_7, safe, 1boy, :d, backpack, backwards hat, bag, baseball cap, black hair, black pants, closed eyes, grey bag, hat, jacket, long sleeves, male focus, open mouth, pants, pokegear, pokemon (creature), red jacket, short hair, smile",
+      "seed": 1060
+    },
+    {
+      "name": "interior_still-61",
+      "prompt": "masterpiece, best quality, score_7, safe, ..., 1girl, blonde hair, butter, dress, earrings, food, fourth east high school uniform, fruit, green eyes, holding, holding food, holding fruit, jewelry, looking at viewer, mole, mole under eye, multiple moles, pinafore dress, ringed eyes, school uniform, short hair, sleeveless, sleeveless dress, solo, strawberry, tassel, tassel earrings, toast",
+      "seed": 1061
+    },
+    {
+      "name": "action_fantasy-62",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, black choker, black hair, choker, inverted pentagram, long hair, looking at viewer, magic, planted, planted sword, shirt, sitting, smoke, solo, sword, weapon, white shirt",
+      "seed": 1062
+    },
+    {
+      "name": "lighting_style-63",
+      "prompt": "masterpiece, best quality, score_7, safe, 1girl, alternate costume, animal, braid, brown eyes, brown hair, colored pencil (medium), hamster, long hair, numbered, outdoors, shirt, short sleeves, single braid, traditional media, white shirt",
+      "seed": 1063
+    }
+  ]
+}

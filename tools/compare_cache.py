@@ -1,0 +1,697 @@
+"""Content-addressed shared cache & logical refcount GC for `compare_latents.py`.
+
+Layout under `<cache_dir>` (WebUI default: `output/compare_cache`):
+
+    <cache_dir>/
+    └── <model_sha16>/
+        ├── meta.json                             # {sha16, name, size_bytes, last_seen, samples: {key: {...}}}
+        ├── latents/
+        │   └── <sample_key>.safetensors          # final step in fp32 (all steps when requested)
+        └── images/
+            └── <vae_id>__<sample_key>__sNNN.png  # decoded PNG shared across runs
+
+Design goals:
+- Zero torch imports at module load time so `webui/bridge.py` and `webui/server.py`
+  can inspect cache state, compute refcounts, and prune unused files instantly.
+- Content-addressed keys (`file_sha16` for checkpoints, canonical SHA-256 for
+  sample prompt+params+CLIP, separate `vae_id` on PNGs) eliminate stale hits
+  while letting VAE changes still reuse cached latents.
+- Logical reference counting scans `results/*.json` (`cache_refs` and
+  `images_storage == "cache"`) so deleting a run never breaks images used by
+  other saved runs, while orphan cache files can be optionally deleted together
+  or pruned later from the Cache Manager.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import statistics
+import time
+from typing import Any, Iterable
+
+_STEP_KEY_RE = re.compile(r"^s(\d+)$")
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
+
+
+# ---------------------------------------------------------------------------
+# Content-addressed cache keys (stdlib only)
+# ---------------------------------------------------------------------------
+def model_cache_id(path: str | Path) -> str:
+    """Content identity of a checkpoint (16-hex SHA-256 via `ditquant.provenance`)."""
+    from ditquant.provenance import file_sha16
+
+    return file_sha16(path)
+
+
+def legacy_model_cache_id(name: str, path: str | None = None) -> str:
+    """Deterministic fallback ID for migrated runs whose checkpoint was deleted."""
+    payload = f"{name}|{path or ''}".encode("utf-8")
+    return "legacy-" + hashlib.sha256(payload).hexdigest()[:10]
+
+
+def clip_cache_identity(clip_spec: dict | None) -> tuple[str, str]:
+    """Return normalized `(clip_filename, clip_type)` for cache keying."""
+    if not isinstance(clip_spec, dict):
+        return "", ""
+    raw_path = str(clip_spec.get("path") or "").strip()
+    clip_name = Path(raw_path).name if raw_path else ""
+    clip_type = str(clip_spec.get("type") or ("stable_diffusion" if clip_name else "")).strip()
+    return clip_name, clip_type
+
+
+def sample_cache_key(sample: dict, clip_spec: dict | None = None) -> str:
+    """12-hex-char SHA-256 of sampling parameters + prompt + CLIP identity.
+
+    Intentionally excludes `sample["name"]`: renaming a prompt entry without
+    changing its text, seed, steps, cfg, sampler, resolution, or CLIP still hits.
+    """
+    clip_name, clip_type = clip_cache_identity(clip_spec)
+    canonical = {
+        "prompt": str(sample.get("prompt") or ""),
+        "negative": str(sample.get("negative") or ""),
+        "seed": int(sample.get("seed", 0)),
+        "steps": int(sample.get("steps", 8)),
+        "cfg": round(float(sample.get("cfg", 1.0)), 6),
+        "sampler": str(sample.get("sampler") or "euler"),
+        "width": int(sample.get("width", 512)),
+        "height": int(sample.get("height", 512)),
+        "clip": clip_name,
+        "clip_type": clip_type,
+    }
+    blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:12]
+
+
+def vae_cache_id(vae_spec: dict | None) -> str:
+    """8-hex-char ID of the VAE filename (or `'novae'`)."""
+    raw_path = str((vae_spec or {}).get("path") or "").strip() if isinstance(vae_spec, dict) else ""
+    if not raw_path:
+        return "novae"
+    vae_name = Path(raw_path).name
+    return hashlib.sha256(vae_name.encode("utf-8")).hexdigest()[:8]
+
+
+# ---------------------------------------------------------------------------
+# Relative paths & containment
+# ---------------------------------------------------------------------------
+def normalize_cache_rel(rel: str) -> str | None:
+    """Validate and normalize a cache-relative POSIX path, rejecting escapes."""
+    s = str(rel or "").strip().replace("\\", "/")
+    if not s or "\x00" in s or s.startswith("/") or len(s) > 1024:
+        return None
+    parts = PurePosixPath(s).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def safe_cache_path(cache_dir: Path, rel: str) -> Path | None:
+    """Resolve *rel* strictly inside *cache_dir*, or return None on escape."""
+    norm = normalize_cache_rel(rel)
+    if norm is None:
+        return None
+    try:
+        base = cache_dir.resolve()
+        target = (base / norm).resolve()
+        target.relative_to(base)
+        return target
+    except (OSError, ValueError):
+        return None
+
+
+def latent_rel_path(model_id: str, sample_key: str) -> str:
+    return f"{model_id}/latents/{sample_key}.safetensors"
+
+
+def image_rel_path(model_id: str, vae_id: str, sample_key: str, step: int) -> str:
+    return f"{model_id}/images/{vae_id}__{sample_key}__s{int(step):03d}.png"
+
+
+def meta_file_path(cache_dir: Path, model_id: str) -> Path:
+    return Path(cache_dir) / model_id / "meta.json"
+
+
+# ---------------------------------------------------------------------------
+# Per-model metadata & timing restoration
+# ---------------------------------------------------------------------------
+def read_model_meta(cache_dir: Path, model_id: str) -> dict[str, Any]:
+    p = meta_file_path(cache_dir, model_id)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def update_model_meta(
+    cache_dir: Path,
+    model_id: str,
+    *,
+    name: str | None = None,
+    size_bytes: int | None = None,
+    sample_timings: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Atomically merge and write `<cache_dir>/<model_id>/meta.json`."""
+    p = meta_file_path(cache_dir, model_id)
+    meta = read_model_meta(cache_dir, model_id)
+    meta["sha16"] = model_id
+    if name:
+        meta["name"] = str(name)
+    if size_bytes is not None:
+        meta["size_bytes"] = int(size_bytes)
+    meta["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    samples = meta.get("samples")
+    if not isinstance(samples, dict):
+        samples = {}
+    if sample_timings:
+        for skey, info in sample_timings.items():
+            if isinstance(info, dict):
+                samples[str(skey)] = dict(info)
+    meta["samples"] = samples
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".meta.json.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    return meta
+
+
+def build_timing_summary(
+    records: list[tuple[str, float, int, bool]],
+    *,
+    cached: bool = False,
+) -> tuple[dict[str, Any] | None, float | None]:
+    """Build the standard `timing[model]` dict from `(sample_name, sec, steps, is_warmup)` rows."""
+    valid = [(sn, float(sec), int(st), bool(wu)) for sn, sec, st, wu in records if sec is not None and sec > 0]
+    if not valid:
+        return None, None
+    per_sample = {sn: round(sec, 3) for sn, sec, _, _ in valid}
+    all_times = [sec for _, sec, _, _ in valid]
+    non_wu = [(sn, sec, st) for sn, sec, st, wu in valid if not wu]
+    wu_entries = [(sn, sec) for sn, sec, _, wu in valid if wu]
+    if non_wu:
+        steady_times = [sec for _, sec, _ in non_wu]
+        steady_steps = sum(st for _, _, st in non_wu)
+    elif len(valid) >= 2:
+        steady_times = [sec for _, sec, _, _ in valid[1:]]
+        steady_steps = sum(st for _, _, st, _ in valid[1:])
+    else:
+        steady_times = all_times
+        steady_steps = sum(st for _, _, st, _ in valid)
+    steady_total = sum(steady_times)
+    steady_mean = steady_total / max(1, len(steady_times))
+    steady_med = statistics.median(steady_times) if steady_times else 0.0
+    it_per_sec = (steady_steps / steady_total) if steady_total > 0 else 0.0
+    warmup_sec = round(wu_entries[0][1], 3) if wu_entries else (round(all_times[0], 3) if all_times else None)
+    warmup_sample = wu_entries[0][0] if wu_entries else (valid[0][0] if valid else None)
+    summary: dict[str, Any] = {
+        "mean_sec": round(sum(all_times) / max(1, len(all_times)), 3),
+        "steady_mean_sec": round(steady_mean, 3),
+        "steady_median_sec": round(steady_med, 3),
+        "warmup_sec": warmup_sec,
+        "warmup_sample": warmup_sample,
+        "steady_it_per_sec": round(it_per_sec, 2),
+        "n_samples": len(valid),
+        "per_sample": per_sample,
+    }
+    if cached:
+        summary["cached"] = True
+    return summary, round(steady_mean, 3)
+
+
+def lookup_cached_timing_records(
+    meta: dict[str, Any],
+    samples_with_keys: list[tuple[dict[str, Any], str]],
+) -> list[tuple[str, float, int, bool]]:
+    """Extract cached `(sample_name, sec, steps, warmup)` records from *meta*."""
+    stored = meta.get("samples") if isinstance(meta.get("samples"), dict) else {}
+    out: list[tuple[str, float, int, bool]] = []
+    for s, skey in samples_with_keys:
+        entry = stored.get(skey)
+        if not isinstance(entry, dict):
+            continue
+        sec = entry.get("sec")
+        if sec is None:
+            continue
+        try:
+            sec_f = float(sec)
+        except (TypeError, ValueError):
+            continue
+        if sec_f <= 0:
+            continue
+        steps = int(entry.get("steps") or s.get("steps") or 1)
+        out.append((str(s["name"]), sec_f, steps, bool(entry.get("warmup", False))))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Latent & PNG tensor I/O (lazy torch / safetensors / PIL imports)
+# ---------------------------------------------------------------------------
+def load_cached_latents(
+    cache_dir: Path,
+    model_id: str,
+    sample_key: str,
+    *,
+    need_all_steps: bool = False,
+    expected_steps: int | None = None,
+) -> dict[int, Any] | None:
+    """Load cached latent tensor(s) as `{step: cpu_fp32_tensor}`, or None on miss."""
+    rel = latent_rel_path(model_id, sample_key)
+    p = safe_cache_path(cache_dir, rel)
+    if p is None or not p.is_file():
+        return None
+    try:
+        import torch
+        from safetensors.torch import load_file
+
+        raw = load_file(str(p), device="cpu")
+    except Exception:
+        return None
+    out: dict[int, Any] = {}
+    for k, tensor in raw.items():
+        m = _STEP_KEY_RE.match(k)
+        if m:
+            out[int(m.group(1))] = tensor.to(dtype=torch.float32)
+    if not out:
+        return None
+    if need_all_steps and expected_steps and len(out) < int(expected_steps):
+        return None
+    return out
+
+
+def save_cached_latents(
+    cache_dir: Path,
+    model_id: str,
+    sample_key: str,
+    steps_dict: dict[int, Any],
+    *,
+    keep_all_steps: bool = False,
+) -> tuple[str, Path]:
+    """Atomically save sample latent(s) to `<cache_dir>/<model_id>/latents/<sample_key>.safetensors`.
+
+    Always writes the final step in `fp32` (~1 MiB at 1024px) for exact latent
+    metric fidelity; earlier steps are stored in `fp16` only when
+    `keep_all_steps=True` (or preserved if an existing file already held them).
+    """
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    rel = latent_rel_path(model_id, sample_key)
+    dest = Path(cache_dir) / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    last_step = max(steps_dict)
+    tensors: dict[str, Any] = {}
+    if keep_all_steps:
+        for st in sorted(steps_dict):
+            t = steps_dict[st].detach().to("cpu")
+            tensors[f"s{st:03d}"] = t.to(torch.float32).contiguous() if st == last_step else t.to(torch.float16).contiguous()
+    else:
+        # Preserve any previously cached intermediate steps instead of downgrading.
+        if dest.is_file():
+            try:
+                existing = load_file(str(dest), device="cpu")
+                for k, v in existing.items():
+                    m = _STEP_KEY_RE.match(k)
+                    if m and int(m.group(1)) != last_step:
+                        tensors[k] = v.contiguous()
+            except Exception:
+                tensors.clear()
+        tensors[f"s{last_step:03d}"] = steps_dict[last_step].detach().to("cpu", dtype=torch.float32).contiguous()
+
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    save_file(tensors, str(tmp))
+    os.replace(tmp, dest)
+    return rel, dest
+
+
+def load_png_tensor(path: Path, device) -> Any:
+    """Load a cached RGB PNG to `[1, 3, H, W]` `float32` in `[0, 1]` on *device*."""
+    import numpy as np
+    from PIL import Image
+    import torch
+
+    with Image.open(path) as im:
+        arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    t = torch.from_numpy(arr.copy()).permute(2, 0, 1).unsqueeze(0)
+    return t.to(device=device, dtype=torch.float32, non_blocking=True).div_(255.0)
+
+
+# ---------------------------------------------------------------------------
+# Logical reference counting & cache inspection / GC (stdlib only)
+# ---------------------------------------------------------------------------
+def extract_result_cache_refs(obj: dict[str, Any]) -> set[str]:
+    """Return all cache-relative file paths referenced by one saved result JSON."""
+    refs: set[str] = set()
+    raw_refs = obj.get("cache_refs")
+    if isinstance(raw_refs, list):
+        for item in raw_refs:
+            norm = normalize_cache_rel(str(item))
+            if norm:
+                refs.add(norm)
+    if obj.get("images_storage") == "cache" and isinstance(obj.get("images"), dict):
+        for by_sample in obj["images"].values():
+            if not isinstance(by_sample, dict):
+                continue
+            for files in by_sample.values():
+                if not isinstance(files, list):
+                    continue
+                for fn in files:
+                    norm = normalize_cache_rel(str(fn))
+                    if norm:
+                        refs.add(norm)
+    return refs
+
+
+def iter_result_files(results_dir: Path) -> list[tuple[str, Path]]:
+    """Return `(run_name, json_path)` for all saved compare results."""
+    base = Path(results_dir)
+    if not base.is_dir():
+        return []
+    entries: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for f in sorted(base.glob("*.json"), key=lambda q: q.name, reverse=True):
+        entries.append((f.stem, f))
+        seen.add(f.stem)
+    for d in sorted(base.iterdir(), key=lambda q: q.name, reverse=True):
+        if d.is_dir() and d.name not in seen and (d / "results.json").is_file():
+            entries.append((d.name, d / "results.json"))
+    return entries
+
+
+def collect_results_refs(
+    results_dir: Path,
+    *,
+    exclude_runs: Iterable[str] = (),
+) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
+    """Scan saved results and return `(run_to_refs, file_to_runs, model_to_runs)`.
+
+    *file_to_runs* and *model_to_runs* exclude any run names in *exclude_runs*.
+    """
+    excluded = {str(r).strip() for r in exclude_runs if str(r).strip()}
+    run_to_refs: dict[str, set[str]] = {}
+    file_to_runs: dict[str, set[str]] = {}
+    model_to_runs: dict[str, set[str]] = {}
+    for run_name, path in iter_result_files(results_dir):
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        refs = extract_result_cache_refs(obj)
+        run_to_refs[run_name] = refs
+        if run_name in excluded:
+            continue
+        for rel in refs:
+            file_to_runs.setdefault(rel, set()).add(run_name)
+            model_id = rel.split("/", 1)[0]
+            model_to_runs.setdefault(model_id, set()).add(run_name)
+    return run_to_refs, file_to_runs, model_to_runs
+
+
+def preview_delete_orphans(
+    results_dir: Path,
+    cache_dir: Path,
+    run_names: Iterable[str],
+) -> dict[str, Any]:
+    """Compute cache files that drop to `refcount == 0` if *run_names* are deleted."""
+    targets = {str(n).strip() for n in run_names if str(n).strip()}
+    run_to_refs, remaining_files, remaining_models = collect_results_refs(
+        results_dir, exclude_runs=targets
+    )
+    target_refs: set[str] = set()
+    for name in targets:
+        target_refs |= run_to_refs.get(name, set())
+
+    orphan_candidates = sorted(target_refs - set(remaining_files.keys()))
+    orphan_existing: list[str] = []
+    total_bytes = 0
+    latent_count = 0
+    image_count = 0
+    touched_models: set[str] = set()
+
+    base = Path(cache_dir)
+    for rel in orphan_candidates:
+        p = safe_cache_path(base, rel)
+        if p is None or not p.is_file():
+            continue
+        try:
+            sz = int(p.stat().st_size)
+        except OSError:
+            continue
+        orphan_existing.append(rel)
+        total_bytes += sz
+        parts = rel.split("/")
+        if len(parts) >= 2:
+            touched_models.add(parts[0])
+            if parts[1] == "latents":
+                latent_count += 1
+            elif parts[1] == "images":
+                image_count += 1
+
+    orphan_models = sorted(m for m in touched_models if m not in remaining_models)
+    return {
+        "orphan_files": orphan_existing,
+        "orphan_count": len(orphan_existing),
+        "orphan_bytes": total_bytes,
+        "latent_count": latent_count,
+        "image_count": image_count,
+        "orphan_models": orphan_models,
+    }
+
+
+def list_compare_cache(results_dir: Path, cache_dir: Path) -> dict[str, Any]:
+    """Inspect `<cache_dir>` and report per-model sizes and reference counts."""
+    base = Path(cache_dir)
+    _, file_to_runs, model_to_runs = collect_results_refs(results_dir)
+    models: list[dict[str, Any]] = []
+    total_bytes = 0
+    total_files = 0
+    unused_bytes = 0
+    unused_files = 0
+
+    if base.is_dir():
+        for entry in sorted(base.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            model_id = entry.name
+            meta = read_model_meta(base, model_id)
+            lat_dir = entry / "latents"
+            img_dir = entry / "images"
+
+            lat_count = lat_bytes = 0
+            img_count = img_bytes = 0
+            mod_unused_files = mod_unused_bytes = 0
+            latest_mtime = 0.0
+            try:
+                latest_mtime = float(entry.stat().st_mtime)
+            except OSError:
+                pass
+
+            if lat_dir.is_dir():
+                for f in lat_dir.glob("*.safetensors"):
+                    if not f.is_file():
+                        continue
+                    try:
+                        st = f.stat()
+                    except OSError:
+                        continue
+                    sz = int(st.st_size)
+                    lat_count += 1
+                    lat_bytes += sz
+                    latest_mtime = max(latest_mtime, float(st.st_mtime))
+                    rel = f"{model_id}/latents/{f.name}"
+                    if rel not in file_to_runs:
+                        mod_unused_files += 1
+                        mod_unused_bytes += sz
+
+            if img_dir.is_dir():
+                for f in img_dir.glob("*.png"):
+                    if not f.is_file():
+                        continue
+                    try:
+                        st = f.stat()
+                    except OSError:
+                        continue
+                    sz = int(st.st_size)
+                    img_count += 1
+                    img_bytes += sz
+                    latest_mtime = max(latest_mtime, float(st.st_mtime))
+                    rel = f"{model_id}/images/{f.name}"
+                    if rel not in file_to_runs:
+                        mod_unused_files += 1
+                        mod_unused_bytes += sz
+
+            if lat_count == 0 and img_count == 0:
+                continue
+
+            mod_total = lat_bytes + img_bytes
+            total_bytes += mod_total
+            total_files += lat_count + img_count
+            unused_bytes += mod_unused_bytes
+            unused_files += mod_unused_files
+            ref_runs = sorted(model_to_runs.get(model_id, set()))
+            models.append({
+                "sha16": model_id,
+                "name": str(meta.get("name") or model_id),
+                "size_bytes": meta.get("size_bytes"),
+                "latent_count": lat_count,
+                "latent_bytes": lat_bytes,
+                "image_count": img_count,
+                "image_bytes": img_bytes,
+                "total_bytes": mod_total,
+                "unused_files": mod_unused_files,
+                "unused_bytes": mod_unused_bytes,
+                "ref_count": len(ref_runs),
+                "ref_runs": ref_runs,
+                "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(latest_mtime)) if latest_mtime else "",
+                "mtime_ts": latest_mtime,
+            })
+
+    models.sort(key=lambda m: m["mtime_ts"], reverse=True)
+    for m in models:
+        m.pop("mtime_ts", None)
+
+    return {
+        "dir": str(base),
+        "count": len(models),
+        "total_bytes": total_bytes,
+        "total_files": total_files,
+        "unused_bytes": unused_bytes,
+        "unused_files": unused_files,
+        "models": models,
+    }
+
+
+def _cleanup_empty_model_dir(model_dir: Path) -> bool:
+    """Remove empty `latents/` / `images/` dirs, and remove `<model_id>/` if no cached files remain."""
+    if not model_dir.is_dir():
+        return False
+    for sub_name in ("latents", "images"):
+        sub = model_dir / sub_name
+        if sub.is_dir():
+            try:
+                if not any(sub.iterdir()):
+                    sub.rmdir()
+            except OSError:
+                pass
+    has_latents = (model_dir / "latents").is_dir() and any((model_dir / "latents").iterdir())
+    has_images = (model_dir / "images").is_dir() and any((model_dir / "images").iterdir())
+    if not has_latents and not has_images:
+        try:
+            shutil.rmtree(model_dir)
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def delete_compare_cache(
+    results_dir: Path,
+    cache_dir: Path,
+    *,
+    shas: Iterable[str] | None = None,
+    rel_paths: Iterable[str] | None = None,
+    prune_unused: bool = False,
+) -> dict[str, Any]:
+    """Delete selected models, specific orphan files, or all unreferenced cache files."""
+    base = Path(cache_dir)
+    deleted_files = 0
+    deleted_models: list[str] = []
+    freed_bytes = 0
+    errors: list[str] = []
+    touched_dirs: set[Path] = set()
+
+    if rel_paths:
+        for rel in rel_paths:
+            p = safe_cache_path(base, str(rel))
+            if p is None:
+                errors.append(f"invalid cache path: {rel!r}")
+                continue
+            if not p.is_file():
+                continue
+            try:
+                sz = int(p.stat().st_size)
+                p.unlink()
+                deleted_files += 1
+                freed_bytes += sz
+                parts = normalize_cache_rel(str(rel))
+                if parts:
+                    touched_dirs.add(base / parts.split("/", 1)[0])
+            except OSError as exc:
+                errors.append(f"{rel}: {exc}")
+
+    if prune_unused and base.is_dir():
+        _, file_to_runs, _ = collect_results_refs(results_dir)
+        for entry in sorted(base.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            model_id = entry.name
+            for sub_name, pat in (("latents", "*.safetensors"), ("images", "*.png")):
+                sub = entry / sub_name
+                if not sub.is_dir():
+                    continue
+                for f in sub.glob(pat):
+                    if not f.is_file():
+                        continue
+                    rel = f"{model_id}/{sub_name}/{f.name}"
+                    if rel in file_to_runs:
+                        continue
+                    try:
+                        sz = int(f.stat().st_size)
+                        f.unlink()
+                        deleted_files += 1
+                        freed_bytes += sz
+                        touched_dirs.add(entry)
+                    except OSError as exc:
+                        errors.append(f"{rel}: {exc}")
+            # Also sweep stale empty model dirs with leftover meta.json
+            touched_dirs.add(entry)
+
+    if shas:
+        for raw_sha in shas:
+            model_id = str(raw_sha or "").strip()
+            if not _MODEL_ID_RE.match(model_id):
+                errors.append(f"invalid model cache id: {raw_sha!r}")
+                continue
+            target = safe_cache_path(base, model_id)
+            if target is None or not target.is_dir() or target == base.resolve():
+                errors.append(f"{model_id}: not found")
+                continue
+            dir_bytes = 0
+            dir_files = 0
+            for f in target.rglob("*"):
+                if f.is_file():
+                    try:
+                        dir_bytes += int(f.stat().st_size)
+                        if f.suffix.lower() in (".safetensors", ".png"):
+                            dir_files += 1
+                    except OSError:
+                        pass
+            try:
+                shutil.rmtree(target)
+                deleted_models.append(model_id)
+                deleted_files += dir_files
+                freed_bytes += dir_bytes
+                touched_dirs.discard(target)
+            except OSError as exc:
+                errors.append(f"{model_id}: {exc}")
+
+    for mdir in sorted(touched_dirs):
+        if _cleanup_empty_model_dir(mdir):
+            if mdir.name not in deleted_models:
+                deleted_models.append(mdir.name)
+
+    return {
+        "ok": len(errors) == 0,
+        "deleted_files": deleted_files,
+        "deleted_models": deleted_models,
+        "freed_bytes": freed_bytes,
+        "errors": errors,
+    }

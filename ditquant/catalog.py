@@ -34,3 +34,46 @@ ALGORITHMS = ("rtn", "gptq", "ldlq", "gptaq")
 SCALES = ("amax", "mse", "percentile", "none")
 
 DTYPES = ("bf16", "fp16")
+
+#: Per-policy rule option schemas (`rules[].options`), kept equal to
+#: `QuantType.option_schema()` by `tests/test_catalog.py` so both CLI tools and
+#: the WebUI share a single torch-free source of truth.
+FORMAT_OPTION_SPECS: dict[str, list[dict[str, object]]] = {
+    "int8_tensorwise": [
+        {"key": "per_channel", "type": "bool", "default": True},
+        {"key": "convrot", "type": "bool", "default": True},
+        {"key": "convrot_groupsize", "type": "int", "default": 256},
+    ],
+    "nvfp4": [
+        {"key": "four_over_six", "type": "bool", "default": True},
+        {"key": "scale_sweep", "type": "bool", "default": True},
+        {"key": "input_scale", "type": "input_scale", "default": False},
+        {"key": "awq", "type": "bool", "default": False},
+    ],
+    "float8_e4m3fn": [
+        {"key": "input_scale", "type": "input_scale", "default": False},
+    ],
+    "float8_e5m2": [
+        {"key": "input_scale", "type": "input_scale", "default": False},
+    ],
+    "convrot_w4a4": [
+        {"key": "convrot_groupsize", "type": "int", "default": 256},
+    ],
+    "w3a8_int8": [
+        {"key": "group_size", "type": "int", "default": 16},
+        {"key": "convrot_groupsize", "type": "int", "default": 256},
+    ],
+    "asym_w4a8_int8": [
+        {"key": "group_size", "type": "int", "default": 16},
+        {"key": "convrot_groupsize", "type": "int", "default": 256},
+    ],
+    "w5a8_int8": [
+        {"key": "group_size", "type": "int", "default": 16},
+        {"key": "convrot_groupsize", "type": "int", "default": 256},
+    ],
+    "w6a8_int8": [
+        {"key": "group_size", "type": "int", "default": 16},
+        {"key": "convrot_groupsize", "type": "int", "default": 256},
+    ],
+    "mxfp8": [],
+}

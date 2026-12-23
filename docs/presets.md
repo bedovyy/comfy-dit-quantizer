@@ -4,7 +4,7 @@
 and edit.
 
 ```bash
-python quantize.py configs/anima-turbo.yaml model.safetensors out.safetensors
+python main.py quantize configs/anima-turbo.yaml model.safetensors out.safetensors
 ```
 
 Command-line flags win over the file and replace only the key they name, so a
@@ -52,7 +52,6 @@ and `te_gemma-4-nvfp4` writes `container: metadata`, the older layout.
 | `all-fp8.yaml` | Everything FP8. Safe starting point for an unfamiliar model. |
 | `all-mxfp8.yaml` | Everything MXFP8. |
 | `all-nvfp4.yaml` | Everything NVFP4 (default 4/6 + 126-candidate FP8 sweep). |
-| `all-merge.yaml` | Nothing quantized: copies and merges sources into one checkpoint. |
 
 Calibrated presets set `calibration.mode` explicitly (`global` for fast bundle-reusable
 LDLQ runs, `sequential` with `sequential.per_block: 1` where sequential calibration

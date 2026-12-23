@@ -155,7 +155,7 @@ def test_bridge_flag_scoping_by_mode_and_tristate_actorder():
     assert "--no-actorder" in s
 
 
-def test_bridge_t2_preview_and_progress_normalization(tmp_path):
+def test_bridge_compare_preview_and_progress_normalization(tmp_path):
     br = _bridge()
     cfg = br.BridgeConfig(
         repo_root=REPO,
@@ -163,17 +163,37 @@ def test_bridge_t2_preview_and_progress_normalization(tmp_path):
         results_dir=tmp_path / "res",
         comfyui=tmp_path / "ComfyUI",
     )
-    argv = br.preview_t2_argv(cfg, {
+    argv = br.preview_compare_argv(cfg, {
         "models": ["orig.safetensors", "q1.safetensors"],
-        "input": "webui/samples/anima-basic.json",
+        "input": "samples/dit-natural-64.json",
+        "clip": "qwen_3_06b_base.safetensors",
+        "clip_type": "qwen_image",
+        "vae": "qwen_image_vae.safetensors",
+        "max_samples": 12,
+        "sample_order": "random",
         "pixels": "final",
         "images": True,
         "images_steps": "final",
         "steps": 8,
     })
     assert "--pixels" in argv and "final" in argv
+    assert "--cache-dir" in argv
+    assert "--images" in argv and "cache" in argv
     assert "--images-steps" in argv
+    assert "--clip" in argv and "qwen_3_06b_base.safetensors" in argv
+    assert "--clip-type" in argv and "qwen_image" in argv
+    assert "--vae" in argv and "qwen_image_vae.safetensors" in argv
+    assert "--max-samples" in argv and "12" in argv
+    assert "--sample-order" in argv and "random" in argv
     assert "--steps" in argv and "8" in argv
+    assert "--no-cache" not in argv
+
+    argv_nc = br.preview_compare_argv(cfg, {
+        "models": ["orig.safetensors", "q1.safetensors"],
+        "input": "samples/dit-natural-64.json",
+        "no_cache": True,
+    })
+    assert "--no-cache" in argv_nc
 
     # Rich progress.py event
     n1 = br.normalize_progress({
@@ -272,12 +292,18 @@ def test_http_server_endpoints_and_static_assets(tmp_path):
     t.start()
     base = f"http://127.0.0.1:{port}"
     try:
-        # Static shell + decoupled assets
+        # Static shell + modular ES assets
         for path, ct in (
             ("/", "text/html"),
             ("/static/style.css", "text/css"),
             ("/static/api.js", "application/javascript"),
-            ("/static/app.js", "application/javascript"),
+            ("/static/js/main.js", "application/javascript"),
+            ("/static/js/state.js", "application/javascript"),
+            ("/static/js/modals.js", "application/javascript"),
+            ("/static/js/jobs.js", "application/javascript"),
+            ("/static/js/quantize.js", "application/javascript"),
+            ("/static/js/compare.js", "application/javascript"),
+            ("/static/js/results.js", "application/javascript"),
         ):
             with urlopen(base + path) as r:
                 assert r.status == 200
@@ -289,7 +315,7 @@ def test_http_server_endpoints_and_static_assets(tmp_path):
         assert env["gpu"] == "Test GPU"
         assert "schema" in env and "calibration_defaults" in env["schema"]
 
-        # Config inspect POST
+        # Config inspect + dump POST round-trip
         req = Request(
             base + "/api/config/inspect",
             data=json.dumps({"name": "all-int8-convrot-ldlq.yaml"}).encode("utf-8"),
@@ -298,21 +324,1042 @@ def test_http_server_endpoints_and_static_assets(tmp_path):
         )
         with urlopen(req) as r:
             insp = json.loads(r.read().decode("utf-8"))
-        assert insp["ok"] is True and insp["algorithm"] == "ldlq"
+        assert insp["ok"] is True and insp["algorithm"] == "ldlq" and isinstance(insp["raw"], dict)
 
-        # T2 runs, result, and image serving
-        with urlopen(base + "/api/t2/runs") as r:
+        req_dump = Request(
+            base + "/api/config/dump",
+            data=json.dumps({"raw": insp["raw"], "format": "yaml"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_dump) as r:
+            dumped = json.loads(r.read().decode("utf-8"))
+        assert "algorithm: ldlq" in dumped["text"]
+
+        req_dump_json = Request(
+            base + "/api/config/dump",
+            data=json.dumps({"raw": insp["raw"], "format": "json"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_dump_json) as r:
+            dumped_j = json.loads(r.read().decode("utf-8"))
+        assert json.loads(dumped_j["text"])["algorithm"] == "ldlq"
+
+        # Compare runs, result, and image serving
+        with urlopen(base + "/api/compare/runs") as r:
             runs = json.loads(r.read().decode("utf-8"))
         assert len(runs) == 1 and runs[0]["name"] == "demo-run" and runs[0]["has_images"] is True
 
-        with urlopen(base + "/api/t2/image?run=demo-run&file=orig__s0__s007.png") as r:
+        with urlopen(base + "/api/compare/image?run=demo-run&file=orig__s0__s007.png") as r:
             assert r.status == 200 and r.headers.get("Content-Type") == "image/png"
             assert r.read()[:4] == b"\x89PNG"
 
         # Path traversal must be rejected (404)
         with pytest.raises(HTTPError) as exc:
-            urlopen(base + "/api/t2/image?run=demo-run&file=../../etc/passwd")
+            urlopen(base + "/api/compare/image?run=demo-run&file=../../etc/passwd")
         assert exc.value.code == 404
+
+        # /api/files/refresh clears ComfyUI path cache cleanly
+        req_ref = Request(
+            base + "/api/files/refresh",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_ref) as r:
+            assert json.loads(r.read().decode("utf-8"))["ok"] is True
+
+        # /api/files?kind=prompts and /api/prompt GET
+        with urlopen(base + "/api/files?kind=prompts") as r:
+            prompts = json.loads(r.read().decode("utf-8"))
+        assert any(p["name"] == "default-64.txt" and p["count"] == 64 for p in prompts)
+        with urlopen(base + "/api/prompt?name=default-64.txt") as r:
+            assert r.status == 200 and len(r.read()) > 100
+
+        # /api/compare/delete removes run JSON + images dir cleanly
+        req_del = Request(
+            base + "/api/compare/delete",
+            data=json.dumps({"names": ["demo-run"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_del) as r:
+            dres = json.loads(r.read().decode("utf-8"))
+        assert dres["ok"] is True and dres["deleted"] == ["demo-run"]
+        assert not (res_dir / "demo-run.json").exists()
+        assert not (res_dir / "demo-run.images").exists()
+
+        # /api/check-dst: auto-appends .safetensors and detects existing files
+        existing = tmp_path / "existing.safetensors"
+        existing.write_bytes(b"1234")
+        req_dst = Request(
+            base + "/api/check-dst",
+            data=json.dumps({"dst": "existing"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_dst) as r:
+            st = json.loads(r.read().decode("utf-8"))
+        assert st["valid"] is True and st["exists"] is True and st["normalized"] == "existing.safetensors"
     finally:
         httpd.shutdown()
         httpd.server_close()
+        t.join(timeout=2.0)
+
+
+def test_http_compare_cache_refcount_delete_and_prune(tmp_path):
+    """Compare Cache APIs: shared image serving, delete-preview, keep vs delete-orphans, prune."""
+    srv_mod = _server()
+    br = _bridge()
+
+    res_dir = tmp_path / "results"
+    cache_dir = tmp_path / "compare_cache"
+    res_dir.mkdir()
+    cache_dir.mkdir()
+
+    # Seed two cached models (m1 shared by run1+run2; m2 only in run2)
+    rel_m1_img = "aaaa1111bbbb2222/images/11223344__sample000001__s008.png"
+    rel_m2_img = "cccc3333dddd4444/images/11223344__sample000001__s008.png"
+    rel_m2_lat = "cccc3333dddd4444/latents/sample000001.safetensors"
+    for rel, is_png in ((rel_m1_img, True), (rel_m2_img, True), (rel_m2_lat, False)):
+        p = cache_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if is_png:
+            Image.new("RGB", (16, 16), (20, 80, 160)).save(p)
+        else:
+            p.write_bytes(b"0" * 4096)
+    (cache_dir / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({"name": "orig-model"}), encoding="utf-8")
+    (cache_dir / "cccc3333dddd4444" / "meta.json").write_text(json.dumps({"name": "cand-model"}), encoding="utf-8")
+
+    (res_dir / "run1.json").write_text(json.dumps({
+        "reference": "orig",
+        "models": [{"name": "orig", "sha16": "aaaa1111bbbb2222"}],
+        "samples": [{"name": "s0", "steps": 8}],
+        "images_storage": "cache",
+        "images": {"orig": {"s0": [rel_m1_img]}},
+        "cache_refs": [rel_m1_img],
+    }), encoding="utf-8")
+    (res_dir / "run2.json").write_text(json.dumps({
+        "reference": "orig",
+        "models": [
+            {"name": "orig", "sha16": "aaaa1111bbbb2222"},
+            {"name": "cand", "sha16": "cccc3333dddd4444"},
+        ],
+        "samples": [{"name": "s0", "steps": 8}],
+        "images_storage": "cache",
+        "images": {"orig": {"s0": [rel_m1_img]}, "cand": {"s0": [rel_m2_img]}},
+        "cache_refs": [rel_m1_img, rel_m2_img, rel_m2_lat],
+    }), encoding="utf-8")
+
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=res_dir,
+        compare_cache_dir=cache_dir,
+        comfyui=None,
+        gpu=None,
+        _bridge=br.BridgeConfig(
+            repo_root=REPO,
+            models_dir=tmp_path,
+            results_dir=res_dir,
+            compare_cache_dir=cache_dir,
+        ),
+    )
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. Image serving from compare_cache_dir + path traversal blocked
+        with urlopen(f"{base}/api/compare/image?run=run2&file={rel_m1_img}") as r:
+            assert r.status == 200 and r.read()[:4] == b"\x89PNG"
+        with pytest.raises(HTTPError) as exc:
+            urlopen(f"{base}/api/compare/image?run=run2&file=../../etc/passwd")
+        assert exc.value.code == 404
+
+        # 2. GET /api/compare-cache reports accurate refcounts
+        with urlopen(base + "/api/compare-cache") as r:
+            cc = json.loads(r.read().decode("utf-8"))
+        assert cc["count"] == 2 and cc["unused_files"] == 0
+        by_sha = {m["sha16"]: m for m in cc["models"]}
+        assert by_sha["aaaa1111bbbb2222"]["ref_count"] == 2
+        assert by_sha["cccc3333dddd4444"]["ref_count"] == 1
+
+        # 3. POST /api/compare/delete-preview for run2 finds ONLY m2's files as orphans
+        req_prev = Request(
+            base + "/api/compare/delete-preview",
+            data=json.dumps({"names": ["run2"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_prev) as r:
+            prev = json.loads(r.read().decode("utf-8"))
+        assert set(prev["orphan_files"]) == {rel_m2_img, rel_m2_lat}
+        assert prev["orphan_count"] == 2 and prev["orphan_bytes"] > 4096
+
+        # 4. Delete run2 with delete_orphans=False (default Keep Cache) -> m2 stays reusable
+        req_del2 = Request(
+            base + "/api/compare/delete",
+            data=json.dumps({"names": ["run2"], "delete_orphans": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_del2) as r:
+            d2 = json.loads(r.read().decode("utf-8"))
+        assert d2["ok"] is True and d2["cache_deleted_files"] == 0
+        assert (cache_dir / rel_m2_lat).is_file() and (cache_dir / rel_m1_img).is_file()
+
+        # 5. GET /api/compare-cache now marks m2 as unused; Prune Unused removes ONLY m2
+        with urlopen(base + "/api/compare-cache") as r:
+            cc2 = json.loads(r.read().decode("utf-8"))
+        assert cc2["unused_files"] == 2
+        req_prune = Request(
+            base + "/api/compare-cache/delete",
+            data=json.dumps({"prune_unused": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_prune) as r:
+            pr = json.loads(r.read().decode("utf-8"))
+        assert pr["ok"] is True and pr["deleted_files"] == 2
+        assert not (cache_dir / "cccc3333dddd4444").exists()
+        assert (cache_dir / rel_m1_img).is_file()  # still referenced by run1!
+
+        # 6. Delete run1 with delete_orphans=True removes m1 cleanly too
+        req_del1 = Request(
+            base + "/api/compare/delete",
+            data=json.dumps({"names": ["run1"], "delete_orphans": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_del1) as r:
+            d1 = json.loads(r.read().decode("utf-8"))
+        assert d1["ok"] is True and d1["cache_deleted_files"] == 1
+        assert not (cache_dir / "aaaa1111bbbb2222").exists()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=2.0)
+
+
+def test_bridge_comfyui_validation_and_models_dir_resolution(tmp_path, monkeypatch):
+    br = _bridge()
+    # Non-existent dir fails
+    p, src, notice, err = br.resolve_comfyui_arg(tmp_path / "missing")
+    assert p is None and err is not None
+
+    # Dir without comfy/ & folder_paths.py fails
+    fake = tmp_path / "not_comfy"
+    fake.mkdir()
+    p, src, notice, err = br.resolve_comfyui_arg(fake)
+    assert p is None and err is not None and "folder_paths.py" in err
+
+    # Real-looking checkout passes; --comfyui overrides COMFYUI_PATH with notice
+    real = tmp_path / "ComfyUI"
+    (real / "comfy").mkdir(parents=True)
+    (real / "folder_paths.py").write_text("# stub\n")
+    (real / "models" / "diffusion_models").mkdir(parents=True)
+
+    other = tmp_path / "OtherComfy"
+    (other / "comfy").mkdir(parents=True)
+    (other / "folder_paths.py").write_text("# stub\n")
+    monkeypatch.setenv("COMFYUI_PATH", str(other))
+
+    p, src, notice, err = br.resolve_comfyui_arg(real)
+    assert err is None and p == real.resolve() and src == "cli" and notice is not None
+
+    # Env fallback works when --comfyui is None
+    p2, src2, notice2, err2 = br.resolve_comfyui_arg(None)
+    assert err2 is None and p2 == other.resolve() and src2 == "env" and notice2 is None
+
+    # Auto models_dir from ComfyUI vs explicit --models-dir vs default
+    mdir, msrc = br.resolve_models_dir(REPO, real, None)
+    assert mdir == (real / "models").resolve() and msrc == "comfyui"
+    explicit = tmp_path / "custom_models"
+    mdir2, msrc2 = br.resolve_models_dir(REPO, real, explicit)
+    assert mdir2 == explicit.resolve() and msrc2 == "cli"
+    mdir3, msrc3 = br.resolve_models_dir(REPO, None, None)
+    assert mdir3 == (REPO / "models").resolve() and msrc3 == "default"
+
+
+def test_bridge_inspect_catches_v1_unknown_keys_and_counts_prompts():
+    br = _bridge()
+    v1_yaml = """
+algorithm: ldlq
+rules:
+  - {match: [""], policy: int8_convrot}
+calibration:
+  mode: global
+  actorder: false
+"""
+    info = br.inspect_config_text(REPO, v1_yaml, ".yaml")
+    assert info["ok"] is True
+    assert any("actorder" in e for e in info["schema_errors"])
+    assert any("int8_convrot" in e for e in info["schema_errors"])
+    assert isinstance(info["prompt_count"], int) and info["prompt_count"] > 0
+
+
+def test_validate_plan_rejects_bad_comfyui_before_calibration(tmp_path, monkeypatch):
+    from ditquant.config import ConfigError, parse
+    from ditquant.pipeline import validate_plan
+
+    monkeypatch.setenv("COMFYUI_PATH", str(tmp_path / "nonexistent_comfy"))
+    cfg = parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+    })
+    with pytest.raises(ConfigError, match="ComfyUI checkout not found"):
+        validate_plan(cfg)
+
+
+def test_compare_latents_load_spec_negative_fallback(tmp_path):
+    from tools.compare_latents import load_spec
+
+    sp = tmp_path / "s.json"
+    sp.write_text(json.dumps({
+        "negative": "global neg",
+        "steps": 10,
+        "width": 768,
+        "height": 768,
+        "samples": [
+            {"name": "a", "prompt": "cat"},
+            {"name": "b", "prompt": "dog", "negative": "override neg"},
+        ],
+    }), encoding="utf-8")
+    _, samples = load_spec(str(sp))
+    assert samples[0]["negative"] == "global neg" and samples[0]["steps"] == 10
+    assert samples[1]["negative"] == "override neg"
+
+
+def test_bridge_comfyui_index_falls_back_on_broken_config(tmp_path):
+    """A broken/v1 config must still resolve models from ComfyUI's default folders."""
+    br = _bridge()
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "broken.yaml").write_text("calibration:\n  actorder: false\n", encoding="utf-8")
+
+    comfy = tmp_path / "ComfyUI"
+    (comfy / "models" / "diffusion_models").mkdir(parents=True)
+    (comfy / "models" / "text_encoders").mkdir(parents=True)
+    (comfy / "models" / "vae").mkdir(parents=True)
+    m_p = comfy / "models" / "diffusion_models" / "m.safetensors"
+    c_p = comfy / "models" / "text_encoders" / "c.safetensors"
+    v_p = comfy / "models" / "vae" / "v.safetensors"
+    for p in (m_p, c_p, v_p):
+        p.write_bytes(b"0")
+
+    cfg = br.BridgeConfig(
+        repo_root=tmp_path,
+        models_dir=tmp_path / "empty_models",
+        results_dir=tmp_path / "res",
+        comfyui=comfy,
+    )
+    assert br.list_model_items(cfg, "diffusion", "broken.yaml") == [{"name": "m.safetensors", "path": str(m_p.resolve())}]
+    assert br.list_model_items(cfg, "clip", "broken.yaml") == [{"name": "c.safetensors", "path": str(c_p.resolve())}]
+    assert br.list_model_items(cfg, "vae", "broken.yaml") == [{"name": "v.safetensors", "path": str(v_p.resolve())}]
+
+
+def test_bridge_refresh_invalidates_comfyui_index_cache(tmp_path):
+    """After files are moved/added on disk, clearing cache must rescan folders cleanly."""
+    br = _bridge()
+    comfy = tmp_path / "ComfyUI"
+    diff = comfy / "models" / "diffusion_models"
+    diff.mkdir(parents=True)
+    (diff / "a.safetensors").write_bytes(b"1")
+
+    cfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=tmp_path / "empty",
+        results_dir=tmp_path / "res",
+        comfyui=comfy,
+    )
+    assert [m["name"] for m in br.list_model_items(cfg, "diffusion")] == ["a.safetensors"]
+    # Add a second model after startup
+    (diff / "moved.safetensors").write_bytes(b"2")
+    assert len(br.list_model_items(cfg, "diffusion")) == 1  # cached
+    br.clear_path_cache(cfg)
+    refreshed = br.list_model_items(cfg, "diffusion")
+    assert [m["name"] for m in refreshed] == ["a.safetensors", "moved.safetensors"]
+
+
+def test_bridge_save_dir_and_combined_model_discovery(tmp_path, monkeypatch):
+    """Quantized models in save_dir/quantized and models_dir/quantized merge with ComfyUI without duplicates."""
+    br = _bridge()
+    comfy = tmp_path / "ComfyUI"
+    diff = tmp_path / "ext" / "diffusion_models"
+    (diff / "quantized").mkdir(parents=True)
+    orig = diff / "orig.safetensors"
+    orig.write_bytes(b"1")
+    q_in_diff = diff / "quantized" / "q1.safetensors"
+    q_in_diff.write_bytes(b"2")
+    legacy_q = tmp_path / "ext" / "quantized"
+    legacy_q.mkdir(parents=True)
+    q_legacy = legacy_q / "q_old.safetensors"
+    q_legacy.write_bytes(b"3")
+
+    import ditquant.paths as pathsmod
+
+    monkeypatch.setattr(pathsmod, "model_dirs", lambda _root, kind, _folders=None: [diff] if kind == "diffusion" else [])
+    save_dir = br.resolve_save_dir(tmp_path / "ext", comfy, None, REPO)
+    assert save_dir == diff.resolve()
+
+    cfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=tmp_path / "ext",
+        results_dir=tmp_path / "res",
+        comfyui=comfy,
+        save_dir=save_dir,
+    )
+    items = br.list_model_items(cfg, "diffusion")
+    names = [i["name"] for i in items]
+    # q1 appears ONCE (deduped), and legacy q_old in sibling quantized/ is also discovered
+    assert names == ["orig.safetensors", "quantized/q1.safetensors", "quantized/q_old.safetensors"]
+
+
+def test_compare_latents_select_samples_sequential_random_and_explicit():
+    from tools.compare_latents import select_samples
+
+    items = [{"name": f"s{i}", "prompt": f"p{i}"} for i in range(64)]
+    seq = select_samples(items, max_samples=16, order="sequential", seed=0)
+    assert [x["name"] for x in seq] == [f"s{i}" for i in range(16)]
+    r1 = select_samples(items, max_samples=16, order="random", seed=42)
+    r2 = select_samples(items, max_samples=16, order="random", seed=42)
+    assert len(r1) == 16 and r1 == r2 and r1 != seq
+    assert len(select_samples(items, max_samples=None)) == 64
+
+    picked = select_samples(items, only_names=["s5", "s1", "s10", "s5"])
+    assert [x["name"] for x in picked] == ["s5", "s1", "s10"]
+    with pytest.raises(SystemExit, match="unknown sample"):
+        select_samples(items, only_names=["s0", "does_not_exist"])
+
+
+def test_bridge_short_run_id_layers_and_hessian_check_http(tmp_path):
+    """Compact compare run IDs never overflow 255 bytes; /api/model/layers & /api/hessians/check work."""
+    import struct
+    srv_mod = _server()
+    br = _bridge()
+
+    models_dir = tmp_path / "models"
+    diff_dir = models_dir / "diffusion_models"
+    diff_dir.mkdir(parents=True)
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+    hess_dir = tmp_path / "hessians"
+    hess_dir.mkdir()
+
+    # Create 7 models with very long names -> auto run name must stay short (<80 chars)
+    long_models = []
+    hdr_json = json.dumps({
+        "blocks.0.self_attn.q_proj.weight": {"dtype": "BF16", "shape": [64, 64], "data_offsets": [0, 8192]},
+        "blocks.0.adaln_modulation.weight": {"dtype": "BF16", "shape": [64, 64], "data_offsets": [8192, 16384]},
+        "time_embed.0.weight": {"dtype": "F32", "shape": [64, 64], "data_offsets": [16384, 32768]},
+        "blocks.0.norm.weight": {"dtype": "F32", "shape": [64], "data_offsets": [32768, 33024]},
+    }).encode("utf-8")
+    blob = struct.pack("<Q", len(hdr_json)) + hdr_json + (b"\x00" * 33024)
+    for i in range(7):
+        p = diff_dir / f"very-long-model-name-quantized-experiment-arm-{i}-nvfp4mixed-ldlq-awq.safetensors"
+        p.write_bytes(blob)
+        long_models.append(str(p))
+
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"samples": [{"name": "a", "prompt": "p"}]}), encoding="utf-8")
+    cfg_b = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        results_dir=res_dir,
+        hessians_dir=hess_dir,
+        comfyui=tmp_path / "ComfyUI",
+    )
+    argv, run_name, err = br.build_compare_argv(
+        cfg_b,
+        {"models": long_models, "input": "samples/dit-natural-64.json", "samples_selected": ["portrait-00", "crowd-01"]},
+        spec_override_path=spec,
+    )
+    assert err is None and argv is not None and run_name is not None
+    assert len(run_name) < 80
+    assert "--samples" in argv and "portrait-00,crowd-01" in argv
+
+    # HTTP smoke test for /static/js/layers.js, /api/model/layers, and /api/hessians/check
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO, models_dir=models_dir, results_dir=res_dir, hessians_dir=hess_dir,
+        comfyui=None, gpu=None, _bridge=cfg_b,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urlopen(base + "/static/js/layers.js") as r:
+            assert r.status == 200 and "application/javascript" in r.headers.get("Content-Type", "")
+
+        req_lay = Request(
+            base + "/api/model/layers",
+            data=json.dumps({"model": long_models[0]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_lay) as r:
+            ldata = json.loads(r.read().decode("utf-8"))
+        assert ldata["ok"] is True
+        assert ldata["weight_count"] == 4 and ldata["base_quantizable"] == 1
+        by_name = {x["n"]: x for x in ldata["layers"]}
+        assert "r" not in by_name["blocks.0.self_attn.q_proj"]
+        assert by_name["blocks.0.adaln_modulation"]["r"] == "denylist"
+        assert "adaln" in by_name["blocks.0.adaln_modulation"]["t"]
+        assert by_name["blocks.0.norm"]["r"] == "not-2d"
+
+        req_chk = Request(
+            base + "/api/hessians/check",
+            data=json.dumps({
+                "config": "all-int8-convrot-ldlq.yaml",
+                "src": [long_models[0]],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_chk) as r:
+            cdata = json.loads(r.read().decode("utf-8"))
+        assert cdata["status"] == "miss" and cdata["base_layers"] == 1 and cdata["total_prompts"] == 64
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=2.0)
+
+
+def test_bridge_discovers_comfyui_clip_types_and_recipes(tmp_path):
+    br = _bridge()
+    comfy = tmp_path / "ComfyUI"
+    (comfy / "comfy").mkdir(parents=True)
+    (comfy / "comfy" / "sd.py").write_text(
+        "from enum import Enum\nclass CLIPType(Enum):\n    STABLE_DIFFUSION = 1\n    FLUX2 = 2\n    CUSTOM_NEXT = 3\n",
+        encoding="utf-8",
+    )
+    (comfy / "nodes.py").write_text(
+        'class CLIPLoader:\n    DESCRIPTION = "Recipes:\\ncustom_next: gemma 9B"\n',
+        encoding="utf-8",
+    )
+    types, recipes = br.discover_comfyui_clip_info(comfy)
+    assert "flux2" in types and "custom_next" in types and "sdxl" in types
+    assert "custom_next: gemma 9B" in recipes
+    schema = br.get_schema(REPO, comfy)
+    assert "custom_next" in schema["clip_types"]
+
+
+def test_http_validate_supports_unsaved_config_text(tmp_path):
+    """Passing `config_text` runs --validate-only against a temporary file without touching disk."""
+    srv_mod = _server()
+    br = _bridge()
+    res_dir = tmp_path / "res"
+    res_dir.mkdir()
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=res_dir,
+        comfyui=None,
+        gpu=None,
+        _bridge=br.BridgeConfig(repo_root=REPO, models_dir=tmp_path, results_dir=res_dir),
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = Request(
+            f"http://127.0.0.1:{port}/api/validate",
+            data=json.dumps({
+                "config": "all-int8-convrot.yaml",
+                "config_text": "algorithm: rtn\nscale: mse\nrules:\n  - {match: [''], policy: float8_e4m3fn}\n",
+                "src": [],
+                "overrides": {},
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req) as r:
+            out = json.loads(r.read().decode("utf-8"))
+        assert out["ok"] is True
+        assert out["config"]["scale"] == "mse"
+        assert out["config"]["rules"][0]["policy"] == "float8_e4m3fn"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=2.0)
+
+
+def test_http_compare_cache_refcount_delete_and_prune(tmp_path):
+    """Compare Cache APIs: shared image serving, delete-preview, keep vs delete-orphans, prune."""
+    srv_mod = _server()
+    br = _bridge()
+
+    res_dir = tmp_path / "results"
+    cache_dir = tmp_path / "compare_cache"
+    res_dir.mkdir()
+    cache_dir.mkdir()
+
+    # Seed two cached models (m1 shared by run1+run2; m2 only in run2)
+    rel_m1_img = "aaaa1111bbbb2222/images/11223344__sample000001__s008.png"
+    rel_m2_img = "cccc3333dddd4444/images/11223344__sample000001__s008.png"
+    rel_m2_lat = "cccc3333dddd4444/latents/sample000001.safetensors"
+    for rel, is_png in ((rel_m1_img, True), (rel_m2_img, True), (rel_m2_lat, False)):
+        p = cache_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if is_png:
+            Image.new("RGB", (16, 16), (20, 80, 160)).save(p)
+        else:
+            p.write_bytes(b"0" * 4096)
+    (cache_dir / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({"name": "orig-model"}), encoding="utf-8")
+    (cache_dir / "cccc3333dddd4444" / "meta.json").write_text(json.dumps({"name": "cand-model"}), encoding="utf-8")
+
+    (res_dir / "run1.json").write_text(json.dumps({
+        "reference": "orig",
+        "models": [{"name": "orig", "sha16": "aaaa1111bbbb2222"}],
+        "samples": [{"name": "s0", "steps": 8}],
+        "images_storage": "cache",
+        "images": {"orig": {"s0": [rel_m1_img]}},
+        "cache_refs": [rel_m1_img],
+    }), encoding="utf-8")
+    (res_dir / "run2.json").write_text(json.dumps({
+        "reference": "orig",
+        "models": [
+            {"name": "orig", "sha16": "aaaa1111bbbb2222"},
+            {"name": "cand", "sha16": "cccc3333dddd4444"},
+        ],
+        "samples": [{"name": "s0", "steps": 8}],
+        "images_storage": "cache",
+        "images": {"orig": {"s0": [rel_m1_img]}, "cand": {"s0": [rel_m2_img]}},
+        "cache_refs": [rel_m1_img, rel_m2_img, rel_m2_lat],
+    }), encoding="utf-8")
+
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=res_dir,
+        compare_cache_dir=cache_dir,
+        comfyui=None,
+        gpu=None,
+        _bridge=br.BridgeConfig(
+            repo_root=REPO,
+            models_dir=tmp_path,
+            results_dir=res_dir,
+            compare_cache_dir=cache_dir,
+        ),
+    )
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. Image serving from compare_cache_dir + path traversal blocked
+        with urlopen(f"{base}/api/compare/image?run=run2&file={rel_m1_img}") as r:
+            assert r.status == 200 and r.read()[:4] == b"\x89PNG"
+        with pytest.raises(HTTPError) as exc:
+            urlopen(f"{base}/api/compare/image?run=run2&file=../../etc/passwd")
+        assert exc.value.code == 404
+
+        # 2. GET /api/compare-cache reports accurate refcounts
+        with urlopen(base + "/api/compare-cache") as r:
+            cc = json.loads(r.read().decode("utf-8"))
+        assert cc["count"] == 2 and cc["unused_files"] == 0
+        by_sha = {m["sha16"]: m for m in cc["models"]}
+        assert by_sha["aaaa1111bbbb2222"]["ref_count"] == 2
+        assert by_sha["cccc3333dddd4444"]["ref_count"] == 1
+
+        # 3. POST /api/compare/delete-preview for run2 finds ONLY m2's files as orphans
+        req_prev = Request(
+            base + "/api/compare/delete-preview",
+            data=json.dumps({"names": ["run2"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_prev) as r:
+            prev = json.loads(r.read().decode("utf-8"))
+        assert set(prev["orphan_files"]) == {rel_m2_img, rel_m2_lat}
+        assert prev["orphan_count"] == 2 and prev["orphan_bytes"] > 4096
+
+        # 4. Delete run2 with delete_orphans=False (default Keep Cache) -> m2 stays reusable
+        req_del2 = Request(
+            base + "/api/compare/delete",
+            data=json.dumps({"names": ["run2"], "delete_orphans": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_del2) as r:
+            d2 = json.loads(r.read().decode("utf-8"))
+        assert d2["ok"] is True and d2["cache_deleted_files"] == 0
+        assert (cache_dir / rel_m2_lat).is_file() and (cache_dir / rel_m1_img).is_file()
+
+        # 5. GET /api/compare-cache now marks m2 as unused; Prune Unused removes ONLY m2
+        with urlopen(base + "/api/compare-cache") as r:
+            cc2 = json.loads(r.read().decode("utf-8"))
+        assert cc2["unused_files"] == 2
+        req_prune = Request(
+            base + "/api/compare-cache/delete",
+            data=json.dumps({"prune_unused": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_prune) as r:
+            pr = json.loads(r.read().decode("utf-8"))
+        assert pr["ok"] is True and pr["deleted_files"] == 2
+        assert not (cache_dir / "cccc3333dddd4444").exists()
+        assert (cache_dir / rel_m1_img).is_file()  # still referenced by run1!
+
+        # 6. Delete run1 with delete_orphans=True removes m1 cleanly too
+        req_del1 = Request(
+            base + "/api/compare/delete",
+            data=json.dumps({"names": ["run1"], "delete_orphans": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_del1) as r:
+            d1 = json.loads(r.read().decode("utf-8"))
+        assert d1["ok"] is True and d1["cache_deleted_files"] == 1
+        assert not (cache_dir / "aaaa1111bbbb2222").exists()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=2.0)
+
+
+def test_bridge_resolve_models_dir_prefers_populated_diffusion_root(tmp_path, monkeypatch):
+    br = _bridge()
+    comfy = tmp_path / "ComfyUI"
+    empty_diff = comfy / "models" / "diffusion_models"
+    empty_diff.mkdir(parents=True)
+    ext_diff = tmp_path / "external_store" / "diffusion_models"
+    ext_diff.mkdir(parents=True)
+    (ext_diff / "demo.safetensors").write_bytes(b"x")
+
+    import ditquant.paths as pathsmod
+
+    monkeypatch.setattr(pathsmod, "model_dirs", lambda _root, kind: [empty_diff, ext_diff] if kind == "diffusion" else [])
+    mdir, src = br.resolve_models_dir(REPO, comfy, None)
+    assert mdir == (tmp_path / "external_store").resolve()
+    assert src == "comfyui"
+
+
+def test_bridge_schema_format_options_and_dump_roundtrip():
+    br = _bridge()
+    schema = br.get_schema(REPO)
+    assert set(schema["format_options"].keys()) == set(schema["catalog"]["policies"])
+    raw = {
+        "algorithm": "ldlq",
+        "scale": "amax",
+        "rules": [{"match": [""], "policy": "nvfp4", "options": {"awq": True, "four_over_six": True}}],
+        "calibration": {"mode": "sequential", "steps": 8, "ptq": {"actorder": False}},
+    }
+    for fmt, suffix in (("yaml", ".yaml"), ("json", ".json")):
+        dumped = br.dump_config_text(raw, fmt)
+        insp = br.inspect_config_text(REPO, dumped, suffix)
+        assert insp["ok"] is True
+        assert insp["schema_errors"] == []
+        assert insp["algorithm"] == "ldlq"
+        assert insp["uses_awq"] is True
+
+
+def test_bridge_injects_default_hessians_dir_only_for_global_calibrated(tmp_path):
+    br = _bridge()
+    hdir = tmp_path / "my_hessians"
+    cfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=tmp_path / "res",
+        hessians_dir=hdir,
+    )
+    # Global LDLQ without explicit hessian_dir -> WebUI injects --hessian-dir
+    g_argv = br.preview_quantize_argv(cfg, {"config": "all-int8-convrot-ldlq.yaml"})
+    assert "--hessian-dir" in g_argv
+    assert str(hdir.resolve()) in g_argv
+
+    # RTN config -> no --hessian-dir injected
+    rtn_argv = br.preview_quantize_argv(cfg, {"config": "all-int8-convrot.yaml"})
+    assert "--hessian-dir" not in rtn_argv
+
+    # Sequential override -> no --hessian-dir injected
+    seq_argv = br.preview_quantize_argv(
+        cfg, {"config": "all-int8-convrot-ldlq.yaml", "flags": {"mode": "sequential"}}
+    )
+    assert "--hessian-dir" not in seq_argv
+
+
+def test_http_hessians_api_and_job_manager_reconnect(tmp_path):
+    import struct
+
+    srv_mod = _server()
+    br = _bridge()
+    res_dir = tmp_path / "res"
+    hess_dir = tmp_path / "hessians"
+    res_dir.mkdir()
+    hess_dir.mkdir()
+
+    # Write a minimal valid safetensors file with ditquant Hessian manifest metadata
+    manifest = json.dumps({
+        "source": {"name": "demo-dit.safetensors"},
+        "n_prompts": 16,
+        "steps": 8,
+        "resolution": 1024,
+        "dtype": "fp16",
+        "layers": ["b0.q", "b0.k"],
+    })
+    hdr = json.dumps({"__metadata__": {"ditquant": manifest}}).encode("utf-8")
+    bundle = hess_dir / "abcd-1234-cum.safetensors"
+    bundle.write_bytes(struct.pack("<Q", len(hdr)) + hdr)
+
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=res_dir,
+        hessians_dir=hess_dir,
+        comfyui=None,
+        gpu=None,
+        _bridge=br.BridgeConfig(
+            repo_root=REPO,
+            models_dir=tmp_path,
+            results_dir=res_dir,
+            hessians_dir=hess_dir,
+        ),
+    )
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. GET /api/hessians reads manifest metadata cleanly
+        with urlopen(base + "/api/hessians") as r:
+            hdata = json.loads(r.read().decode("utf-8"))
+        assert hdata["count"] == 1
+        f0 = hdata["files"][0]
+        assert f0["name"] == "abcd-1234-cum.safetensors"
+        assert f0["model"] == "demo-dit.safetensors"
+        assert f0["n_prompts"] == 16 and f0["steps"] == 8 and f0["layers"] == 2
+
+        # 2. POST /api/hessians/delete removes the bundle
+        req_hdel = Request(
+            base + "/api/hessians/delete",
+            data=json.dumps({"names": ["abcd-1234-cum.safetensors"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_hdel) as r:
+            dres = json.loads(r.read().decode("utf-8"))
+        assert dres["ok"] is True and dres["deleted"] == ["abcd-1234-cum.safetensors"]
+        assert not bundle.exists()
+
+        # 3. JobManager background execution + /api/job/status + /api/job/stream replay
+        job = srv_mod.JOBS.start(
+            "quantize",
+            [
+                sys.executable,
+                "-c",
+                'import json, time; '
+                'print("PROGRESS " + json.dumps({"phase": "quantize", "i": 1, "n": 2, "label": "l0"}), flush=True); '
+                'print("hello from job", flush=True); '
+                'time.sleep(0.05)',
+            ],
+            REPO,
+            br.subprocess_env(),
+            meta={"dst": "quantized/demo.safetensors"},
+        )
+        # Reconnect stream from after=0 (simulates page reload attaching to a running/finished job)
+        with urlopen(base + "/api/job/stream?after=0") as r:
+            body = r.read().decode("utf-8")
+        assert "event: cmd" in body
+        assert "event: progress" in body
+        assert "hello from job" in body
+        assert "event: done" in body
+
+        with urlopen(base + "/api/job/status") as r:
+            st = json.loads(r.read().decode("utf-8"))
+        assert st["id"] == job.id and st["status"] == "done" and st["exit_code"] == 0
+
+        # 4. /api/validate supports unsaved prompt_text alongside config_text
+        req_val = Request(
+            base + "/api/validate",
+            data=json.dumps({
+                "config": "all-int8-convrot.yaml",
+                "config_text": "algorithm: rtn\nscale: amax\nrules:\n  - {match: [''], policy: float8_e4m3fn}\n",
+                "prompt_text": "a sunlit portrait\n",
+                "src": [],
+                "overrides": {},
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_val) as r:
+            vout = json.loads(r.read().decode("utf-8"))
+        assert vout["ok"] is True
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=2.0)
+
+
+def test_http_compare_cache_refcount_delete_and_prune(tmp_path):
+    """Compare Cache APIs: shared image serving, delete-preview, keep vs delete-orphans, prune."""
+    srv_mod = _server()
+    br = _bridge()
+
+    res_dir = tmp_path / "results"
+    cache_dir = tmp_path / "compare_cache"
+    res_dir.mkdir()
+    cache_dir.mkdir()
+
+    # Seed two cached models (m1 shared by run1+run2; m2 only in run2)
+    rel_m1_img = "aaaa1111bbbb2222/images/11223344__sample000001__s008.png"
+    rel_m2_img = "cccc3333dddd4444/images/11223344__sample000001__s008.png"
+    rel_m2_lat = "cccc3333dddd4444/latents/sample000001.safetensors"
+    for rel, is_png in ((rel_m1_img, True), (rel_m2_img, True), (rel_m2_lat, False)):
+        p = cache_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if is_png:
+            Image.new("RGB", (16, 16), (20, 80, 160)).save(p)
+        else:
+            p.write_bytes(b"0" * 4096)
+    (cache_dir / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({"name": "orig-model"}), encoding="utf-8")
+    (cache_dir / "cccc3333dddd4444" / "meta.json").write_text(json.dumps({"name": "cand-model"}), encoding="utf-8")
+
+    (res_dir / "run1.json").write_text(json.dumps({
+        "reference": "orig",
+        "models": [{"name": "orig", "sha16": "aaaa1111bbbb2222"}],
+        "samples": [{"name": "s0", "steps": 8}],
+        "images_storage": "cache",
+        "images": {"orig": {"s0": [rel_m1_img]}},
+        "cache_refs": [rel_m1_img],
+    }), encoding="utf-8")
+    (res_dir / "run2.json").write_text(json.dumps({
+        "reference": "orig",
+        "models": [
+            {"name": "orig", "sha16": "aaaa1111bbbb2222"},
+            {"name": "cand", "sha16": "cccc3333dddd4444"},
+        ],
+        "samples": [{"name": "s0", "steps": 8}],
+        "images_storage": "cache",
+        "images": {"orig": {"s0": [rel_m1_img]}, "cand": {"s0": [rel_m2_img]}},
+        "cache_refs": [rel_m1_img, rel_m2_img, rel_m2_lat],
+    }), encoding="utf-8")
+
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=res_dir,
+        compare_cache_dir=cache_dir,
+        comfyui=None,
+        gpu=None,
+        _bridge=br.BridgeConfig(
+            repo_root=REPO,
+            models_dir=tmp_path,
+            results_dir=res_dir,
+            compare_cache_dir=cache_dir,
+        ),
+    )
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. Image serving from compare_cache_dir + path traversal blocked
+        with urlopen(f"{base}/api/compare/image?run=run2&file={rel_m1_img}") as r:
+            assert r.status == 200 and r.read()[:4] == b"\x89PNG"
+        with pytest.raises(HTTPError) as exc:
+            urlopen(f"{base}/api/compare/image?run=run2&file=../../etc/passwd")
+        assert exc.value.code == 404
+
+        # 2. GET /api/compare-cache reports accurate refcounts
+        with urlopen(base + "/api/compare-cache") as r:
+            cc = json.loads(r.read().decode("utf-8"))
+        assert cc["count"] == 2 and cc["unused_files"] == 0
+        by_sha = {m["sha16"]: m for m in cc["models"]}
+        assert by_sha["aaaa1111bbbb2222"]["ref_count"] == 2
+        assert by_sha["cccc3333dddd4444"]["ref_count"] == 1
+
+        # 3. POST /api/compare/delete-preview for run2 finds ONLY m2's files as orphans
+        req_prev = Request(
+            base + "/api/compare/delete-preview",
+            data=json.dumps({"names": ["run2"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_prev) as r:
+            prev = json.loads(r.read().decode("utf-8"))
+        assert set(prev["orphan_files"]) == {rel_m2_img, rel_m2_lat}
+        assert prev["orphan_count"] == 2 and prev["orphan_bytes"] > 4096
+
+        # 4. Delete run2 with delete_orphans=False (default Keep Cache) -> m2 stays reusable
+        req_del2 = Request(
+            base + "/api/compare/delete",
+            data=json.dumps({"names": ["run2"], "delete_orphans": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_del2) as r:
+            d2 = json.loads(r.read().decode("utf-8"))
+        assert d2["ok"] is True and d2["cache_deleted_files"] == 0
+        assert (cache_dir / rel_m2_lat).is_file() and (cache_dir / rel_m1_img).is_file()
+
+        # 5. GET /api/compare-cache now marks m2 as unused; Prune Unused removes ONLY m2
+        with urlopen(base + "/api/compare-cache") as r:
+            cc2 = json.loads(r.read().decode("utf-8"))
+        assert cc2["unused_files"] == 2
+        req_prune = Request(
+            base + "/api/compare-cache/delete",
+            data=json.dumps({"prune_unused": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_prune) as r:
+            pr = json.loads(r.read().decode("utf-8"))
+        assert pr["ok"] is True and pr["deleted_files"] == 2
+        assert not (cache_dir / "cccc3333dddd4444").exists()
+        assert (cache_dir / rel_m1_img).is_file()  # still referenced by run1!
+
+        # 6. Delete run1 with delete_orphans=True removes m1 cleanly too
+        req_del1 = Request(
+            base + "/api/compare/delete",
+            data=json.dumps({"names": ["run1"], "delete_orphans": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_del1) as r:
+            d1 = json.loads(r.read().decode("utf-8"))
+        assert d1["ok"] is True and d1["cache_deleted_files"] == 1
+        assert not (cache_dir / "aaaa1111bbbb2222").exists()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=2.0)
+
+
+def test_webui_layout_sidebar_side_by_side_and_fullscreen_contracts():
+    """Guard static UI contracts for collapsible sidebar, synced side-by-side, fullscreen & dark theme."""
+    html = (REPO / "webui" / "index.html").read_text(encoding="utf-8")
+    css = (REPO / "webui" / "static" / "style.css").read_text(encoding="utf-8")
+    results_js = (REPO / "webui" / "static" / "js" / "results.js").read_text(encoding="utf-8")
+
+    # Collapsible sidebar
+    assert 'id="sidebarToggle"' in html
+    assert "nav.sidebar.collapsed" in css
+
+    # Independent clipped side-by-side panes outside single abTransformLayer
+    assert 'id="abSidePaneA"' in html and 'id="abSideLayerA"' in html
+    assert 'id="abSidePaneB"' in html and 'id="abSideLayerB"' in html
+    assert "abSideLayerA" in results_js and "abSideLayerB" in results_js
+
+    # A/B fullscreen controls & styles
+    assert 'id="abFullscreenBtn"' in html and 'class="ab-top-bars"' in html
+    assert "#abSection.ab-fullscreen" in css
+
+    # No leftover fixed viewport height gaps on desktop A/B stage
+    assert "calc(100vh - 188px)" not in css
+
+    # Explicit dark-theme placeholder & theme-aware layer tree tokens
+    assert "--placeholder:" in css and "::placeholder" in css
+    assert "--lt-nvfp4:" in css and "--lt-leaf-alpha:" in css

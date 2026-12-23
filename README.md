@@ -6,12 +6,12 @@ The input is the original ComfyUI checkpoint; the output is a single safetensors
 ### Quick start
 
 ```bash
-# In the ComfyUI venv
-python quantize.py configs/all-int8-convrot.yaml model.safetensors out.safetensors
+# In the ComfyUI venv (`python -m ditquant` and installed `ditquant` work identically)
+python main.py quantize configs/all-int8-convrot.yaml model.safetensors out.safetensors
 
 # Validate the config only / smoke-test the format
-python quantize.py configs/all-int8-convrot.yaml --validate-only
-python quantize.py configs/all-int8-convrot.yaml --test
+python main.py quantize configs/all-int8-convrot.yaml --validate-only
+python main.py quantize configs/all-int8-convrot.yaml --test
 ```
 
 `configs/all-int8-convrot.yaml` names no architecture. Its only rule is
@@ -22,13 +22,13 @@ and copies the rest through.
 
 ```bash
 # The same selection with LDLQ, which needs a calibration pass (~45 s for 16p×4s on 1.2B)
-python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
+python main.py quantize configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
 
 # A preset that knows the model, for a tighter selection
-python quantize.py configs/anima-base.yaml model.safetensors out.safetensors
+python main.py quantize configs/anima-base.yaml model.safetensors out.safetensors
 
 # One format over everything, no config file at all
-python quantize.py --policy int8_tensorwise model.safetensors out.safetensors
+python main.py quantize --policy int8_tensorwise model.safetensors out.safetensors
 ```
 
 ### Which layers are quantized
@@ -75,7 +75,7 @@ and a calibration pass:
 ```bash
 export COMFYUI_PATH=/opt/ComfyUI        # Windows: set COMFYUI_PATH=C:\ComfyUI
 
-python quantize.py configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
+python main.py quantize configs/all-int8-convrot-ldlq.yaml model.safetensors out.safetensors
 ```
 
 The calibration block in a config is small — the text encoder and, if you want
@@ -110,9 +110,9 @@ A calibration bundle is format-independent, so a sweep should measure once.
 measures one when it is missing.
 
 ```bash
-python quantize.py cfg.yaml model.safetensors --calibrate-only --hessian-dir hessians/
-python quantize.py w4a4.yaml model.safetensors out.safetensors --hessian-dir hessians/
-python quantize.py w4a8.yaml model.safetensors out.safetensors --hessian-dir hessians/
+python main.py quantize cfg.yaml model.safetensors --calibrate-only --hessian-dir output/hessians/
+python main.py quantize w4a4.yaml model.safetensors out.safetensors --hessian-dir output/hessians/
+python main.py quantize w4a8.yaml model.safetensors out.safetensors --hessian-dir output/hessians/
 ```
 
 The ComfyUI source is not modified (`sys.path` insertion + `comfy.sample.sample`).
@@ -123,15 +123,18 @@ what resolves to what.
 ### WebUI
 
 ```bash
-python webui/server.py --port 8765 --comfyui /opt/ComfyUI --models-dir /ai/data/sd/models
+python main.py webui --port 8765 --comfyui /opt/ComfyUI
+# COMFYUI_PATH is also picked up automatically; --work-dir sets output/{results,hessians}
 ```
 
-Thin stdlib UI over the CLI (`webui/bridge.py` is the single adapter to `quantize.py`
-and `tools/compare_latents.py`; `webui/static/{api.js,app.js,style.css}` holds the
-frontend). Features dark/light themes, contextual algorithm/calibration controls with
-auto-default preview, pre-flight checks + CLI error modal, live phase/ETA telemetry,
-and a Results & Visual tab with full perceptual metrics + A/B split-slider / 5× diff
-heatmap comparison.
+Thin stdlib Studio UI over the unified CLI (`webui/bridge.py` is the single adapter to
+`main.py quantize` and `main.py compare`; `webui/static/{api.js,app.js,style.css}` holds the
+frontend). Features Dark/Light/System themes, resizable split panels, unified GUI + Raw YAML/JSON
+Config Editor, Calibration Prompts preset editor (`prompts/`), overwrite & run-delete confirmation,
+GUI Sample Spec Editor (`samples/` with `12/24/48/64` sequential/random slicing), live phase/ETA
+telemetry, and a 2-stage Results & Visual tab (Overview preview grid → true-pixel 1:1 A/B
+Split-Slider / Side-by-Side / 5× Diff heatmap with sticky Fit, discrete 25%–200% zoom stops,
+`Ctrl+Wheel` zoom, and `Space+Drag` pan).
 
 ### Documentation
 

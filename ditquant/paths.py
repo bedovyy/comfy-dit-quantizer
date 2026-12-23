@@ -77,6 +77,12 @@ def extra_model_paths(comfyui: str | Path) -> dict[str, list[Path]]:
     return found
 
 
+def is_comfyui_checkout(path: str | Path) -> bool:
+    """Return True when *path* looks like a real ComfyUI checkout."""
+    p = Path(str(path)).expanduser()
+    return p.is_dir() and (p / "comfy").is_dir() and (p / "folder_paths.py").is_file()
+
+
 def comfyui_root(cli: str | Path | None = None) -> Path:
     """The ComfyUI checkout to import model classes from.
 

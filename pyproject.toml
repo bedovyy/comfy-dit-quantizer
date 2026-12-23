@@ -20,16 +20,15 @@ dependencies = [
 dev = ["pytest>=8", "ruff>=0.6", "import-linter>=2"]
 
 [project.scripts]
-ditquant = "ditquant.cli:main"
+ditquant = "ditquant.__main__:main"
 
 [tool.setuptools]
 packages = ["ditquant", "ditquant.ptq", "ditquant.ptq.algo", "ditquant.quant_type", "ditquant.scale"]
 
 [tool.setuptools.package-data]
-# The default calibration prompts and the stage-order tables ship with the
-# package; without this an installed wheel has no fallback prompt set and
-# `stages.load_arch()` cannot find `ditquant/architectures/<family>.yaml`.
-ditquant = ["data/*.txt", "architectures/*.yaml"]
+# The stage-order tables ship with the package so `stages.load_arch()` can find
+# `ditquant/architectures/<family>.yaml` even from an installed wheel.
+ditquant = ["architectures/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

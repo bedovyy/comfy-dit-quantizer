@@ -1,0 +1,829 @@
+/**
+ * Compare Studio: Reference/Candidate picker, GUI/Raw Sample Spec editor,
+ * Runtime CLIP/VAE with localStorage persistence + checkpoint metadata hints,
+ * Pre-flight validation, and Compare Run.
+ */
+import { api } from "../api.js";
+import {
+  $, appendLog, esc, fillNamedFileSelect, fillSelectOptions, hooks,
+  renderPreflight, state,
+} from "./state.js";
+import { confirmUnsavedAction, showErrorModal } from "./modals.js";
+import { handleCancel, runCompareJob } from "./jobs.js";
+
+const RUNTIME_STORAGE_KEY = "dq_cmp_runtime";
+
+function readSavedRuntime() {
+  try {
+    const raw = localStorage.getItem(RUNTIME_STORAGE_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    return (obj && typeof obj === "object") ? obj : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveRuntimeSelection() {
+  try {
+    localStorage.setItem(RUNTIME_STORAGE_KEY, JSON.stringify({
+      clip: $("cmpClipPath").value.trim(),
+      clip_type: $("cmpClipType").value.trim(),
+      vae: $("cmpVaePath").value.trim(),
+    }));
+  } catch (_) {}
+}
+
+/**
+ * Restore saved CLIP/CLIP type/VAE from localStorage when fields are still blank
+ * and the saved item still exists in ComfyUI's current model lists.
+ */
+export function restoreSavedCompareRuntime() {
+  const saved = readSavedRuntime();
+  if (!saved) return;
+  const clipNames = new Set((state.clips || []).map((c) => c.name));
+  const vaeNames = new Set((state.vaes || []).map((v) => v.name));
+  const clipTypes = new Set((state.schema && state.schema.clip_types) || []);
+  if (!$("cmpClipPath").value && saved.clip && clipNames.has(saved.clip)) {
+    $("cmpClipPath").value = saved.clip;
+  }
+  if (!$("cmpClipType").value && saved.clip_type && clipTypes.has(saved.clip_type)) {
+    $("cmpClipType").value = saved.clip_type;
+  }
+  if (!$("cmpVaePath").value && saved.vae && vaeNames.has(saved.vae)) {
+    $("cmpVaePath").value = saved.vae;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Model Controls (Ref + Click-to-toggle Candidate Chips)
+// ---------------------------------------------------------------------------
+export function renderCompareModelControls() {
+  const refFilter = ($("cmpRefFilter").value || "").trim().toLowerCase();
+  const refItems = refFilter
+    ? state.models.filter((m) => m.name.toLowerCase().includes(refFilter))
+    : state.models;
+  const prevRef = $("cmpRef").value;
+  fillSelectOptions($("cmpRef"), refItems, { preserveValue: true });
+  if (prevRef && !refItems.some((m) => m.path === prevRef)) {
+    const orig = state.models.find((m) => m.path === prevRef);
+    if (orig) {
+      const o = document.createElement("option");
+      o.value = orig.path;
+      o.textContent = orig.name;
+      $("cmpRef").insertBefore(o, $("cmpRef").firstChild);
+      $("cmpRef").value = prevRef;
+    }
+  }
+
+  const refPath = $("cmpRef").value;
+  const chipsBox = $("cmpCandChips");
+  if (!state.cmpCandidates.length) {
+    chipsBox.innerHTML = `<span class="muted-sm">No candidates selected — click models below</span>`;
+  } else {
+    chipsBox.innerHTML = state.cmpCandidates.map((path, idx) => {
+      const m = state.models.find((it) => it.path === path);
+      const label = m ? m.name : path.split("/").pop();
+      return `<span class="chip${idx === 0 ? " base" : ""}" title="${esc(path)}">` +
+        `${idx === 0 ? "<strong>base</strong> " : ""}` +
+        `<span class="chip-name">${esc(label)}</span>` +
+        `<span class="chip-x" data-remove-cand="${esc(path)}">×</span></span>`;
+    }).join("");
+    chipsBox.querySelectorAll("[data-remove-cand]").forEach((x) => {
+      x.addEventListener("click", () => {
+        state.cmpCandidates = state.cmpCandidates.filter((p) => p !== x.dataset.removeCand);
+        renderCompareModelControls();
+        updateCompareUI();
+      });
+    });
+  }
+
+  const q = ($("cmpModelFilter").value || "").trim().toLowerCase();
+  const list = q ? state.models.filter((m) => m.name.toLowerCase().includes(q)) : state.models;
+  const box = $("cmpCandList");
+  if (!list.length) {
+    box.innerHTML = `<div class="empty-note">${state.models.length ? "No models match filter." : "No models found."}</div>`;
+    return;
+  }
+  const selSet = new Set(state.cmpCandidates);
+  box.innerHTML = list.map((m) => {
+    const isRef = m.path === refPath;
+    const sel = selSet.has(m.path);
+    const idx = state.cmpCandidates.indexOf(m.path);
+    const mark = isRef ? "ref" : (sel ? (idx === 0 ? "✓ base" : `✓ #${idx + 1}`) : "+");
+    return `<div class="pick-item${sel ? " selected" : ""}${isRef ? " disabled" : ""}" data-path="${esc(m.path)}" title="${esc(m.path)}">
+      <span class="pick-name">${esc(m.name)}</span>
+      <span class="pick-mark">${mark}</span>
+    </div>`;
+  }).join("");
+  box.querySelectorAll(".pick-item").forEach((el) => {
+    el.addEventListener("click", () => {
+      const p = el.dataset.path;
+      if (p === $("cmpRef").value) return;
+      if (state.cmpCandidates.includes(p)) {
+        state.cmpCandidates = state.cmpCandidates.filter((x) => x !== p);
+      } else {
+        state.cmpCandidates = [...state.cmpCandidates, p];
+      }
+      renderCompareModelControls();
+      refreshCompareModelHints();
+      updateCompareUI();
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Sample Spec Editor (GUI <-> Raw JSON)
+// ---------------------------------------------------------------------------
+function defaultSpecObj() {
+  return {
+    steps: 8,
+    width: 1024,
+    height: 1024,
+    cfg: 1.0,
+    sampler: "euler",
+    negative: "",
+    samples: [{ name: "s0", prompt: "", seed: 0 }],
+  };
+}
+
+export function showSpecEditorMode(mode) {
+  state.cmpSpecMode = mode === "raw" ? "raw" : "gui";
+  $("spModeGui").classList.toggle("active-toggle", state.cmpSpecMode === "gui");
+  $("spModeRaw").classList.toggle("active-toggle", state.cmpSpecMode === "raw");
+  $("cmpSpecGui").classList.toggle("hidden", state.cmpSpecMode !== "gui");
+  $("cmpSpecRaw").classList.toggle("hidden", state.cmpSpecMode !== "raw");
+  $("spAddSample").classList.toggle("hidden", state.cmpSpecMode !== "gui");
+}
+
+export async function loadSampleSpec(name) {
+  if (!name) {
+    state.sampleSpec = defaultSpecObj();
+    state.sampleParseErr = null;
+    state.sampleDirty = false;
+    $("sampleDirtyHint").textContent = "";
+    syncRawFromSpecObj();
+    renderSpecGui();
+    updateCompareUI();
+    return;
+  }
+  try {
+    const txt = await api.getSample(name);
+    $("cmpSampleText").value = txt;
+    state.sampleDirty = false;
+    $("sampleDirtyHint").textContent = "";
+    parseRawIntoSpecObj(txt);
+    const totalN = state.sampleSpec && Array.isArray(state.sampleSpec.samples) ? state.sampleSpec.samples.length : 0;
+    state.cmpCustomSelected = null;
+    if ($("cmpSampleOrder").value === "custom") $("cmpSampleOrder").value = "sequential";
+    $("cmpMaxSamples").value = totalN > 16 ? "16" : "";
+    renderMaxSamplesMenu();
+    renderSpecGui();
+  } catch (err) {
+    $("cmpSampleText").value = "";
+    state.sampleSpec = null;
+    state.cmpCustomSelected = null;
+    state.sampleParseErr = err.message;
+    renderMaxSamplesMenu();
+    renderSpecGui();
+  }
+  updateCompareUI();
+}
+
+function parseRawIntoSpecObj(txt) {
+  try {
+    const obj = JSON.parse(txt);
+    if (!obj || typeof obj !== "object" || !Array.isArray(obj.samples)) {
+      state.sampleParseErr = "Sample spec must be a JSON object with a 'samples' array.";
+      state.sampleSpec = null;
+    } else {
+      state.sampleSpec = obj;
+      state.sampleParseErr = null;
+    }
+  } catch (err) {
+    state.sampleParseErr = `JSON syntax error: ${err.message}`;
+    state.sampleSpec = null;
+  }
+  const warnEl = $("sampleJsonWarn");
+  if (state.sampleParseErr) {
+    warnEl.classList.remove("hidden");
+    warnEl.innerHTML = `<strong>Sample spec error:</strong> ${esc(state.sampleParseErr)}`;
+  } else {
+    warnEl.classList.add("hidden");
+  }
+}
+
+function syncRawFromSpecObj(markDirty = false) {
+  if (!state.sampleSpec) return;
+  $("cmpSampleText").value = JSON.stringify(state.sampleSpec, null, 2) + "\n";
+  state.sampleParseErr = null;
+  $("sampleJsonWarn").classList.add("hidden");
+  if (markDirty) {
+    state.sampleDirty = true;
+    $("sampleDirtyHint").textContent = "• unsaved";
+  }
+  updateSampleCounters();
+}
+
+function buildMaxSamplesPresets(total) {
+  const out = [];
+  let n = 8;
+  while (n < total) {
+    out.push(n);
+    n *= 2;
+  }
+  return out;
+}
+
+function renderMaxSamplesMenu() {
+  const menu = $("cmpMaxMenu");
+  if (!menu) return;
+  const total = state.sampleSpec && Array.isArray(state.sampleSpec.samples)
+    ? state.sampleSpec.samples.length
+    : 0;
+  const cur = ($("cmpMaxSamples").value || "").trim();
+  const presets = buildMaxSamplesPresets(total);
+  const items = [
+    ...presets.map((v) => ({ value: String(v), label: `${v} samples`, tag: total ? `${Math.round((100 * v) / total)}%` : "" })),
+    { value: "", label: total ? `All (${total})` : "All", tag: "all" },
+  ];
+  menu.innerHTML = items.map((it) => {
+    const active = cur === it.value ? " active" : "";
+    return `<button type="button" class="combo-opt${active}" data-max-pick="${esc(it.value)}">` +
+      `<span>${esc(it.label)}</span><span class="hint">${esc(it.tag)}</span></button>`;
+  }).join("");
+  menu.querySelectorAll("[data-max-pick]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("cmpMaxSamples").value = btn.dataset.maxPick;
+      state.cmpCustomSelected = null;
+      if ($("cmpSampleOrder").value === "custom") $("cmpSampleOrder").value = "sequential";
+      menu.classList.add("hidden");
+      syncSampleCardHighlights();
+      updateCompareUI();
+    });
+  });
+}
+
+function effectiveCompareSampleCount() {
+  const sp = state.sampleSpec;
+  const samples = sp && Array.isArray(sp.samples) ? sp.samples : [];
+  const total = samples.length;
+  const order = $("cmpSampleOrder").value || "sequential";
+
+  if (order === "custom" && state.cmpCustomSelected instanceof Set) {
+    const valid = new Set(samples.map((s) => s.name));
+    const kept = [...state.cmpCustomSelected].filter((n) => valid.has(n));
+    const used = kept.length;
+    if (used === 0 && total > 0) {
+      return { total, used: 0, sliced: true, limit: 0, isCustom: true, error: "Select at least one sample checkbox to run." };
+    }
+    return { total, used, sliced: used < total, limit: used, isCustom: true, error: null };
+  }
+
+  const rawLimit = ($("cmpMaxSamples").value || "").trim();
+  if (!rawLimit) {
+    return { total, used: total, sliced: false, limit: 0, isCustom: false, error: null };
+  }
+  if (!/^\d+$/.test(rawLimit)) {
+    return { total, used: total, sliced: false, limit: 0, isCustom: false, error: "Max samples must be a positive integer." };
+  }
+  const limit = parseInt(rawLimit, 10);
+  if (limit < 1) {
+    return { total, used: total, sliced: false, limit: 0, isCustom: false, error: "Max samples must be at least 1." };
+  }
+  if (total > 0 && limit > total) {
+    return {
+      total,
+      used: total,
+      sliced: false,
+      limit,
+      isCustom: false,
+      error: `Max samples (${limit}) exceeds available samples in spec (${total}).`,
+    };
+  }
+  const used = Math.min(limit, total);
+  return { total, used, sliced: limit < total, limit, isCustom: false, error: null };
+}
+
+function activeSampleNameSet() {
+  const sp = state.sampleSpec;
+  const samples = sp && Array.isArray(sp.samples) ? sp.samples : [];
+  const order = $("cmpSampleOrder").value || "sequential";
+  const { used, isCustom } = effectiveCompareSampleCount();
+  if (isCustom && state.cmpCustomSelected instanceof Set) {
+    return state.cmpCustomSelected;
+  }
+  if (order === "random") return null;
+  return new Set(samples.slice(0, used).map((s, idx) => s.name ?? `s${idx}`));
+}
+
+function syncSampleCardHighlights() {
+  const sp = state.sampleSpec;
+  const samples = sp && Array.isArray(sp.samples) ? sp.samples : [];
+  const activeSet = activeSampleNameSet();
+  $("cmpSampleCards").querySelectorAll(".sample-card[data-sidx]").forEach((card) => {
+    const idx = Number(card.dataset.sidx);
+    const s = samples[idx];
+    if (!s) return;
+    const sname = s.name ?? `s${idx}`;
+    const isActive = activeSet === null ? false : activeSet.has(sname);
+    const isRandom = activeSet === null;
+    card.classList.toggle("active-run", !isRandom && isActive);
+    card.classList.toggle("skipped-run", !isRandom && !isActive);
+    const cb = card.querySelector(".sample-chk");
+    if (cb) {
+      cb.checked = !isRandom && isActive;
+      cb.indeterminate = isRandom;
+    }
+    const badge = card.querySelector(".sample-run-pill");
+    if (badge) {
+      badge.classList.toggle("hidden", isRandom || !isActive);
+    }
+  });
+}
+
+function effectiveCompareVae() {
+  const rt = $("cmpVaePath").value.trim();
+  if (rt) return rt;
+  return (state.sampleSpec && state.sampleSpec.vae && state.sampleSpec.vae.path) || "";
+}
+
+function updateSampleCounters() {
+  const { total, used, sliced, isCustom, error } = effectiveCompareSampleCount();
+  const vaePath = effectiveCompareVae();
+  const nModels = ($("cmpRef").value ? 1 : 0) + state.cmpCandidates.length;
+  const totalRuns = used * nModels;
+  $("cmpSampleOrder").disabled = !sliced && !isCustom;
+  $("cmpMaxSamples").max = total > 0 ? String(total) : "";
+  $("cmpMaxSamplesHint").textContent = total > 0 ? `1–${total}` : "all";
+  $("cmpMaxSamplesHint").title = total > 0 ? `Enter 1–${total}, or leave blank for all ${total} samples` : "Leave blank for all samples";
+  $("sampleCountPill").textContent = `${used}/${total} active`;
+  $("sampleInfoHint").textContent = state.sampleParseErr
+    ? "invalid JSON"
+    : `${isCustom ? `${used}/${total} custom` : (sliced ? `${used}/${total}` : total)} sample(s) · ${vaePath ? "VAE ok" : "no VAE"}`;
+  const pills = [];
+  pills.push(`<span class="pill ${error ? "err" : (isCustom ? "ok" : "cyan")}">${error ? "invalid selection" : (sliced || isCustom ? `${used} of ${total}` : total) + ` prompt${total === 1 ? "" : "s"}${isCustom ? " (custom)" : ""}`}</span>`);
+  if (nModels >= 2 && !error) pills.push(`<span class="pill accent">${nModels} models → ${totalRuns} generations</span>`);
+  if (vaePath) pills.push(`<span class="pill ok">VAE: ${esc(vaePath)}</span>`);
+  else if (state.cmpModelHints && state.cmpModelHints.vae) pills.push(`<span class="pill ok">VAE (meta): ${esc(state.cmpModelHints.vae.path)}</span>`);
+  else pills.push(`<span class="pill warn">no VAE selected</span>`);
+  $("cmpWorkloadPills").innerHTML = pills.join("");
+  renderMaxSamplesMenu();
+  syncSampleCardHighlights();
+}
+
+export async function refreshCompareModelHints() {
+  const paths = [...state.cmpCandidates, $("cmpRef").value].filter(Boolean);
+  if (!paths.length) {
+    state.cmpModelHints = null;
+    $("cmpHintsBadge").textContent = "";
+    return;
+  }
+  try {
+    const hints = await api.getModelHints(paths);
+    state.cmpModelHints = hints && (hints.clip || hints.vae) ? hints : null;
+    if (state.cmpModelHints) {
+      const applied = [];
+      if (hints.clip && hints.clip.path) {
+        fillNamedFileSelect($("cmpClipPath"), state.clips, hints.clip.path, "(from spec / metadata)");
+        applied.push("CLIP");
+      }
+      if (hints.clip && hints.clip.type) {
+        fillNamedFileSelect($("cmpClipType"), (state.schema && state.schema.clip_types) || [], hints.clip.type, "(auto / from metadata)");
+      }
+      if (hints.vae && hints.vae.path) {
+        fillNamedFileSelect($("cmpVaePath"), state.vaes, hints.vae.path, "(from spec / metadata)");
+        applied.push("VAE");
+      }
+      $("cmpHintsBadge").textContent = hints.source ? `hints: ${hints.source}` : "";
+      if (applied.length) updateCompareUI();
+    } else {
+      $("cmpHintsBadge").textContent = "";
+    }
+  } catch (_) {}
+}
+
+export function handoffFromQuantize() {
+  if (!state.qLastBuild || !(state.env && state.env.comfyui)) return;
+  hooks.showView("compare");
+  if (state.qLastBuild.src && [...$("cmpRef").options].some((o) => o.value === state.qLastBuild.src)) {
+    $("cmpRef").value = state.qLastBuild.src;
+  }
+  if (state.qLastBuild.dstPath) {
+    state.cmpCandidates = [state.qLastBuild.dstPath];
+  }
+  const cal = (state.cfgObj && state.cfgObj.calibration) || {};
+  if (cal.clip && cal.clip.path) {
+    fillNamedFileSelect($("cmpClipPath"), state.clips, cal.clip.path, "(from spec / metadata)");
+  }
+  if (cal.clip && cal.clip.type) {
+    fillNamedFileSelect($("cmpClipType"), (state.schema && state.schema.clip_types) || [], cal.clip.type, "(auto / from metadata)");
+  }
+  if (cal.vae && cal.vae.path) {
+    fillNamedFileSelect($("cmpVaePath"), state.vaes, cal.vae.path, "(from spec / metadata)");
+  }
+  saveRuntimeSelection();
+  renderCompareModelControls();
+  refreshCompareModelHints();
+  updateCompareUI();
+}
+
+function renderSpecGui() {
+  const sp = state.sampleSpec;
+  const cardsBox = $("cmpSampleCards");
+  if (!sp) {
+    cardsBox.innerHTML = `<div class="muted">Fix JSON syntax in Raw JSON mode to edit visually.</div>`;
+    updateSampleCounters();
+    return;
+  }
+
+  $("spDefSteps").value = sp.steps ?? "";
+  $("spDefW").value = sp.width ?? "";
+  $("spDefH").value = sp.height ?? "";
+  $("spDefCfg").value = sp.cfg ?? "";
+  $("spDefSampler").value = sp.sampler ?? "";
+  $("spDefNeg").value = sp.negative ?? "";
+
+  const defSteps = sp.steps ?? 8;
+  const defW = sp.width ?? 512;
+  const defH = sp.height ?? 512;
+  const defCfg = sp.cfg ?? 1.0;
+  const defNeg = sp.negative ? `default: ${sp.negative.slice(0, 40)}` : "default: (empty)";
+
+  const samples = Array.isArray(sp.samples) ? sp.samples : [];
+  if (!samples.length) {
+    cardsBox.innerHTML = `<div class="card muted">No samples yet — click <strong>+ Add Sample</strong> above.</div>`;
+    updateSampleCounters();
+    return;
+  }
+
+  const activeSet = activeSampleNameSet();
+  cardsBox.innerHTML = samples.map((s, idx) => {
+    const sname = s.name ?? `s${idx}`;
+    const isActive = activeSet !== null && activeSet.has(sname);
+    const isRandom = activeSet === null;
+    const cls = isRandom ? "" : (isActive ? " active-run" : " skipped-run");
+    return `
+    <div class="sample-card${cls}" data-sidx="${idx}">
+      <div class="sample-card-head">
+        <input type="checkbox" class="sample-chk" data-s-chk="${idx}"${isActive ? " checked" : ""} title="Include this sample in the comparison run">
+        <span class="pill">#${idx + 1}</span>
+        <span class="pill ok sample-run-pill${(!isRandom && isActive) ? "" : " hidden"}">RUN</span>
+        <input data-sf="name" value="${esc(sname)}" placeholder="sample name" spellcheck="false">
+        <div class="flex-row push-right">
+          <button class="xs" data-dup="${idx}" type="button">Duplicate</button>
+          <button class="xs danger" data-del="${idx}" type="button">Delete</button>
+        </div>
+      </div>
+      <textarea data-sf="prompt" placeholder="Enter prompt text…">${esc(s.prompt ?? "")}</textarea>
+      <input class="filter-input" data-sf="negative" value="${esc(s.negative ?? "")}" placeholder="negative override (${esc(defNeg)})" spellcheck="false">
+      <div class="grid5">
+        <div><label class="field-lbl"><span>Seed</span></label><input data-sf="seed" type="number" min="0" value="${s.seed ?? ""}" placeholder="auto (${idx})"></div>
+        <div><label class="field-lbl"><span>Steps</span></label><input data-sf="steps" type="number" min="1" value="${s.steps ?? ""}" placeholder="def (${defSteps})"></div>
+        <div><label class="field-lbl"><span>Width</span></label><input data-sf="width" type="number" min="64" step="64" value="${s.width ?? ""}" placeholder="def (${defW})"></div>
+        <div><label class="field-lbl"><span>Height</span></label><input data-sf="height" type="number" min="64" step="64" value="${s.height ?? ""}" placeholder="def (${defH})"></div>
+        <div><label class="field-lbl"><span>CFG</span></label><input data-sf="cfg" type="number" min="0" step="0.5" value="${s.cfg ?? ""}" placeholder="def (${defCfg})"></div>
+      </div>
+    </div>
+  `;
+  }).join("");
+
+  cardsBox.querySelectorAll(".sample-card").forEach((card) => {
+    const idx = Number(card.dataset.sidx);
+    const chk = card.querySelector(".sample-chk");
+    if (chk) {
+      chk.addEventListener("change", () => {
+        const list = state.sampleSpec?.samples || [];
+        const item = list[idx];
+        if (!item) return;
+        const sname = item.name ?? `s${idx}`;
+        if (!(state.cmpCustomSelected instanceof Set)) {
+          const curActive = activeSampleNameSet();
+          state.cmpCustomSelected = new Set(curActive ? [...curActive] : []);
+        }
+        if (chk.checked) state.cmpCustomSelected.add(sname);
+        else state.cmpCustomSelected.delete(sname);
+        $("cmpSampleOrder").value = "custom";
+        $("cmpMaxSamples").value = String(state.cmpCustomSelected.size);
+        updateCompareUI();
+      });
+    }
+    card.querySelectorAll("[data-sf]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const field = inp.dataset.sf;
+        const item = state.sampleSpec.samples[idx];
+        if (!item) return;
+        const oldName = item.name;
+        const raw = inp.value;
+        if (["seed", "steps", "width", "height"].includes(field)) {
+          if (raw.trim() === "") delete item[field];
+          else item[field] = parseInt(raw, 10);
+        } else if (field === "cfg") {
+          if (raw.trim() === "") delete item[field];
+          else item[field] = parseFloat(raw);
+        } else if (field === "negative") {
+          if (raw === "") delete item.negative;
+          else item.negative = raw;
+        } else {
+          item[field] = raw;
+          if (field === "name" && state.cmpCustomSelected instanceof Set && state.cmpCustomSelected.has(oldName)) {
+            state.cmpCustomSelected.delete(oldName);
+            state.cmpCustomSelected.add(raw);
+          }
+        }
+        syncRawFromSpecObj(true);
+        updateCompareUI();
+      });
+    });
+  });
+
+  cardsBox.querySelectorAll("[data-dup]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.dup);
+      const orig = state.sampleSpec.samples[idx];
+      const copy = JSON.parse(JSON.stringify(orig));
+      copy.name = `${orig.name || "s" + idx}_copy`;
+      copy.seed = (Number.isFinite(Number(orig.seed)) ? Number(orig.seed) : idx) + 1;
+      state.sampleSpec.samples.splice(idx + 1, 0, copy);
+      syncRawFromSpecObj(true);
+      renderSpecGui();
+      updateCompareUI();
+    });
+  });
+
+  cardsBox.querySelectorAll("[data-del]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.del);
+      state.sampleSpec.samples.splice(idx, 1);
+      syncRawFromSpecObj(true);
+      renderSpecGui();
+      updateCompareUI();
+    });
+  });
+
+  updateSampleCounters();
+}
+
+function applySpecDefaultsFromGui() {
+  if (!state.sampleSpec) state.sampleSpec = defaultSpecObj();
+  const sp = state.sampleSpec;
+  const setOptInt = (key, id) => {
+    const v = $(id).value.trim();
+    if (v === "") delete sp[key]; else sp[key] = parseInt(v, 10);
+  };
+  const setOptFloat = (key, id) => {
+    const v = $(id).value.trim();
+    if (v === "") delete sp[key]; else sp[key] = parseFloat(v);
+  };
+  setOptInt("steps", "spDefSteps");
+  setOptInt("width", "spDefW");
+  setOptInt("height", "spDefH");
+  setOptFloat("cfg", "spDefCfg");
+  const samp = $("spDefSampler").value.trim();
+  if (samp) sp.sampler = samp; else delete sp.sampler;
+  const neg = $("spDefNeg").value;
+  if (neg) sp.negative = neg; else delete sp.negative;
+
+  syncRawFromSpecObj(true);
+  renderSpecGui();
+  updateCompareUI();
+}
+
+function comparePayload() {
+  const ref = $("cmpRef").value;
+  const cands = [...state.cmpCandidates];
+  const { sliced, limit, isCustom } = effectiveCompareSampleCount();
+  const p = {
+    models: ref ? [ref, ...cands] : cands,
+    input: $("cmpSamples").value ? "samples/" + $("cmpSamples").value : "",
+    pixels: $("cmpPixels").value || "final",
+    images: $("cmpImages").checked,
+    images_steps: $("cmpImagesSteps").value || "auto",
+    no_cache: $("cmpNoCache").checked,
+    force: $("cmpForce").checked,
+  };
+  const clipP = $("cmpClipPath").value.trim();
+  const clipT = $("cmpClipType").value.trim();
+  const vaeP = $("cmpVaePath").value.trim();
+  if (clipP) p.clip = clipP;
+  if (clipT) p.clip_type = clipT;
+  if (vaeP) p.vae = vaeP;
+  if (isCustom && state.cmpCustomSelected instanceof Set) {
+    const ordered = (state.sampleSpec?.samples || [])
+      .map((s, idx) => s.name ?? `s${idx}`)
+      .filter((n) => state.cmpCustomSelected.has(n));
+    if (ordered.length) p.samples_selected = ordered;
+  } else if (sliced) {
+    p.max_samples = limit;
+    p.sample_order = $("cmpSampleOrder").value || "sequential";
+  }
+  const rn = $("cmpRunName").value.trim();
+  if (rn) p.run = rn;
+  for (const [elId, key] of [["cmpSteps", "steps"], ["cmpWidth", "width"], ["cmpHeight", "height"], ["cmpCfg", "cfg"], ["cmpSeed", "seed"]]) {
+    const v = $(elId).value.trim();
+    if (v) p[key] = Number(v);
+  }
+  return p;
+}
+
+let cmpPreviewSeq = 0;
+let cmpPreviewTimer = null;
+function scheduleComparePreview() {
+  clearTimeout(cmpPreviewTimer);
+  cmpPreviewTimer = setTimeout(async () => {
+    const seq = ++cmpPreviewSeq;
+    try {
+      const res = await api.previewCompare(comparePayload());
+      if (seq === cmpPreviewSeq) $("cmpCmdPreview").textContent = (res.argv || []).join(" ");
+    } catch (err) {
+      if (seq === cmpPreviewSeq) $("cmpCmdPreview").textContent = "(preview unavailable: " + err.message + ")";
+    }
+  }, 100);
+}
+
+export function updateCompareUI() {
+  const ref = $("cmpRef").value;
+  const cands = state.cmpCandidates;
+  $("cmpCandCount").textContent = `${cands.length} selected`;
+  $("cmpImagesSteps").disabled = !$("cmpImages").checked;
+  updateSampleCounters();
+
+  const errs = [];
+  const warns = [];
+  $("cmpRef").classList.remove("invalid");
+  $("cmpCandList").classList.remove("invalid");
+  $("cmpSamples").classList.remove("invalid");
+  $("cmpMaxSamples").classList.remove("invalid");
+
+  const { used, total, sliced, error: limitErr } = effectiveCompareSampleCount();
+  if (state.env && !state.env.comfyui) errs.push("Model comparison requires --comfyui or COMFYUI_PATH when starting server.");
+  if (!ref) { errs.push("Select a reference model."); $("cmpRef").classList.add("invalid"); }
+  if (!cands.length) { errs.push("Click at least one candidate model to compare."); $("cmpCandList").classList.add("invalid"); }
+  if (ref && cands.includes(ref)) {
+    errs.push("Reference model is also selected as a candidate — remove it from candidates.");
+    $("cmpCandList").classList.add("invalid");
+  }
+  if (!$("cmpSamples").value) { errs.push("Select a sample spec."); $("cmpSamples").classList.add("invalid"); }
+  if (limitErr) { errs.push(limitErr); $("cmpMaxSamples").classList.add("invalid"); }
+  if (state.sampleParseErr) errs.push(state.sampleParseErr);
+  if (state.sampleSpec) {
+    const samps = state.sampleSpec.samples || [];
+    if (!samps.length) errs.push("Sample spec must contain at least one sample.");
+    else if (samps.some((s) => !String(s.prompt || "").trim())) errs.push("Every sample needs a non-empty prompt.");
+  }
+  if (state.sampleDirty) warns.push("Sample spec has unsaved edits (Run will ask to Save or Run Temporary).");
+  const hasVae = Boolean(effectiveCompareVae() || (state.cmpModelHints && state.cmpModelHints.vae));
+  if (($("cmpPixels").value !== "none" || $("cmpImages").checked) && !hasVae) {
+    warns.push("No VAE selected (and none found in candidate metadata) — select a VAE for pixel metrics & PNG saving.");
+  }
+
+  renderPreflight(
+    $("cmpPreflight"),
+    errs,
+    warns,
+    `Ready — 1 ref vs ${cands.length} candidate(s) × ${sliced ? `${used}/${total}` : used} sample(s)`
+  );
+  $("cmpRun").disabled = state.running || errs.length > 0;
+  scheduleComparePreview();
+  return errs;
+}
+
+async function handleRunCompare() {
+  if (state.running) return;
+  if (updateCompareUI().length) return;
+  let tempSampleText = null;
+  if (state.sampleDirty) {
+    const choice = await confirmUnsavedAction("Sample Spec", $("cmpSamples").value);
+    if (choice === "cancel") return;
+    if (choice === "save") {
+      try {
+        const res = await api.saveSample($("cmpSamples").value, $("cmpSampleText").value);
+        state.sampleDirty = false;
+        $("sampleDirtyHint").textContent = "saved";
+        appendLog("compare", `saved sample spec ${res.name}`, "ok");
+        updateCompareUI();
+      } catch (err) {
+        showErrorModal({ title: "Save sample spec failed", errors: [err.message] });
+        return;
+      }
+    } else {
+      tempSampleText = $("cmpSampleText").value;
+    }
+  }
+  const payload = comparePayload();
+  if (tempSampleText !== null) payload.sample_text = tempSampleText;
+  await runCompareJob(payload);
+}
+
+// ---------------------------------------------------------------------------
+// Event Wiring
+// ---------------------------------------------------------------------------
+export function initCompare() {
+  $("cmpRefreshModels").addEventListener("click", () => hooks.loadModels({ refresh: true }));
+  $("cmpClipRecipeTip").addEventListener("click", () => $("cmpRecipeBox").classList.toggle("hidden"));
+
+  $("cmpRefFilter").addEventListener("input", renderCompareModelControls);
+  $("cmpModelFilter").addEventListener("input", renderCompareModelControls);
+  $("cmpRef").addEventListener("change", () => {
+    state.cmpCandidates = state.cmpCandidates.filter((p) => p !== $("cmpRef").value);
+    renderCompareModelControls();
+    refreshCompareModelHints();
+    updateCompareUI();
+  });
+  $("cmpSamples").addEventListener("change", () => loadSampleSpec($("cmpSamples").value));
+  $("reloadSample").addEventListener("click", () => loadSampleSpec($("cmpSamples").value));
+  $("spAddSample").addEventListener("click", () => {
+    if (!state.sampleSpec) state.sampleSpec = defaultSpecObj();
+    if (!Array.isArray(state.sampleSpec.samples)) state.sampleSpec.samples = [];
+    const n = state.sampleSpec.samples.length;
+    state.sampleSpec.samples.push({ name: `s${n}`, prompt: "", seed: n });
+    syncRawFromSpecObj(true);
+    renderSpecGui();
+    updateCompareUI();
+  });
+  for (const id of ["spDefSteps", "spDefW", "spDefH", "spDefCfg", "spDefSampler", "spDefNeg"]) {
+    $(id).addEventListener("change", applySpecDefaultsFromGui);
+  }
+  $("cmpSampleText").addEventListener("input", () => {
+    state.sampleDirty = true;
+    $("sampleDirtyHint").textContent = "• unsaved";
+    parseRawIntoSpecObj($("cmpSampleText").value);
+    renderSpecGui();
+    updateCompareUI();
+  });
+  $("saveSample").addEventListener("click", async () => {
+    const btn = $("saveSample");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+    try {
+      const res = await api.saveSample($("cmpSamples").value, $("cmpSampleText").value);
+      state.sampleDirty = false;
+      $("sampleDirtyHint").textContent = "saved";
+      appendLog("compare", `saved sample spec ${res.name}`, "ok");
+      updateCompareUI();
+    } catch (err) {
+      showErrorModal({ title: "Save sample spec failed", errors: [err.message] });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Save";
+    }
+  });
+  $("saveAsSample").addEventListener("click", async () => {
+    const name = window.prompt("Save sample spec under samples/ as (.json):", $("cmpSamples").value || "eval-64.json");
+    if (!name) return;
+    try {
+      const res = await api.saveSample(name.trim(), $("cmpSampleText").value);
+      state.sampleDirty = false;
+      $("sampleDirtyHint").textContent = "saved";
+      const specs = await api.listFiles("samples");
+      fillSelectOptions($("cmpSamples"), specs, { preserveValue: false });
+      $("cmpSamples").value = res.name;
+      appendLog("compare", `saved sample spec ${res.name}`, "ok");
+      updateCompareUI();
+    } catch (err) {
+      showErrorModal({ title: "Save As sample spec failed", errors: [err.message] });
+    }
+  });
+
+  $("cmpMaxDropBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    renderMaxSamplesMenu();
+    $("cmpMaxMenu").classList.toggle("hidden");
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#cmpMaxCombo")) $("cmpMaxMenu").classList.add("hidden");
+  });
+  $("cmpMaxSamples").addEventListener("input", () => {
+    state.cmpCustomSelected = null;
+    if ($("cmpSampleOrder").value === "custom") $("cmpSampleOrder").value = "sequential";
+    updateCompareUI();
+  });
+  $("cmpSampleOrder").addEventListener("change", () => {
+    if ($("cmpSampleOrder").value !== "custom") state.cmpCustomSelected = null;
+    updateCompareUI();
+  });
+
+  // Persist user's manual CLIP/CLIP type/VAE picks to localStorage
+  for (const id of ["cmpClipPath", "cmpClipType", "cmpVaePath"]) {
+    $(id).addEventListener("change", () => {
+      saveRuntimeSelection();
+      updateCompareUI();
+    });
+  }
+  for (const id of [
+    "cmpPixels", "cmpImages", "cmpImagesSteps",
+    "cmpRunName", "cmpSteps", "cmpWidth", "cmpHeight", "cmpCfg", "cmpSeed", "cmpNoCache", "cmpForce",
+  ]) {
+    $(id).addEventListener("input", updateCompareUI);
+    $(id).addEventListener("change", updateCompareUI);
+  }
+  $("cmpRun").addEventListener("click", handleRunCompare);
+  $("cmpCancel").addEventListener("click", handleCancel);
+  $("cmpOpenResultBtn").addEventListener("click", () => {
+    hooks.showView("results");
+    if (state.cmpLastFinishedRun) {
+      state.runCache.delete(state.cmpLastFinishedRun);
+      hooks.selectCompareRun(state.cmpLastFinishedRun);
+    }
+  });
+}

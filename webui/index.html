@@ -15,75 +15,72 @@
   <div class="env-strip" id="envStrip">
     <span class="env-pill">loading environment…</span>
   </div>
-  <div class="header-actions">
-    <button class="theme-btn" id="themeToggle" title="Toggle Dark / Light theme">☀ Light</button>
-  </div>
 </header>
 
+<div class="comfy-banner hidden" id="comfyBanner">
+  <span><strong>ComfyUI path not configured</strong> — running in RTN-only mode. Pass <code>--comfyui /path/to/ComfyUI</code> or set <code>COMFYUI_PATH</code> to unlock calibrated quantization (LDLQ / GPTQ / GPTAQ) and Model Comparison.</span>
+</div>
+
 <div class="shell">
-  <nav class="sidebar" aria-label="Workspace navigation">
-    <button class="nav-item active" data-view="quantize" id="navQuantize">
+  <nav class="sidebar" id="sidebar" aria-label="Workspace navigation">
+    <div class="sidebar-head">
+      <button class="xs sidebar-toggle" id="sidebarToggle" type="button" title="Collapse sidebar" aria-label="Collapse sidebar" aria-expanded="true">«</button>
+    </div>
+    <button class="nav-item active" data-view="quantize" id="navQuantize" title="Quantize">
       <span class="nav-left"><span class="nav-icon">⚙</span><span class="nav-text">Quantize</span></span>
       <span class="nav-badge hidden" id="badgeQuantize">RUN</span>
     </button>
-    <button class="nav-item" data-view="compare" id="navCompare">
-      <span class="nav-left"><span class="nav-icon">⇄</span><span class="nav-text">Compare (T2)</span></span>
+    <button class="nav-item" data-view="compare" id="navCompare" title="Compare">
+      <span class="nav-left"><span class="nav-icon">⇄</span><span class="nav-text">Compare</span></span>
       <span class="nav-badge hidden" id="badgeCompare">RUN</span>
     </button>
-    <button class="nav-item" data-view="results" id="navResults">
+    <button class="nav-item" data-view="results" id="navResults" title="Results &amp; Visual">
       <span class="nav-left"><span class="nav-icon">◫</span><span class="nav-text">Results &amp; Visual</span></span>
       <span class="nav-badge" id="badgeResults">0</span>
     </button>
     <div class="sidebar-foot">
-      <div class="sidebar-status">
+      <div class="sidebar-status" id="sidebarStatus" title="Status: idle">
         <span class="status-dot" id="globalDot"></span>
         <span id="globalStatus">idle</span>
       </div>
-      <div id="sidebarHint">CLI-backed · single source of truth</div>
+      <div class="theme-radio" role="radiogroup" aria-label="Color theme">
+        <label><input type="radio" name="theme" value="dark">Dark</label>
+        <label><input type="radio" name="theme" value="light">Light</label>
+        <label><input type="radio" name="theme" value="system">System</label>
+      </div>
     </div>
   </nav>
 
   <div class="workspace">
     <!-- ==================== VIEW 1: QUANTIZE ==================== -->
-    <main class="view view-split active" id="viewQuantize">
-      <div class="col">
-        <!-- Config card -->
+    <main class="view active" id="viewQuantize">
+      <div class="split-layout">
+      <div class="pane-left" id="quantizeLeft">
         <section class="card card-accent">
           <div class="card-head">
             <h2>1 · Config</h2>
-            <div class="flex-row">
-              <button class="xs" id="reloadCfg" title="Reload from disk">Reload</button>
-              <button class="xs" id="saveCfg" title="Save to current config file">Save</button>
-              <button class="xs" id="saveAsCfg" title="Save as a new config file under configs/">Save As</button>
-            </div>
+            <button class="xs" id="openCfgEditorBtn" type="button">Edit Config →</button>
           </div>
           <select id="config"></select>
           <div class="pills" id="cfgBadges"></div>
-          <details class="drawer" id="cfgEditorDrawer">
-            <summary>YAML / JSON Editor <span class="hint" id="cfgDirtyHint"></span></summary>
-            <div class="drawer-body">
-              <textarea id="configText" spellcheck="false"></textarea>
-            </div>
-          </details>
         </section>
 
-        <!-- Checkpoint I/O card -->
         <section class="card">
           <div class="card-head">
-            <h2>2 · Checkpoints</h2>
+            <h2>2 · Checkpoint</h2>
             <button class="xs" id="refreshModels" title="Refresh model list">Refresh</button>
           </div>
           <label class="field-lbl">
-            <span>Source model(s) <span class="req-star" id="srcReqStar">*</span></span>
-            <span class="hint" id="srcCountHint">0 selected</span>
+            <span>Source model <span class="req-star" id="srcReqStar">*</span></span>
+            <span class="hint" id="qSelectedModelBadge">none selected</span>
           </label>
-          <input id="modelFilter" placeholder="filter models…" spellcheck="false" style="margin-bottom:4px">
-          <select id="models" multiple></select>
+          <input id="modelFilter" class="filter-input" placeholder="filter models…" spellcheck="false">
+          <div class="pick-list" id="qModelList" role="listbox" aria-label="Source models"><div class="pick-empty">Loading models…</div></div>
 
           <div id="dstWrap">
             <label class="field-lbl">
-              <span>Output path (under models dir) <span class="req-star">*</span></span>
-              <button class="xs" id="autoDst" type="button" title="Suggest output filename">Auto name</button>
+              <span>Output path (leave blank for auto)</span>
+              <span class="hint" id="dstAutoHint">using auto name</span>
             </label>
             <input id="dst" placeholder="quantized/model.safetensors" spellcheck="false">
           </div>
@@ -92,114 +89,27 @@
           </div>
         </section>
 
-        <!-- Algorithm & Contextual Calibration card -->
-        <section class="card card-violet">
+        <section class="card card-cyan hidden" id="qCalibSetCard">
           <div class="card-head">
-            <h2>3 · Algorithm &amp; Calibration</h2>
-            <span class="pill violet" id="effectiveAlgoPill">rtn</span>
+            <h2>3 · Calibration Set</h2>
+            <button class="xs" id="openPromptsEditorBtn" type="button">Edit Prompts →</button>
           </div>
+          <label class="field-lbl">
+            <span>Prompt preset (prompts/)</span>
+            <span class="hint" id="qPromptMeta">default</span>
+          </label>
+          <select id="qPromptPreset"></select>
+          <div class="hess-hit-box hidden" id="qHessHitBox"></div>
+        </section>
 
-          <div class="grid2">
-            <div>
-              <label class="field-lbl"><span>Algorithm override</span><span class="hint" id="cfgAlgoHint"></span></label>
-              <select id="algorithm"><option value="">(from config)</option></select>
-            </div>
-            <div>
-              <label class="field-lbl"><span>Scale override</span><span class="hint" id="cfgScaleHint"></span></label>
-              <select id="scale"><option value="">(from config)</option></select>
-            </div>
-          </div>
-
-          <!-- Shown only when effective algorithm != rtn (or config uses awq/input_scale) -->
-          <div id="calibSection" class="hidden" style="margin-top:8px;padding-top:7px;border-top:1px solid var(--border)">
-            <div class="flex-row" style="justify-content:space-between;margin-bottom:4px">
-              <label style="display:flex;align-items:center;gap:5px;font:11.5px var(--sans);color:var(--text);cursor:pointer">
-                <input type="checkbox" id="calibAuto" checked>
-                <strong>Calibration: Auto (config defaults)</strong>
-              </label>
-              <span class="pill cyan" id="calibAutoBadge">read-only defaults</span>
-            </div>
-
-            <div class="grid2">
-              <div>
-                <label class="field-lbl"><span>Calibration mode</span></label>
-                <select id="calibMode"></select>
-              </div>
-              <div>
-                <label class="field-lbl"><span>Compute dtype</span></label>
-                <select id="computeDtype"></select>
-              </div>
-            </div>
-
-            <!-- Global mode fields -->
-            <div id="globalModeFields">
-              <label class="field-lbl"><span>Hessian cache dir</span><span class="hint">global mode</span></label>
-              <input id="hessianDir" placeholder="(none — temporary)" spellcheck="false">
-              <div class="grid2">
-                <div>
-                  <label class="field-lbl"><span>Hessian dtype</span></label>
-                  <select id="hessianDtype"></select>
-                </div>
-                <div>
-                  <label class="field-lbl"><span>Pass groups (-g)</span></label>
-                  <input id="calibGroups" type="number" min="1" placeholder="auto">
-                </div>
-              </div>
-            </div>
-
-            <!-- Sequential mode fields -->
-            <div id="seqModeFields" class="hidden">
-              <div class="grid2">
-                <div>
-                  <label class="field-lbl"><span>Prompts per block</span><span class="hint">sequential</span></label>
-                  <input id="perBlock" type="number" min="1" placeholder="auto (all)">
-                </div>
-                <div id="gptaqDefaultsBox" class="hidden">
-                  <label class="field-lbl"><span>GPTAQ (config)</span></label>
-                  <input id="gptaqInfo" disabled>
-                </div>
-              </div>
-            </div>
-
-            <!-- PTQ algorithm knobs (gptq / ldlq / gptaq) -->
-            <div id="ptqAlgoFields">
-              <div class="grid2">
-                <div>
-                  <label class="field-lbl"><span>Actorder</span><span class="hint">PTQ</span></label>
-                  <select id="actorder">
-                    <option value="">(config default)</option>
-                    <option value="true">true (Hessian-ordered)</option>
-                    <option value="false">false (sequential cols)</option>
-                  </select>
-                </div>
-                <div>
-                  <label class="field-lbl"><span>Steps / Res</span></label>
-                  <div class="flex-row">
-                    <input id="calibSteps" type="number" min="1" placeholder="steps">
-                    <input id="calibRes" type="number" min="16" step="64" placeholder="res">
-                  </div>
-                </div>
-              </div>
-              <label class="field-lbl"><span>Prompts file override</span></label>
-              <input id="calibPrompts" placeholder="(default prompts)" spellcheck="false">
-            </div>
-
-            <!-- Read-only config calibration context summary -->
-            <div class="pills" id="calibContextPills" style="margin-top:6px"></div>
-          </div>
-
-          <!-- Advanced collapsible drawer -->
-          <details class="drawer" id="advDrawer">
-            <summary>Advanced CLI options</summary>
+        <section class="card">
+          <details class="drawer plain" id="advDrawer">
+            <summary>4 · Run Options (CLI)</summary>
             <div class="drawer-body">
-              <div class="grid3">
+              <div class="grid2">
                 <div>
                   <label class="field-lbl"><span>Metrics</span></label>
                   <select id="metrics"><option value="">default (summary)</option><option>summary</option><option>layer</option><option>off</option></select>
-                </div>
-                <div>
-                  <label class="field-lbl"><span>Downcast FP32</span></label>
-                  <select id="downcast"><option value="">none</option><option>bf16</option><option>fp16</option></select>
                 </div>
                 <div>
                   <label class="field-lbl"><span>Fail-under</span></label>
@@ -217,7 +127,6 @@
           </details>
         </section>
 
-        <!-- Pre-flight check + Command preview + Actions -->
         <div class="preflight ok" id="qPreflight">Ready to run</div>
 
         <details class="drawer" open>
@@ -228,81 +137,354 @@
         </details>
 
         <div class="btnbar">
-          <button id="validate">Validate &amp; Estimate</button>
+          <button id="validate" title="Validate config &amp; estimate VRAM/RAM">Validate</button>
           <button id="run" class="primary">Run Quantize</button>
           <button id="cancel" class="danger" disabled>Cancel</button>
         </div>
       </div>
 
-      <!-- Right column: validation summary, live progress telemetry, console -->
-      <div class="col no-scroll">
-        <div class="card summary-box" id="summary"></div>
+      <div class="splitter" data-target="quantizeLeft" data-key="dq_w_quantize" title="Drag to resize (double-click to reset)"></div>
+      <div class="pane-right">
+        <div class="pane-tabs">
+          <div class="pane-tabs-left">
+            <button class="pane-tab active" id="qTabEditor" data-qtab="editor">
+              <span>Config Editor</span>
+              <span class="pill" id="cfgFormatPill">YAML</span>
+              <span class="hint" id="cfgDirtyHint"></span>
+            </button>
+            <button class="pane-tab" id="qTabPrompts" data-qtab="prompts">
+              <span>Calibration Prompts</span>
+              <span class="pill cyan" id="promptCountPill">64</span>
+              <span class="hint" id="promptDirtyHint"></span>
+            </button>
+            <button class="pane-tab" id="qTabOutput" data-qtab="output">
+              <span>Run &amp; Output</span>
+            </button>
+          </div>
+          <div class="flex-row" id="qEditorActions">
+            <button class="xs active-toggle" id="toggleLayersBtn" type="button" title="Toggle Safetensors Layer Tree panel">Layers</button>
+            <button class="xs active-toggle" id="cfgModeGui">GUI</button>
+            <button class="xs" id="cfgModeRaw">Raw</button>
+            <button class="xs" id="reloadCfg" title="Reload from disk">Reload</button>
+            <button class="xs" id="saveCfg" title="Save to current config file">Save</button>
+            <button class="xs" id="saveAsCfg" title="Save as a new config file under configs/">Save As</button>
+          </div>
+          <div class="flex-row hidden" id="qPromptsActions">
+            <span class="pill" id="promptFilePill">default-64.txt</span>
+            <button class="xs" id="reloadPrompt" title="Reload prompt preset from disk">Reload</button>
+            <button class="xs" id="savePrompt" title="Save prompt preset">Save</button>
+            <button class="xs" id="saveAsPrompt" title="Save as a new preset under prompts/">Save As</button>
+          </div>
+        </div>
 
-        <section class="card telemetry" id="qTelemetry">
-          <div class="tel-top">
-            <div class="flex-row">
-              <span class="pill accent" id="qPhasePill">idle</span>
-              <span class="proglabel" id="qProgLabel">Waiting for run</span>
+        <div class="pane-panel active editor-panel" id="qPanelEditor">
+          <div class="preflight err hidden" id="cfgSchemaWarn"></div>
+
+          <div class="editor-split">
+          <aside class="layer-tree-pane hidden" id="qLayerTreePane" aria-label="Checkpoint layer tree">
+            <div class="lt-head">
+              <div class="flex-row row-tight">
+                <strong>Layer Tree</strong>
+                <span class="pill cyan" id="ltSummaryPill">no model</span>
+              </div>
+              <div class="flex-row row-tight">
+                <button class="xs" id="ltExpandBtn" type="button" title="Expand all groups">+</button>
+                <button class="xs" id="ltCollapseBtn" type="button" title="Collapse all groups">−</button>
+                <button class="xs" id="ltCloseBtn" type="button" title="Hide Layer Tree">✕</button>
+              </div>
             </div>
-            <div class="tel-stats">
-              <span><strong id="qPct">0%</strong> (<span id="qCount">0/0</span>)</span>
-              <span>Elapsed <strong id="qElapsed">0.0s</strong></span>
-              <span>ETA <strong id="qEta">–</strong></span>
+            <div class="lt-controls">
+              <input id="ltFilter" class="filter-input" placeholder="filter layers or policy…" spellcheck="false">
+              <label class="inline-chk"><input type="checkbox" id="ltQuantOnly" checked> 2D linear only</label>
+            </div>
+            <div class="lt-legend" id="ltLegend"></div>
+            <div class="lt-body" id="ltBody"><div class="empty-note">Select a source model to inspect layers.</div></div>
+          </aside>
+
+          <div class="editor-main">
+          <div id="qCfgGui" class="stack">
+            <section class="card card-violet">
+              <div class="card-head">
+                <h2>Algorithm &amp; Core Settings</h2>
+                <span class="pill violet" id="effectiveAlgoPill">rtn</span>
+              </div>
+              <div class="grid5">
+                <div><label class="field-lbl"><span>Algorithm</span></label><select id="cfgAlgorithm"></select></div>
+                <div><label class="field-lbl"><span>Scale</span></label><select id="cfgScale"></select></div>
+                <div><label class="field-lbl"><span>Default</span></label><select id="cfgDefault"></select></div>
+                <div><label class="field-lbl"><span>Downcast FP32</span></label><select id="cfgDowncast"><option value="">none</option></select></div>
+                <div><label class="field-lbl"><span>Container</span></label><select id="cfgContainer"></select></div>
+              </div>
+              <div class="flex-row mt-sm grid-end">
+                <div class="flex-1">
+                  <label class="field-lbl"><span>Scope prefixes (comma-separated, empty = all layers)</span></label>
+                  <input id="cfgScope" placeholder="e.g. blocks., transformer_blocks." spellcheck="false">
+                </div>
+                <label class="inline-chk"><input type="checkbox" id="cfgRegex"> regex</label>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-head">
+                <div class="flex-row">
+                  <h2>Layer Rules (first match wins)</h2>
+                  <span class="pill" id="cfgRuleCount">0 rules</span>
+                </div>
+                <button class="xs primary" id="cfgAddRule" type="button">+ Add Rule</button>
+              </div>
+              <div id="qCfgRules"></div>
+            </section>
+
+            <section class="card card-cyan hidden" id="qCfgCalibCard">
+              <div class="card-head">
+                <label class="inline-chk strong">
+                  <input type="checkbox" id="calibAuto" checked>
+                  <strong>Calibration: Auto (use defaults)</strong>
+                </label>
+                <span class="pill cyan" id="calibAutoBadge">read-only defaults</span>
+              </div>
+
+              <div class="grid3">
+                <div>
+                  <label class="field-lbl">
+                    <span>CLIP / Text encoder</span>
+                    <button class="tip-btn" id="cfgClipRecipeTip" type="button" title="Common model CLIP / VAE recipes">?</button>
+                  </label>
+                  <select id="cfgClipPath"></select>
+                </div>
+                <div>
+                  <label class="field-lbl"><span>CLIP type (ComfyUI)</span></label>
+                  <select id="cfgClipType"></select>
+                </div>
+                <div>
+                  <label class="field-lbl"><span>VAE (optional)</span></label>
+                  <select id="cfgVaePath"></select>
+                </div>
+              </div>
+              <pre class="recipe-pop hidden" id="cfgRecipeBox"></pre>
+
+              <div class="grid2 mt-sm">
+                <div><label class="field-lbl"><span>Calibration mode</span></label><select id="cfgCalMode"></select></div>
+                <div><label class="field-lbl"><span>Compute dtype</span></label><select id="cfgComputeDtype"></select></div>
+              </div>
+
+              <div id="cfgGlobalFields" class="mt-sm">
+                <div class="grid3">
+                  <div>
+                    <label class="field-lbl">
+                      <span>Hessian cache dir</span>
+                      <button class="xs" id="openHessiansBtn" type="button" title="Inspect or delete cached Hessian bundles">Manage…</button>
+                    </label>
+                    <input id="cfgHessianDir" placeholder="(default: output/hessians)" spellcheck="false">
+                  </div>
+                  <div><label class="field-lbl"><span>Hessian dtype</span></label><select id="cfgHessianDtype"></select></div>
+                  <div><label class="field-lbl"><span>Pass groups</span></label><input id="cfgGroups" type="number" min="1" placeholder="auto"></div>
+                </div>
+              </div>
+
+              <div id="cfgSeqFields" class="hidden mt-sm">
+                <div class="grid2">
+                  <div>
+                    <label class="field-lbl"><span>Prompts per block</span><span class="hint">sequential</span></label>
+                    <input id="cfgPerBlock" type="number" min="1" placeholder="auto (all)">
+                  </div>
+                </div>
+              </div>
+
+              <div id="cfgPtqFields" class="subblock">
+                <div class="grid4">
+                  <div>
+                    <label class="field-lbl"><span>Actorder</span><span class="hint">ptq</span></label>
+                    <select id="cfgActorder">
+                      <option value="false">false (sequential)</option>
+                      <option value="true">true (Hessian-ordered)</option>
+                    </select>
+                  </div>
+                  <div><label class="field-lbl"><span>Damp</span></label><input id="cfgDamp" type="number" min="0" step="0.005" placeholder="0.01"></div>
+                  <div>
+                    <label class="field-lbl"><span>Refit channel</span></label>
+                    <select id="cfgRefit">
+                      <option value="false">off</option>
+                      <option value="ls">ls</option>
+                      <option value="energy">energy</option>
+                      <option value="unit_gain">unit_gain</option>
+                    </select>
+                  </div>
+                  <div id="cfgBlockCarryWrap">
+                    <label class="field-lbl"><span>Block / Carry</span></label>
+                    <div class="flex-row">
+                      <input id="cfgBlock" class="num-sm" type="number" min="1" placeholder="128">
+                      <label class="inline-chk mono"><input type="checkbox" id="cfgCarry" checked> carry</label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div id="cfgGptaqFields" class="subblock hidden">
+                <div class="grid2 grid-end">
+                  <div><label class="field-lbl"><span>GPTAQ alpha</span></label><input id="cfgAlpha" type="number" min="0" step="0.1" placeholder="1.0"></div>
+                  <div><label class="inline-chk"><input type="checkbox" id="cfgTrust" checked> trust region</label></div>
+                </div>
+              </div>
+
+              <div id="cfgAwqFields" class="subblock hidden">
+                <div class="grid3">
+                  <div><label class="field-lbl"><span>AWQ alpha_step</span></label><input id="cfgAwqStep" type="number" min="0.01" max="1" step="0.05" placeholder="0.1"></div>
+                  <div><label class="field-lbl"><span>AWQ tokens/step</span></label><input id="cfgAwqTokens" type="number" min="1" placeholder="128"></div>
+                  <div><label class="field-lbl"><span>AWQ max_calls</span></label><input id="cfgAwqCalls" type="number" min="1" placeholder="16"></div>
+                </div>
+              </div>
+
+              <details class="drawer" id="cfgSamplingDrawer">
+                <summary>Sampling &amp; Prompts <span class="hint" id="cfgSamplingSummary"></span></summary>
+                <div class="drawer-body">
+                  <div class="grid5">
+                    <div><label class="field-lbl"><span>Steps</span></label><input id="cfgSteps" type="number" min="1" placeholder="30"></div>
+                    <div><label class="field-lbl"><span>Resolution</span></label><input id="cfgRes" type="number" min="16" step="64" placeholder="1024"></div>
+                    <div><label class="field-lbl"><span>CFG</span></label><input id="cfgCfg" type="number" min="0" step="0.5" placeholder="5.0"></div>
+                    <div><label class="field-lbl"><span>Sampler</span></label><input id="cfgSampler" placeholder="euler" spellcheck="false"></div>
+                    <div><label class="field-lbl"><span>Scheduler</span></label><input id="cfgScheduler" placeholder="simple" spellcheck="false"></div>
+                  </div>
+                  <div class="grid3 mt-sm">
+                    <div><label class="field-lbl"><span>Seed</span></label><input id="cfgSeed" type="number" min="0" placeholder="39"></div>
+                    <div><label class="field-lbl"><span>Max prompts</span></label><input id="cfgMaxPrompts" type="number" min="1" placeholder="all"></div>
+                    <div><label class="field-lbl"><span>Max GB</span></label><input id="cfgMaxGb" type="number" min="1" step="1" placeholder="8"></div>
+                  </div>
+                  <div class="muted-sm mt-sm">
+                    Prompt file: <strong id="cfgPromptsReadout">default-64.txt</strong> <span class="hint">(selected in 3 · Calibration Set)</span>
+                  </div>
+                  <label class="field-lbl"><span>Negative prompt</span></label>
+                  <input id="cfgNegative" placeholder="worst quality, blurry, jittery, artifacts, distorted" spellcheck="false">
+                </div>
+              </details>
+            </section>
+          </div>
+
+          <div id="qCfgRaw" class="fill-col hidden">
+            <textarea id="configText" class="code-full" spellcheck="false"></textarea>
+          </div>
+          </div>
+          </div>
+        </div>
+
+        <div class="pane-panel" id="qPanelPrompts">
+          <div class="muted-sm">
+            One prompt per line. Blank lines and <code>#</code> comments are ignored. Use <strong>Save As</strong> to create a new preset under <code>prompts/</code>.
+          </div>
+          <textarea id="promptText" class="code-full" spellcheck="false" placeholder="# One prompt per line..."></textarea>
+        </div>
+
+        <div class="pane-panel" id="qPanelOutput">
+          <div class="card done-banner hidden" id="qDoneBanner">
+            <div class="flex-row row-between row-wrap">
+              <span id="qDoneText" class="text-ok">Quantization completed</span>
+              <button class="sm primary" id="qGoCompareBtn">Compare this model →</button>
             </div>
           </div>
-          <div>
-            <div class="progbar"><div class="progfill" id="progfill"></div></div>
-            <div class="progbar sub hidden" id="qSubWrap"><div class="progfill cal" id="qSubFill"></div></div>
-          </div>
-          <div class="kpi-strip hidden" id="qKpis"></div>
-        </section>
 
-        <div class="console" id="console"></div>
+          <div class="card summary-box" id="summary"></div>
+
+          <section class="card telemetry" id="qTelemetry">
+            <div class="tel-top">
+              <div class="flex-row">
+                <span class="pill accent" id="qPhasePill">idle</span>
+                <span class="proglabel" id="qProgLabel">Waiting for run</span>
+              </div>
+              <div class="tel-stats">
+                <span><strong id="qPct">0%</strong> (<span id="qCount">0/0</span>)</span>
+                <span>Elapsed <strong id="qElapsed">0.0s</strong></span>
+                <span>ETA <strong id="qEta">–</strong></span>
+              </div>
+            </div>
+            <div>
+              <div class="progbar"><div class="progfill" id="progfill"></div></div>
+              <div class="progbar sub hidden" id="qSubWrap"><div class="progfill cal" id="qSubFill"></div></div>
+            </div>
+            <div class="kpi-strip hidden" id="qKpis"></div>
+          </section>
+
+          <div class="console" id="console"></div>
+        </div>
+      </div>
       </div>
     </main>
 
-    <!-- ==================== VIEW 2: COMPARE (T2) ==================== -->
-    <main class="view view-split" id="viewCompare">
-      <div class="col">
+    <!-- ==================== VIEW 2: COMPARE ==================== -->
+    <main class="view" id="viewCompare">
+      <div class="split-layout">
+      <div class="pane-left" id="compareLeft">
         <section class="card card-cyan">
           <div class="card-head">
             <h2>1 · Models to Compare</h2>
-            <button class="xs" id="t2RefreshModels">Refresh</button>
+            <button class="xs" id="cmpRefreshModels">Refresh</button>
           </div>
           <label class="field-lbl"><span>Reference model (BF16 / original) <span class="req-star">*</span></span></label>
-          <select id="t2Ref"></select>
+          <input id="cmpRefFilter" class="filter-input" placeholder="filter reference…" spellcheck="false">
+          <select id="cmpRef"></select>
 
           <label class="field-lbl">
-            <span>Candidate models (1st = head-to-head baseline, e.g. RTN) <span class="req-star">*</span></span>
-            <span class="hint" id="t2CandCount">0 selected</span>
+            <span>Candidate models (click to add/remove; 1st = baseline) <span class="req-star">*</span></span>
+            <span class="hint" id="cmpCandCount">0 selected</span>
           </label>
-          <input id="t2ModelFilter" placeholder="filter candidate models…" spellcheck="false" style="margin-bottom:4px">
-          <select id="t2Cands" multiple></select>
+          <div class="chip-bar" id="cmpCandChips"></div>
+          <input id="cmpModelFilter" class="filter-input" placeholder="filter candidate models…" spellcheck="false">
+          <div class="pick-list" id="cmpCandList" role="listbox" aria-label="Candidate models"><div class="pick-empty">Loading models…</div></div>
         </section>
 
         <section class="card">
           <div class="card-head">
             <h2>2 · Evaluation Settings</h2>
+            <button class="xs" id="openSpecEditorBtn" type="button">Edit prompts</button>
           </div>
           <label class="field-lbl">
-            <span>Sample spec (webui/samples/) <span class="req-star">*</span></span>
-            <div class="flex-row">
-              <button class="xs" id="saveSample">Save</button>
-              <button class="xs" id="saveAsSample">Save As</button>
-            </div>
+            <span>Sample spec (samples/) <span class="req-star">*</span></span>
+            <span class="hint" id="sampleInfoHint"></span>
           </label>
-          <select id="t2Samples"></select>
-          <details class="drawer" id="sampleEditorDrawer">
-            <summary>Sample spec JSON <span class="hint" id="sampleInfoHint"></span></summary>
-            <div class="drawer-body">
-              <textarea id="t2SampleText" spellcheck="false"></textarea>
+          <select id="cmpSamples"></select>
+          <div class="grid2 grid-end mt-sm">
+            <div>
+              <label class="field-lbl">
+                <span>Max samples</span>
+                <span class="hint" id="cmpMaxSamplesHint" title="Leave blank for all samples">blank = all</span>
+              </label>
+              <div class="combo-wrap" id="cmpMaxCombo">
+                <input id="cmpMaxSamples" type="number" min="1" value="16" placeholder="all" spellcheck="false">
+                <button class="xs combo-btn" id="cmpMaxDropBtn" type="button" title="Choose preset count (8, 16, 32, …)">▾</button>
+                <div class="combo-menu hidden" id="cmpMaxMenu" role="listbox"></div>
+              </div>
             </div>
-          </details>
+            <div>
+              <label class="field-lbl"><span>Selection order</span></label>
+              <select id="cmpSampleOrder" title="sequential = top K checked, random = seeded shuffle, custom = manual checkboxes">
+                <option value="sequential" selected>sequential</option>
+                <option value="random">random</option>
+                <option value="custom" hidden>custom (checked)</option>
+              </select>
+            </div>
+          </div>
+          <div class="pills" id="cmpWorkloadPills"></div>
 
-          <div class="grid2" style="margin-top:6px">
+          <div class="subblock">
+            <div class="flex-row row-between">
+              <span class="subblock-title">Runtime CLIP &amp; VAE</span>
+              <div class="flex-row row-tight">
+                <span class="hint" id="cmpHintsBadge"></span>
+                <button class="tip-btn" id="cmpClipRecipeTip" type="button" title="Show model CLIP / VAE recipes">?</button>
+              </div>
+            </div>
+            <pre class="recipe-pop hidden" id="cmpRecipeBox"></pre>
+            <div class="grid2 mt-sm">
+              <div><label class="field-lbl"><span>CLIP file (ComfyUI)</span></label><select id="cmpClipPath"></select></div>
+              <div><label class="field-lbl"><span>CLIP type (ComfyUI)</span></label><select id="cmpClipType"></select></div>
+            </div>
+            <label class="field-lbl"><span>VAE file (ComfyUI)</span></label>
+            <select id="cmpVaePath"></select>
+          </div>
+
+          <div class="grid2 mt-sm">
             <div>
               <label class="field-lbl"><span>Pixel metrics (--pixels)</span></label>
-              <select id="t2Pixels">
+              <select id="cmpPixels">
                 <option value="final" selected>final (recommended)</option>
                 <option value="none">none (latent only)</option>
                 <option value="all">all steps</option>
@@ -310,7 +492,7 @@
             </div>
             <div>
               <label class="field-lbl"><span>Save PNG steps</span></label>
-              <select id="t2ImagesSteps">
+              <select id="cmpImagesSteps">
                 <option value="auto" selected>auto (final only)</option>
                 <option value="final">final</option>
                 <option value="all">all steps</option>
@@ -319,194 +501,296 @@
           </div>
 
           <div class="checks">
-            <label><input type="checkbox" id="t2Images" checked> save decoded PNGs for A/B Visual Compare</label>
+            <label><input type="checkbox" id="cmpImages" checked> save decoded PNGs for A/B Visual Compare</label>
           </div>
 
           <label class="field-lbl"><span>Run name (optional)</span></label>
-          <input id="t2RunName" placeholder="(auto: YYYYmmdd-HHMMSS-models)" spellcheck="false">
+          <input id="cmpRunName" placeholder="(auto: YYYYmmdd-HHMMSS-models)" spellcheck="false">
 
           <details class="drawer">
-            <summary>Sampling overrides (optional)</summary>
+            <summary>Force override all samples (CLI)</summary>
             <div class="drawer-body">
-              <div class="grid3">
-                <div><label class="field-lbl"><span>Steps</span></label><input id="t2Steps" type="number" min="1" placeholder="spec"></div>
-                <div><label class="field-lbl"><span>Width</span></label><input id="t2Width" type="number" min="64" step="64" placeholder="spec"></div>
-                <div><label class="field-lbl"><span>Height</span></label><input id="t2Height" type="number" min="64" step="64" placeholder="spec"></div>
+              <div class="muted-sm">
+                Non-blank values override <strong>every</strong> sample (even per-sample values). Leave blank to use Spec Defaults.
               </div>
-              <div class="grid2">
-                <div><label class="field-lbl"><span>CFG</span></label><input id="t2Cfg" type="number" min="0" step="0.5" placeholder="spec"></div>
-                <div><label class="field-lbl"><span>Seed</span></label><input id="t2Seed" type="number" min="0" placeholder="spec"></div>
+              <div class="grid3 mt-sm">
+                <div><label class="field-lbl"><span>Steps</span></label><input id="cmpSteps" type="number" min="1" placeholder="spec"></div>
+                <div><label class="field-lbl"><span>Width</span></label><input id="cmpWidth" type="number" min="64" step="64" placeholder="spec"></div>
+                <div><label class="field-lbl"><span>Height</span></label><input id="cmpHeight" type="number" min="64" step="64" placeholder="spec"></div>
+              </div>
+              <div class="grid2 mt-sm">
+                <div><label class="field-lbl"><span>CFG</span></label><input id="cmpCfg" type="number" min="0" step="0.5" placeholder="spec"></div>
+                <div><label class="field-lbl"><span>Seed</span></label><input id="cmpSeed" type="number" min="0" placeholder="spec"></div>
               </div>
               <div class="checks">
-                <label><input type="checkbox" id="t2Force"> overwrite existing run (--force)</label>
+                <label><input type="checkbox" id="cmpNoCache"> bypass compare cache / re-measure (--no-cache)</label>
+                <label><input type="checkbox" id="cmpForce"> overwrite existing run (--force)</label>
               </div>
             </div>
           </details>
         </section>
 
-        <div class="preflight ok" id="t2Preflight">Ready to compare</div>
+        <div class="preflight ok" id="cmpPreflight">Ready to compare</div>
 
         <details class="drawer" open>
           <summary>Command preview (exact CLI argv)</summary>
           <div class="drawer-body">
-            <pre id="t2cmdpreview" class="cmdpreview"></pre>
+            <pre id="cmpCmdPreview" class="cmdpreview"></pre>
           </div>
         </details>
 
         <div class="btnbar">
-          <button id="t2Run" class="primary">Run Comparison</button>
-          <button id="t2Cancel" class="danger" disabled>Cancel</button>
+          <button id="cmpRun" class="primary">Run Comparison</button>
+          <button id="cmpCancel" class="danger" disabled>Cancel</button>
         </div>
       </div>
 
-      <div class="col no-scroll">
-        <div class="card hidden" id="t2DoneBanner" style="border-color:var(--ok);background:var(--ok-soft)">
-          <div class="flex-row" style="justify-content:space-between">
-            <span id="t2DoneText" style="font-weight:600;color:var(--ok)">Comparison finished</span>
-            <button class="sm primary" id="t2OpenResultBtn">Open in Results &amp; Visual →</button>
+      <div class="splitter" data-target="compareLeft" data-key="dq_w_compare" title="Drag to resize (double-click to reset)"></div>
+      <div class="pane-right">
+        <div class="pane-tabs">
+          <div class="pane-tabs-left">
+            <button class="pane-tab active" id="cmpTabEditor" data-ctab="editor">
+              <span>Sample Spec Editor</span>
+              <span class="pill cyan" id="sampleCountPill">0 samples</span>
+              <span class="hint" id="sampleDirtyHint"></span>
+            </button>
+            <button class="pane-tab" id="cmpTabOutput" data-ctab="output">
+              <span>Run &amp; Output</span>
+            </button>
+          </div>
+          <div class="flex-row" id="cmpEditorActions">
+            <button class="xs active-toggle" id="spModeGui">GUI</button>
+            <button class="xs" id="spModeRaw">Raw JSON</button>
+            <button class="xs primary" id="spAddSample">+ Add Sample</button>
+            <button class="xs" id="reloadSample">Reload</button>
+            <button class="xs" id="saveSample">Save</button>
+            <button class="xs" id="saveAsSample">Save As</button>
           </div>
         </div>
 
-        <section class="card telemetry">
-          <div class="tel-top">
-            <div class="flex-row">
-              <span class="pill cyan" id="t2PhasePill">idle</span>
-              <span class="proglabel" id="t2ProgLabel">Waiting for comparison</span>
-            </div>
-            <div class="tel-stats">
-              <span><strong id="t2Pct">0%</strong> (<span id="t2Count">0/0</span>)</span>
-              <span>Elapsed <strong id="t2Elapsed">0.0s</strong></span>
-              <span>ETA <strong id="t2Eta">–</strong></span>
-            </div>
-          </div>
-          <div>
-            <div class="progbar"><div class="progfill" id="t2progfill"></div></div>
-            <div class="progbar sub hidden" id="t2SubWrap"><div class="progfill cal" id="t2SubFill"></div></div>
-          </div>
-        </section>
+        <div class="pane-panel active scroll" id="cmpPanelEditor">
+          <div class="preflight err hidden" id="sampleJsonWarn"></div>
 
-        <div class="console" id="t2console"></div>
+          <div id="cmpSpecGui" class="stack">
+            <section class="card">
+              <div class="card-head">
+                <h2>Spec Defaults (fallback for blank fields; CLIP/VAE set at runtime on left)</h2>
+              </div>
+              <div class="grid5">
+                <div><label class="field-lbl"><span>Default steps</span></label><input id="spDefSteps" type="number" min="1" placeholder="8"></div>
+                <div><label class="field-lbl"><span>Default width</span></label><input id="spDefW" type="number" min="64" step="64" placeholder="512"></div>
+                <div><label class="field-lbl"><span>Default height</span></label><input id="spDefH" type="number" min="64" step="64" placeholder="512"></div>
+                <div><label class="field-lbl"><span>Default CFG</span></label><input id="spDefCfg" type="number" min="0" step="0.5" placeholder="1.0"></div>
+                <div><label class="field-lbl"><span>Default sampler</span></label><input id="spDefSampler" placeholder="euler" spellcheck="false"></div>
+              </div>
+              <label class="field-lbl"><span>Default negative prompt (fallback)</span></label>
+              <input id="spDefNeg" placeholder="(empty)" spellcheck="false">
+            </section>
+
+            <div id="cmpSampleCards"></div>
+          </div>
+
+          <div id="cmpSpecRaw" class="fill-col hidden">
+            <textarea id="cmpSampleText" class="code-full" spellcheck="false"></textarea>
+          </div>
+        </div>
+
+        <div class="pane-panel" id="cmpPanelOutput">
+          <div class="card done-banner hidden" id="cmpDoneBanner">
+            <div class="flex-row row-between">
+              <span id="cmpDoneText" class="text-ok">Comparison finished</span>
+              <button class="sm primary" id="cmpOpenResultBtn">Open in Results &amp; Visual →</button>
+            </div>
+          </div>
+
+          <section class="card telemetry">
+            <div class="tel-top">
+              <div class="flex-row">
+                <span class="pill cyan" id="cmpPhasePill">idle</span>
+                <span class="proglabel" id="cmpProgLabel">Waiting for comparison</span>
+              </div>
+              <div class="tel-stats">
+                <span><strong id="cmpPct">0%</strong> (<span id="cmpCount">0/0</span>)</span>
+                <span>Elapsed <strong id="cmpElapsed">0.0s</strong></span>
+                <span>ETA <strong id="cmpEta">–</strong></span>
+              </div>
+            </div>
+            <div>
+              <div class="progbar"><div class="progfill" id="cmpProgFill"></div></div>
+              <div class="progbar sub hidden" id="cmpSubWrap"><div class="progfill cal" id="cmpSubFill"></div></div>
+            </div>
+          </section>
+
+          <div class="console" id="cmpConsole"></div>
+        </div>
+      </div>
       </div>
     </main>
 
     <!-- ==================== VIEW 3: RESULTS & VISUAL COMPARE ==================== -->
-    <main class="view view-results" id="viewResults">
-      <!-- Left: saved runs list -->
-      <div class="col">
-        <section class="card" style="flex:1 1 auto;display:flex;flex-direction:column;min-height:0">
+    <main class="view" id="viewResults">
+      <div class="split-layout">
+      <div class="pane-left" id="resultsLeft">
+        <section class="card fill-col">
           <div class="card-head">
             <h2>Saved Runs</h2>
-            <button class="xs" id="refreshRuns">Refresh</button>
+            <div class="flex-row row-tight">
+              <button class="xs danger hidden" id="deleteSelectedRunsBtn" type="button">Delete (0)</button>
+              <button class="xs" id="refreshRuns" type="button">Refresh</button>
+            </div>
           </div>
-          <input id="runFilter" placeholder="filter runs…" spellcheck="false" style="margin-bottom:6px">
-          <div id="runsList" style="flex:1 1 auto;overflow-y:auto"></div>
+          <input id="runFilter" class="filter-input" placeholder="filter runs…" spellcheck="false">
+          <div id="runsList" class="fill-scroll"></div>
         </section>
       </div>
 
-      <!-- Right: metrics dashboard + interactive A/B visual compare -->
-      <div class="col" id="resultsPane">
+      <div class="splitter" data-target="resultsLeft" data-key="dq_w_results" title="Drag to resize (double-click to reset)"></div>
+      <div class="pane-right scrollable" id="resultsPane">
         <div class="card" id="resultsEmpty">
-          <div class="muted">Select a comparison run on the left, or run a new T2 comparison to inspect quality metrics and A/B split images.</div>
+          <div class="muted">Select a comparison run on the left, or run a new Model Comparison to inspect quality metrics and A/B split images.</div>
         </div>
 
-        <div id="resultsContent" class="hidden" style="display:flex;flex-direction:column;gap:8px">
-          <!-- Run header -->
-          <section class="card">
-            <div class="card-head" style="margin-bottom:3px">
-              <h2 id="resTitle" style="color:var(--text-strong);text-transform:none;font-size:13px;letter-spacing:0">Run</h2>
-              <div class="pills" id="resMetaPills" style="margin:0"></div>
-            </div>
-          </section>
-
-          <!-- Interactive A/B Image Split Viewer -->
-          <section class="card card-accent hidden" id="abSection">
-            <div class="card-head">
-              <h2>Visual A/B Comparison</h2>
-              <div class="flex-row">
-                <button class="xs active-toggle" id="abModeSplit">Split A/B</button>
-                <button class="xs" id="abModeSide">Side-by-Side</button>
-                <button class="xs" id="abModeDiff">5× Diff</button>
-                <span style="width:1px;height:14px;background:var(--border);margin:0 2px"></span>
-                <button class="xs active-toggle" id="abZoomFit">Fit</button>
-                <button class="xs" id="abZoom100">100%</button>
-                <button class="xs" id="abZoom200">200%</button>
-                <label style="display:inline-flex;align-items:center;gap:4px;font:11px var(--sans);margin-left:4px;cursor:pointer">
-                  <input type="checkbox" id="abHudToggle" checked> Overlay
-                </label>
+        <div id="resultsContent" class="fill-col stack hidden">
+          <div id="resOverview" class="stack">
+            <section class="card">
+              <div class="card-head row-wrap">
+                <h2 id="resTitle" class="plain-title">Run</h2>
+                <div class="flex-row row-wrap">
+                  <div class="pills compact" id="resMetaPills"></div>
+                  <button class="xs" id="copyMdBtn" type="button" title="Copy benchmark summary as GitHub Markdown">Copy Markdown</button>
+                </div>
               </div>
-            </div>
+            </section>
 
-            <div class="ab-toolbar">
-              <span class="hint">Sort:</span>
-              <select id="abSortBy" title="Sort samples (worst first)">
-                <option value="patch_lpips">Worst patch_lp ↓</option>
-                <option value="lpips">Worst LPIPS ↓</option>
-                <option value="dists">Worst DISTS ↓</option>
-                <option value="snr">Worst SNR ↑</option>
-                <option value="name">Sample name</option>
-              </select>
-              <button class="xs" id="abPrevSample" title="Previous sample (←)">←</button>
-              <select id="abSample" title="Sample"></select>
-              <button class="xs" id="abNextSample" title="Next sample (→)">→</button>
-              <span class="hint">A:</span>
-              <select id="abModelA" title="Left / Reference model"></select>
-              <span class="hint">B:</span>
-              <select id="abModelB" title="Right / Candidate model"></select>
-              <span class="hint">Step:</span>
-              <select id="abStep" style="min-width:66px"></select>
-              <div class="flex-row" id="abSliderControls" style="margin-left:auto">
-                <span class="hint" id="abSplitPct">50%</span>
-                <input type="range" id="abRange" min="0" max="100" value="50" style="width:90px">
+            <section class="card" id="resTablesCard"></section>
+
+            <section class="card card-accent hidden" id="resPreviewCard">
+              <div class="card-head">
+                <div class="flex-row">
+                  <h2>Sample Previews</h2>
+                  <span class="hint" id="ovPreviewHint">click any sample to open A/B Compare</span>
+                </div>
+                <div class="flex-row">
+                  <span class="hint">Sort:</span>
+                  <select id="ovSortBy">
+                    <option value="patch_lpips">Worst patch_lp ↓</option>
+                    <option value="lpips">Worst LPIPS ↓</option>
+                    <option value="dists">Worst DISTS ↓</option>
+                    <option value="snr">Worst SNR ↑</option>
+                    <option value="name">Sample name</option>
+                  </select>
+                  <span class="hint">Thumb:</span>
+                  <select id="ovThumbModel"></select>
+                </div>
+              </div>
+              <div class="preview-grid" id="resPreviewGrid"></div>
+            </section>
+          </div>
+
+          <section class="card card-accent fill-col hidden" id="abSection">
+            <div class="ab-top-bars">
+              <div class="card-head">
+                <div class="flex-row flex-1 ab-fs-hide">
+                  <h2>Visual A/B</h2>
+                  <span class="pill truncate" id="abRunPill"></span>
+                </div>
+                <div class="ab-head-controls">
+                  <div class="tool-group" role="group" aria-label="View mode">
+                    <button class="xs active-toggle" id="abModeSplit">Split A/B</button>
+                    <button class="xs" id="abModeSide">Side-by-Side</button>
+                    <button class="xs" id="abModeDiff">5× Diff</button>
+                  </div>
+                  <div class="tool-group" role="group" aria-label="Zoom">
+                    <button class="xs" id="abZoomOut" title="Zoom out (step down)">−</button>
+                    <button class="xs ab-zoom-badge" id="abZoomBadge" title="Current pixel scale (click for 100% 1:1)">100%</button>
+                    <button class="xs" id="abZoomIn" title="Zoom in (step up)">+</button>
+                    <button class="xs active-toggle" id="abZoomFit" title="Fit to viewport (0 / double-click)">Fit</button>
+                  </div>
+                  <div class="tool-group" role="group" aria-label="Overlay">
+                    <label class="inline-chk"><input type="checkbox" id="abHudToggle" checked> Overlay</label>
+                  </div>
+                  <div class="tool-group" role="group" aria-label="Fullscreen">
+                    <button class="xs" id="abFullscreenBtn" type="button" title="Fullscreen A/B viewer (F)">⛶ Fullscreen</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="ab-toolbar">
+                <div class="tool-group ab-fs-hide">
+                  <button class="xs" id="abBackBtn" title="Back to Run Overview (Esc)">← Back</button>
+                </div>
+                <div class="tool-group">
+                  <span class="hint ab-fs-hide">Sort</span>
+                  <select id="abSortBy" class="ab-fs-hide" title="Sort samples (worst first)">
+                    <option value="patch_lpips">Worst patch_lp ↓</option>
+                    <option value="lpips">Worst LPIPS ↓</option>
+                    <option value="dists">Worst DISTS ↓</option>
+                    <option value="snr">Worst SNR ↑</option>
+                    <option value="name">Sample name</option>
+                  </select>
+                  <button class="xs" id="abPrevSample" title="Previous sample (←)">←</button>
+                  <select id="abSample" title="Sample"></select>
+                  <button class="xs" id="abNextSample" title="Next sample (→)">→</button>
+                </div>
+                <div class="tool-group">
+                  <span class="hint">A</span>
+                  <select id="abModelA" title="Left / Reference model"></select>
+                  <button class="xs" id="abSwapModels" type="button" title="Swap A and B">⇄</button>
+                  <span class="hint">B</span>
+                  <select id="abModelB" title="Right / Candidate model"></select>
+                </div>
+                <div class="tool-group ab-fs-hide">
+                  <span class="hint">Step</span>
+                  <select id="abStep" class="compact"></select>
+                </div>
+                <div class="tool-group push-right ab-fs-hide" id="abSliderControls">
+                  <span class="hint" id="abSplitPct">50%</span>
+                  <input type="range" id="abRange" min="0" max="100" value="50">
+                </div>
               </div>
             </div>
 
             <div class="ab-stage-wrap">
               <div class="ab-viewport" id="abViewport">
-                <!-- Split mode -->
-                <div class="ab-canvas" id="abSplitCanvas">
-                  <img id="abImgA" alt="Model A">
-                  <img id="abImgB" class="ab-img-b" alt="Model B">
-                  <div class="ab-divider" id="abDivider" style="left:50%">
-                    <div class="ab-handle">⇄</div>
+                <div class="ab-transform-layer" id="abTransformLayer">
+                  <div class="ab-canvas" id="abSplitCanvas">
+                    <img id="abImgA" alt="Model A">
+                    <img id="abImgB" class="ab-img-b" alt="Model B">
+                    <div class="ab-divider" id="abDivider" style="left:50%">
+                      <div class="ab-handle">⇄</div>
+                    </div>
                   </div>
-                  <div class="ab-tag left" id="abTagA">A</div>
-                  <div class="ab-tag right" id="abTagB">B</div>
-                  <div class="ab-hud" id="abHud"></div>
+                  <div class="ab-canvas grab hidden" id="abDiffWrap">
+                    <canvas id="abDiffCanvas"></canvas>
+                  </div>
                 </div>
-                <!-- Side-by-side mode -->
                 <div class="ab-side-grid hidden" id="abSideGrid">
-                  <div class="ab-side-pane">
-                    <img id="abSideImgA" alt="Model A">
-                    <div class="ab-tag left" id="abSideTagA">A</div>
+                  <div class="ab-side-pane" id="abSidePaneA">
+                    <div class="ab-side-layer" id="abSideLayerA">
+                      <img id="abSideImgA" alt="Model A">
+                    </div>
                   </div>
-                  <div class="ab-side-pane">
-                    <img id="abSideImgB" alt="Model B">
-                    <div class="ab-tag right" id="abSideTagB">B</div>
-                    <div class="ab-hud" id="abSideHud"></div>
+                  <div class="ab-side-pane" id="abSidePaneB">
+                    <div class="ab-side-layer" id="abSideLayerB">
+                      <img id="abSideImgB" alt="Model B">
+                    </div>
                   </div>
                 </div>
-                <!-- 5x Diff heatmap mode -->
-                <div class="ab-canvas hidden" id="abDiffWrap" style="cursor:default">
-                  <canvas id="abDiffCanvas"></canvas>
-                  <div class="ab-tag left" id="abDiffTag">5× |A − B|</div>
-                  <div class="ab-hud" id="abDiffHud"></div>
-                </div>
+                <div class="ab-tag left" id="abTagA">A</div>
+                <div class="ab-tag right" id="abTagB">B</div>
+                <div class="ab-hud" id="abHud"></div>
               </div>
-
-              <!-- Side metric inspector card -->
               <div class="ab-metrics-card" id="abMetricsCard"></div>
             </div>
           </section>
-
-          <!-- Quality metrics tables (evaluation.md reading order) -->
-          <section class="card" id="resTablesCard"></section>
         </div>
+      </div>
       </div>
     </main>
   </div>
 </div>
 
-<!-- ==================== ERROR / MESSAGE MODAL ==================== -->
+<!-- ==================== ERROR MODAL ==================== -->
 <div class="modal-backdrop" id="errorModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
   <div class="modal err">
     <div class="modal-head">
@@ -524,9 +808,7 @@
       </div>
       <details class="drawer hidden" id="modalDetailWrap">
         <summary>CLI Output / Details</summary>
-        <div class="drawer-body">
-          <pre class="modal-pre" id="modalDetail"></pre>
-        </div>
+        <div class="drawer-body"><pre class="modal-pre" id="modalDetail"></pre></div>
       </details>
     </div>
     <div class="modal-foot">
@@ -536,7 +818,151 @@
   </div>
 </div>
 
-<script src="/static/api.js"></script>
-<script src="/static/app.js"></script>
+<!-- ==================== OVERWRITE CONFIRM MODAL ==================== -->
+<div class="modal-backdrop" id="overwriteModal" role="dialog" aria-modal="true" aria-labelledby="owTitle">
+  <div class="modal warn">
+    <div class="modal-head">
+      <div class="flex-row">
+        <h3 id="owTitle">Output file already exists</h3>
+        <span class="pill warn">overwrite check</span>
+      </div>
+      <button class="xs" id="owCloseX">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-warn-box" id="owMessage"></div>
+      <pre class="modal-pre" id="owPath"></pre>
+    </div>
+    <div class="modal-foot">
+      <button class="sm" id="owCancel">Cancel</button>
+      <button class="sm warn-btn" id="owConfirm">Overwrite &amp; Run</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== DELETE SAVED RUNS CONFIRM MODAL ==================== -->
+<div class="modal-backdrop" id="deleteRunModal" role="dialog" aria-modal="true" aria-labelledby="delRunTitle">
+  <div class="modal err">
+    <div class="modal-head">
+      <div class="flex-row">
+        <h3 id="delRunTitle">Delete saved run(s)?</h3>
+        <span class="pill err">permanent</span>
+      </div>
+      <button class="xs" id="delRunCloseX">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-warn-box" id="delRunMessage"></div>
+      <pre class="modal-pre" id="delRunList"></pre>
+      <div class="subblock hidden" id="delRunCacheWrap">
+        <label class="inline-chk strong">
+          <input type="checkbox" id="delRunPruneCache">
+          <span>Also delete unreferenced cache files</span>
+        </label>
+        <div class="modal-note" id="delRunCacheInfo"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="sm" id="delRunCancel">Cancel</button>
+      <button class="sm danger" id="delRunConfirm">Delete Run (Keep Cache)</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== UNSAVED EDITS CONFIRM MODAL ==================== -->
+<div class="modal-backdrop" id="unsavedModal" role="dialog" aria-modal="true" aria-labelledby="usTitle">
+  <div class="modal warn">
+    <div class="modal-head">
+      <div class="flex-row">
+        <h3 id="usTitle">Unsaved edits</h3>
+        <span class="pill warn">unsaved</span>
+      </div>
+      <button class="xs" id="usCloseX">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-warn-box" id="usMessage"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="sm" id="usCancel">Cancel</button>
+      <button class="sm warn-btn" id="usRunTemp">Run Temporary (unsaved)</button>
+      <button class="sm primary" id="usSaveAndRun">Save &amp; Run</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== HESSIAN CACHE MANAGER MODAL ==================== -->
+<div class="modal-backdrop" id="hessianModal" role="dialog" aria-modal="true" aria-labelledby="hessTitle">
+  <div class="modal wide">
+    <div class="modal-head">
+      <div class="flex-row">
+        <h3 id="hessTitle">Hessian Cache</h3>
+        <span class="pill cyan" id="hessSummaryPill">0 files · 0 B</span>
+      </div>
+      <div class="flex-row row-tight">
+        <button class="xs" id="hessRefresh" type="button">Refresh</button>
+        <button class="xs" id="hessCloseX" type="button">✕</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="muted" id="hessDirPath"></div>
+      <div class="flex-row row-between">
+        <label class="inline-chk"><input type="checkbox" id="hessSelectAll"> Select all</label>
+        <span class="hint" id="hessSelHint">0 selected</span>
+      </div>
+      <div class="hess-list" id="hessList"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="sm danger" id="hessDeleteSel" disabled>Delete Selected</button>
+      <button class="sm warn-btn" id="hessClearAll" disabled>Clear All</button>
+      <button class="sm primary" id="hessDone">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== COMPARE CACHE MANAGER MODAL ==================== -->
+<div class="modal-backdrop" id="compareCacheModal" role="dialog" aria-modal="true" aria-labelledby="cmpCacheTitle">
+  <div class="modal wide">
+    <div class="modal-head">
+      <div class="flex-row">
+        <h3 id="cmpCacheTitle">Compare Cache</h3>
+        <span class="pill cyan" id="cmpCacheSummaryPill">0 models · 0 B</span>
+      </div>
+      <div class="flex-row row-tight">
+        <button class="xs" id="cmpCacheRefresh" type="button">Refresh</button>
+        <button class="xs" id="cmpCacheCloseX" type="button">✕</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="muted" id="cmpCacheDirPath"></div>
+      <div class="flex-row row-between">
+        <label class="inline-chk"><input type="checkbox" id="cmpCacheSelectAll"> Select all</label>
+        <span class="hint" id="cmpCacheSelHint">0 selected</span>
+      </div>
+      <div class="hess-list" id="cmpCacheList"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="sm warn-btn" id="cmpCachePruneUnused" disabled>Prune Unused</button>
+      <button class="sm danger" id="cmpCacheDeleteSel" disabled>Delete Selected</button>
+      <button class="sm primary" id="cmpCacheDone">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== MARKDOWN COPY FALLBACK MODAL ==================== -->
+<div class="modal-backdrop" id="mdCopyModal" role="dialog" aria-modal="true" aria-labelledby="mdCopyTitle">
+  <div class="modal wide">
+    <div class="modal-head">
+      <h3 id="mdCopyTitle">Benchmark Markdown</h3>
+      <button class="xs" id="mdCopyCloseX" type="button">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="muted-sm">Select and copy with Ctrl+C / Cmd+C:</div>
+      <textarea id="mdCopyArea" class="code-full" readonly spellcheck="false"></textarea>
+    </div>
+    <div class="modal-foot">
+      <button class="sm primary" id="mdCopyOk">Close</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

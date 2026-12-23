@@ -705,28 +705,47 @@ def _collect(
                         log(f"  hessians on {collector.device.type}")
                         last_device = collector.device.type
                     collector.attach(model)
-                    for n in range(len(prompts)):
-                        latent = inputs.empty_latent(model, sampling["resolution"])
-                        positive = positives[n] if positives is not None else None
-                        bars.begin()
-                        inputs.sample(
-                            model,
-                            positive,
-                            negative,
-                            latent,
-                            sampling["steps"],
-                            seed=sampling["seed"],
-                            cfg=sampling["cfg"],
-                            sampler=sampling["sampler"],
-                            scheduler=sampling["scheduler"],
-                            callback=bars.callback,
-                            disable_pbar=True,
-                        )
-                        bars.end()
-                        bars.outer()
-                        bars.reset_inner()
-                        if not bars.enabled and len(passes) == 1:
-                            log(f"  prompt {n + 1}/{len(prompts)}")
+                    show_compact = not quiet and not bars.enabled and not bars.json_progress and len(passes) == 1
+                    if not quiet and bars.json_progress and len(passes) == 1:
+                        log(f"  prompts: {len(prompts)} x {sampling['steps']} steps")
+                    elif show_compact:
+                        print(f"  Total prompts: {len(prompts)}", flush=True)
+                    compact_col = 0
+                    try:
+                        for n in range(len(prompts)):
+                            latent = inputs.empty_latent(model, sampling["resolution"])
+                            positive = positives[n] if positives is not None else None
+                            bars.begin()
+                            inputs.sample(
+                                model,
+                                positive,
+                                negative,
+                                latent,
+                                sampling["steps"],
+                                seed=sampling["seed"],
+                                cfg=sampling["cfg"],
+                                sampler=sampling["sampler"],
+                                scheduler=sampling["scheduler"],
+                                callback=bars.callback,
+                                disable_pbar=True,
+                            )
+                            bars.end()
+                            bars.outer()
+                            bars.reset_inner()
+                            if show_compact:
+                                if compact_col % 5 == 0:
+                                    sys.stdout.write("|")
+                                sys.stdout.write("■")
+                                compact_col += 1
+                                if compact_col % 50 == 0 and (n + 1) < len(prompts):
+                                    sys.stdout.write(f" {n + 1}/{len(prompts)}\n")
+                                    compact_col = 0
+                                sys.stdout.flush()
+                    finally:
+                        if show_compact and compact_col > 0:
+                            done_n = min(len(prompts), n + 1) if len(prompts) else 0
+                            sys.stdout.write(f" ({done_n}/{len(prompts)})\n")
+                            sys.stdout.flush()
                     aliased = collector.aliased_layers
                     H.update(collector.finish_packed(dtype=packed_dtype, allow_unseen=True))
                     input_amax.update(collector.input_amax)
@@ -886,8 +905,21 @@ def _prefix_seed(
     return None
 
 
+def _bundle_covers_layers(meta: dict, needed_layers: set[str]) -> bool:
+    """True when a bundle manifest already contains every layer in *needed_layers*."""
+    stored = set(meta.get("layers") or ())
+    if not stored:
+        return True  # legacy manifest without an explicit layer list
+    ignored = set(meta.get("nonlinear") or ()) | set(meta.get("unseen") or ())
+    return needed_layers <= (stored | ignored)
+
+
 def _seed_candidates(
-    identity: dict, prompts: list[str], hessian_dir: str | Path
+    identity: dict,
+    prompts: list[str],
+    hessian_dir: str | Path,
+    *,
+    required_layers: set[str] | None = None,
 ) -> list[tuple[Path, list[str]]]:
     """Existing bundles for these settings that record the prompts they cover.
 
@@ -901,7 +933,8 @@ def _seed_candidates(
     seed = _prefix_seed(identity, prompts, hessian_dir)
     if seed is not None:
         path, n = seed
-        found[path] = [cumulative.prompt_hash(p) for p in prompts[:n]]
+        if required_layers is None or _bundle_covers_layers(read_manifest(path), required_layers):
+            found[path] = [cumulative.prompt_hash(p) for p in prompts[:n]]
     source = identity["source"]["sha256_16"]
     extras = identity.get("extras")
     pattern = f"{source}-*-x{extras}.safetensors" if extras else f"{source}-*.safetensors"
@@ -914,6 +947,8 @@ def _seed_candidates(
         if hashes is None or meta.get("extras") != extras:
             continue
         if _settings_key_from_meta(meta) != want:
+            continue
+        if required_layers is not None and not _bundle_covers_layers(meta, required_layers):
             continue
         found[path] = hashes
     return list(found.items())
@@ -988,13 +1023,24 @@ def prepare_bundle(
     prompts = inputs.calibration_prompts(cal)
     run_hashes = [cumulative.prompt_hash(p) for p in prompts]
     out_dtype = dtype or cal.get("hessian_dtype", "fp16")
-    shapes = identity["shapes"]
+    needed_shapes = dict(identity["shapes"])
+    needed_layers = set(needed_shapes)
+    # A base bundle always measures the full `_base_targets(src)` set so one
+    # cached file serves every config of the model regardless of `keep` rules.
+    shapes = needed_shapes if extra else (_base_targets(src) or needed_shapes)
+    collect_layers = set(shapes)
     exact = bundle_path(hessian_dir, identity)
     cum = cumulative.cumulative_path(hessian_dir, identity)
     started = time.time()
 
     if exact.is_file():
-        return exact
+        exact_meta = read_manifest(exact)
+        if _bundle_covers_layers(exact_meta, needed_layers):
+            return exact
+        log(
+            f"  note: {exact.name} covers {len(exact_meta.get('layers') or ())} layers, "
+            f"missing layers needed by this config — rebuilding full base set ({len(shapes)} layers)"
+        )
 
     base_H = None
     base_amax: dict[str, float] | None = None
@@ -1006,18 +1052,31 @@ def prepare_bundle(
         covered = cumulative.covered(meta)
         gap = cumulative.missing_indices(covered, run_hashes) if covered is not None else None
         if gap is not None:
-            verify_bundle(meta, identity, quiet=quiet)
-            if not gap:
-                return cum
-            if meta.get("dtype") == "fp16" and out_dtype == "fp16":
+            if not _bundle_covers_layers(meta, needed_layers):
                 log(
-                    "  note: fp16 cumulative master: every add re-rounds it; "
-                    "set hessian_dtype: fp32 to keep the sum exact"
+                    f"  note: {cum.name} covers {len(meta.get('layers') or ())} of {len(shapes)} "
+                    f"base layers — rebuilding full base set ({len(shapes)} layers)"
                 )
-            log(f"extending {cum.name} with {len(gap)} prompt(s) ({len(run_hashes)} total)")
-            base_H = _sum_bundles([cum])
-            base_amax = meta.get("input_amax") if isinstance(meta.get("input_amax"), dict) else None
-            missing = gap
+            elif not gap:
+                verify_bundle(meta, identity, quiet=quiet)
+                return cum
+            elif not _bundle_covers_layers(meta, collect_layers):
+                # Existing cumulative bundle lacks some base layers outside this
+                # config; rebuild full base set on extension so it serves all rules.
+                log(
+                    f"  note: {cum.name} is missing base layers — rebuilding full base set ({len(shapes)} layers)"
+                )
+            else:
+                verify_bundle(meta, identity, quiet=quiet)
+                if meta.get("dtype") == "fp16" and out_dtype == "fp16":
+                    log(
+                        "  note: fp16 cumulative master: every add re-rounds it; "
+                        "set hessian_dtype: fp32 to keep the sum exact"
+                    )
+                log(f"extending {cum.name} with {len(gap)} prompt(s) ({len(run_hashes)} total)")
+                base_H = _sum_bundles([cum])
+                base_amax = meta.get("input_amax") if isinstance(meta.get("input_amax"), dict) else None
+                missing = gap
         else:
             log(
                 f"  note: {cum.name} is not a usable subset of this run's prompts; "
@@ -1025,7 +1084,10 @@ def prepare_bundle(
             )
             target = exact
     if base_H is None:
-        picked, missing = _cover(_seed_candidates(identity, prompts, hessian_dir), run_hashes)
+        picked, missing = _cover(
+            _seed_candidates(identity, prompts, hessian_dir, required_layers=collect_layers),
+            run_hashes,
+        )
         label = "calibrating extras" if extra else "calibrating"
         if picked:
             base_H = _sum_bundles([path for path, _ in picked])

@@ -125,6 +125,12 @@ class NVFP4(QuantType):
         "input_scale": normalize_input_scale,
         "awq": bool,
     }
+    option_defaults = {
+        "four_over_six": True,
+        "scale_sweep": True,
+        "input_scale": False,
+        "awq": False,
+    }
     # Block scales are per 16 columns; a block-local (carry off) loop must stay
     # inside one block or a pushed column meets a scale that never saw it.
     algo_block = BLOCK
