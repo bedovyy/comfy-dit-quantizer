@@ -225,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
                     # Unpack canonical H ONCE directly on GPU for all siblings & checkpoints.
                     h_gpu = None
                     if H is not None:
-                        in_h = next((l for l in group_layers if l in H), None)
+                        in_h = next((lyr for lyr in group_layers if lyr in H), None)
                         if in_h is not None:
                             h_gpu = H.get_on_device(in_h, device)
                             if h_gpu is not None:
