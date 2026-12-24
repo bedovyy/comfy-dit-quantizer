@@ -26,7 +26,7 @@ Open `http://127.0.0.1:8765` in your browser. If `--comfyui` is omitted, `COMFYU
 ## Interface Overview
 
 - **Top bar**: Displays detected GPU, ComfyUI status (`ok` / `unset`), default output directory, and clickable buttons to inspect or prune **Hessians** and **Compare Cache**.
-- **Collapsible sidebar**: Switch between **Quantize**, **Compare**, and **Results & Visual**. Click `«` / `»` at the top of the sidebar to collapse it into a compact icon rail (persisted in browser storage) for maximum image comparison space.
+- **Collapsible sidebar**: Switch between **Quantize**, **Compare**, **Results & Visual**, and **Model Compare**. Click `«` / `»` at the top of the sidebar to collapse it into a compact icon rail (persisted in browser storage) for maximum image comparison space.
 - **Theme & layout**: Switch between **Dark**, **Light**, and **System** at the bottom of the sidebar. Drag vertical splitters between left/right panes to resize (double-click to reset).
 
 ## Quantize Workflow
@@ -43,6 +43,16 @@ Open `http://127.0.0.1:8765` in your browser. If `--comfyui` is omitted, `COMFYU
 2. **Sample Spec (`User` / `Presets`)**: Choose a model-agnostic sample preset and edit prompts/defaults in GUI or Raw JSON mode (Copy-on-Write into `user/samples/`, with Rename/Delete for user files). Control sample count via **Max samples** (`8`, `16`, `32`, `64`, or custom integer) and **Order** (`sequential`, `random`, or per-sample checkboxes in **custom** mode). Active samples are highlighted in green.
 3. **Runtime (CLIP / VAE & Sampling)**: Set CLIP, CLIP type, VAE, and optional sampling overrides (`Steps`, `CFG`, `Width`, `Height`, `Sampler`, `Scheduler` — leave blank to use Spec defaults, persisted in browser storage). When a candidate checkpoint embeds calibration metadata, CLIP/VAE auto-fill blank slots and sampling hints appear with a one-click **Apply** button. Click `?` for common CLIP/VAE recipes.
 4. **Shared Cache**: Enabled by default (`output/compare_cache`), skipping diffusion sampling and VAE decoding whenever identical checkpoints, prompts, and VAEs are already cached.
+
+## Model Compare (Checkpoint Layer Inspector)
+
+The **Model Compare** view works without `--comfyui` and without a GPU: Phase 1 reads only safetensors headers, so inspecting and diffing checkpoints is instant.
+
+1. **Models to Inspect**: Pick an optional **Reference** model (BF16 / FP16 / FP32) and click candidate checkpoints to add/remove them (1..N). Results refresh automatically as the selection changes; `--all-tensors` also lists non-weight tensors.
+2. **Summary strip**: One card per model with file size, a stacked format-distribution bar (colored like the Layer Tree policies), per-format layer counts, kept / quantized counts, static vs. dynamic activation badges, anomaly count, and the `ditquant` provenance pill when present.
+3. **Layer comparison tree**: Prefix-grouped collapsible tree with one aligned column per model showing a color-coded format pill (`nvfp4 · blk16 · dyn`, `fp8_e4m3 · tensor · static`, `keep · bf16`, …), granularity/activation shorthand, and anomaly dots. Toolbar: **+ / −** expand & collapse all, filter (layer name or format), **2D linear only**, **diff only**, **anomalies only**, and a sort dropdown (tree order; worst-SQNR / Rel L2 / H-NMSE unlock after Phase 2).
+4. **Layer detail drawer**: Click any leaf row to see, per model: format + source, dtype/shape, granularity/group, activation scaling, flags, anomalies, every sidecar scale tensor with its stats, the full `comfy_quant` JSON, and Phase 2 metrics when available.
+5. **Deep Weight Analysis (Phase 2)**: Requires a reference + at least one candidate. Optionally pick a Hessian bundle from the calibration cache, then **Run Weight Analysis** (`compare-weights`). Live progress and a collapsible log drawer stream over SSE; on completion the per-layer SQNR / Rel L2 / Max Abs / Cosine (+ Hessian NMSE) metrics are merged into the same tree as inline badges (green ≥ 35 dB, amber ≥ 25 dB, red below), the summary cards gain mean/min SQNR and mean Rel L2 / H-NMSE, and the error-based sorts unlock. The sidebar `RUN` badge tracks the job and survives a page reload. Results are cached as JSON under `<save-dir>/_inspect_cache/`.
 
 ## Results & Visual A/B Viewer
 

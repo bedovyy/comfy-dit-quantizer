@@ -674,6 +674,28 @@ def build_compare_argv(
     return _assemble_compare_argv(cfg, paths, str(spec), dest, payload), run, None
 
 
+def build_weight_compare_argv(
+    cfg: BridgeConfig,
+    orig: str,
+    ckpts: list[str],
+    *,
+    bundle: str | None = None,
+    json_out: Path,
+) -> list[str]:
+    """CLI argv for `compare-weights --orig ORIG [--bundle BUNDLE] --ckpts ... --json OUT`."""
+    argv = [
+        sys.executable,
+        str(cfg.repo_root / "main.py"),
+        "compare-weights",
+        "--orig",
+        str(orig),
+    ]
+    if bundle:
+        argv += ["--bundle", str(bundle)]
+    argv += ["--ckpts", *[str(c) for c in ckpts], "--json", str(json_out)]
+    return argv
+
+
 # ---------------------------------------------------------------------------
 # Progress normalization
 # ---------------------------------------------------------------------------

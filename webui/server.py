@@ -21,6 +21,7 @@ import queue
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -260,6 +261,8 @@ class Handler(BaseHTTPRequestHandler):
             if p is None:
                 return self._json({"error": "image not found"}, 404)
             return self._bytes(p.read_bytes(), "image/png", cache="max-age=3600")
+        if url.path == "/api/model-compare/weights/result":
+            return self._api_weight_compare_result(q)
         return self._json({"error": "not found"}, 404)
 
     def _serve_file(self, path: Path) -> None:
@@ -295,6 +298,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_model_layers()
         if url.path == "/api/model-compare/inspect":
             return self._api_model_compare_inspect()
+        if url.path == "/api/model-compare/weights":
+            return self._api_model_compare_weights()
         if url.path == "/api/compare-cache/delete":
             return self._api_compare_cache_delete()
         if url.path == "/api/compare/delete-preview":
@@ -471,6 +476,79 @@ class Handler(BaseHTTPRequestHandler):
             status = 404 if "not found" in str(res.get("error") or "") else 400
             return self._json(res, status)
         return self._json(res)
+
+    def _api_model_compare_weights(self) -> None:
+        """Start a Phase 2 `compare-weights` job; returns {ok, job} (result_id in job.meta)."""
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        b = _bridge_cfg()
+        orig_val = str(payload.get("orig") or "").strip()
+        raw_ckpts = payload.get("ckpts") or []
+        if isinstance(raw_ckpts, str):
+            raw_ckpts = [raw_ckpts]
+        if not isinstance(raw_ckpts, list):
+            return self._json({"error": "ckpts must be a list"}, 400)
+        ckpts = [str(c or "").strip() for c in raw_ckpts if str(c or "").strip()]
+        if not orig_val:
+            return self._json({"error": "reference model (orig) is required"}, 400)
+        if not ckpts:
+            return self._json({"error": "at least one candidate checkpoint is required"}, 400)
+        orig = bridge.resolve_model_path(b, orig_val)
+        if orig is None or not orig.is_file():
+            return self._json({"error": f"reference model not found: {orig_val}"}, 404)
+        ckpt_paths: list[str] = []
+        for val in ckpts:
+            p = bridge.resolve_model_path(b, val)
+            if p is None or not p.is_file():
+                return self._json({"error": f"model file not found: {val}"}, 404)
+            ckpt_paths.append(str(p))
+        bundle_arg = str(payload.get("bundle") or "").strip()
+        bundle_path: str | None = None
+        if bundle_arg:
+            bp = bridge.resolve_under(bridge.effective_hessians_dir(b), bundle_arg)
+            if bp is None or not bp.is_file():
+                return self._json({"error": f"hessian bundle not found: {bundle_arg}"}, 404)
+            bundle_path = str(bp)
+        cache_dir = bridge.effective_save_dir(b) / "_inspect_cache"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return self._json({"error": f"cannot create result cache dir: {exc}"}, 500)
+        result_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
+        json_out = cache_dir / f"{result_id}.json"
+        argv = bridge.build_weight_compare_argv(
+            b, str(orig), ckpt_paths, bundle=bundle_path, json_out=json_out
+        )
+        meta = {
+            "result_id": result_id,
+            "orig": str(orig),
+            "ckpts": ckpt_paths,
+            "bundle": bundle_path,
+        }
+        try:
+            job = JOBS.start("weight-compare", argv, b.repo_root, bridge.subprocess_env(b), meta=meta)
+        except JobConflictError as exc:
+            return self._json({"error": str(exc)}, 409)
+        except OSError as exc:
+            return self._json({"error": f"spawn failed: {exc}"}, 500)
+        return self._json({"ok": True, "job": job.snapshot(), "result_id": result_id})
+
+    def _api_weight_compare_result(self, q: dict) -> None:
+        """Return the parsed `compare-weights --json` output for a finished job."""
+        b = _bridge_cfg()
+        result_id = str(q.get("id", [""])[0] or "").strip()
+        if not result_id or not all(c.isalnum() or c in "-_" for c in result_id):
+            return self._json({"error": "invalid result id"}, 400)
+        cache_dir = bridge.effective_save_dir(b) / "_inspect_cache"
+        path = bridge.resolve_under(cache_dir, f"{result_id}.json")
+        if path is None or not path.is_file():
+            return self._json({"error": "result not found"}, 404)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return self._json({"error": f"could not read result: {exc}"}, 500)
+        return self._json(data)
 
     def _api_hessians_delete(self) -> None:
         payload, err = self._read_json_body()

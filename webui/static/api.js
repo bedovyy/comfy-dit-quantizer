@@ -139,6 +139,8 @@ export const api = {
   getModelHints: (models) => postJSON("/api/model-hints", { models }),
   getModelLayers: (model, config = "") => postJSON("/api/model/layers", { model, config }),
   inspectModels: (payload) => postJSON("/api/model-compare/inspect", payload),
+  runWeightCompare: (payload) => postJSON("/api/model-compare/weights", payload),
+  weightCompareResult: (id) => requestJSON("/api/model-compare/weights/result?id=" + encodeURIComponent(id)),
   listHessians: () => requestJSON("/api/hessians"),
   checkHessianCache: (payload) => postJSON("/api/hessians/check", payload),
   deleteHessians: ({ names = [], all = false }) => postJSON("/api/hessians/delete", { names, all }),

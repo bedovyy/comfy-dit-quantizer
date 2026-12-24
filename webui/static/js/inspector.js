@@ -10,6 +10,7 @@
 import { api } from "../api.js";
 import { $, esc, fillSelectOptions, fmtBytes, hooks, state } from "./state.js";
 import { policyColor } from "./layers.js";
+import { handleCancel, runWeightCompareJob } from "./jobs.js";
 
 const _openPaths = new Set();
 let _seededKey = "";
@@ -98,6 +99,107 @@ function _detailMetrics(met) {
   if (met.cos_sim !== undefined && met.cos_sim !== null) bits.push(`<div class="ins-kv"><span>Cosine</span><span>${esc(Number(met.cos_sim).toFixed(5))}</span></div>`);
   if (met.nmse !== undefined && met.nmse !== null) bits.push(`<div class="ins-kv"><span>H-NMSE</span><span>${esc(Number(met.nmse).toPrecision(3))}</span></div>`);
   return bits.length ? `<div class="ins-det-sub">weight analysis</div>${bits.join("")}` : "";
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: deep weight analysis (compare-weights job + metrics overlay)
+// ---------------------------------------------------------------------------
+async function loadInspectorBundles() {
+  const sel = $("insBundle");
+  if (!sel) return;
+  const prev = sel.value || "";
+  sel.innerHTML = "";
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "(None — weight-space SQNR / L2 / Cosine only)";
+  sel.appendChild(none);
+  try {
+    const data = await api.listHessians();
+    for (const f of (data && data.files) || []) {
+      const o = document.createElement("option");
+      o.value = f.name;
+      const bits = [f.n_prompts ? `${f.n_prompts}p` : null, f.model || null, f.is_cumulative ? "cumulative" : null].filter(Boolean);
+      o.textContent = bits.length ? `${f.name} (${bits.join(" · ")})` : f.name;
+      o.title = `${f.name} · ${fmtBytes(f.size_bytes || 0)}`;
+      sel.appendChild(o);
+    }
+  } catch (_) {}
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+}
+
+function _selectionKey() {
+  const ins = state.inspector;
+  return JSON.stringify([ins.ref, ins.candidates, Boolean(ins.allTensors)]);
+}
+
+function _canRunWeights() {
+  const ins = state.inspector;
+  return Boolean(ins.ref && ins.candidates.length && ins.result);
+}
+
+function updateWeightHint() {
+  const ins = state.inspector;
+  const hint = $("insWeightHint");
+  const btn = $("insRunWeights");
+  if (!hint || !btn) return;
+  let msg = "";
+  if (!ins.ref) msg = "Requires a reference model — pick one in Card 1 (optional for Phase 1 inspection, required here).";
+  else if (!ins.candidates.length) msg = "Select at least one candidate checkpoint in Card 1.";
+  hint.textContent = msg || "Compares each candidate's dequantized weights against the reference: SQNR, Rel L2, Max Abs, Cosine (+ Hessian NMSE with a bundle).";
+  btn.disabled = !_canRunWeights() || Boolean(state.running);
+}
+
+export async function loadWeightMetrics() {
+  const ins = state.inspector;
+  if (!ins.resultId) return;
+  let data;
+  try {
+    data = await api.weightCompareResult(ins.resultId);
+  } catch (err) {
+    const pill = $("insPhasePill");
+    if (pill) {
+      pill.textContent = "result error";
+      pill.className = "pill err";
+      pill.title = err.message;
+    }
+    return;
+  }
+  const res = ins.result;
+  if (!res || !res.models) return;
+  const models = res.models;
+  const byPath = new Map();
+  models.forEach((m, i) => byPath.set(m.path, i));
+  const byLayer = new Map();
+  const byModel = new Array(models.length).fill(null);
+  for (const [ckpt, summary] of Object.entries(data || {})) {
+    if (ckpt === "orig" || ckpt === "bundle" || !summary || typeof summary !== "object") continue;
+    let idx = byPath.get(ckpt);
+    if (idx === undefined) {
+      const base = String(ckpt).split(/[\\/]/).pop();
+      idx = models.findIndex((m) => m && !m.is_ref && m.name === base);
+    }
+    if (idx === undefined || idx < 0) continue;
+    byModel[idx] = {
+      mean_sqnr_db: summary.mean_sqnr_db, min_sqnr_db: summary.min_sqnr_db,
+      mean_rel_l2: summary.mean_rel_l2, mean_cos_sim: summary.mean_cos_sim,
+      mean_nmse: summary.mean_nmse, mean_w_err: summary.mean_w_err,
+      scored: summary.scored, kept: summary.kept, layers: summary.layers,
+    };
+    for (const row of summary.per_layer || []) {
+      if (!row || !row.layer) continue;
+      if (!byLayer.has(row.layer)) byLayer.set(row.layer, new Array(models.length).fill(null));
+      byLayer.get(row.layer)[idx] = row;
+    }
+  }
+  ins.metrics = { byLayer, byModel, bundle: data ? data.bundle : null };
+  ins._metricsKey = _selectionKey();
+  const sort = $("insSort");
+  if (sort) {
+    for (const opt of sort.options) if (opt.value !== "tree") opt.disabled = false;
+  }
+  renderInspectorSummary();
+  renderInspectorTree();
+  if (ins.selected) openDetail(ins.selected);
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +309,7 @@ async function _runInspect() {
     $("insLayerPill").textContent = "0 layers";
     $("insLegend").innerHTML = "";
     if (box) box.innerHTML = `<div class="empty-note">Select one or more checkpoints on the left to inspect.</div>`;
+    updateWeightHint();
     return;
   }
   const seq = ++_seq;
@@ -215,11 +318,20 @@ async function _runInspect() {
     const res = await api.inspectModels({ ref: ref || null, models, all_tensors: Boolean(ins.allTensors) });
     if (seq !== _seq) return;
     ins.result = res;
-    ins.metrics = null;
+    if (ins._metricsKey !== _selectionKey()) {
+      ins.metrics = null;
+      ins._metricsKey = null;
+      const sort = $("insSort");
+      if (sort) {
+        sort.value = "tree";
+        for (const opt of sort.options) if (opt.value !== "tree") opt.disabled = true;
+      }
+    }
     renderInspectorSummary();
     renderInspectorTree();
     if (ins.selected && res.layers && res.layers.some((L) => L.name === ins.selected)) openDetail(ins.selected);
     else $("insDetailCard").classList.add("hidden");
+    updateWeightHint();
   } catch (err) {
     if (seq !== _seq) return;
     ins.result = null;
@@ -227,6 +339,7 @@ async function _runInspect() {
     $("insLayerPill").textContent = "error";
     $("insLegend").innerHTML = "";
     if (box) box.innerHTML = `<div class="empty-note text-err">${esc(err.message)}</div>`;
+    updateWeightHint();
   }
 }
 
@@ -663,5 +776,22 @@ export function initInspector() {
       }
     });
   }
+  on("insRunWeights", "click", () => {
+    const ins = state.inspector;
+    if (!ins.ref || !ins.candidates.length) {
+      updateWeightHint();
+      return;
+    }
+    runWeightCompareJob({ orig: ins.ref, ckpts: [...ins.candidates], bundle: $("insBundle").value || null });
+  });
+  on("insCancel", "click", () => handleCancel());
+  loadInspectorBundles();
   renderInspectorModels();
+  updateWeightHint();
 }
+
+hooks.inspectorMetricsReady = async () => {
+  await loadInspectorBundles();
+  await loadWeightMetrics();
+};
+hooks.updateInspectorUI = updateWeightHint;

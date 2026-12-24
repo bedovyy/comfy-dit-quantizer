@@ -72,6 +72,7 @@ from .services.config_cli import (  # noqa: F401
     _assemble_compare_argv,
     preview_compare_argv,
     build_compare_argv,
+    build_weight_compare_argv,
     normalize_progress,
     subprocess_env,
 )

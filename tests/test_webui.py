@@ -1458,4 +1458,145 @@ def test_model_compare_inspect_bridge_and_endpoint(tmp_path):
         httpd.server_close()
 
 
+def test_build_weight_compare_argv(tmp_path):
+    br = _bridge()
+    cfg = br.BridgeConfig(repo_root=REPO, models_dir=tmp_path, results_dir=tmp_path / "results", comfyui=None)
+    argv = br.build_weight_compare_argv(
+        cfg, "/m/orig.safetensors", ["/m/q1.safetensors", "/m/q2.safetensors"],
+        bundle="/h/b.safetensors", json_out=tmp_path / "out.json",
+    )
+    assert argv[1] == str(REPO / "main.py") and argv[2] == "compare-weights"
+    assert argv[argv.index("--orig") + 1] == "/m/orig.safetensors"
+    assert argv[argv.index("--bundle") + 1] == "/h/b.safetensors"
+    i = argv.index("--ckpts")
+    assert argv[i + 1:i + 3] == ["/m/q1.safetensors", "/m/q2.safetensors"]
+    assert argv[argv.index("--json") + 1] == str(tmp_path / "out.json")
+    argv2 = br.build_weight_compare_argv(cfg, "/m/orig.safetensors", ["/m/q1.safetensors"], json_out=tmp_path / "o2.json")
+    assert "--bundle" not in argv2
+
+
+def test_model_compare_weights_endpoint_validation_and_result(tmp_path, monkeypatch):
+    import struct
+
+    srv_mod = _server()
+    br = _bridge()
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+    hess_dir = tmp_path / "hessians"
+    hess_dir.mkdir()
+
+    def _bf16(n):
+        return struct.pack(f"<{n}H", *([0x3F80] * n))
+
+    ref = _write_tiny_safetensors(tmp_path / "orig.safetensors", {
+        "blocks.0.mlp.layer1.weight": ("BF16", [4, 8], _bf16(32)),
+    })
+    quant = _write_tiny_safetensors(tmp_path / "q.safetensors", {
+        "blocks.0.mlp.layer1.weight": ("BF16", [4, 8], _bf16(32)),
+    })
+
+    captured = {}
+
+    class _FakeJob:
+        def __init__(self, meta):
+            self.meta = meta
+
+        def snapshot(self):
+            return {"id": 7, "kind": "weight-compare", "status": "running", "meta": self.meta}
+
+    def _fake_start(kind, argv, cwd, env, *, meta=None, cleanup=None):
+        captured.update({"kind": kind, "argv": argv, "cwd": cwd, "meta": meta or {}})
+        return _FakeJob(meta or {})
+
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO, models_dir=tmp_path, results_dir=res_dir, comfyui=None,
+        hessians_dir=hess_dir,
+        _bridge=br.BridgeConfig(
+            repo_root=REPO, models_dir=tmp_path, results_dir=res_dir, comfyui=None,
+            save_dir=tmp_path, hessians_dir=hess_dir,
+        ),
+    )
+    monkeypatch.setattr(srv_mod.JOBS, "start", _fake_start)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def _post(payload):
+        req = Request(
+            base + "/api/model-compare/weights",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    try:
+        # missing orig / missing ckpts -> 400
+        for payload in ({"ckpts": [str(quant)]}, {"orig": str(ref), "ckpts": []}):
+            req = Request(
+                base + "/api/model-compare/weights",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as exc:
+                urlopen(req)
+            assert exc.value.code == 400
+
+        # missing model / missing bundle -> 404
+        for payload in (
+            {"orig": "missing.safetensors", "ckpts": [str(quant)]},
+            {"orig": str(ref), "ckpts": ["missing.safetensors"]},
+            {"orig": str(ref), "ckpts": [str(quant)], "bundle": "nope.safetensors"},
+        ):
+            req = Request(
+                base + "/api/model-compare/weights",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as exc:
+                urlopen(req)
+            assert exc.value.code == 404
+
+        # valid request starts a weight-compare job and returns its meta
+        res = _post({"orig": str(ref), "ckpts": [str(quant)]})
+        assert res["ok"] is True and res["job"]["kind"] == "weight-compare"
+        rid = res["result_id"]
+        assert res["job"]["meta"]["result_id"] == rid
+        assert captured["kind"] == "weight-compare"
+        assert captured["argv"][2] == "compare-weights"
+        assert "--orig" in captured["argv"] and "--ckpts" in captured["argv"]
+        json_arg = captured["argv"][captured["argv"].index("--json") + 1]
+        assert json_arg.endswith(f"_inspect_cache/{rid}.json")
+
+        # result endpoint: unknown id -> 404, bad id -> 400
+        with pytest.raises(HTTPError) as exc:
+            urlopen(base + "/api/model-compare/weights/result?id=unknown-1")
+        assert exc.value.code == 404
+        with pytest.raises(HTTPError) as exc:
+            urlopen(base + "/api/model-compare/weights/result?id=../../etc/passwd")
+        assert exc.value.code == 400
+
+        # once the JSON exists, the endpoint returns it parsed
+        payload = {"orig": str(ref), "bundle": None, str(quant): {
+            "layers": 1, "kept": 0, "scored": 1,
+            "mean_sqnr_db": 41.2, "min_sqnr_db": 41.2, "mean_rel_l2": 0.0087,
+            "max_abs": 0.01, "mean_cos_sim": 0.99999,
+            "per_layer": [{"layer": "blocks.0.mlp.layer1", "sqnr_db": 41.2, "rel_l2": 0.0087}],
+        }}
+        from pathlib import Path as _P
+        out = _P(json_arg)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(payload), encoding="utf-8")
+        with urlopen(base + "/api/model-compare/weights/result?id=" + rid) as r:
+            got = json.loads(r.read().decode("utf-8"))
+        assert got["orig"] == str(ref) and got[str(quant)]["mean_sqnr_db"] == 41.2
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 

@@ -34,6 +34,7 @@ export const state = {
     result: null,     // last /api/model-compare/inspect response
     selected: null,   // layer name shown in the detail drawer
     metrics: null,    // Phase 2: {byLayer, byModel} merged weight-analysis results
+    resultId: null,   // Phase 2: last compare-weights result id
     allTensors: false,
   },
   sampleSpec: null,
@@ -95,6 +96,8 @@ export const hooks = {
   refreshCompareCacheBadge: async () => {},
   openCompareCacheModal: async () => {},
   checkHessianCache: async () => {},
+  inspectorMetricsReady: async () => {},
+  updateInspectorUI: () => {},
 };
 
 // ---------------------------------------------------------------------------
@@ -260,7 +263,7 @@ export function bindConsoleScroll(el, key) {
 }
 
 export function appendLog(kind, text, cls = "") {
-  const box = kind === "compare" ? $("cmpConsole") : $("console");
+  const box = kind === "compare" ? $("cmpConsole") : kind === "weight-compare" ? $("insConsole") : $("console");
   const div = document.createElement("div");
   let lineCls = cls;
   if (!lineCls) {

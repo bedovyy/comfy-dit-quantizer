@@ -679,6 +679,40 @@
             </div>
             <div class="hint" id="insHint">Inspection reads safetensors headers only — no GPU, no torch, no ComfyUI.</div>
           </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>2 · Deep Weight Analysis</h2>
+              <span class="pill cyan" id="insPhasePill">idle</span>
+            </div>
+            <div class="hint" id="insWeightHint">Select a reference model and at least one candidate to run weight-space error analysis.</div>
+            <label class="field-lbl"><span>Hessian bundle (calibration cache, optional)</span></label>
+            <select id="insBundle"></select>
+            <div class="btnbar mt-sm">
+              <button id="insRunWeights" class="primary" type="button" disabled>Run Weight Analysis</button>
+              <button id="insCancel" class="danger" type="button" disabled>Cancel</button>
+            </div>
+            <div class="tel-top mt-sm">
+              <div class="flex-row">
+                <span class="proglabel" id="insProgLabel">Waiting for weight analysis</span>
+              </div>
+              <div class="tel-stats">
+                <span><strong id="insPct">0%</strong> (<span id="insCount">0/0</span>)</span>
+                <span>Elapsed <strong id="insElapsed">0.0s</strong></span>
+                <span>ETA <strong id="insEta">–</strong></span>
+              </div>
+            </div>
+            <div class="progbar"><div class="progfill" id="insProgFill"></div></div>
+            <div class="progbar sub hidden" id="insSubWrap"><div class="progfill cal" id="insSubFill"></div></div>
+            <details class="drawer mt-sm">
+              <summary>Log</summary>
+              <div class="drawer-body"><div class="console" id="insConsole"></div></div>
+            </details>
+            <details class="drawer">
+              <summary>Command preview (exact CLI argv)</summary>
+              <div class="drawer-body"><pre id="insCmdPreview" class="cmdpreview"></pre></div>
+            </details>
+          </section>
         </div>
 
         <div class="splitter" data-target="inspectorLeft" data-key="dq_w_inspector" title="Drag to resize (double-click to reset)"></div>

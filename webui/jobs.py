@@ -22,7 +22,7 @@ class JobConflictError(RuntimeError):
 @dataclass
 class JobRecord:
     id: int
-    kind: str  # "quantize" | "compare"
+    kind: str  # "quantize" | "compare" | "weight-compare"
     argv: list[str]
     meta: dict[str, Any]
     proc: subprocess.Popen[str]

@@ -405,6 +405,7 @@ initModals();
 initNav();
 bindConsoleScroll($("console"), "quantize");
 bindConsoleScroll($("cmpConsole"), "compare");
+bindConsoleScroll($("insConsole"), "weight-compare");
 initQuantize({ onHandoffToCompare: handoffFromQuantize });
 initCompare();
 initInspector();

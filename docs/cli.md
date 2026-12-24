@@ -9,7 +9,8 @@ All workflows go through the unified entry point `python main.py <command>` (als
 | `quantize` | — | Quantize (or calibrate only) a ComfyUI diffusion model |
 | `webui` | `server` | Launch the local Studio WebUI server (see [webui.md](webui.md)) |
 | `compare` | `compare-latents` | Compare latent and pixel quality across checkpoints |
-| `compare-weights` | — | Compare Hessian-weighted layer error across checkpoints |
+| `compare-weights` | — | Weight-space SQNR / Rel L2 / Max Abs / Cosine (+ optional Hessian NMSE) across checkpoints |
+| `inspect-models` | — | Zero-torch checkpoint layer inspector & multi-model metadata compare |
 | `compare-images` | — | Score already-rendered PNG directories on GPU |
 | `contact-sheet` | — | Build side-by-side contact sheets (with optional 5× diff heatmaps) |
 | `inspect-bundle` | — | Inspect a saved Hessian calibration bundle |
@@ -77,6 +78,45 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--dump-paths` | Print all model paths ComfyUI resolves (including `extra_model_paths.yaml`) as JSON. |
 | `-t, --test` | Smoke-test every policy in the config on a synthetic tensor. |
 | `--version` | Print version without importing PyTorch. |
+
+## `inspect-models`
+
+```text
+python main.py inspect-models [--ref ORIG.safetensors] CKPT [CKPT...] \
+    [--diff-only] [--anomalies-only] [--filter PATTERN] [--all-tensors] [--json OUT.json]
+```
+
+Instant (zero-torch, header-only) checkpoint layer inspector and multi-model compare. Reads only the safetensors JSON header plus small sidecar tensors (`*.comfy_quant`, scale tensors capped at 2 MiB) — never a weight matrix, never imports torch — so inspecting a 20 GB checkpoint takes milliseconds and needs no GPU or ComfyUI.
+
+For every `.weight` tensor it reports the quantization format (from `.comfy_quant`, `_quantization_metadata`, or inferred: `nvfp4`, `fp8_legacy`, `int8_legacy`, `keep`), scale granularity (`per-tensor` / `per-channel` / `blockwise` + `group_size`), activation scaling (`static` / `dynamic` / `none`), flags (`awq_lite`, `has_zeros`, `has_correction`, `structural_reject`), sidecar scale stats (min / median / max / numel / nan / inf / zero counts, exact `value` for scalars), and anomaly codes (`nan_or_inf_scale`, `zero_scale`, `missing_comfy_quant`, `unexpected_quantized_non_linear`, `shape_mismatch`).
+
+| Option | Meaning |
+|---|---|
+| `--ref ORIG.safetensors` | Optional reference checkpoint (BF16 / FP16 / FP32); becomes model index 0 and enables `shape_mismatch` anomalies. |
+| `--diff-only` | Show only layers whose format / dtype / shape / granularity / act_quant / flags differ across models. |
+| `--anomalies-only` | Show only layers with an anomaly code. |
+| `--filter PATTERN` | Substring filter on layer name or format. |
+| `--all-tensors` | Also list non-weight tensors (biases, norms, sidecars) as `tensor` rows. |
+| `--json OUT.json` | Write the structured `{ok, models, layers, summary}` comparison JSON (also consumed by the WebUI Model Compare view). |
+
+## `compare-weights`
+
+```text
+python main.py compare-weights ORIG BUNDLE CKPT [CKPT...]          # legacy positional form
+python main.py compare-weights --orig ORIG [--bundle BUNDLE] --ckpts CKPT [CKPT...] [--worst N] [--json OUT.json]
+```
+
+Weight-space error analysis against a reference checkpoint. Always computes per layer: `sqnr_db` (exact-match kept layers are `null` with `exact: true`), `rel_l2`, `max_abs`, `cos_sim`. With `--bundle` (a Hessian calibration bundle) it also computes the Hessian-weighted `nmse` / `w_err` (the objective GPTQ/LDLQ minimizes) and `by_k` breakdowns.
+
+Third-party checkpoints without `comfy_quant` metadata but with a legacy `.weight_scale` / `.scale_weight` tensor next to float8/int8 weights are dequantized with `weight.float() * scale.float()` (per-tensor or rowwise). Layers that still cannot be dequantized are recorded with a `dequant_error` string instead of aborting the run.
+
+| Option | Meaning |
+|---|---|
+| `--orig ORIG` | Reference checkpoint (flag form; the positional form takes `ORIG BUNDLE CKPT...`). |
+| `--bundle BUNDLE` | Optional Hessian bundle file; enables NMSE / w_err. |
+| `--ckpts CKPT [CKPT...]` | Candidate checkpoints to score. |
+| `--worst N` | Print the worst N layers per checkpoint (default 5; 0 hides). |
+| `--json OUT.json` | Write `{orig, bundle, "<ckpt>": {layers, kept, scored, mean/median/min sqnr, mean_rel_l2, max_abs, mean_cos_sim, [nmse stats, by_k], per_layer[]}}`. |
 
 ## Environment variables
 

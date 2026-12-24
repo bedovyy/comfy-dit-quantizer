@@ -1683,3 +1683,4 @@ pre.cmdpreview {
   word-break: break-word;
 }
 .ins-json { margin: 0; font: 10px/1.35 var(--mono); white-space: pre-wrap; word-break: break-word; }
+#insConsole { min-height: 90px; max-height: 220px; }

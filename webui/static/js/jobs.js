@@ -14,6 +14,7 @@ const PHASE_LABELS = {
   samples: ["sampling latents", "cyan"],
   pixels: ["scoring pixels (GPU)", "violet"],
   images: ["saving PNGs", "accent"],
+  compare_weights: ["scoring weights", "cyan"],
 };
 
 export function setGlobalRunning(on, kind = null) {
@@ -28,11 +29,19 @@ export function setGlobalRunning(on, kind = null) {
   $("badgeQuantize").classList.toggle("live", on && kind === "quantize");
   $("badgeCompare").classList.toggle("hidden", !(on && kind === "compare"));
   $("badgeCompare").classList.toggle("live", on && kind === "compare");
+  const badgeIns = $("badgeInspector");
+  if (badgeIns) {
+    badgeIns.classList.toggle("hidden", !(on && kind === "weight-compare"));
+    badgeIns.classList.toggle("live", on && kind === "weight-compare");
+  }
   $("cancel").disabled = !on;
   $("cmpCancel").disabled = !on;
+  const insCancel = $("insCancel");
+  if (insCancel) insCancel.disabled = !on;
   $("config").disabled = on;
   hooks.updateQuantizeUI();
   hooks.updateCompareUI();
+  hooks.updateInspectorUI();
 }
 
 function startElapsedTimer(elId, initialSec = 0) {
@@ -55,7 +64,7 @@ export function updateProgressUI(prefix, p) {
   const pctEl = $(prefix + "Pct");
   const cntEl = $(prefix + "Count");
   const etaEl = $(prefix + "Eta");
-  const fillEl = prefix === "q" ? $("progfill") : $("cmpProgFill");
+  const fillEl = prefix === "q" ? $("progfill") : prefix === "cmp" ? $("cmpProgFill") : $(prefix + "ProgFill");
   const subWrap = $(prefix + "SubWrap");
   const subFill = $(prefix + "SubFill");
 
@@ -299,6 +308,89 @@ export async function runCompareJob(payload) {
   }
 }
 
+export function resetInspectorOutput(phaseText = "idle", label = "Waiting for weight analysis") {
+  $("insPhasePill").textContent = phaseText;
+  $("insPhasePill").className = "pill cyan";
+  $("insProgLabel").textContent = label;
+  $("insPct").textContent = "0%";
+  $("insCount").textContent = "0/0";
+  $("insElapsed").textContent = "0.0s";
+  $("insEta").textContent = "–";
+  $("insEta").title = "";
+  $("insProgFill").style.width = "0%";
+  $("insProgFill").className = "progfill";
+  $("insSubWrap").classList.add("hidden");
+  $("insConsole").innerHTML = "";
+}
+
+function makeWeightCompareHandlers() {
+  return {
+    onCmd: ({ argv }) => {
+      state.lastRunCmd = (argv || []).join(" ");
+      const el = $("insCmdPreview");
+      if (el) el.textContent = state.lastRunCmd;
+    },
+    onMeta: (m) => {
+      if (m && m.result_id) state.inspector.resultId = m.result_id;
+    },
+    onProgress: (p) => updateProgressUI("ins", p),
+    onLog: (line) => {
+      appendLog("weight-compare", line);
+      state.lastLogTail.push(line);
+      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+    },
+    onDone: async ({ exit_code }) => {
+      const ok = exit_code === 0;
+      const pill = $("insPhasePill");
+      if (pill) {
+        pill.textContent = ok ? "completed" : `failed (${exit_code})`;
+        pill.className = "pill " + (ok ? "ok" : "err");
+      }
+      const fill = $("insProgFill");
+      if (fill) {
+        if (ok) fill.style.width = "100%";
+        fill.className = "progfill " + (ok ? "ok" : "err");
+      }
+      appendLog("weight-compare", `── exited with code ${exit_code}`, ok ? "ok" : "err");
+      if (ok) {
+        await hooks.inspectorMetricsReady();
+      } else {
+        const errLines = state.lastLogTail.filter((l) => /^error:|Error:|Traceback/i.test(l));
+        showErrorModal({
+          title: "Weight analysis failed",
+          code: exit_code,
+          errors: errLines.length ? errLines.slice(-6) : [`CLI exited with status ${exit_code}`],
+          cmd: state.lastRunCmd,
+          detail: state.lastLogTail.join("\n"),
+        });
+      }
+    },
+  };
+}
+
+export async function runWeightCompareJob(payload) {
+  hooks.showView("inspector");
+  resetInspectorOutput("starting", "Launching compare-weights…");
+  setGlobalRunning(true, "weight-compare");
+  state.lastLogTail = [];
+  state.lastRunCmd = "";
+  state.inspector.resultId = null;
+  const stopTimer = startElapsedTimer("insElapsed");
+  updateProgressUI("ins", { phase: "compare_weights", i: 0, n: 0, pct: 0, label: "Scoring weights…" });
+  appendLog("weight-compare", "── starting main.py compare-weights", "sys");
+  try {
+    const res = await api.runWeightCompare(payload);
+    if (res && res.result_id) state.inspector.resultId = res.result_id;
+    await api.streamJob(0, makeWeightCompareHandlers());
+  } catch (err) {
+    appendLog("weight-compare", `error: ${err.message}`, "err");
+    showErrorModal({ title: "Weight analysis request failed", errors: [err.message], cmd: state.lastRunCmd });
+  } finally {
+    stopTimer();
+    setGlobalRunning(false);
+  }
+}
+
 /**
  * Re-attach to an in-flight server job if the browser tab was refreshed or reopened mid-run.
  */
@@ -311,12 +403,14 @@ export async function reconnectActiveJob() {
   }
   if (!st || !st.active || !st.kind) return;
 
-  const kind = st.kind === "compare" ? "compare" : "quantize";
-  const prefix = kind === "compare" ? "cmp" : "q";
-  hooks.showView(kind);
+  const kind = st.kind === "compare" ? "compare" : st.kind === "weight-compare" ? "weight-compare" : "quantize";
+  const prefix = kind === "compare" ? "cmp" : kind === "weight-compare" ? "ins" : "q";
+  hooks.showView(kind === "weight-compare" ? "inspector" : kind);
   if (kind === "compare") {
     hooks.showCompareRightTab("output");
     resetCompareOutput();
+  } else if (kind === "weight-compare") {
+    resetInspectorOutput("running", "Reconnected to running job…");
   } else {
     hooks.showQuantizeRightTab("output");
     resetQuantizeOutput("running", "Reconnected to running job…");
@@ -331,13 +425,15 @@ export async function reconnectActiveJob() {
   const initElapsed = st.elapsed_s != null && Number.isFinite(Number(st.elapsed_s))
     ? Math.max(0, Number(st.elapsed_s))
     : Math.max(0, (Date.now() - (st.started_at ? st.started_at * 1000 : Date.now())) / 1000);
-  const elapId = kind === "compare" ? "cmpElapsed" : "qElapsed";
+  const elapId = kind === "compare" ? "cmpElapsed" : kind === "weight-compare" ? "insElapsed" : "qElapsed";
   const stopTimer = startElapsedTimer(elapId, initElapsed);
 
   const kpis = {};
   const handlers = kind === "compare"
     ? makeCompareHandlers()
-    : makeQuantizeHandlers(kpis, { dstNorm: (st.meta && st.meta.dst) || "" });
+    : kind === "weight-compare"
+      ? makeWeightCompareHandlers()
+      : makeQuantizeHandlers(kpis, { dstNorm: (st.meta && st.meta.dst) || "" });
 
   try {
     await api.streamJob(0, handlers);
