@@ -293,6 +293,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_hessians_delete()
         if url.path == "/api/model/layers":
             return self._api_model_layers()
+        if url.path == "/api/model-compare/inspect":
+            return self._api_model_compare_inspect()
         if url.path == "/api/compare-cache/delete":
             return self._api_compare_cache_delete()
         if url.path == "/api/compare/delete-preview":
@@ -448,6 +450,27 @@ class Handler(BaseHTTPRequestHandler):
             _bridge_cfg(), model_val, str(payload.get("config") or "") or None
         )
         return self._json(res, 200 if res.get("ok") else 404)
+
+    def _api_model_compare_inspect(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        ref_val = payload.get("ref")
+        models = payload.get("models") or []
+        if isinstance(models, str):
+            models = [models]
+        if not isinstance(models, list):
+            return self._json({"error": "models must be a list"}, 400)
+        res = bridge.compare_model_metadata(
+            _bridge_cfg(),
+            str(ref_val) if ref_val else None,
+            [str(m) for m in models],
+            all_tensors=bool(payload.get("all_tensors")),
+        )
+        if not res.get("ok"):
+            status = 404 if "not found" in str(res.get("error") or "") else 400
+            return self._json(res, status)
+        return self._json(res)
 
     def _api_hessians_delete(self) -> None:
         payload, err = self._read_json_body()

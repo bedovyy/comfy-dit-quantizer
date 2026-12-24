@@ -138,6 +138,7 @@ export const api = {
   checkDst: (dst) => postJSON("/api/check-dst", { dst }),
   getModelHints: (models) => postJSON("/api/model-hints", { models }),
   getModelLayers: (model, config = "") => postJSON("/api/model/layers", { model, config }),
+  inspectModels: (payload) => postJSON("/api/model-compare/inspect", payload),
   listHessians: () => requestJSON("/api/hessians"),
   checkHessianCache: (payload) => postJSON("/api/hessians/check", payload),
   deleteHessians: ({ names = [], all = false }) => postJSON("/api/hessians/delete", { names, all }),

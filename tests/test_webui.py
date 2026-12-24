@@ -297,6 +297,7 @@ def test_http_server_endpoints_and_static_assets(tmp_path):
             ("/static/js/compare.js", "application/javascript"),
             ("/static/js/results.js", "application/javascript"),
             ("/static/js/ab_viewer.js", "application/javascript"),
+            ("/static/js/inspector.js", "application/javascript"),
         ):
             with urlopen(base + path) as r:
                 assert r.status == 200
@@ -1342,6 +1343,119 @@ def test_webui_js_imports_api_methods_and_dom_ids_integrity():
             assert eid in html_ids or f'id="{eid}"' in txt or f"id='{eid}'" in txt, (
                 f"{p.name}: missing DOM id #{eid}"
             )
+
+
+# ---------------------------------------------------------------------------
+# Model Compare (Phase 1 checkpoint inspector)
+# ---------------------------------------------------------------------------
+def _write_tiny_safetensors(path, tensors, metadata=None):
+    import struct as _struct
+
+    header = {}
+    data = bytearray()
+    for name, (dtype, shape, raw) in tensors.items():
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [len(data), len(data) + len(raw)]}
+        data.extend(raw)
+    if metadata:
+        header["__metadata__"] = metadata
+    hb = json.dumps(header).encode("utf-8")
+    Path(path).write_bytes(_struct.pack("<Q", len(hb)) + hb + bytes(data))
+    return Path(path)
+
+
+def test_model_compare_inspect_bridge_and_endpoint(tmp_path):
+    import struct
+
+    srv_mod = _server()
+    br = _bridge()
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+
+    def _bf16(n):
+        return struct.pack(f"<{n}H", *([0x3F80] * n))  # 1.0
+
+    ref = _write_tiny_safetensors(tmp_path / "orig.safetensors", {
+        "blocks.0.mlp.layer1.weight": ("BF16", [4, 8], _bf16(32)),
+        "blocks.0.attn.q_proj.weight": ("BF16", [4, 8], _bf16(32)),
+    })
+    cq = json.dumps({"format": "float8_e4m3fn"}).encode("utf-8")
+    quant = _write_tiny_safetensors(tmp_path / "q.safetensors", {
+        "blocks.0.mlp.layer1.weight": ("F8_E4M3", [4, 8], bytes([0x38] * 32)),
+        "blocks.0.mlp.layer1.weight_scale": ("F32", [1], struct.pack("<f", 0.5)),
+        "blocks.0.mlp.layer1.input_scale": ("F32", [], struct.pack("<f", 0.25)),
+        "blocks.0.mlp.layer1.comfy_quant": ("U8", [len(cq)], bytes(cq)),
+        "blocks.0.attn.q_proj.weight": ("BF16", [4, 8], _bf16(32)),
+    })
+
+    cfg = br.BridgeConfig(repo_root=REPO, models_dir=tmp_path, results_dir=res_dir, comfyui=None)
+
+    # reference + candidate
+    res = br.compare_model_metadata(cfg, str(ref), [str(quant)])
+    assert res["ok"] is True
+    assert [m["is_ref"] for m in res["models"]] == [True, False]
+    row = next(L for L in res["layers"] if L["name"] == "blocks.0.mlp.layer1")
+    assert row["diff"] is True
+    assert row["per_model"][1]["format"] == "float8_e4m3fn"
+    assert row["per_model"][1]["granularity"] == "per-tensor"
+    assert row["per_model"][1]["act_quant"] == "static"
+    assert res["models"][1]["format_counts"]["float8_e4m3fn"]["layers"] == 1
+    q_row = next(L for L in res["layers"] if L["name"] == "blocks.0.attn.q_proj")
+    assert q_row["diff"] is False
+
+    # single-model inspection (no reference)
+    res2 = br.compare_model_metadata(cfg, None, [str(quant)])
+    assert res2["ok"] is True and len(res2["models"]) == 1 and res2["models"][0]["is_ref"] is False
+
+    # validation
+    assert br.compare_model_metadata(cfg, None, []) == {"ok": False, "error": "select at least one model"}
+    miss = br.compare_model_metadata(cfg, None, ["nope.safetensors"])
+    assert miss["ok"] is False and "not found" in miss["error"]
+    miss_ref = br.compare_model_metadata(cfg, "nope.safetensors", [str(quant)])
+    assert miss_ref["ok"] is False and "reference model not found" in miss_ref["error"]
+
+    # HTTP round-trip
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO, models_dir=tmp_path, results_dir=res_dir, comfyui=None,
+        _bridge=br.BridgeConfig(repo_root=REPO, models_dir=tmp_path, results_dir=res_dir, comfyui=None),
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        req = Request(
+            base + "/api/model-compare/inspect",
+            data=json.dumps({"ref": str(ref), "models": [str(quant)], "all_tensors": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req) as r:
+            payload = json.loads(r.read().decode("utf-8"))
+        assert payload["ok"] is True and len(payload["models"]) == 2
+        assert payload["summary"]["diff"] >= 1
+        assert payload["layers"] and "per_model" in payload["layers"][0]
+
+        bad = Request(
+            base + "/api/model-compare/inspect",
+            data=json.dumps({"models": ["missing.safetensors"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc:
+            urlopen(bad)
+        assert exc.value.code == 404
+
+        empty = Request(
+            base + "/api/model-compare/inspect",
+            data=json.dumps({"models": []}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc2:
+            urlopen(empty)
+        assert exc2.value.code == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 

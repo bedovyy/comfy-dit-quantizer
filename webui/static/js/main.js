@@ -19,6 +19,7 @@ import {
   restoreSavedCompareRuntime, showSpecEditorMode, updateCompareUI,
 } from "./compare.js";
 import { initResults, loadCompareRuns, selectCompareRun } from "./results.js";
+import { initInspector, refreshInspector, renderInspectorModels } from "./inspector.js";
 
 // ---------------------------------------------------------------------------
 // Theme (Dark / Light / System radio)
@@ -133,12 +134,13 @@ function initSplitters() {
 // ---------------------------------------------------------------------------
 function showView(name) {
   state.view = name;
-  for (const v of ["quantize", "compare", "results"]) {
+  for (const v of ["quantize", "compare", "results", "inspector"]) {
     const id = "view" + v[0].toUpperCase() + v.slice(1);
     const navId = "nav" + v[0].toUpperCase() + v.slice(1);
     $(id).classList.toggle("active", v === name);
     $(navId).classList.toggle("active", v === name);
   }
+  if (name === "inspector") refreshInspector();
   if (name === "results") {
     if (!state.runs.length) {
       loadCompareRuns().then(() => {
@@ -300,13 +302,14 @@ function renderEnvStrip(env) {
 
 async function loadModels({ refresh = false } = {}) {
   const cfg = $("config").value;
-  const btns = [$("refreshModels"), $("cmpRefreshModels")].filter(Boolean);
+  const btns = [$("refreshModels"), $("cmpRefreshModels"), $("insRefreshModels")].filter(Boolean);
   const runBtns = [$("run"), $("validate"), $("cmpRun")].filter(Boolean);
   if (refresh) {
     btns.forEach((b) => { b.disabled = true; b.textContent = "Refreshing…"; });
     runBtns.forEach((b) => { b.disabled = true; });
     $("qModelList")?.classList.add("loading-soft");
     $("cmpCandList")?.classList.add("loading-soft");
+    $("insCandList")?.classList.add("loading-soft");
   }
   try {
     if (refresh) await api.refreshFiles();
@@ -322,6 +325,7 @@ async function loadModels({ refresh = false } = {}) {
       state.qSelectedModel = "";
     }
     state.cmpCandidates = state.cmpCandidates.filter((p) => state.models.some((m) => m.path === p));
+    state.inspector.candidates = state.inspector.candidates.filter((p) => state.models.some((m) => m.path === p));
     fillNamedFileSelect($("cmpClipPath"), state.clips, $("cmpClipPath").value, "(from spec / metadata)");
     fillNamedFileSelect($("cmpVaePath"), state.vaes, $("cmpVaePath").value, "(from spec / metadata)");
     restoreSavedCompareRuntime();
@@ -332,6 +336,7 @@ async function loadModels({ refresh = false } = {}) {
     fillNamedFileSelect($("cfgVaePath"), state.vaes, cfgVae, "(none)");
     renderQuantizeModelList();
     renderCompareModelControls();
+    renderInspectorModels();
     updateQuantizeUI();
     updateCompareUI();
   } catch (err) {
@@ -341,6 +346,7 @@ async function loadModels({ refresh = false } = {}) {
       btns.forEach((b) => { b.disabled = false; b.textContent = "Refresh"; });
       $("qModelList")?.classList.remove("loading-soft");
       $("cmpCandList")?.classList.remove("loading-soft");
+      $("insCandList")?.classList.remove("loading-soft");
       updateQuantizeUI();
       updateCompareUI();
     }
@@ -401,6 +407,7 @@ bindConsoleScroll($("console"), "quantize");
 bindConsoleScroll($("cmpConsole"), "compare");
 initQuantize({ onHandoffToCompare: handoffFromQuantize });
 initCompare();
+initInspector();
 initResults();
 
 Promise.all([loadEnv(), loadCompareRuns()]).then(() => reconnectActiveJob());

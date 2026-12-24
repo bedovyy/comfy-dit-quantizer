@@ -38,6 +38,11 @@
       <span class="nav-left"><span class="nav-icon">◫</span><span class="nav-text">Results &amp; Visual</span></span>
       <span class="nav-badge" id="badgeResults">0</span>
     </button>
+    <div class="nav-divider"></div>
+    <button class="nav-item" data-view="inspector" id="navInspector" title="Model Compare — checkpoint layer inspector (no GPU / ComfyUI needed)">
+      <span class="nav-left"><span class="nav-icon">◎</span><span class="nav-text">Model Compare</span></span>
+      <span class="nav-badge hidden" id="badgeInspector">RUN</span>
+    </button>
     <div class="sidebar-foot">
       <div class="sidebar-status" id="sidebarStatus" title="Status: idle">
         <span class="status-dot" id="globalDot"></span>
@@ -645,6 +650,73 @@
           <div class="console" id="cmpConsole"></div>
         </div>
       </div>
+      </div>
+    </main>
+
+    <!-- ==================== VIEW: MODEL COMPARE (INSPECTOR) ==================== -->
+    <main class="view" id="viewInspector">
+      <div class="split-layout">
+        <div class="pane-left" id="inspectorLeft">
+          <section class="card card-cyan">
+            <div class="card-head">
+              <h2>1 · Models to Inspect</h2>
+              <button class="xs" id="insRefreshModels" type="button">Refresh</button>
+            </div>
+            <label class="field-lbl"><span>Reference model (BF16 / FP16 / FP32, optional)</span></label>
+            <input id="insRefFilter" class="filter-input" placeholder="filter reference…" spellcheck="false">
+            <select id="insRef"></select>
+
+            <label class="field-lbl">
+              <span>Candidate checkpoints (click to add/remove; 1..N)</span>
+              <span class="hint" id="insCandCount">0 selected</span>
+            </label>
+            <div class="chip-bar" id="insCandChips"></div>
+            <input id="insModelFilter" class="filter-input" placeholder="filter checkpoints…" spellcheck="false">
+            <div class="pick-list" id="insCandList" role="listbox" aria-label="Candidate checkpoints"><div class="pick-empty">Loading models…</div></div>
+
+            <div class="checks">
+              <label><input type="checkbox" id="insAllTensors"> include non-weight tensors (--all-tensors)</label>
+            </div>
+            <div class="hint" id="insHint">Inspection reads safetensors headers only — no GPU, no torch, no ComfyUI.</div>
+          </section>
+        </div>
+
+        <div class="splitter" data-target="inspectorLeft" data-key="dq_w_inspector" title="Drag to resize (double-click to reset)"></div>
+
+        <div class="pane-right scrollable" id="inspectorRight">
+          <div class="ins-summary" id="insSummary"></div>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Layer Comparison</h2>
+              <span class="pill cyan" id="insLayerPill">0 layers</span>
+            </div>
+            <div class="ins-toolbar">
+              <button class="xs" id="insExpandBtn" type="button" title="Expand all groups">+</button>
+              <button class="xs" id="insCollapseBtn" type="button" title="Collapse all groups">−</button>
+              <input id="insFilter" class="filter-input" placeholder="filter layer or format…" spellcheck="false">
+              <label class="inline-chk"><input type="checkbox" id="insLinearOnly"> 2D linear only</label>
+              <label class="inline-chk"><input type="checkbox" id="insDiffOnly"> diff only</label>
+              <label class="inline-chk"><input type="checkbox" id="insAnomaliesOnly"> anomalies only</label>
+              <select id="insSort" title="Sort order (error sorts unlock after Deep Weight Analysis)">
+                <option value="tree" selected>Tree order</option>
+                <option value="sqnr" disabled>Worst SQNR</option>
+                <option value="rel_l2" disabled>Worst Rel L2</option>
+                <option value="h_nmse" disabled>Worst H-NMSE</option>
+              </select>
+            </div>
+            <div class="lt-legend" id="insLegend"></div>
+            <div class="lt-body ins-tree" id="insTree"><div class="empty-note">Select one or more checkpoints on the left to inspect.</div></div>
+          </section>
+
+          <section class="card hidden" id="insDetailCard">
+            <div class="card-head">
+              <h2 id="insDetailTitle">Layer detail</h2>
+              <button class="xs" id="insDetailClose" type="button" title="Close detail">✕</button>
+            </div>
+            <div class="ins-detail" id="insDetailBody"></div>
+          </section>
+        </div>
       </div>
     </main>
 

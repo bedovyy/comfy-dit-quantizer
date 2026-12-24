@@ -1,0 +1,667 @@
+/**
+ * Model Compare (Checkpoint Layer Inspector) view.
+ *
+ * Phase 1 (instant, zero-torch): compares per-layer quantization metadata
+ * across an optional reference + 1..N checkpoints, rendered as a
+ * prefix-grouped collapsible tree with one aligned column per model.
+ * Phase 2 weight-analysis metrics (`state.inspector.metrics`) are overlaid
+ * onto the same rows / summary cards when present.
+ */
+import { api } from "../api.js";
+import { $, esc, fillSelectOptions, fmtBytes, hooks, state } from "./state.js";
+import { policyColor } from "./layers.js";
+
+const _openPaths = new Set();
+let _seededKey = "";
+let _refreshTimer = null;
+let _seq = 0;
+
+const SHORT_FORMAT = {
+  int8_tensorwise: "int8",
+  float8_e4m3fn: "fp8_e4m3",
+  float8_e5m2: "fp8_e5m2",
+  asym_w4a8_int8: "w4a8",
+  convrot_w4a4: "w4a4",
+  w3a8_int8: "w3a8",
+  w5a8_int8: "w5a8",
+  w6a8_int8: "w6a8",
+  fp8_legacy: "fp8_legacy",
+  int8_legacy: "int8_legacy",
+  tensor: "tensor",
+};
+
+function _shortFmt(fmt) {
+  return SHORT_FORMAT[fmt] || fmt || "?";
+}
+
+function formatColor(fmt) {
+  if (fmt === "fp8_legacy") return "var(--lt-fp8-e4m3)";
+  if (fmt === "int8_legacy") return "var(--lt-int8)";
+  if (fmt === "tensor") return "var(--lt-excluded)";
+  if (fmt === "unknown" || fmt === "absent") return "var(--lt-error)";
+  return policyColor(fmt);
+}
+
+function _num(v) {
+  if (v === null || v === undefined) return "–";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return String(v);
+  const a = Math.abs(n);
+  if (a !== 0 && (a < 1e-3 || a >= 1e4)) return n.toExponential(2);
+  return String(Math.round(n * 1e4) / 1e4);
+}
+
+function _statLine(st) {
+  if (!st) return "–";
+  const bits = [];
+  if (st.value !== undefined) bits.push(`value ${_num(st.value)}`);
+  if (st.min !== undefined) bits.push(`min ${_num(st.min)}`);
+  if (st.median !== undefined) bits.push(`med ${_num(st.median)}`);
+  if (st.max !== undefined) bits.push(`max ${_num(st.max)}`);
+  bits.push(`n=${st.numel}`);
+  if (st.nan_count) bits.push(`nan ${st.nan_count}`);
+  if (st.inf_count) bits.push(`inf ${st.inf_count}`);
+  if (st.zero_count) bits.push(`zero ${st.zero_count}`);
+  if (st.partial) bits.push(`sampled ${st.sampled}`);
+  return bits.join(" · ");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 metrics (null until a weight-analysis job has been merged in)
+// ---------------------------------------------------------------------------
+function metricForLayer(layerName, modelIndex) {
+  const met = state.inspector.metrics;
+  if (!met || !met.byLayer) return null;
+  const arr = met.byLayer instanceof Map ? met.byLayer.get(layerName) : met.byLayer[layerName];
+  return arr ? arr[modelIndex] || null : null;
+}
+
+function _metricBadge(met) {
+  if (!met) return "";
+  if (met.dequant_error) return `<span class="ins-metric err" title="${esc(met.dequant_error)}">!</span>`;
+  if (met.exact) return `<span class="ins-metric ok" title="exact match (kept)">exact</span>`;
+  if (met.sqnr_db !== undefined && met.sqnr_db !== null) {
+    const q = Number(met.sqnr_db);
+    const cls = q >= 35 ? "ok" : q >= 25 ? "warn" : "err";
+    return `<span class="ins-metric ${cls}" title="SQNR ${q.toFixed(2)} dB">${q.toFixed(1)} dB</span>`;
+  }
+  return "";
+}
+
+function _detailMetrics(met) {
+  const bits = [];
+  if (met.dequant_error) bits.push(`<div class="ins-kv"><span>dequant</span><span class="text-err">${esc(met.dequant_error)}</span></div>`);
+  if (met.exact) bits.push(`<div class="ins-kv"><span>exact</span><span>✓ identical</span></div>`);
+  if (met.sqnr_db !== undefined && met.sqnr_db !== null) bits.push(`<div class="ins-kv"><span>SQNR</span><span>${esc(Number(met.sqnr_db).toFixed(2))} dB</span></div>`);
+  if (met.rel_l2 !== undefined && met.rel_l2 !== null) bits.push(`<div class="ins-kv"><span>Rel L2</span><span>${esc(Number(met.rel_l2).toPrecision(3))}</span></div>`);
+  if (met.max_abs !== undefined && met.max_abs !== null) bits.push(`<div class="ins-kv"><span>Max Abs</span><span>${esc(Number(met.max_abs).toPrecision(3))}</span></div>`);
+  if (met.cos_sim !== undefined && met.cos_sim !== null) bits.push(`<div class="ins-kv"><span>Cosine</span><span>${esc(Number(met.cos_sim).toFixed(5))}</span></div>`);
+  if (met.nmse !== undefined && met.nmse !== null) bits.push(`<div class="ins-kv"><span>H-NMSE</span><span>${esc(Number(met.nmse).toPrecision(3))}</span></div>`);
+  return bits.length ? `<div class="ins-det-sub">weight analysis</div>${bits.join("")}` : "";
+}
+
+// ---------------------------------------------------------------------------
+// Model selection (reference select + candidate chips / pick-list)
+// ---------------------------------------------------------------------------
+export function renderInspectorModels() {
+  const ins = state.inspector;
+  const sel = $("insRef");
+  if (!sel) return;
+  const models = state.models || [];
+  const refFilter = ($("insRefFilter").value || "").trim().toLowerCase();
+  const refItems = refFilter ? models.filter((m) => m.name.toLowerCase().includes(refFilter)) : models;
+  const want = ins.ref || sel.value || "";
+  fillSelectOptions(sel, refItems, { preserveValue: false });
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "(None — compare models directly)";
+  sel.insertBefore(none, sel.firstChild);
+  if (want && [...sel.options].some((o) => o.value === want)) {
+    sel.value = want;
+  } else if (want) {
+    const orig = models.find((m) => m.path === want);
+    if (orig) {
+      const o = document.createElement("option");
+      o.value = orig.path;
+      o.textContent = orig.name;
+      sel.insertBefore(o, none.nextSibling);
+      sel.value = want;
+    } else {
+      sel.value = "";
+    }
+  } else {
+    sel.value = "";
+  }
+  ins.ref = sel.value || "";
+  ins.candidates = ins.candidates.filter((p) => p !== ins.ref && models.some((m) => m.path === p));
+
+  const chips = $("insCandChips");
+  if (chips) {
+    chips.innerHTML = ins.candidates.length
+      ? ins.candidates.map((path, idx) => {
+        const m = models.find((it) => it.path === path);
+        const label = m ? m.name : path.split("/").pop();
+        return `<span class="chip" title="${esc(path)}"><strong>#${idx + 1}</strong> ` +
+          `<span class="chip-name">${esc(label)}</span>` +
+          `<span class="chip-x" data-ins-remove="${esc(path)}">×</span></span>`;
+      }).join("")
+      : `<span class="muted-sm">No checkpoints selected — click models below</span>`;
+    chips.querySelectorAll("[data-ins-remove]").forEach((x) => {
+      x.addEventListener("click", () => {
+        ins.candidates = ins.candidates.filter((p) => p !== x.dataset.insRemove);
+        renderInspectorModels();
+        refreshInspector();
+      });
+    });
+  }
+  const cnt = $("insCandCount");
+  if (cnt) cnt.textContent = `${ins.candidates.length} selected`;
+
+  const q = ($("insModelFilter").value || "").trim().toLowerCase();
+  const list = q ? models.filter((m) => m.name.toLowerCase().includes(q)) : models;
+  const box = $("insCandList");
+  if (box) {
+    if (!list.length) {
+      box.innerHTML = `<div class="empty-note">${models.length ? "No models match filter." : "No models found."}</div>`;
+    } else {
+      const selSet = new Set(ins.candidates);
+      box.innerHTML = list.map((m) => {
+        const isRef = m.path === ins.ref;
+        const picked = selSet.has(m.path);
+        const idx = ins.candidates.indexOf(m.path);
+        const mark = isRef ? "ref" : (picked ? `✓ #${idx + 1}` : "+");
+        return `<div class="pick-item${picked ? " selected" : ""}${isRef ? " disabled" : ""}" ` +
+          `data-path="${esc(m.path)}" title="${esc(m.path)}">` +
+          `<span class="pick-name">${esc(m.name)}</span><span class="pick-mark">${mark}</span></div>`;
+      }).join("");
+      box.querySelectorAll(".pick-item").forEach((el) => {
+        el.addEventListener("click", () => {
+          const p = el.dataset.path;
+          if (p === ins.ref) return;
+          if (ins.candidates.includes(p)) ins.candidates = ins.candidates.filter((x) => x !== p);
+          else ins.candidates = [...ins.candidates, p];
+          renderInspectorModels();
+          refreshInspector();
+        });
+      });
+    }
+  }
+  if (ins.ref || ins.candidates.length) refreshInspector();
+}
+
+export function refreshInspector() {
+  clearTimeout(_refreshTimer);
+  _refreshTimer = setTimeout(() => { _runInspect(); }, 140);
+}
+
+async function _runInspect() {
+  const ins = state.inspector;
+  const ref = ins.ref || "";
+  const models = [...ins.candidates];
+  const box = $("insTree");
+  if (!ref && !models.length) {
+    ins.result = null;
+    ins.selected = null;
+    $("insSummary").innerHTML = "";
+    $("insDetailCard").classList.add("hidden");
+    $("insLayerPill").textContent = "0 layers";
+    $("insLegend").innerHTML = "";
+    if (box) box.innerHTML = `<div class="empty-note">Select one or more checkpoints on the left to inspect.</div>`;
+    return;
+  }
+  const seq = ++_seq;
+  $("insLayerPill").textContent = "inspecting…";
+  try {
+    const res = await api.inspectModels({ ref: ref || null, models, all_tensors: Boolean(ins.allTensors) });
+    if (seq !== _seq) return;
+    ins.result = res;
+    ins.metrics = null;
+    renderInspectorSummary();
+    renderInspectorTree();
+    if (ins.selected && res.layers && res.layers.some((L) => L.name === ins.selected)) openDetail(ins.selected);
+    else $("insDetailCard").classList.add("hidden");
+  } catch (err) {
+    if (seq !== _seq) return;
+    ins.result = null;
+    $("insSummary").innerHTML = "";
+    $("insLayerPill").textContent = "error";
+    $("insLegend").innerHTML = "";
+    if (box) box.innerHTML = `<div class="empty-note text-err">${esc(err.message)}</div>`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Summary strip (one compact card per model)
+// ---------------------------------------------------------------------------
+export function renderInspectorSummary() {
+  const box = $("insSummary");
+  const res = state.inspector.result;
+  if (!box) return;
+  if (!res || !res.models || !res.models.length) {
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = res.models.map((m, idx) => _summaryCard(m, idx, res)).join("");
+}
+
+function _summaryCard(m, idx, res) {
+  const counts = Object.entries(m.format_counts || {});
+  const segs = counts.map(([fmt, c]) =>
+    `<span class="ins-seg" style="width:${Number(c.pct || 0).toFixed(2)}%;background:${formatColor(fmt)}" ` +
+    `title="${esc(fmt)}: ${c.layers} layers · ${Number(c.pct || 0).toFixed(1)}% of params"></span>`
+  ).join("");
+  const legend = counts.map(([fmt, c]) =>
+    `<span class="lt-leg-chip" title="${esc(fmt)}: ${c.layers} layers, ${c.params} params">` +
+    `<span class="lt-dot" style="background:${formatColor(fmt)}"></span>${esc(_shortFmt(fmt))} ${c.layers}</span>`
+  ).join("");
+
+  const actCounts = {};
+  for (const L of res.layers || []) {
+    const e = L.per_model[idx];
+    if (e && e.present !== false) actCounts[e.act_quant || "?"] = (actCounts[e.act_quant || "?"] || 0) + 1;
+  }
+  const actBits = [];
+  if (actCounts.static) actBits.push(`<span class="pill cyan" title="static activation scaling (input_scale)">static ×${actCounts.static}</span>`);
+  if (actCounts.dynamic) actBits.push(`<span class="pill violet" title="runtime dynamic activation scaling">dynamic ×${actCounts.dynamic}</span>`);
+
+  let provPill = "";
+  const prov = m.ditquant_meta;
+  if (prov) {
+    const settings = prov.settings || {};
+    const bits = [prov.version ? `v${prov.version}` : "", settings.algorithm || "", settings.scale || ""].filter(Boolean);
+    if (bits.length) {
+      provPill = `<span class="pill" title="${esc(JSON.stringify(prov).slice(0, 400))}">ditquant ${esc(bits.join(" · "))}</span>`;
+    }
+  }
+
+  const met = state.inspector.metrics && state.inspector.metrics.byModel ? state.inspector.metrics.byModel[idx] : null;
+  const metBits = [];
+  if (met) {
+    if (met.mean_sqnr_db !== undefined && met.mean_sqnr_db !== null) metBits.push(`<span class="pill ok" title="mean SQNR">mean SQNR ${esc(Number(met.mean_sqnr_db).toFixed(2))} dB</span>`);
+    if (met.min_sqnr_db !== undefined && met.min_sqnr_db !== null) metBits.push(`<span class="pill warn" title="worst layer SQNR">min SQNR ${esc(Number(met.min_sqnr_db).toFixed(2))} dB</span>`);
+    if (met.mean_rel_l2 !== undefined && met.mean_rel_l2 !== null) metBits.push(`<span class="pill">mean Rel L2 ${esc(Number(met.mean_rel_l2).toPrecision(3))}</span>`);
+    if (met.mean_nmse !== undefined && met.mean_nmse !== null) metBits.push(`<span class="pill">mean H-NMSE ${esc(Number(met.mean_nmse).toPrecision(3))}</span>`);
+  }
+
+  return `<div class="ins-model-card${m.is_ref ? " ref" : ""}">
+    <div class="ins-model-head">
+      <span class="ins-model-name" title="${esc(m.path)}">${esc(m.name)}</span>
+      ${m.is_ref ? '<span class="pill cyan">ref</span>' : `<span class="pill">#${idx + 1}</span>`}
+      <span class="ins-model-size">${esc(fmtBytes(m.size_bytes))}</span>
+    </div>
+    <div class="ins-bar">${segs}</div>
+    <div class="ins-model-legend">${legend}</div>
+    <div class="ins-model-stats">
+      <span class="pill">${m.weight_count} weights</span>
+      <span class="pill">${m.quantized_count} quant</span>
+      <span class="pill">${m.kept_count} kept</span>
+      ${actBits.join("")}
+      ${m.anomaly_count ? `<span class="pill err" title="layers with anomalies">⚠ ${m.anomaly_count}</span>` : `<span class="pill ok">✓ no anomalies</span>`}
+      ${provPill}${metBits.join("")}
+    </div>
+  </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Layer comparison tree
+// ---------------------------------------------------------------------------
+function _shortEntry(e) {
+  const parts = [_shortFmt(e.format || "?")];
+  const g = e.granularity;
+  if (g === "blockwise") parts.push(e.group_size ? `blk${e.group_size}` : "blk");
+  else if (g === "per-tensor") parts.push("tensor");
+  else if (g === "per-channel") parts.push("chan");
+  if (e.act_quant === "static") parts.push("static");
+  else if (e.act_quant === "dynamic") parts.push("dyn");
+  if (e.format === "keep" && e.dtype) parts.push(String(e.dtype).toLowerCase());
+  return parts.join(" · ");
+}
+
+function _cellTip(e) {
+  const bits = [`${e.format} (${e.format_source || "?"})`, `${e.dtype} ${(e.shape || []).join("×")}`];
+  if (e.granularity) bits.push(`${e.granularity}${e.group_size ? ` ${e.group_size}` : ""}`);
+  if (e.act_quant && e.act_quant !== "none") bits.push(`act:${e.act_quant}`);
+  const f = e.flags || {};
+  if (f.awq_lite) bits.push("awq_lite");
+  if (f.has_zeros) bits.push("zeros");
+  if (f.has_correction) bits.push("corr");
+  if (f.structural_reject) bits.push(`reject:${f.structural_reject}`);
+  if ((e.anomalies || []).length) bits.push(`⚠ ${e.anomalies.join(", ")}`);
+  return bits.join(" · ");
+}
+
+function _entryCell(e, modelIdx, layerName) {
+  if (!e || e.present === false) return `<span class="ins-cell missing" title="not present">—</span>`;
+  const col = formatColor(e.format);
+  const anoms = e.anomalies || [];
+  const anom = anoms.length ? `<span class="ins-anom" title="${esc(anoms.join(", "))}">!</span>` : "";
+  const badge = _metricBadge(metricForLayer(layerName, modelIdx));
+  return `<span class="ins-cell${anoms.length ? " has-anom" : ""}" title="${esc(_cellTip(e))}">` +
+    `<span class="ins-fmt" style="color:${col}">${esc(_shortEntry(e))}</span>${anom}${badge}</span>`;
+}
+
+function _groupCell(counts) {
+  const entries = Object.entries(counts || {}).sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return `<span class="ins-cell missing">—</span>`;
+  const [fmt, n] = entries[0];
+  const lbl = fmt === "absent" ? "absent" : _shortFmt(fmt);
+  return `<span class="ins-cell" title="${esc(entries.map(([k, v]) => `${k}: ${v}`).join(", "))}">` +
+    `<span class="ins-fmt" style="color:${formatColor(fmt)}">${esc(lbl)} ×${n}${entries.length > 1 ? " +" : ""}</span></span>`;
+}
+
+function _passes(L, { linearOnly, diffOnly, anomaliesOnly, query }) {
+  if (linearOnly && !L.is_2d_linear) return false;
+  if (diffOnly && !L.diff) return false;
+  if (anomaliesOnly && !L.has_anomaly) return false;
+  const q = (query || "").trim().toLowerCase();
+  if (q) {
+    const hay = [L.name, ...L.per_model.map((e) => (e && e.present !== false ? e.format : ""))].join(" ").toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
+
+function _buildTree(layers, opts) {
+  const root = { key: "", prefix: "", children: new Map(), leaf: null };
+  for (const L of layers) {
+    if (!_passes(L, opts)) continue;
+    const parts = L.name.split(".");
+    let cur = root;
+    let pref = "";
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      pref = pref ? `${pref}.${seg}` : seg;
+      if (!cur.children.has(seg)) cur.children.set(seg, { key: seg, prefix: pref, children: new Map(), leaf: null });
+      cur = cur.children.get(seg);
+    }
+    cur.leaf = L;
+  }
+  return root;
+}
+
+function _naturalCompare(a, b) {
+  const na = /^\d+$/.test(a);
+  const nb = /^\d+$/.test(b);
+  if (na && nb) return Number(a) - Number(b);
+  if (na !== nb) return na ? -1 : 1;
+  return a.localeCompare(b);
+}
+
+function _tally(node, nModels) {
+  if (node._tally) return node._tally;
+  const info = { count: 0, diff: false, anom: false, perModel: Array.from({ length: nModels }, () => ({})) };
+  if (node.leaf) {
+    info.count = 1;
+    info.diff = Boolean(node.leaf.diff);
+    info.anom = Boolean(node.leaf.has_anomaly);
+    node.leaf.per_model.forEach((e, i) => {
+      const key = e && e.present !== false ? (e.format || "?") : "absent";
+      info.perModel[i][key] = (info.perModel[i][key] || 0) + 1;
+    });
+  }
+  for (const ch of node.children.values()) {
+    const sub = _tally(ch, nModels);
+    info.count += sub.count;
+    info.diff = info.diff || sub.diff;
+    info.anom = info.anom || sub.anom;
+    sub.perModel.forEach((counts, i) => {
+      for (const [k, v] of Object.entries(counts)) info.perModel[i][k] = (info.perModel[i][k] || 0) + v;
+    });
+  }
+  node._tally = info;
+  return info;
+}
+
+function _seedOpen(tree) {
+  _openPaths.clear();
+  for (const ch of tree.children.values()) {
+    if (ch.children.size) {
+      _openPaths.add(ch.prefix);
+      if (ch.children.size <= 3) {
+        for (const g of ch.children.values()) if (g.children.size) _openPaths.add(g.prefix);
+      }
+    }
+  }
+}
+
+function _groupRow(node, depth, nModels, isOpen, info) {
+  const pad = 4 + depth * 12;
+  const cells = info.perModel.map((counts) => _groupCell(counts)).join("");
+  const badges = [];
+  if (info.diff) badges.push(`<span class="ins-gdiff" title="some layers differ across models">≠</span>`);
+  if (info.anom) badges.push(`<span class="ins-anom" title="some layers have anomalies">!</span>`);
+  return `<div class="lt-row group ins-row" data-ins-toggle="${esc(node.prefix)}" style="padding-left:${pad}px;--ins-n:${nModels}" title="${esc(node.prefix)}">` +
+    `<span class="ins-namecell"><span class="lt-caret">${isOpen ? "▾" : "▸"}</span><span class="lt-name">${esc(node.key)}</span></span>` +
+    `<span class="ins-gcount">${info.count}${badges.join("")}</span>${cells}</div>`;
+}
+
+function _leafRow(L, depth, nModels) {
+  const pad = 6 + depth * 12;
+  const shapeStr = (L.shape || []).join("×");
+  const cells = L.per_model.map((e, i) => _entryCell(e, i, L.name)).join("");
+  return `<div class="lt-row leaf ins-row" data-ins-layer="${esc(L.name)}" style="padding-left:${pad}px;--ins-n:${nModels}" title="${esc(L.name)}">` +
+    `<span class="ins-namecell"><span class="lt-name">${esc(L.name.split(".").pop())}</span></span>` +
+    `<span class="lt-shape ins-shape">${esc(shapeStr)}</span>${cells}</div>`;
+}
+
+function _sortValue(L, sort) {
+  const vals = [];
+  L.per_model.forEach((e, i) => {
+    if (!e || e.present === false) return;
+    const m = metricForLayer(L.name, i);
+    if (!m) return;
+    if (sort === "sqnr" && m.sqnr_db !== undefined && m.sqnr_db !== null) vals.push(Number(m.sqnr_db));
+    else if (sort === "rel_l2" && m.rel_l2 !== undefined && m.rel_l2 !== null) vals.push(Number(m.rel_l2));
+    else if (sort === "h_nmse" && m.nmse !== undefined && m.nmse !== null) vals.push(Number(m.nmse));
+  });
+  if (!vals.length) return null;
+  return sort === "sqnr" ? Math.min(...vals) : Math.max(...vals);
+}
+
+export function renderInspectorTree() {
+  const res = state.inspector.result;
+  const body = $("insTree");
+  const legend = $("insLegend");
+  if (!body) return;
+  if (!res || !Array.isArray(res.layers)) {
+    $("insLayerPill").textContent = "0 layers";
+    if (legend) legend.innerHTML = "";
+    body.innerHTML = `<div class="empty-note">Select one or more checkpoints on the left to inspect.</div>`;
+    return;
+  }
+  const nModels = (res.models || []).length;
+  const opts = {
+    query: ($("insFilter").value || "").trim(),
+    linearOnly: $("insLinearOnly").checked,
+    diffOnly: $("insDiffOnly").checked,
+    anomaliesOnly: $("insAnomaliesOnly").checked,
+  };
+  const sort = $("insSort").value || "tree";
+  const filtered = res.layers.filter((L) => _passes(L, opts));
+
+  const legendCounts = {};
+  for (const L of res.layers) {
+    for (const e of L.per_model) {
+      if (e && e.present !== false) legendCounts[e.format] = (legendCounts[e.format] || 0) + 1;
+    }
+  }
+  if (legend) {
+    legend.innerHTML = Object.entries(legendCounts).sort((a, b) => b[1] - a[1]).map(([fmt, n]) =>
+      `<span class="lt-leg-chip"><span class="lt-dot" style="background:${formatColor(fmt)}"></span>${esc(_shortFmt(fmt))} ${n}</span>`
+    ).join("");
+  }
+  const shown = filtered.length;
+  $("insLayerPill").textContent = `${shown} / ${res.layers.length} layers · ${res.summary ? res.summary.diff : 0} differ`;
+  $("insLayerPill").title = `${(res.models || []).map((m) => m.name).join(" ↔ ")}`;
+
+  if (!shown) {
+    body.innerHTML = `<div class="empty-note">${res.layers.length ? "No layers match the filters." : "No layers found."}</div>`;
+    return;
+  }
+
+  const html = [];
+  if (sort !== "tree") {
+    const sorted = filtered.slice().sort((a, b) => {
+      const va = _sortValue(a, sort);
+      const vb = _sortValue(b, sort);
+      if (va === null && vb === null) return a.name.localeCompare(b.name);
+      if (va === null) return 1;
+      if (vb === null) return -1;
+      return va - vb;
+    });
+    for (const L of sorted) html.push(_leafRow(L, 0, nModels));
+  } else {
+    const tree = _buildTree(res.layers, opts);
+    const seedKey = `${state.inspector.ref}|${state.inspector.candidates.join(",")}|${state.inspector.allTensors}`;
+    if (seedKey !== _seededKey) {
+      _seededKey = seedKey;
+      _seedOpen(tree);
+    }
+    const forceOpen = Boolean(opts.query);
+    const emit = (node, depth) => {
+      const isGroup = node.children.size > 0;
+      if (isGroup) {
+        const info = _tally(node, nModels);
+        const isOpen = forceOpen || _openPaths.has(node.prefix);
+        html.push(_groupRow(node, depth, nModels, isOpen, info));
+        if (isOpen) {
+          const kids = [...node.children.values()].sort((a, b) => _naturalCompare(a.key, b.key));
+          for (const ch of kids) emit(ch, depth + 1);
+        }
+      } else if (node.leaf) {
+        html.push(_leafRow(node.leaf, depth, nModels));
+      }
+    };
+    const top = [...tree.children.values()].sort((a, b) => _naturalCompare(a.key, b.key));
+    for (const ch of top) emit(ch, 0);
+  }
+  body.innerHTML = html.join("");
+}
+
+// ---------------------------------------------------------------------------
+// Layer detail drawer
+// ---------------------------------------------------------------------------
+function _detailModel(m, i, L) {
+  const e = L.per_model[i];
+  const head = `<div class="ins-det-head"><span class="lt-dot" style="background:${formatColor(e && e.present !== false ? e.format : "absent")}"></span>` +
+    `<strong>${esc(m.name)}</strong>${m.is_ref ? ' <span class="pill cyan">ref</span>' : ""}</div>`;
+  if (!e || e.present === false) {
+    return `<div class="ins-det-col">${head}<div class="muted-sm">not present in this checkpoint</div></div>`;
+  }
+  const rows = [];
+  rows.push(`<div class="ins-kv"><span>format</span><span style="color:${formatColor(e.format)}">${esc(e.format)} <span class="muted-sm">(${esc(e.format_source || "?")})</span></span></div>`);
+  const shapeTxt = (e.shape || []).join("×");
+  const logicalTxt = (e.logical_shape || []).join("×");
+  rows.push(`<div class="ins-kv"><span>dtype / shape</span><span>${esc(e.dtype)} · ${esc(shapeTxt)}` +
+    `${logicalTxt && logicalTxt !== shapeTxt ? ` <span class="muted-sm">(logical ${esc(logicalTxt)})</span>` : ""}</span></div>`);
+  if (e.granularity) {
+    rows.push(`<div class="ins-kv"><span>granularity</span><span>${esc(e.granularity)}${e.group_size ? ` · group ${esc(String(e.group_size))}` : ""}</span></div>`);
+  }
+  rows.push(`<div class="ins-kv"><span>act quant</span><span>${esc(e.act_quant || "–")}</span></div>`);
+  const flags = e.flags || {};
+  const flagBits = [];
+  if (flags.awq_lite) flagBits.push("awq_lite");
+  if (flags.has_zeros) flagBits.push("has_zeros");
+  if (flags.has_correction) flagBits.push("has_correction");
+  if (flags.structural_reject) flagBits.push(`rejected: ${flags.structural_reject}`);
+  if (flagBits.length) rows.push(`<div class="ins-kv"><span>flags</span><span>${esc(flagBits.join(" · "))}</span></div>`);
+  if ((e.anomalies || []).length) {
+    rows.push(`<div class="ins-kv"><span>anomalies</span><span class="text-err">${esc(e.anomalies.join(", "))}</span></div>`);
+  }
+  const scales = Object.entries(e.scales || {});
+  const scaleHtml = scales.length
+    ? `<table class="ins-scale-tbl"><thead><tr><th>sidecar</th><th>shape</th><th>dtype</th><th>stats</th></tr></thead><tbody>` +
+      scales.map(([name, s]) =>
+        `<tr><td>${esc(name)}</td><td>${esc((s.shape || []).join("×") || "()")}</td>` +
+        `<td>${esc(s.dtype || "")}</td><td>${esc(_statLine(s.stats))}</td></tr>`
+      ).join("") + `</tbody></table>`
+    : `<div class="muted-sm">no scale sidecars</div>`;
+  const cq = e.comfy_quant
+    ? `<details class="drawer"><summary>comfy_quant JSON</summary><div class="drawer-body"><pre class="ins-json">${esc(JSON.stringify(e.comfy_quant, null, 2))}</pre></div></details>`
+    : "";
+  const met = metricForLayer(L.name, i);
+  const metHtml = met ? _detailMetrics(met) : "";
+  return `<div class="ins-det-col">${head}${rows.join("")}${metHtml}<div class="ins-det-sub">scales</div>${scaleHtml}${cq}</div>`;
+}
+
+export function openDetail(layerName) {
+  const res = state.inspector.result;
+  if (!res || !Array.isArray(res.layers)) return;
+  const L = res.layers.find((x) => x.name === layerName);
+  if (!L) return;
+  state.inspector.selected = layerName;
+  const card = $("insDetailCard");
+  $("insDetailTitle").textContent = layerName;
+  $("insDetailBody").innerHTML = `<div class="ins-detail-grid">` +
+    res.models.map((m, i) => _detailModel(m, i, L)).join("") + `</div>`;
+  card.classList.remove("hidden");
+  if (card.scrollIntoView) card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+export function initInspector() {
+  const on = (id, ev, fn) => {
+    const el = $(id);
+    if (el) el.addEventListener(ev, fn);
+  };
+  on("insRefFilter", "input", renderInspectorModels);
+  on("insModelFilter", "input", renderInspectorModels);
+  on("insRef", "change", () => {
+    state.inspector.ref = $("insRef").value || "";
+    state.inspector.candidates = state.inspector.candidates.filter((p) => p !== state.inspector.ref);
+    renderInspectorModels();
+    refreshInspector();
+  });
+  on("insRefreshModels", "click", () => hooks.loadModels({ refresh: true }));
+  on("insAllTensors", "change", () => {
+    state.inspector.allTensors = Boolean($("insAllTensors").checked);
+    refreshInspector();
+  });
+  on("insFilter", "input", renderInspectorTree);
+  on("insLinearOnly", "change", renderInspectorTree);
+  on("insDiffOnly", "change", renderInspectorTree);
+  on("insAnomaliesOnly", "change", renderInspectorTree);
+  on("insSort", "change", renderInspectorTree);
+  on("insExpandBtn", "click", () => {
+    const res = state.inspector.result;
+    if (!res || !res.layers) return;
+    for (const L of res.layers) {
+      const parts = L.name.split(".");
+      let pref = "";
+      for (let i = 0; i < parts.length - 1; i++) {
+        pref = pref ? `${pref}.${parts[i]}` : parts[i];
+        _openPaths.add(pref);
+      }
+    }
+    renderInspectorTree();
+  });
+  on("insCollapseBtn", "click", () => {
+    _openPaths.clear();
+    _openPaths.add("\0collapsed");
+    renderInspectorTree();
+  });
+  on("insDetailClose", "click", () => {
+    $("insDetailCard").classList.add("hidden");
+    state.inspector.selected = null;
+  });
+  const tree = $("insTree");
+  if (tree) {
+    tree.addEventListener("click", (ev) => {
+      const leaf = ev.target.closest("[data-ins-layer]");
+      if (leaf) {
+        openDetail(leaf.dataset.insLayer);
+        return;
+      }
+      const grp = ev.target.closest("[data-ins-toggle]");
+      if (grp) {
+        const pref = grp.dataset.insToggle;
+        if (_openPaths.has(pref)) _openPaths.delete(pref);
+        else _openPaths.add(pref);
+        renderInspectorTree();
+      }
+    });
+  }
+  renderInspectorModels();
+}

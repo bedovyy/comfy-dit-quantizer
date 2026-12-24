@@ -115,6 +115,46 @@ def inspect_model_layers(cfg: BridgeConfig, model_val: str, config: str | None =
     }
 
 
+def compare_model_metadata(
+    cfg: BridgeConfig,
+    ref_model: str | None,
+    models: list[str],
+    *,
+    all_tensors: bool = False,
+) -> dict[str, Any]:
+    """Phase 1 (zero-torch) inspect + compare of checkpoints; delegates to tools/inspect_models.py.
+
+    Model values are resolved under the configured model roots (same as
+    `/api/model/layers`), so absolute paths, save-dir-relative paths and plain
+    names from `/api/files?kind=models` all work.
+    """
+    ref_val = str(ref_model or "").strip()
+    ckpt_vals = [str(m or "").strip() for m in (models or []) if str(m or "").strip()]
+    if not ref_val and not ckpt_vals:
+        return {"ok": False, "error": "select at least one model"}
+    ref_path: str | None = None
+    if ref_val:
+        p = resolve_model_path(cfg, ref_val)
+        if p is None or not p.is_file():
+            return {"ok": False, "error": f"reference model not found: {ref_val}"}
+        ref_path = str(p)
+    paths: list[str] = []
+    for val in ckpt_vals:
+        p = resolve_model_path(cfg, val)
+        if p is None or not p.is_file():
+            return {"ok": False, "error": f"model file not found: {val}"}
+        paths.append(str(p))
+    root_str = str(cfg.repo_root)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    from tools import inspect_models
+
+    try:
+        return inspect_models.compare_checkpoints(ref_path, paths, all_tensors=bool(all_tensors))
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def _read_hessian_manifest(path: Path) -> dict[str, Any]:
     """Read the `ditquant` JSON manifest inside a Hessian bundle (stdlib-only, zero torch)."""
     header = _read_safetensors_header(path)

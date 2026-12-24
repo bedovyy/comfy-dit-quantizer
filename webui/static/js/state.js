@@ -28,6 +28,14 @@ export const state = {
   cmpModelHints: null,
   cmpRightTab: "editor",
   cmpSpecMode: "gui",  // "gui" | "raw"
+  inspector: {
+    ref: "",
+    candidates: [],   // array of model paths (1..N)
+    result: null,     // last /api/model-compare/inspect response
+    selected: null,   // layer name shown in the detail drawer
+    metrics: null,    // Phase 2: {byLayer, byModel} merged weight-analysis results
+    allTensors: false,
+  },
   sampleSpec: null,
   sampleDirty: false,
   sampleParseErr: null,
