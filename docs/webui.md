@@ -17,6 +17,7 @@ Open `http://127.0.0.1:8765` in your browser. If `--comfyui` is omitted, `COMFYU
 | `--port` | `8765` | HTTP port |
 | `--comfyui DIR` | `$COMFYUI_PATH` | ComfyUI checkout root (overrides `COMFYUI_PATH` if both are set) |
 | `--models-dir DIR` | auto from ComfyUI | Root folder for diffusion checkpoints (falls back to `./models`) |
+| `--user-dir DIR` | `$DITQUANT_USER_DIR` or `<repo>/user` | User-owned `configs/`, `prompts/`, and `samples/` (Git-ignored; WebUI saves here) |
 | `--work-dir DIR` | `<repo>/output` | Base directory for `results/`, `hessians/`, and `compare_cache/` |
 | `--results-dir DIR` | `<work-dir>/results` | Where comparison JSON results are stored |
 | `--hessians-dir DIR` | `<work-dir>/hessians` | Where Hessian calibration bundles are cached and reused |
@@ -30,17 +31,17 @@ Open `http://127.0.0.1:8765` in your browser. If `--comfyui` is omitted, `COMFYU
 
 ## Quantize Workflow
 
-1. **Config (`configs/`)**: Choose a preset and edit it in the **Config Editor** tab (GUI mode or Raw YAML/JSON). Changes can be saved, saved under a new name, or validated before running.
+1. **Config (`User` / `Presets`)**: Built-in presets in `configs/` are read-only so `git pull` never conflicts. Editing a preset and clicking **Save to user/** (or **Save As**) copies it under `user/configs/`; user files can be renamed or deleted directly from the toolbar. Switch between **GUI** and **Raw** modes via the segmented toggle.
 2. **Layer Tree**: Toggle **Layers** in the Config Editor toolbar to inspect the selected checkpoint's safetensors structure with live policy colors and mixed gradients. Click `+` on any node to insert a matching rule; inline `/regex/` patterns (e.g. `/.*mlp.*[0-9]/`) are supported alongside substrings.
 3. **Checkpoint & Output**: Pick one source checkpoint. Leaving the output path blank uses an auto-generated filename under the save directory; existing files trigger an overwrite confirmation modal.
-4. **Calibration Set (`prompts/`)**: Select a prompt preset, click **Edit Prompts →** to modify prompts in place, and check the live **Hessian cache hit/miss** status (exact, cumulative, or partial overlap).
+4. **Calibration Set (`User` / `Presets`)**: Select a prompt preset, click **Edit Prompts →** to modify prompts (Copy-on-Write into `user/prompts/`, with Rename/Delete for user files), and check the live **Hessian cache hit/miss** status (exact, cumulative, or partial overlap).
 5. **Run & Telemetry**: Pre-flight checks highlight missing fields or incompatible options before launching. **Run Quantize** streams live progress, elapsed time, and ETA, and offers a one-click handoff to **Compare** when finished.
 
 ## Compare Workflow
 
 1. **Models**: Select one **Reference** model (typically BF16) and click candidate models to add/remove them.
-2. **Sample Spec (`samples/`)**: Choose a model-agnostic sample preset and edit prompts/defaults in GUI or Raw JSON mode. Control sample count via **Max samples** (`8`, `16`, `32`, `64`, or custom integer) and **Order** (`sequential`, `random`, or per-sample checkboxes in **custom** mode). Active samples are highlighted in green.
-3. **CLIP / VAE**: Set CLIP, CLIP type, and VAE overrides (or leave blank to inherit from quantized checkpoint metadata). Click `?` for common recipes.
+2. **Sample Spec (`User` / `Presets`)**: Choose a model-agnostic sample preset and edit prompts/defaults in GUI or Raw JSON mode (Copy-on-Write into `user/samples/`, with Rename/Delete for user files). Control sample count via **Max samples** (`8`, `16`, `32`, `64`, or custom integer) and **Order** (`sequential`, `random`, or per-sample checkboxes in **custom** mode). Active samples are highlighted in green.
+3. **Runtime (CLIP / VAE & Sampling)**: Set CLIP, CLIP type, VAE, and optional sampling overrides (`Steps`, `CFG`, `Width`, `Height`, `Sampler`, `Scheduler` — leave blank to use Spec defaults, persisted in browser storage). When a candidate checkpoint embeds calibration metadata, CLIP/VAE auto-fill blank slots and sampling hints appear with a one-click **Apply** button. Click `?` for common CLIP/VAE recipes.
 4. **Shared Cache**: Enabled by default (`output/compare_cache`), skipping diffusion sampling and VAE decoding whenever identical checkpoints, prompts, and VAEs are already cached.
 
 ## Results & Visual A/B Viewer

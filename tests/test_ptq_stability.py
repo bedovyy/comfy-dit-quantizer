@@ -1,4 +1,4 @@
-"""Tests for P0 (FP32 rotation/return + Triton race fix) and P1 (force_forward, alias bundles, Cholesky cache, Freivalds)."""
+"""Tests for FP32 rotation/return precision, Triton determinism, force_forward refcounting, alias bundles, Cholesky cache, and Freivalds FP64 fallback."""
 from __future__ import annotations
 
 import pytest
@@ -22,7 +22,7 @@ class _Wrap:
 # -- P0-a: FP32 rotation & return without BF16 round-trip ----------------------
 
 
-def test_p0_fp32_rotation_and_orig_dtype_preserved():
+def test_fp32_rotation_and_orig_dtype_preserved():
     g = torch.Generator().manual_seed(7)
     w_bf16 = (torch.randn(64, 256, generator=g) * 0.05).bfloat16()
     X = torch.randn(256, 256, generator=g) * 0.1
@@ -53,7 +53,7 @@ def test_p0_fp32_rotation_and_orig_dtype_preserved():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not kernels.triton_available("cuda"), reason="needs CUDA + Triton")
-def test_p0_triton_ptq_block_is_bit_deterministic():
+def test_triton_ptq_block_is_bit_deterministic():
     torch.manual_seed(0)
     dev = torch.device("cuda")
     w = torch.randn(256, 512, device=dev, dtype=torch.float32) * 0.05
@@ -90,7 +90,7 @@ def test_p0_triton_ptq_block_is_bit_deterministic():
 # -- P1-a: comfy_force_forward ref-counted hook safety -------------------------
 
 
-def test_p1_force_forward_refcounted_across_overlapping_hooks():
+def test_force_forward_refcounted_across_overlapping_hooks():
     class _Model(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -133,7 +133,7 @@ def test_p1_force_forward_refcounted_across_overlapping_hooks():
 # -- P1-b: Alias-deduped bundles & Phase 1 Cholesky cache ----------------------
 
 
-def test_p1_bundle_alias_dedup_and_phase1_cholesky_cache(tmp_path, monkeypatch):
+def test_bundle_alias_dedup_and_cholesky_cache(tmp_path, monkeypatch):
     class _Block(torch.nn.Module):
         def __init__(self, k=256):
             super().__init__()
@@ -210,7 +210,7 @@ def test_p1_bundle_alias_dedup_and_phase1_cholesky_cache(tmp_path, monkeypatch):
             assert torch.equal(outs_cached[layer]._qdata, uncached._qdata)
 
 
-def test_p1_sum_bundles_and_merge_preserve_and_split_aliases(tmp_path):
+def test_sum_bundles_and_merge_preserve_and_split_aliases(tmp_path):
     # Bundle 1 & 2 both alias a -> b; sum should preserve shared storage.
     v1 = torch.arange(1, 11, dtype=torch.float32)
     v2 = torch.arange(11, 21, dtype=torch.float32)
@@ -238,7 +238,7 @@ def test_p1_sum_bundles_and_merge_preserve_and_split_aliases(tmp_path):
 # -- P1-c: Freivalds Cholesky residual verification ----------------------------
 
 
-def test_p1_freivalds_rejects_bad_factor_and_triggers_fp64_fallback(monkeypatch):
+def test_freivalds_rejects_bad_factor_and_triggers_fp64_fallback(monkeypatch):
     g = torch.Generator().manual_seed(11)
     X = torch.randn(64, 32, generator=g)
     H = (X.T @ X).float()

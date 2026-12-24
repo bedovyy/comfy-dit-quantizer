@@ -20,6 +20,7 @@ from .env import (
     count_prompts,
     effective_hessians_dir,
     effective_save_dir,
+    effective_user_dir,
     effective_compare_cache_dir,
     get_schema,
     resolve_config,
@@ -72,7 +73,12 @@ def dump_config_text(raw: dict, fmt: str = "yaml") -> str:
 
 
 def inspect_config_text(
-    repo_root: Path, text: str, suffix: str = ".yaml", *, config_path: Path | None = None
+    repo_root: Path,
+    text: str,
+    suffix: str = ".yaml",
+    *,
+    config_path: Path | None = None,
+    user_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Extract effective config metadata, defaults & fast schema warnings for UI."""
     schema = get_schema(repo_root)
@@ -178,7 +184,13 @@ def inspect_config_text(
     clip_block = cal_raw.get("clip") if isinstance(cal_raw.get("clip"), dict) else None
     needs_hessian = any(a != "rtn" for a in rule_algos)
     max_p = eff.get("max_prompts") if isinstance(eff.get("max_prompts"), int) else None
-    p_count = count_prompts(repo_root, eff.get("prompts"), config_path=config_path, max_prompts=max_p)
+    p_count = count_prompts(
+        repo_root,
+        eff.get("prompts"),
+        config_path=config_path,
+        max_prompts=max_p,
+        user_dir=user_dir,
+    )
     return {
         "ok": True,
         "parse_error": None,
@@ -573,6 +585,8 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
         ("width", "--width"),
         ("height", "--height"),
         ("cfg", "--cfg"),
+        ("sampler", "--sampler"),
+        ("scheduler", "--scheduler"),
         ("seed", "--seed"),
     ):
         if isinstance(selected_samples, list) and selected_samples and key in ("max_samples", "sample_order"):
@@ -721,11 +735,13 @@ def normalize_progress(raw: dict) -> dict[str, Any]:
     }
 
 
-def subprocess_env() -> dict[str, str]:
+def subprocess_env(cfg: BridgeConfig | None = None) -> dict[str, str]:
     """Environment for CLI subprocesses: unbuffered output + structured JSON progress."""
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     env["DITQUANT_PROGRESS_JSON"] = "1"
+    if cfg is not None:
+        env["DITQUANT_USER_DIR"] = str(effective_user_dir(cfg))
     return env
 
 

@@ -4,8 +4,8 @@
  */
 import { api } from "../api.js";
 import {
-  $, appendLog, esc, fillNamedFileSelect, fillSelectOptions, fix, hooks, isNil,
-  renderPreflight, state,
+  $, appendLog, esc, fillGroupedAssetSelect, fillNamedFileSelect, fix, hooks, isNil,
+  isUserAsset, renderPreflight, state, stripUserPrefix,
 } from "./state.js";
 import {
   confirmOverwrite, confirmUnsavedAction, openHessianModal, showErrorModal,
@@ -53,29 +53,50 @@ export function countPromptLines(text) {
 
 export function resolveSelectedPromptName() {
   const raw = (state.cfgObj && state.cfgObj.calibration && state.cfgObj.calibration.prompts) || "";
-  const trimmed = String(raw).trim();
+  const trimmed = String(raw).trim().replace(/\\/g, "/");
   if (!trimmed) {
     const def = state.prompts.find((p) => p.name === "default-64.txt") || state.prompts[0];
     return def ? def.name : "default-64.txt";
   }
-  const stripped = trimmed.replace(/^prompts\//, "");
-  const match = state.prompts.find((p) => p.name === stripped || p.path === trimmed);
-  return match ? match.name : trimmed;
+  let norm = trimmed;
+  if (norm.startsWith("user/prompts/")) norm = "user/" + norm.slice("user/prompts/".length);
+  else if (norm.startsWith("prompts/")) norm = norm.slice("prompts/".length);
+  const match = state.prompts.find((p) => p.name === norm || p.path === trimmed);
+  return match ? match.name : norm;
+}
+
+function updatePromptActionButtons() {
+  const cur = state.activePromptFile || $("qPromptPreset").value || "";
+  const isUser = isUserAsset(cur);
+  const saveBtn = $("savePrompt");
+  if (saveBtn) {
+    saveBtn.textContent = isUser ? "Save" : "Save to user/";
+    saveBtn.title = isUser
+      ? "Save changes to this user prompt file"
+      : "Copy-on-write: saves a copy under user/prompts/ without modifying the built-in preset";
+  }
+  if ($("renamePrompt")) {
+    $("renamePrompt").disabled = !isUser;
+    $("renamePrompt").title = isUser ? "Rename this user prompt file" : "Built-in presets are read-only";
+  }
+  if ($("deletePrompt")) {
+    $("deletePrompt").disabled = !isUser;
+    $("deletePrompt").title = isUser ? "Delete this user prompt file" : "Built-in presets are read-only";
+  }
 }
 
 export function renderPromptPresetSelect() {
   const sel = $("qPromptPreset");
   const cur = resolveSelectedPromptName();
-  sel.innerHTML = "";
-  const seen = new Set();
-  for (const p of state.prompts || []) {
-    seen.add(p.name);
-    const o = document.createElement("option");
-    o.value = p.name;
-    const tag = p.name === "default-64.txt" ? " · default" : "";
-    o.textContent = `${p.name} (${p.count}${tag})`;
-    sel.appendChild(o);
-  }
+  fillGroupedAssetSelect(sel, state.prompts || [], {
+    preserveValue: false,
+    labelFn: (val, p) => {
+      const base = stripUserPrefix(val);
+      const tag = val === "default-64.txt" ? " · default" : "";
+      return `${base} (${p.count}${tag})`;
+    },
+  });
+  const seen = new Set([...sel.options].map((o) => o.value));
   if (cur && !seen.has(cur)) {
     const custom = document.createElement("option");
     custom.value = cur;
@@ -85,20 +106,24 @@ export function renderPromptPresetSelect() {
   if (cur) sel.value = cur;
   const item = state.prompts.find((p) => p.name === sel.value);
   $("qPromptMeta").textContent = item
-    ? `${item.count} prompts${item.name === "default-64.txt" ? " (default)" : ""}`
+    ? `${item.count} prompts${item.name === "default-64.txt" ? " (default)" : (isUserAsset(item.name) ? " · user" : "")}`
     : "custom file";
   const ro = $("cfgPromptsReadout");
   if (ro) ro.textContent = sel.value || "default-64.txt";
+  updatePromptActionButtons();
 }
 
 export async function loadPromptPreset(name) {
   if (!name) return;
-  const clean = String(name).replace(/^prompts\//, "");
+  let clean = String(name).replace(/\\/g, "/");
+  if (clean.startsWith("user/prompts/")) clean = "user/" + clean.slice("user/prompts/".length);
+  else if (clean.startsWith("prompts/")) clean = clean.slice("prompts/".length);
   state.activePromptFile = clean;
   $("promptFilePill").textContent = clean;
-  const isPreset = state.prompts.some((p) => p.name === clean);
-  if (!isPreset) {
-    $("promptText").value = `# External prompt file: ${name}\n# Edit on disk or click Save As to create a preset under prompts/.`;
+  updatePromptActionButtons();
+  const isKnown = state.prompts.some((p) => p.name === clean);
+  if (!isKnown) {
+    $("promptText").value = `# External prompt file: ${name}\n# Edit on disk or click Save As to create a copy under user/prompts/.`;
     state.promptDirty = false;
     $("promptDirtyHint").textContent = "";
     $("promptCountPill").textContent = "ext";
@@ -148,6 +173,27 @@ function scheduleInspect() {
   );
 }
 
+function updatePromptCountDisplays() {
+  const s = effectiveQuantizeState();
+  const pCount = (s.info && s.info.prompt_count) || (state.env && state.env.default_prompt_count);
+  const maxP = s.effCal && s.effCal.max_prompts;
+  const pbEl = $("cfgPerBlock");
+  if (pbEl) {
+    if (pCount) {
+      pbEl.placeholder = maxP ? `auto (all=${pCount}, max=${maxP})` : `auto (all=${pCount})`;
+    } else {
+      pbEl.placeholder = "auto (all)";
+    }
+  }
+  const ro = $("cfgPromptsReadout");
+  if (ro) ro.textContent = resolveSelectedPromptName();
+  const sumEl = $("cfgSamplingSummary");
+  if (sumEl && s.effCal) {
+    const pStr = pCount ? (maxP ? ` · ${pCount} prompts (max ${maxP})` : ` · ${pCount} prompts`) : "";
+    sumEl.textContent = `${s.effCal.steps} steps · ${s.effCal.resolution}px · cfg ${s.effCal.cfg}${pStr}`;
+  }
+}
+
 export async function inspectConfigText(name, text, { syncGui = false } = {}) {
   try {
     state.cfgInfo = await api.inspectConfig({ name, text });
@@ -159,6 +205,8 @@ export async function inspectConfigText(name, text, { syncGui = false } = {}) {
       ? JSON.parse(JSON.stringify(state.cfgInfo.raw))
       : null;
     renderConfigGui();
+  } else {
+    updatePromptCountDisplays();
   }
   renderConfigBadges();
   updateQuantizeUI();
@@ -196,6 +244,8 @@ export function showConfigEditorMode(mode) {
   const apply = () => {
     $("cfgModeGui").classList.toggle("active-toggle", state.qCfgMode === "gui");
     $("cfgModeRaw").classList.toggle("active-toggle", state.qCfgMode === "raw");
+    $("cfgModeGui").setAttribute("aria-checked", String(state.qCfgMode === "gui"));
+    $("cfgModeRaw").setAttribute("aria-checked", String(state.qCfgMode === "raw"));
     $("qCfgGui").classList.toggle("hidden", state.qCfgMode !== "gui");
     $("qCfgRaw").classList.toggle("hidden", state.qCfgMode !== "raw");
     syncLayerPaneVisibility();
@@ -204,6 +254,26 @@ export function showConfigEditorMode(mode) {
     flushConfigDump().then(apply);
   } else {
     apply();
+  }
+}
+
+function updateConfigActionButtons() {
+  const cur = $("config").value || "";
+  const isUser = isUserAsset(cur);
+  const saveBtn = $("saveCfg");
+  if (saveBtn) {
+    saveBtn.textContent = isUser ? "Save" : "Save to user/";
+    saveBtn.title = isUser
+      ? "Save changes to this user config"
+      : "Copy-on-write: saves a copy under user/configs/ without modifying the built-in preset";
+  }
+  if ($("renameCfg")) {
+    $("renameCfg").disabled = !isUser;
+    $("renameCfg").title = isUser ? "Rename this user config" : "Built-in presets are read-only";
+  }
+  if ($("deleteCfg")) {
+    $("deleteCfg").disabled = !isUser;
+    $("deleteCfg").title = isUser ? "Delete this user config" : "Built-in presets are read-only";
   }
 }
 
@@ -439,9 +509,6 @@ export function renderConfigGui() {
     fillNamedFileSelect($("cfgClipType"), (schema.clip_types || []), (cal.clip && cal.clip.type) || "", "(auto / default)");
     fillNamedFileSelect($("cfgVaePath"), state.vaes, cal.vae && cal.vae.path ? cal.vae.path : "", "(none)");
 
-    const pCount = (s.info && s.info.prompt_count) || (state.env && state.env.default_prompt_count);
-    $("cfgPerBlock").placeholder = pCount ? `auto (all=${pCount})` : "auto (all)";
-
     $("cfgCalMode").value = s.effMode;
     $("cfgComputeDtype").value = s.effCal.compute_dtype || "auto";
     $("cfgHessianDir").value = s.effCal.hessian_dir || "";
@@ -468,9 +535,7 @@ export function renderConfigGui() {
     $("cfgMaxPrompts").value = s.effCal.max_prompts ?? "";
     $("cfgMaxRamGb").value = s.effCal.max_ram_gb ?? "";
     $("cfgNegative").value = s.effCal.negative ?? "";
-    const ro = $("cfgPromptsReadout");
-    if (ro) ro.textContent = resolveSelectedPromptName();
-    $("cfgSamplingSummary").textContent = `${s.effCal.steps} steps · ${s.effCal.resolution}px · cfg ${s.effCal.cfg}` + (pCount ? ` · ${pCount} prompts` : "");
+    updatePromptCountDisplays();
 
     for (const id of [
       "cfgCalMode", "cfgComputeDtype", "cfgHessianDir", "cfgHessianDtype", "cfgGroups",
@@ -619,11 +684,7 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       setCal("max_prompts", optInt("cfgMaxPrompts"), null);
       setCal("max_ram_gb", optFloat("cfgMaxRamGb"), defs.max_ram_gb ?? 8);
       setCal("negative", $("cfgNegative").value, defs.negative ?? "");
-      const sNext = effectiveQuantizeState();
-      const pCount = (sNext.info && sNext.info.prompt_count) || (state.env && state.env.default_prompt_count);
-      $("cfgSamplingSummary").textContent =
-        `${sNext.effCal.steps} steps · ${sNext.effCal.resolution}px · cfg ${sNext.effCal.cfg}` +
-        (pCount ? ` · ${pCount} prompts` : "");
+      updatePromptCountDisplays();
     }
     if (!Object.keys(cal).length) delete raw.calibration;
   }
@@ -850,6 +911,8 @@ export function updateQuantizeUI() {
   else $("dstAutoHint").textContent = "custom path";
 
   const selectedSrcs = state.qSelectedModel ? [state.qSelectedModel] : [];
+  updateConfigActionButtons();
+  updatePromptActionButtons();
   runQuantizePreflight(s, selectedSrcs);
   scheduleQuantizePreview();
   scheduleHessianHitCheck();
@@ -875,23 +938,36 @@ async function resolveUnsavedQuantizeInputs() {
 
   if (choice === "save") {
     try {
+      let tempCfgText = null;
+      if (promptDirty) {
+        const target = state.activePromptFile || "default-64.txt";
+        const pres = await api.savePrompt(target, $("promptText").value);
+        state.promptDirty = false;
+        $("promptDirtyHint").textContent = "saved";
+        state.prompts = await api.listFiles("prompts");
+        state.activePromptFile = pres.name;
+        $("promptFilePill").textContent = pres.name;
+        if (state.cfgObj && pres.name !== target) {
+          if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") state.cfgObj.calibration = {};
+          state.cfgObj.calibration.prompts = pres.path;
+          state.cfgDumpPending = true;
+          await flushConfigDump();
+          if (!cfgDirty) tempCfgText = $("configText").value;
+        }
+        renderPromptPresetSelect();
+        appendLog("quantize", `saved ${pres.path} (${pres.count} prompts)`, "ok");
+      }
       if (cfgDirty) {
         const res = await api.saveConfig($("config").value, $("configText").value);
         state.cfgDirty = false;
         $("cfgDirtyHint").textContent = "saved";
+        const configs = await api.listFiles("config");
+        fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
+        $("config").value = res.name;
         appendLog("quantize", `saved ${res.path}`, "ok");
-        await inspectConfigText($("config").value, $("configText").value, { syncGui: false });
+        await inspectConfigText(res.name, $("configText").value, { syncGui: false });
       }
-      if (promptDirty) {
-        const target = state.activePromptFile || "default-64.txt";
-        const res = await api.savePrompt(target, $("promptText").value);
-        state.promptDirty = false;
-        $("promptDirtyHint").textContent = "saved";
-        state.prompts = await api.listFiles("prompts");
-        renderPromptPresetSelect();
-        appendLog("quantize", `saved ${res.path} (${res.count} prompts)`, "ok");
-      }
-      return { proceed: true, tempConfigText: null, tempPromptText: null };
+      return { proceed: true, tempConfigText: tempCfgText, tempPromptText: null };
     } catch (err) {
       showErrorModal({ title: "Save failed", errors: [err.message] });
       return { proceed: false, tempConfigText: null, tempPromptText: null };
@@ -1050,21 +1126,23 @@ export function initQuantize({ onHandoffToCompare }) {
       const res = await api.saveConfig($("config").value, $("configText").value);
       state.cfgDirty = false;
       $("cfgDirtyHint").textContent = "saved";
+      const configs = await api.listFiles("config");
+      fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
+      $("config").value = res.name;
       appendLog("quantize", `saved ${res.path}`, "ok");
       if (res.folders_changed) await hooks.loadModels();
-      await inspectConfigText($("config").value, $("configText").value, { syncGui: true });
+      await inspectConfigText(res.name, $("configText").value, { syncGui: true });
     } catch (err) {
       showErrorModal({ title: "Save config failed", errors: [err.message] });
     } finally {
       saveBtn.disabled = false;
-      saveBtn.textContent = "Save";
       updateQuantizeUI();
     }
   });
   $("saveAsCfg").addEventListener("click", async () => {
     await flushConfigDump();
-    const suggested = $("config").value || "custom.yaml";
-    const name = window.prompt("Save config under configs/ as (.yaml / .json):", suggested);
+    const suggested = stripUserPrefix($("config").value || "custom.yaml");
+    const name = window.prompt("Save config under user/configs/ as (.yaml / .json):", suggested);
     if (!name) return;
     const btn = $("saveAsCfg");
     btn.disabled = true;
@@ -1074,7 +1152,7 @@ export function initQuantize({ onHandoffToCompare }) {
       state.cfgDirty = false;
       $("cfgDirtyHint").textContent = "saved";
       const configs = await api.listFiles("config");
-      fillSelectOptions($("config"), configs, { preserveValue: false });
+      fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
       $("config").value = res.name;
       appendLog("quantize", `saved ${res.path}`, "ok");
       if (res.folders_changed) await hooks.loadModels();
@@ -1085,6 +1163,38 @@ export function initQuantize({ onHandoffToCompare }) {
       btn.disabled = false;
       btn.textContent = "Save As";
       updateQuantizeUI();
+    }
+  });
+  $("renameCfg").addEventListener("click", async () => {
+    const cur = $("config").value;
+    if (!isUserAsset(cur)) return;
+    const next = window.prompt("Rename user config to (.yaml / .json):", stripUserPrefix(cur));
+    if (!next || next.trim() === stripUserPrefix(cur)) return;
+    try {
+      const res = await api.renameUserFile("config", cur, next.trim());
+      const configs = await api.listFiles("config");
+      fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
+      $("config").value = res.name;
+      appendLog("quantize", `renamed ${res.old_name} -> ${res.name}`, "ok");
+      await loadConfig(res.name);
+    } catch (err) {
+      showErrorModal({ title: "Rename config failed", errors: [err.message] });
+    }
+  });
+  $("deleteCfg").addEventListener("click", async () => {
+    const cur = $("config").value;
+    if (!isUserAsset(cur)) return;
+    if (!window.confirm(`Delete user config '${cur}'?`)) return;
+    try {
+      await api.deleteUserFile("config", cur);
+      const configs = await api.listFiles("config");
+      fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
+      const fallback = stripUserPrefix(cur);
+      $("config").value = configs.includes(fallback) ? fallback : (configs[0] || "");
+      appendLog("quantize", `deleted ${cur}`, "ok");
+      await loadConfig($("config").value);
+    } catch (err) {
+      showErrorModal({ title: "Delete config failed", errors: [err.message] });
     }
   });
 
@@ -1126,8 +1236,8 @@ export function initQuantize({ onHandoffToCompare }) {
       if (picked === "default-64.txt" || !picked) {
         delete state.cfgObj.calibration.prompts;
       } else {
-        const isKnown = state.prompts.some((p) => p.name === picked);
-        state.cfgObj.calibration.prompts = isKnown ? `prompts/${picked}` : picked;
+        const found = state.prompts.find((p) => p.name === picked);
+        state.cfgObj.calibration.prompts = found ? found.path : picked;
       }
       commitCfgGuiChange({ rerenderGui: false });
     }
@@ -1152,6 +1262,13 @@ export function initQuantize({ onHandoffToCompare }) {
       state.promptDirty = false;
       $("promptDirtyHint").textContent = "saved";
       state.prompts = await api.listFiles("prompts");
+      state.activePromptFile = res.name;
+      $("promptFilePill").textContent = res.name;
+      if (state.cfgObj) {
+        if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") state.cfgObj.calibration = {};
+        state.cfgObj.calibration.prompts = res.path;
+        commitCfgGuiChange({ rerenderGui: false });
+      }
       renderPromptPresetSelect();
       appendLog("quantize", `saved ${res.path} (${res.count} prompts)`, "ok");
       await inspectConfigText($("config").value, $("configText").value, { syncGui: false });
@@ -1160,8 +1277,8 @@ export function initQuantize({ onHandoffToCompare }) {
     }
   });
   $("saveAsPrompt").addEventListener("click", async () => {
-    const suggested = state.activePromptFile || "custom-64.txt";
-    const name = window.prompt("Save calibration prompt preset under prompts/ as (.txt):", suggested);
+    const suggested = stripUserPrefix(state.activePromptFile || "custom-64.txt");
+    const name = window.prompt("Save calibration prompt preset under user/prompts/ as (.txt):", suggested);
     if (!name) return;
     try {
       const res = await api.savePrompt(name.trim(), $("promptText").value);
@@ -1172,14 +1289,60 @@ export function initQuantize({ onHandoffToCompare }) {
       $("promptFilePill").textContent = res.name;
       if (state.cfgObj) {
         if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") state.cfgObj.calibration = {};
-        if (res.name === "default-64.txt") delete state.cfgObj.calibration.prompts;
-        else state.cfgObj.calibration.prompts = res.path;
+        state.cfgObj.calibration.prompts = res.path;
         commitCfgGuiChange({ rerenderGui: false });
       }
       renderPromptPresetSelect();
       appendLog("quantize", `saved ${res.path} (${res.count} prompts)`, "ok");
     } catch (err) {
       showErrorModal({ title: "Save As prompt preset failed", errors: [err.message] });
+    }
+  });
+  $("renamePrompt").addEventListener("click", async () => {
+    const cur = state.activePromptFile || "";
+    if (!isUserAsset(cur)) return;
+    const next = window.prompt("Rename user prompt file to (.txt):", stripUserPrefix(cur));
+    if (!next || next.trim() === stripUserPrefix(cur)) return;
+    try {
+      const res = await api.renameUserFile("prompts", cur, next.trim());
+      state.prompts = await api.listFiles("prompts");
+      state.activePromptFile = res.name;
+      $("promptFilePill").textContent = res.name;
+      if (state.cfgObj && state.cfgObj.calibration) {
+        state.cfgObj.calibration.prompts = res.path;
+        commitCfgGuiChange({ rerenderGui: false });
+      }
+      renderPromptPresetSelect();
+      appendLog("quantize", `renamed ${res.old_name} -> ${res.name}`, "ok");
+    } catch (err) {
+      showErrorModal({ title: "Rename prompt failed", errors: [err.message] });
+    }
+  });
+  $("deletePrompt").addEventListener("click", async () => {
+    const cur = state.activePromptFile || "";
+    if (!isUserAsset(cur)) return;
+    if (!window.confirm(`Delete user prompt file '${cur}'?`)) return;
+    try {
+      await api.deleteUserFile("prompts", cur);
+      state.prompts = await api.listFiles("prompts");
+      const fallback = stripUserPrefix(cur);
+      const nextName = state.prompts.some((p) => p.name === fallback)
+        ? fallback
+        : (state.prompts.find((p) => p.name === "default-64.txt")?.name || state.prompts[0]?.name || "");
+      if (state.cfgObj && state.cfgObj.calibration) {
+        if (!nextName || nextName === "default-64.txt") delete state.cfgObj.calibration.prompts;
+        else {
+          const item = state.prompts.find((p) => p.name === nextName);
+          state.cfgObj.calibration.prompts = item ? item.path : nextName;
+        }
+        commitCfgGuiChange({ rerenderGui: false });
+      }
+      renderPromptPresetSelect();
+      await loadPromptPreset(nextName);
+      appendLog("quantize", `deleted ${cur}`, "ok");
+      updateQuantizeUI();
+    } catch (err) {
+      showErrorModal({ title: "Delete prompt failed", errors: [err.message] });
     }
   });
 

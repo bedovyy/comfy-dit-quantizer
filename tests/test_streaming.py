@@ -1,4 +1,4 @@
-"""Phase 3 optimization tests: streaming safetensors I/O, cold reader, NativeCapture, DynamicVRAM."""
+"""Streaming I/O and memory tests: streaming safetensors writer, cold reader, NativeCapture, DynamicVRAM."""
 from __future__ import annotations
 
 import json

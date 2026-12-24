@@ -6,14 +6,7 @@ importing from `bridge` unchanged.
 """
 from __future__ import annotations
 
-from pathlib import Path
-import sys
-
-_WEBUI_DIR = Path(__file__).resolve().parent
-if str(_WEBUI_DIR) not in sys.path:
-    sys.path.insert(0, str(_WEBUI_DIR))
-
-from services.env import (  # noqa: E402, F401
+from .services.env import (  # noqa: F401
     MODEL_DIRS_DEFAULT,
     CLIP_DIRS_DEFAULT,
     VAE_DIRS_DEFAULT,
@@ -22,8 +15,16 @@ from services.env import (  # noqa: E402, F401
     _FALLBACK_AWQ_DEFAULTS,
     BridgeConfig,
     effective_save_dir,
+    effective_user_dir,
     effective_hessians_dir,
     effective_compare_cache_dir,
+    normalize_asset_kind,
+    strip_asset_prefix,
+    user_asset_dir,
+    preset_asset_dir,
+    save_user_asset,
+    rename_user_asset,
+    delete_user_asset,
     resolve_save_dir,
     validate_comfyui_checkout,
     resolve_comfyui_arg,
@@ -53,7 +54,7 @@ from services.env import (  # noqa: E402, F401
     count_prompts,
     list_model_items,
 )
-from services.config_cli import (  # noqa: E402, F401
+from .services.config_cli import (  # noqa: F401
     _parse_yaml_or_json,
     dump_config_text,
     inspect_config_text,
@@ -74,7 +75,7 @@ from services.config_cli import (  # noqa: E402, F401
     normalize_progress,
     subprocess_env,
 )
-from services.runs import (  # noqa: E402, F401
+from .services.runs import (  # noqa: F401
     _compare_cache_mod,
     _find_compare_json,
     _AUTO_RUN_RE,
@@ -87,7 +88,7 @@ from services.runs import (  # noqa: E402, F401
     list_compare_cache,
     delete_compare_cache,
 )
-from services.inspect import (  # noqa: E402, F401
+from .services.inspect import (  # noqa: F401
     _read_safetensors_header_cached,
     _read_safetensors_header,
     inspect_model_layers,

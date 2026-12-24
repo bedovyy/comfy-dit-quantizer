@@ -154,6 +154,7 @@ Everything else is a default that a rule can override:
 
 | default rule | keeps |
 |---|---|
+| `small-N` | very narrow linear layers (`out_features < 8`, launch-bound where quantized kernels lose) |
 | not inside a numbered block | output heads, patch embedders, top-level adapters, top-level token embeddings |
 | `denylist` | embedding tables (`embed`, `embed_tokens`, `word_embeddings`, `token_embedding`), rope and position tables, embedders, gate/router logits, timestep MLPs, `adaln`/`modulation` branches, norms |
 

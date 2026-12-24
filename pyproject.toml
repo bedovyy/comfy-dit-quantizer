@@ -23,6 +23,10 @@ dev = ["pytest>=8", "ruff>=0.6", "import-linter>=2"]
 ditquant = "ditquant.__main__:main"
 
 [tool.setuptools]
+# Checkout / editable-install (`pip install --no-build-isolation --no-deps -e .`) tool:
+# `tools/`, `webui/`, `configs/`, `prompts/`, and `samples/` live at the repo root and
+# are intentionally not copied into site-packages (to avoid colliding with top-level
+# packages in ComfyUI's venv and to keep user-editable presets/outputs in the checkout).
 packages = ["ditquant", "ditquant.ptq", "ditquant.ptq.algo", "ditquant.ptq.kernels", "ditquant.quant_type", "ditquant.scale"]
 
 [tool.setuptools.package-data]
@@ -60,18 +64,26 @@ name = "core does not import its consumers"
 type = "layers"
 layers = [
     "ditquant.cli",
-    "ditquant.pipeline",
+    "(ditquant.pipeline | ditquant.sequential)",
     "ditquant.memory",
     "ditquant.policy",
     "ditquant.checkpoint",
     "ditquant.metrics",
     "ditquant.source",
+    "ditquant.streaming",
     "ditquant.quant_type",
     "ditquant.scale",
+    "(ditquant.selection | ditquant.catalog | ditquant.cuda_env | ditquant.sample_input)",
 ]
+
+[[tool.importlinter.contracts]]
+name = "ptq internals do not reach into orchestration or CLI"
+type = "forbidden"
+source_modules = ["ditquant.ptq"]
+forbidden_modules = ["ditquant.pipeline", "ditquant.sequential", "ditquant.cli"]
 
 [[tool.importlinter.contracts]]
 name = "algorithms do not reach into the pipeline"
 type = "forbidden"
 source_modules = ["ditquant.ptq.algo"]
-forbidden_modules = ["ditquant.pipeline", "ditquant.cli", "ditquant.config"]
+forbidden_modules = ["ditquant.pipeline", "ditquant.sequential", "ditquant.cli", "ditquant.config"]

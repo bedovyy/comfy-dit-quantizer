@@ -31,9 +31,21 @@ def test_without_flags_the_spec_stands():
 
 
 def test_flags_retune_every_sample():
-    s = cl.apply_overrides(_samples(), _args(steps=4, cfg=1.0, sampler="dpmpp_2m", size=768))[0]
-    assert (s["steps"], s["cfg"], s["sampler"]) == (4, 1.0, "dpmpp_2m")
+    s = cl.apply_overrides(
+        _samples(), _args(steps=4, cfg=1.0, sampler="dpmpp_2m", scheduler="beta", size=768)
+    )[0]
+    assert (s["steps"], s["cfg"], s["sampler"], s["scheduler"]) == (4, 1.0, "dpmpp_2m", "beta")
     assert (s["width"], s["height"]) == (768, 768)
+
+
+def test_compare_cache_key_scheduler_compat():
+    from tools.compare_cache import sample_cache_key
+
+    base = {"prompt": "p", "negative": "", "seed": 0, "steps": 8, "cfg": 1.0, "sampler": "euler", "width": 512, "height": 512}
+    # Omitting scheduler and passing default "simple" must yield identical cache keys
+    assert sample_cache_key(base) == sample_cache_key({**base, "scheduler": "simple"})
+    # Non-default scheduler must isolate into a distinct cache key
+    assert sample_cache_key(base) != sample_cache_key({**base, "scheduler": "beta"})
 
 
 def test_a_leaking_prompt_set_is_reported(tmp_path, capsys):

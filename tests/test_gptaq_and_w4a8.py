@@ -1,4 +1,4 @@
-"""Tests for P2-a (W4A8 on-the-fly FP8 group scales) and P2-b-1 (Target-Shifted GPTAQ)."""
+"""Tests for W4A8 on-the-fly FP8 group scales and Target-Shifted GPTAQ."""
 from __future__ import annotations
 
 import types
@@ -37,7 +37,7 @@ def _hrel(w, wq, H):
 # ---- P2-a: W4A8 on-the-fly group s_rel + FP8 storage ----
 
 
-def test_p2a_pick_group_s_rel_handles_zero_and_large_groups_without_underflow():
+def test_pick_group_s_rel_handles_zero_and_large_groups_without_underflow():
     """All-zero rows/groups must yield 0 FP8 scale (no uint8 underflow or NaN)."""
     w = torch.randn(16, 4, 16) * 0.05
     w[0, :, :] = 0.0  # entire row zero
@@ -59,7 +59,7 @@ def test_p2a_pick_group_s_rel_handles_zero_and_large_groups_without_underflow():
 @pytest.mark.gpu
 @pytest.mark.parametrize("policy", ["w3a8_int8", "asym_w4a8_int8", "w5a8_int8", "w6a8_int8"])
 @pytest.mark.parametrize("algo_name", ["ldlq", "gptq", "gptaq"])
-def test_p2a_w4a8_stores_fp8_s_rel_and_beats_rtn(policy, algo_name):
+def test_w4a8_stores_fp8_s_rel_and_beats_rtn(policy, algo_name):
     if not torch.cuda.is_available():
         pytest.skip("needs cuda for comfy_kitchen")
     w, _x, _xt, H, dXXT = _correlated_case()
@@ -89,7 +89,7 @@ def test_p2a_w4a8_stores_fp8_s_rel_and_beats_rtn(policy, algo_name):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("algo_name", ["ldlq", "gptq"])
-def test_p2a_on_the_fly_refit_improves_over_frozen_s_rel(algo_name):
+def test_on_the_fly_refit_improves_over_frozen_s_rel(algo_name):
     """On-the-fly group s_rel refitting must lower H-weighted error vs static frozen s_rel."""
     if not torch.cuda.is_available():
         pytest.skip("needs cuda for comfy_kitchen")
@@ -124,7 +124,7 @@ def test_p2a_on_the_fly_refit_improves_over_frozen_s_rel(algo_name):
 @pytest.mark.gpu
 @pytest.mark.parametrize("policy", ["asym_w4a8_int8", "w6a8_int8"])
 @pytest.mark.parametrize("algo_name", ["ldlq", "gptq", "gptaq"])
-def test_p2a_triton_otfg_matches_pytorch_fallback(policy, algo_name, monkeypatch):
+def test_triton_otfg_matches_pytorch_fallback(policy, algo_name, monkeypatch):
     """Triton fused 16-col on-the-fly path matches PyTorch fallback."""
     if not torch.cuda.is_available():
         pytest.skip("needs cuda")
@@ -154,7 +154,7 @@ def test_p2a_triton_otfg_matches_pytorch_fallback(policy, algo_name, monkeypatch
 
 
 @pytest.mark.parametrize("shape", [(16, 48), (64, 32)])
-def test_p2b1_target_shift_matches_exact_normal_equation_both_shapes(shape):
+def test_target_shift_matches_exact_normal_equation_both_shapes(shape):
     """Both N < K (no [K,K] shift matrix) and N >= K match `W + alpha * W C H^-1`."""
     n, k = shape
     g = torch.Generator().manual_seed(42)
@@ -172,7 +172,7 @@ def test_p2b1_target_shift_matches_exact_normal_equation_both_shapes(shape):
     assert torch.allclose(w_star, expected, atol=1e-5, rtol=1e-5)
 
 
-def test_p2b1_target_shift_caps_only_exceeding_rows_and_honors_grid_step():
+def test_target_shift_caps_only_exceeding_rows_and_honors_grid_step():
     """Per-row L2 cap clamps exploding rows without crushing well-behaved rows."""
     g = torch.Generator().manual_seed(5)
     n, k = 8, 24
@@ -192,7 +192,7 @@ def test_p2b1_target_shift_caps_only_exceeding_rows_and_honors_grid_step():
     assert float(rms.max()) <= 0.5 * 0.02 + 1e-5
 
 
-def test_p2b1_gptaq_supports_actorder_and_lowers_asymmetric_error():
+def test_gptaq_supports_actorder_and_lowers_asymmetric_error():
     """Target-shifted GPTAQ works with `actorder=True` and lowers `||W_q X~ - W X||`."""
     g = torch.Generator().manual_seed(13)
     n, k, tokens = 48, 40, 1024

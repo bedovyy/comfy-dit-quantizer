@@ -19,7 +19,7 @@ python main.py compare \
     --json output/results/eval_res.json
 ```
 
-Sample presets under `samples/` are model-agnostic (no `clip`/`vae`). Pass `--clip`, `--clip-type`, and `--vae` on the command line — or omit them when comparing checkpoints built by this tool, whose metadata provides them automatically. JSON output also records file sizes (`size_bytes`) and GPU-synchronized steady-state timings (`s/img`, `it/s`).
+Sample presets under `samples/` are model-agnostic (no `clip`/`vae`). Pass `--clip`, `--clip-type`, and `--vae` on the command line — or omit them when comparing checkpoints built by this tool, whose metadata provides them automatically. Use `--steps`, `--cfg`, `--width`, `--height` (or `--size`), `--sampler`, and `--scheduler` to retune sampling parameters for any model or resolution without editing or duplicating `samples/*.json` (cache keys hash the resolved settings automatically). JSON output also records file sizes (`size_bytes`) and GPU-synchronized steady-state timings (`s/img`, `it/s`).
 
 Always prefer `--pixels final` over `--pixels none`: final-step decoded images are what actually matter, whereas trajectory means mix in early 60+ dB steps.
 

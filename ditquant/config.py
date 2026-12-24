@@ -195,6 +195,7 @@ class Config:
                 for r in self.rules
             ],
             "calibration": self.calibration,
+            "replace_names": dict(self.replace_names),
         }
 
 
@@ -511,7 +512,9 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
 
 
 def load(path: str | Path) -> Config:
-    path = Path(path)
+    from .sample_input import resolve_config_path, resolve_prompts_path
+
+    path = resolve_config_path(path)
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -530,24 +533,15 @@ def load(path: str | Path) -> Config:
     else:
         raise ConfigError(f"{path}: expected .yaml/.yml/.json")
     raw = raw or {}
-    # A prompt file named next to the config is meant to be found there, so a
-    # shipped config and its prompt set can travel together; otherwise check the
-    # repo's `prompts/` directory so configs work regardless of working directory.
+    # Resolve relative calibration.prompts next to the config first, then
+    # `user/prompts/` (or `$DITQUANT_USER_DIR/prompts/`), then repo `prompts/`.
     cal = raw.get("calibration") or {}
     prompts = cal.get("prompts")
     if prompts and not Path(prompts).expanduser().is_absolute():
-        p_rel = Path(str(prompts))
-        repo_root = Path(__file__).resolve().parent.parent
-        for cand in (
-            path.parent / p_rel,
-            repo_root / p_rel,
-            repo_root / "prompts" / p_rel,
-            repo_root / "prompts" / f"{p_rel}.txt",
-        ):
-            if cand.is_file():
-                cal["prompts"] = str(cand)
-                raw["calibration"] = cal
-                break
+        resolved = resolve_prompts_path(prompts, config_path=path)
+        if resolved.is_file():
+            cal["prompts"] = str(resolved)
+            raw["calibration"] = cal
     return parse(raw, source=str(path))
 
 

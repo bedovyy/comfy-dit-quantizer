@@ -70,6 +70,7 @@ def sample_cache_key(sample: dict, clip_spec: dict | None = None) -> str:
     changing its text, seed, steps, cfg, sampler, resolution, or CLIP still hits.
     """
     clip_name, clip_type = clip_cache_identity(clip_spec)
+    sched = str(sample.get("scheduler") or "simple")
     canonical = {
         "prompt": str(sample.get("prompt") or ""),
         "negative": str(sample.get("negative") or ""),
@@ -82,6 +83,9 @@ def sample_cache_key(sample: dict, clip_spec: dict | None = None) -> str:
         "clip": clip_name,
         "clip_type": clip_type,
     }
+    # Omit default "simple" to keep 100% cache compatibility with existing entries.
+    if sched and sched != "simple":
+        canonical["scheduler"] = sched
     blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:12]
 

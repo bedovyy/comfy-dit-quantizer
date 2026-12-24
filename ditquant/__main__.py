@@ -78,7 +78,19 @@ def main(argv: list[str] | None = None) -> int:
 
         configure_cuda_allocator()
 
-    mod = importlib.import_module(mod_name)
+    try:
+        mod = importlib.import_module(mod_name)
+    except ModuleNotFoundError as exc:
+        top = mod_name.split(".", 1)[0]
+        if top in ("tools", "webui") and (exc.name == top or exc.name == mod_name):
+            print(
+                f"error: could not import {mod_name!r} for subcommand {cmd!r}.\n"
+                "comfy-dit-quantizer is designed to run from a repository checkout: "
+                "use `python main.py ...` or an editable install (`pip install --no-build-isolation --no-deps -e .`).",
+                file=sys.stderr,
+            )
+            return 2
+        raise
     fn = getattr(mod, attr)
     prev_argv = sys.argv
     sys.argv = [f"{prog} {cmd}", *rest]

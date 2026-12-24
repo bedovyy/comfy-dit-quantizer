@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-import bridge
+from . import bridge
 
 
 class JobConflictError(RuntimeError):

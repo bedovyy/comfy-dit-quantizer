@@ -148,6 +148,8 @@ export const api = {
   savePrompt: (name, text) => postJSON("/api/prompt", { name, text }),
   getSample: (name) => requestText("/api/sample?name=" + encodeURIComponent(name)),
   saveSample: (name, text) => postJSON("/api/sample", { name, text }),
+  renameUserFile: (kind, from, to) => postJSON("/api/user-file/rename", { kind, from, to }),
+  deleteUserFile: (kind, name) => postJSON("/api/user-file/delete", { kind, name }),
   previewQuantize: (payload) => postJSON("/api/preview", payload),
   validateQuantize: (payload) => postJSON("/api/validate", payload),
   runQuantize: (payload, handlers) => streamPost("/api/run", payload, handlers),

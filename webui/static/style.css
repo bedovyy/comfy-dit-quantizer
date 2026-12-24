@@ -659,6 +659,44 @@ button.warn-btn:hover:not(:disabled) { background: var(--warn); color: #ffffff; 
 button.sm { padding: 3px 8px; font-size: 11px; }
 button.xs { padding: 2px 6px; font-size: 10.5px; }
 button.active-toggle { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.seg-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.seg-toggle button {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 7px;
+  font-size: 10.5px;
+}
+.seg-toggle button:hover:not(:disabled) { color: var(--text); background: var(--bg); }
+.seg-toggle button.active-toggle {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.sampling-hint-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.sampling-hint-bar .hint-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .btnbar { display: flex; gap: 6px; }
 .btnbar button { flex: 1; padding: 6px 8px; font-size: 11.5px; }
 

@@ -80,14 +80,15 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 
 ## Environment variables
 
-| Variable | Effect |
+| Variable | Effect & purpose |
 |---|---|
 | `COMFYUI_PATH` | Default ComfyUI checkout path (overridden by `--comfyui`). |
-| `DITQUANT_DISABLE_CUDA_MALLOC=1` | Skip pre-torch `PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync`. |
-| `DITQUANT_DISABLE_TRITON=1` | Force PyTorch fallback for Triton SYRK and PTQ block kernels. |
-| `DITQUANT_DISABLE_DYNAMIC_VRAM=1` | Disable `comfy-aimdo` DynamicVRAM inside `ComfyEnv`. |
-| `DITQUANT_DISABLE_BLOCK_CHAIN=1` | Disable auto-chained block-to-block propagation in sequential mode (re-capture per block). |
-| `DITQUANT_DISABLE_BLOCK_REPLAY=1` | Disable isolated single-block replay in sequential GPTAQ (use full-model stage passes). |
+| `DITQUANT_USER_DIR` | Directory for user-owned `configs/`, `prompts/`, and `samples/` (default `<repo>/user`; bare preset names check `user/<kind>/` before built-in `<kind>/`). |
+| `DITQUANT_DISABLE_CUDA_MALLOC=1` | Disable automatic `cudaMallocAsync` allocator (fallback to PyTorch's default caching allocator on driver/GPU issues; mirrors ComfyUI's `--disable-cuda-malloc`). |
+| `DITQUANT_DISABLE_TRITON=1` | Force PyTorch fallback for Triton SYRK and PTQ block kernels (troubleshooting or verifying numerical parity without Triton). |
+| `DITQUANT_DISABLE_DYNAMIC_VRAM=1` | Disable `comfy-aimdo` DynamicVRAM inside `ComfyEnv` (fallback to standard ComfyUI memory loading if DynamicVRAM causes issues). |
+| `DITQUANT_DISABLE_BLOCK_CHAIN=1` | Disable auto-chained block-to-block propagation in sequential mode (re-capture per block for debugging or custom branching architectures). |
+| `DITQUANT_DISABLE_BLOCK_REPLAY=1` | Disable isolated single-block replay in sequential GPTAQ (use full-model stage passes for troubleshooting). |
 
 ## Exit codes
 
@@ -124,6 +125,11 @@ python main.py quantize configs/all-nvfp4.yaml model.safetensors out-nvfp4.safet
 # Enforce a quality floor in batch jobs
 python main.py quantize configs/anima-int8.yaml model.safetensors out.safetensors \
     --fail-under sqnr=32 --metrics-json out.json
+
+# Merge & quantize a sharded Hugging Face text encoder into one ComfyUI file
+python main.py quantize configs/te_gemma-4-fp8.yaml \
+    model-00001-of-00003.safetensors model-00002-of-00003.safetensors model-00003-of-00003.safetensors \
+    gemma-4-fp8.safetensors
 
 # Validate config and inspect resolved model paths
 python main.py quantize configs/anima-int8.yaml --validate-only

@@ -1,4 +1,4 @@
-"""Stage 1 tests: NVFP4 4/6 + 126-candidate Triton MSE/Hessian sweep + OTF H_comp, and ConvRot W4A4 MSE."""
+"""Tests for NVFP4 4/6 + 126-candidate Triton MSE/Hessian sweep + OTF H_comp, and ConvRot W4A4 MSE."""
 from __future__ import annotations
 
 import types

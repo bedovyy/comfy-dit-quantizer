@@ -4,7 +4,7 @@ out/
 hessians/
 compare-latents-results/
 *.safetensors
-configs/_*.yaml
+user/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/

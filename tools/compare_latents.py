@@ -113,7 +113,10 @@ def inherited_model_facts(models: list[tuple[str, str]]) -> tuple[dict, dict]:
 
 
 def load_spec(path: str) -> tuple[dict, list[dict]]:
-    spec = json.loads(Path(path).read_text(encoding="utf-8"))
+    from ditquant.sample_input import resolve_sample_path
+
+    spec_path = resolve_sample_path(path)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
     raw_samples = spec.get("samples")
     if not isinstance(raw_samples, list) or not raw_samples:
         raise SystemExit("input: 'samples' must be a non-empty list")
@@ -129,6 +132,7 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
             "steps": int(raw.get("steps", spec.get("steps", 8))),
             "cfg": float(raw.get("cfg", spec.get("cfg", 1.0))),
             "sampler": str(raw.get("sampler", spec.get("sampler", "euler"))),
+            "scheduler": str(raw.get("scheduler", spec.get("scheduler", "simple"))),
             "width": int(raw.get("width", spec.get("width", 512))),
             "height": int(raw.get("height", spec.get("height", 512))),
         })
@@ -259,6 +263,7 @@ def run_sample(model, positive, negative, s: dict, bars=None) -> dict[int, torch
         callback=callback,
         cfg=s["cfg"],
         sampler=s["sampler"],
+        scheduler=s.get("scheduler", "simple"),
         disable_pbar=True,
     )
     # The callback reports the state *before* the last denoise, which is still

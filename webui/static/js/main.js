@@ -4,7 +4,7 @@
  */
 import { api } from "../api.js";
 import {
-  $, appendLog, bindConsoleScroll, esc, fillNamedFileSelect, fillSelectOptions,
+  $, appendLog, bindConsoleScroll, esc, fillGroupedAssetSelect, fillNamedFileSelect,
   fmtBytes, hooks, state,
 } from "./state.js";
 import { initModals, openCompareCacheModal, openHessianModal, showErrorModal } from "./modals.js";
@@ -355,9 +355,9 @@ async function loadEnv() {
     state.prompts = env.prompts || [];
     populateFromSchema(env.schema);
     renderEnvStrip(env);
-    fillSelectOptions($("config"), env.configs || [], { preserveValue: true });
+    fillGroupedAssetSelect($("config"), env.configs || [], { preserveValue: true });
     const samplesList = env.samples || [];
-    fillSelectOptions($("cmpSamples"), samplesList, { preserveValue: true });
+    fillGroupedAssetSelect($("cmpSamples"), samplesList, { preserveValue: true });
     if (!$("cmpSamples").value && samplesList.includes("dit-natural-64.json")) {
       $("cmpSamples").value = "dit-natural-64.json";
     }

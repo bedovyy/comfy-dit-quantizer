@@ -1,4 +1,4 @@
-"""Stage 3 tests: Hessian-weighted `scale: mse` (tr(dW H dW^T)) and dead-layer auto-guard."""
+"""Tests for Hessian-weighted `scale: mse` (tr(dW H dW^T)) and dead-layer auto-guard."""
 from __future__ import annotations
 
 import types

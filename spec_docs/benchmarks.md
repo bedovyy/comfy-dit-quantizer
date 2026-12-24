@@ -52,9 +52,9 @@ equivalent).
 
 ```
 git checkout <commit>
-ditquant --dump-resolved-config <config> <model> <out>   # what actually ran
-ditquant <config> <model> <out>                            # build
-tools/compare_latents.py <fp model> <out> --input <eval json> --pixels final --json <metrics json>
+python main.py quantize --dump-resolved-config <config> <model> <out>   # what actually ran
+python main.py quantize <config> <model> <out>                          # build
+python main.py compare <fp model> <out> --input <eval json> --pixels final --json <metrics json>
 ```
 
 Record for each row: commit id, config path, model file (name + sha256_16 from

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from http.server import ThreadingHTTPServer
-import importlib.util
 import io
 import json
 from pathlib import Path
@@ -15,28 +14,20 @@ from urllib.request import Request, urlopen
 from PIL import Image
 import pytest
 
+from webui import bridge as _WEBUI_BRIDGE
+from webui import server as _WEBUI_SERVER
+
 REPO = Path(__file__).resolve().parents[1]
-SERVER = REPO / "webui" / "server.py"
-BRIDGE = REPO / "webui" / "bridge.py"
-
-
-def _load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def _server():
-    module = _load_module("webui_server", SERVER)
-    module.__dict__["CFG"] = argparse.Namespace(repo_root=REPO, comfyui=None)
-    return module
+    _WEBUI_SERVER.CFG = argparse.Namespace(repo_root=REPO, comfyui=None)
+    _WEBUI_SERVER.JOBS = _WEBUI_SERVER.JobManager()
+    return _WEBUI_SERVER
 
 
 def _bridge():
-    return _load_module("webui_bridge", BRIDGE)
+    return _WEBUI_BRIDGE
 
 
 # ---------------------------------------------------------------------------
@@ -1117,3 +1108,191 @@ def test_webui_layout_sidebar_side_by_side_and_fullscreen_contracts():
     # Explicit dark-theme placeholder & theme-aware layer tree tokens
     assert "--placeholder:" in css and "::placeholder" in css
     assert "--lt-nvfp4:" in css and "--lt-leaf-alpha:" in css
+
+    # Segmented radio-style GUI/Raw boxes + standalone Back button (no outer tool-group)
+    assert 'class="seg-toggle" role="radiogroup" aria-label="Config editor view mode"' in html
+    assert 'class="seg-toggle" role="radiogroup" aria-label="Sample editor view mode"' in html
+    assert '<div class="ab-toolbar">\n                <button class="xs ab-fs-hide" id="abBackBtn"' in html
+    assert 'id="cmpApplySamplingHints"' in html and 'id="cmpScheduler"' in html
+    assert 'id="renameCfg"' in html and 'id="deleteCfg"' in html
+
+
+def test_http_user_dir_copy_on_write_rename_and_delete(tmp_path):
+    """`--user-dir` isolates user configs/prompts/samples with Copy-on-Write, Rename, and Delete."""
+    srv_mod = _server()
+    br = _bridge()
+    u_dir = tmp_path / "custom_user"
+    res_dir = tmp_path / "res"
+    res_dir.mkdir()
+
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        user_dir=u_dir,
+        results_dir=res_dir,
+        comfyui=None,
+        gpu=None,
+        _bridge=br.BridgeConfig(
+            repo_root=REPO,
+            models_dir=tmp_path,
+            results_dir=res_dir,
+            user_dir=u_dir,
+        ),
+    )
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. /api/env reports user_dir and lists built-in presets
+        with urlopen(base + "/api/env") as r:
+            env = json.loads(r.read().decode("utf-8"))
+        assert env["user_dir"] == str(u_dir.resolve())
+        assert "anima-int8.yaml" in env["configs"]
+
+        # 2. Copy-on-Write: saving a built-in preset name writes into user/configs/, never mutating repo preset
+        preset_before = (REPO / "configs" / "anima-int8.yaml").read_text(encoding="utf-8")
+        req_cow = Request(
+            base + "/api/config",
+            data=json.dumps({
+                "name": "anima-int8.yaml",
+                "text": "algorithm: rtn\nrules:\n  - {match: [''], policy: mxfp8}\n",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_cow) as r:
+            cres = json.loads(r.read().decode("utf-8"))
+        assert cres["ok"] is True and cres["name"] == "user/anima-int8.yaml"
+        assert (u_dir / "configs" / "anima-int8.yaml").is_file()
+        assert (REPO / "configs" / "anima-int8.yaml").read_text(encoding="utf-8") == preset_before
+
+        # Both user copy and original preset coexist in the listing
+        with urlopen(base + "/api/files?kind=config") as r:
+            cfgs = json.loads(r.read().decode("utf-8"))
+        assert "user/anima-int8.yaml" in cfgs and "anima-int8.yaml" in cfgs
+        assert cfgs.index("user/anima-int8.yaml") < cfgs.index("anima-int8.yaml")
+
+        # 3. Rename user config works; renaming a built-in preset is rejected (400)
+        req_ren = Request(
+            base + "/api/user-file/rename",
+            data=json.dumps({"kind": "config", "from": "user/anima-int8.yaml", "to": "my-anima.yaml"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_ren) as r:
+            rres = json.loads(r.read().decode("utf-8"))
+        assert rres["ok"] is True and rres["name"] == "user/my-anima.yaml"
+        assert (u_dir / "configs" / "my-anima.yaml").is_file()
+        assert not (u_dir / "configs" / "anima-int8.yaml").exists()
+
+        req_ren_preset = Request(
+            base + "/api/user-file/rename",
+            data=json.dumps({"kind": "config", "from": "anima-int8.yaml", "to": "hacked.yaml"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc:
+            urlopen(req_ren_preset)
+        assert exc.value.code == 400
+
+        # 4. Delete built-in preset is rejected (400); deleting user config succeeds
+        req_del_preset = Request(
+            base + "/api/user-file/delete",
+            data=json.dumps({"kind": "config", "name": "anima-int8.yaml"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc:
+            urlopen(req_del_preset)
+        assert exc.value.code == 400
+
+        req_del = Request(
+            base + "/api/user-file/delete",
+            data=json.dumps({"kind": "config", "name": "user/my-anima.yaml"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_del) as r:
+            dres = json.loads(r.read().decode("utf-8"))
+        assert dres["ok"] is True and dres["deleted"] == "user/my-anima.yaml"
+        assert not (u_dir / "configs" / "my-anima.yaml").exists()
+
+        # 5. Prompts & samples Copy-on-Write + traversal guard
+        req_p = Request(
+            base + "/api/prompt",
+            data=json.dumps({"name": "default-64.txt", "text": "one prompt\ntwo prompt\n"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_p) as r:
+            pres = json.loads(r.read().decode("utf-8"))
+        assert pres["name"] == "user/default-64.txt" and pres["count"] == 2
+        assert (u_dir / "prompts" / "default-64.txt").is_file()
+
+        req_s = Request(
+            base + "/api/sample",
+            data=json.dumps({"name": "my-eval.json", "text": json.dumps({"samples": [{"name": "a", "prompt": "hi"}]})}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_s) as r:
+            sres = json.loads(r.read().decode("utf-8"))
+        assert sres["name"] == "user/my-eval.json"
+        assert (u_dir / "samples" / "my-eval.json").is_file()
+
+        req_bad = Request(
+            base + "/api/config",
+            data=json.dumps({"name": "../escape.yaml", "text": "algorithm: rtn\n"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc:
+            urlopen(req_bad)
+        assert exc.value.code == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=2.0)
+
+
+def test_model_hints_include_sampling_and_compare_passes_sampler_scheduler(tmp_path):
+    import struct
+
+    br = _bridge()
+    meta = json.dumps({
+        "calibration": {
+            "clip": {"name": "qwen_3_06b_base.safetensors"},
+            "clip_type": "qwen_image",
+            "vae": {"name": "qwen_image_vae.safetensors"},
+            "steps": 4,
+            "cfg": 1.0,
+            "resolution": 1024,
+            "sampler": "euler",
+            "scheduler": "beta",
+        }
+    })
+    hdr = json.dumps({"__metadata__": {"ditquant": meta}}).encode("utf-8")
+    ckpt = tmp_path / "demo.safetensors"
+    ckpt.write_bytes(struct.pack("<Q", len(hdr)) + hdr)
+
+    cfg = br.BridgeConfig(repo_root=REPO, models_dir=tmp_path, results_dir=tmp_path)
+    hints = br.read_model_hints(cfg, [str(ckpt)])
+    assert hints["sampling"] == {
+        "steps": 4,
+        "cfg": 1.0,
+        "width": 1024,
+        "height": 1024,
+        "sampler": "euler",
+        "scheduler": "beta",
+    }
+    argv = br.preview_compare_argv(
+        cfg,
+        {"models": ["a.safetensors", "b.safetensors"], "input": "samples/dit-natural-64.json", "sampler": "dpmpp_2m", "scheduler": "beta"},
+    )
+    assert "--sampler" in argv and argv[argv.index("--sampler") + 1] == "dpmpp_2m"
+    assert "--scheduler" in argv and argv[argv.index("--scheduler") + 1] == "beta"
+
+

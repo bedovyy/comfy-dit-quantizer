@@ -132,6 +132,46 @@ export function stepOf(filename) {
 // ---------------------------------------------------------------------------
 // Shared DOM helpers
 // ---------------------------------------------------------------------------
+export function isUserAsset(name) {
+  return String(name || "").replace(/\\/g, "/").startsWith("user/");
+}
+
+export function stripUserPrefix(name) {
+  const s = String(name || "").replace(/\\/g, "/");
+  return s.startsWith("user/") ? s.slice(5) : s;
+}
+
+export function fillGroupedAssetSelect(sel, items, { preserveValue = true, labelFn = null } = {}) {
+  const prev = preserveValue ? sel.value : "";
+  sel.innerHTML = "";
+  const userItems = [];
+  const presetItems = [];
+  for (const it of items || []) {
+    const val = (it && typeof it === "object") ? (it.name ?? it.value ?? "") : String(it);
+    if (!val) continue;
+    if (isUserAsset(val)) userItems.push({ val, raw: it });
+    else presetItems.push({ val, raw: it });
+  }
+  const addGroup = (label, list) => {
+    if (!list.length) return;
+    const og = document.createElement("optgroup");
+    og.label = label;
+    for (const { val, raw } of list) {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = labelFn ? labelFn(val, raw) : stripUserPrefix(val);
+      o.title = val;
+      og.appendChild(o);
+    }
+    sel.appendChild(og);
+  };
+  addGroup("User", userItems);
+  addGroup("Presets (read-only)", presetItems);
+  if (preserveValue && prev && [...sel.options].some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
 export function fillSelectOptions(sel, items, { keepFirst = false, preserveValue = true } = {}) {
   const prev = preserveValue ? sel.value : "";
   const prevMulti = preserveValue && sel.multiple

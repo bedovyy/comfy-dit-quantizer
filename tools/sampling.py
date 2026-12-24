@@ -14,6 +14,7 @@ def add_sampling_overrides(ap: argparse.ArgumentParser) -> argparse.ArgumentPars
     ap.add_argument("--steps", type=int, help="override sampling steps for every sample")
     ap.add_argument("--cfg", type=float, help="override the CFG scale")
     ap.add_argument("--sampler", help="override the sampler name, e.g. euler")
+    ap.add_argument("--scheduler", help="override the scheduler name, e.g. simple")
     ap.add_argument("--size", type=int, metavar="PX", help="override width and height")
     ap.add_argument("--width", type=int, metavar="PX", help="override width for every sample")
     ap.add_argument("--height", type=int, metavar="PX", help="override height for every sample")
@@ -35,6 +36,8 @@ def apply_overrides(samples: list[dict], args) -> list[dict]:
             s["cfg"] = args.cfg
         if args.sampler:
             s["sampler"] = args.sampler
+        if getattr(args, "scheduler", None):
+            s["scheduler"] = args.scheduler
         if args.size is not None:
             s["width"] = s["height"] = args.size
         if getattr(args, "width", None) is not None:

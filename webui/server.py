@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
@@ -24,11 +25,14 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 _WEBUI_DIR = Path(__file__).resolve().parent
-if str(_WEBUI_DIR) not in sys.path:
-    sys.path.insert(0, str(_WEBUI_DIR))
+if not __package__:
+    _REPO_ROOT = str(_WEBUI_DIR.parent)
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
+    __package__ = "webui"
 
-import bridge  # noqa: E402
-from jobs import JobConflictError, JobManager, JobRecord  # noqa: E402, F401
+from . import bridge  # noqa: E402
+from .jobs import JobConflictError, JobManager, JobRecord  # noqa: E402, F401
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +77,8 @@ def _bridge_cfg() -> bridge.BridgeConfig:
         else bridge.resolve_save_dir(models_dir, comfy_p, cli_models, repo_root)
     )
     work_dir = Path(getattr(CFG, "work_dir", repo_root / "output")).resolve()
+    user_raw = getattr(CFG, "user_dir", None)
+    user_dir = Path(user_raw).resolve() if user_raw else None
     results_dir = Path(getattr(CFG, "results_dir", work_dir / "results")).resolve()
     hessians_raw = getattr(CFG, "hessians_dir", None)
     hessians_dir = Path(hessians_raw).resolve() if hessians_raw else (work_dir / "hessians").resolve()
@@ -89,6 +95,7 @@ def _bridge_cfg() -> bridge.BridgeConfig:
         models_dir_source=models_src,
         save_dir=save_dir,
         work_dir=work_dir,
+        user_dir=user_dir,
         hessians_dir=hessians_dir,
         compare_cache_dir=compare_cache_dir,
         model_dirs=MODEL_DIRS,
@@ -175,6 +182,7 @@ class Handler(BaseHTTPRequestHandler):
                 "models_dir": str(b.models_dir),
                 "models_dir_source": b.models_dir_source,
                 "save_dir": str(bridge.effective_save_dir(b)),
+                "user_dir": str(bridge.effective_user_dir(b)),
                 "work_dir": str(b.work_dir or (b.repo_root / "output")),
                 "hessians_dir": str(bridge.effective_hessians_dir(b)),
                 "hessians_summary": {"count": hess["count"], "total_bytes": hess["total_bytes"]},
@@ -275,6 +283,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_prompt_post()
         if url.path == "/api/sample":
             return self._api_sample_post()
+        if url.path == "/api/user-file/rename":
+            return self._api_user_file_rename()
+        if url.path == "/api/user-file/delete":
+            return self._api_user_file_delete()
         if url.path == "/api/hessians/check":
             return self._api_hessians_check()
         if url.path == "/api/hessians/delete":
@@ -312,27 +324,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(*err)
         b = _bridge_cfg()
         name, text = str(payload.get("name") or "").strip(), payload.get("text")
-        if not isinstance(text, str):
-            return self._json({"error": "text must be a string"}, 400)
-        if Path(name).suffix.lower() not in CONFIG_EXTS:
-            return self._json({"error": "config name must end in .json/.yaml/.yml"}, 400)
-        path = bridge.resolve_under(b.repo_root / "configs", name)
-        if path is None or path.suffix.lower() not in CONFIG_EXTS:
-            return self._json({"error": "invalid config name"}, 400)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        res, save_err = bridge.save_user_asset(b, "configs", name, text)
+        if save_err:
+            return self._json(*save_err)
+        assert res is not None
         # Only flush model path cache if custom `calibration.folders` is present.
-        raw_cfg, _ = bridge._parse_yaml_or_json(text, path.suffix)
+        raw_cfg, _ = bridge._parse_yaml_or_json(text, Path(res["name"]).suffix)
         cal_cfg = raw_cfg.get("calibration") if isinstance(raw_cfg, dict) else None
         folders_changed = bool(isinstance(cal_cfg, dict) and cal_cfg.get("folders"))
         if folders_changed:
             bridge.clear_path_cache(b)
-        return self._json({
-            "ok": True,
-            "path": str(path.relative_to(b.repo_root)),
-            "name": str(path.relative_to(b.repo_root / "configs")),
-            "folders_changed": folders_changed,
-        })
+        res["folders_changed"] = folders_changed
+        return self._json(res)
 
     def _api_config_inspect(self) -> None:
         payload, err = self._read_json_body()
@@ -348,7 +351,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "parse_error": "config not found"}, 404)
             text = cfg_path.read_text(encoding="utf-8")
             suffix = cfg_path.suffix
-        return self._json(bridge.inspect_config_text(b.repo_root, text, suffix, config_path=cfg_path))
+        return self._json(
+            bridge.inspect_config_text(
+                b.repo_root, text, suffix, config_path=cfg_path, user_dir=bridge.effective_user_dir(b)
+            )
+        )
 
     def _api_config_dump(self) -> None:
         payload, err = self._read_json_body()
@@ -372,46 +379,57 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             return self._json(*err)
         b = _bridge_cfg()
-        name, text = str(payload.get("name") or "").strip(), payload.get("text")
-        if not isinstance(text, str):
-            return self._json({"error": "text must be a string"}, 400)
-        if name.startswith("prompts/"):
-            name = name[len("prompts/"):]
-        if not name.lower().endswith(".txt"):
-            return self._json({"error": "prompt preset name must end in .txt"}, 400)
-        path = bridge.resolve_under(b.repo_root / "prompts", name)
-        if path is None:
-            return self._json({"error": "invalid prompt preset name"}, 400)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        rel = str(path.relative_to(b.repo_root / "prompts"))
-        cnt = bridge.count_prompts(b.repo_root, str(path)) or 0
-        return self._json({"ok": True, "name": rel, "path": f"prompts/{rel}", "count": cnt})
+        res, save_err = bridge.save_user_asset(
+            b, "prompts", str(payload.get("name") or ""), payload.get("text")
+        )
+        if save_err:
+            return self._json(*save_err)
+        assert res is not None
+        return self._json(res)
 
     def _api_sample_post(self) -> None:
         payload, err = self._read_json_body()
         if err:
             return self._json(*err)
         b = _bridge_cfg()
-        name, text = str(payload.get("name") or "").strip(), payload.get("text")
-        if not isinstance(text, str):
-            return self._json({"error": "text must be a string"}, 400)
-        if name.startswith("samples/"):
-            name = name[len("samples/"):]
-        if not name.lower().endswith(".json"):
-            return self._json({"error": "sample spec name must end in .json"}, 400)
-        try:
-            obj = json.loads(text)
-            if not isinstance(obj, dict) or not isinstance(obj.get("samples"), list):
-                return self._json({"error": "sample spec must be a JSON object with a 'samples' list"}, 400)
-        except json.JSONDecodeError as exc:
-            return self._json({"error": f"invalid JSON: {exc}"}, 400)
-        path = bridge.resolve_under(b.repo_root / "samples", name)
-        if path is None:
-            return self._json({"error": "invalid sample spec name"}, 400)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        return self._json({"ok": True, "name": str(path.relative_to(b.repo_root / "samples"))})
+        res, save_err = bridge.save_user_asset(
+            b, "samples", str(payload.get("name") or ""), payload.get("text")
+        )
+        if save_err:
+            return self._json(*save_err)
+        assert res is not None
+        return self._json(res)
+
+    def _api_user_file_rename(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        b = _bridge_cfg()
+        res, rerr = bridge.rename_user_asset(
+            b,
+            str(payload.get("kind") or ""),
+            str(payload.get("from") or ""),
+            str(payload.get("to") or ""),
+        )
+        if rerr:
+            return self._json(*rerr)
+        assert res is not None
+        return self._json(res)
+
+    def _api_user_file_delete(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        b = _bridge_cfg()
+        res, derr = bridge.delete_user_asset(
+            b,
+            str(payload.get("kind") or ""),
+            str(payload.get("name") or ""),
+        )
+        if derr:
+            return self._json(*derr)
+        assert res is not None
+        return self._json(res)
 
     def _api_hessians_check(self) -> None:
         payload, err = self._read_json_body()
@@ -552,7 +570,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(verr or {"ok": False, "errors": ["invalid request"], "exit_code": 2})
             try:
                 proc = subprocess.run(
-                    argv, cwd=b.repo_root, capture_output=True, text=True, timeout=300
+                    argv,
+                    cwd=b.repo_root,
+                    env=bridge.subprocess_env(b),
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 return self._json({"ok": False, "errors": [f"failed to run CLI: {exc}"], "exit_code": -1})
@@ -617,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
                 kind,
                 argv,
                 b.repo_root,
-                bridge.subprocess_env(),
+                bridge.subprocess_env(b),
                 meta=meta,
                 cleanup=cleanup,
             )
@@ -700,6 +723,12 @@ def main() -> None:
         help=f"comma-separated text-encoder subfolders (default {','.join(CLIP_DIRS)})",
     )
     ap.add_argument(
+        "--user-dir",
+        type=Path,
+        default=None,
+        help="directory for user-edited configs/, prompts/, and samples/ (default $DITQUANT_USER_DIR or <repo>/user)",
+    )
+    ap.add_argument(
         "--work-dir",
         type=Path,
         default=None,
@@ -743,6 +772,12 @@ def main() -> None:
     args.save_dir = bridge.resolve_save_dir(
         args.models_dir, args.comfyui, cli_models_dir, args.repo_root
     )
+    env_user_dir = os.environ.get("DITQUANT_USER_DIR", "").strip()
+    args.user_dir = (
+        args.user_dir.expanduser()
+        if args.user_dir
+        else (Path(env_user_dir).expanduser() if env_user_dir else (args.repo_root / "user"))
+    ).resolve()
     args.work_dir = (args.work_dir or (args.repo_root / "output")).expanduser().resolve()
     args.results_dir = (
         args.results_dir.expanduser() if args.results_dir else (args.work_dir / "results")
@@ -768,6 +803,7 @@ def main() -> None:
         models_dir_source=models_src,
         save_dir=args.save_dir,
         work_dir=args.work_dir,
+        user_dir=args.user_dir,
         hessians_dir=args.hessians_dir,
         compare_cache_dir=args.compare_cache_dir,
         model_dirs=MODEL_DIRS,
@@ -784,7 +820,7 @@ def main() -> None:
     comfy_desc = f"{args.comfyui} ({comfy_src})" if args.comfyui else "none (RTN-only mode)"
     print(
         f"comfy-dit-quantizer WebUI on http://{args.host}:{args.port} "
-        f"(repo={args.repo_root}, comfyui={comfy_desc}, "
+        f"(repo={args.repo_root}, user={args.user_dir}, comfyui={comfy_desc}, "
         f"save={args.save_dir}, hessians={args.hessians_dir}, "
         f"compare_cache={args.compare_cache_dir}, gpu={args.gpu})"
     )

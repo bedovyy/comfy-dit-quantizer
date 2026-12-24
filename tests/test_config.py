@@ -263,3 +263,68 @@ def test_inline_slash_regex_mixed_with_substrings():
 
     with pytest.raises(ConfigError, match="bad regex"):
         parse({"rules": [{"match": ["/[unclosed/"], "policy": "keep"}]})
+
+
+def test_as_dict_preserves_replace_names():
+    cfg = parse({
+        "replace_names": {"model.language_model.": ""},
+        "rules": [{"match": [""], "policy": "float8_e4m3fn"}],
+    })
+    d = cfg.as_dict()
+    assert d["replace_names"] == {"model.language_model.": ""}
+
+
+def test_main_missing_checkout_package_explains_editable_install(monkeypatch, capsys):
+    import importlib
+    from ditquant import __main__ as entry
+
+    real_import = importlib.import_module
+
+    def fake_import(name, *a, **kw):
+        if name == "webui.server":
+            err = ModuleNotFoundError("No module named 'webui'")
+            err.name = "webui"
+            raise err
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    rc = entry.main(["webui"])
+    assert rc == 2
+    err_out = capsys.readouterr().err
+    assert "editable install" in err_out and "python main.py" in err_out
+
+
+def test_user_dir_asset_resolution_priority(tmp_path, monkeypatch):
+    from ditquant.sample_input import resolve_config_path, resolve_prompts_path, resolve_sample_path
+
+    repo = tmp_path / "repo"
+    udir = tmp_path / "user"
+    (repo / "configs").mkdir(parents=True)
+    (repo / "prompts").mkdir(parents=True)
+    (repo / "samples").mkdir(parents=True)
+    (udir / "configs").mkdir(parents=True)
+    (udir / "prompts").mkdir(parents=True)
+    (udir / "samples").mkdir(parents=True)
+
+    (repo / "configs" / "a.yaml").write_text("default: keep\n", encoding="utf-8")
+    (udir / "configs" / "a.yaml").write_text("default: keep\n", encoding="utf-8")
+    (repo / "configs" / "preset_only.yaml").write_text("default: keep\n", encoding="utf-8")
+    (udir / "prompts" / "mine.txt").write_text("hello\n", encoding="utf-8")
+    (udir / "samples" / "eval.json").write_text('{"samples":[{"prompt":"hi"}]}', encoding="utf-8")
+
+    monkeypatch.setenv("DITQUANT_USER_DIR", str(udir))
+
+    # Bare name prefers user/ over repo preset, while explicit prefix selects exact layer
+    assert resolve_config_path("a.yaml", repo_root=repo) == (udir / "configs" / "a.yaml").resolve()
+    assert resolve_config_path("a", repo_root=repo) == (udir / "configs" / "a.yaml").resolve()
+    assert resolve_config_path("configs/a.yaml", repo_root=repo) == (repo / "configs" / "a.yaml").resolve()
+    assert resolve_config_path("user/a.yaml", repo_root=repo) == (udir / "configs" / "a.yaml").resolve()
+    assert resolve_config_path("preset_only.yaml", repo_root=repo) == (repo / "configs" / "preset_only.yaml").resolve()
+
+    # Prompts & samples resolve user/ prefixes even when user_dir is external
+    assert resolve_prompts_path("user/prompts/mine.txt", repo_root=repo) == (udir / "prompts" / "mine.txt").resolve()
+    assert resolve_prompts_path("mine.txt", repo_root=repo) == (udir / "prompts" / "mine.txt").resolve()
+    assert resolve_sample_path("user/samples/eval.json", repo_root=repo) == (udir / "samples" / "eval.json").resolve()
+    assert resolve_sample_path("eval.json", repo_root=repo) == (udir / "samples" / "eval.json").resolve()
+
+

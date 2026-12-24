@@ -5,8 +5,8 @@
  */
 import { api } from "../api.js";
 import {
-  $, appendLog, esc, fillNamedFileSelect, fillSelectOptions, hooks,
-  renderPreflight, state,
+  $, appendLog, esc, fillGroupedAssetSelect, fillNamedFileSelect, fillSelectOptions,
+  hooks, isUserAsset, renderPreflight, state, stripUserPrefix,
 } from "./state.js";
 import { confirmUnsavedAction, showErrorModal } from "./modals.js";
 import { handleCancel, runCompareJob } from "./jobs.js";
@@ -30,13 +30,18 @@ function saveRuntimeSelection() {
       clip: $("cmpClipPath").value.trim(),
       clip_type: $("cmpClipType").value.trim(),
       vae: $("cmpVaePath").value.trim(),
+      steps: $("cmpSteps").value.trim(),
+      cfg: $("cmpCfg").value.trim(),
+      width: $("cmpWidth").value.trim(),
+      height: $("cmpHeight").value.trim(),
+      sampler: $("cmpSampler").value.trim(),
+      scheduler: $("cmpScheduler").value.trim(),
     }));
   } catch (_) {}
 }
 
 /**
- * Restore saved CLIP/CLIP type/VAE from localStorage when fields are still blank
- * and the saved item still exists in ComfyUI's current model lists.
+ * Restore saved CLIP/VAE and runtime sampling overrides from localStorage.
  */
 export function restoreSavedCompareRuntime() {
   const saved = readSavedRuntime();
@@ -52,6 +57,14 @@ export function restoreSavedCompareRuntime() {
   }
   if (!$("cmpVaePath").value && saved.vae && vaeNames.has(saved.vae)) {
     $("cmpVaePath").value = saved.vae;
+  }
+  for (const [id, key] of [
+    ["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpWidth", "width"],
+    ["cmpHeight", "height"], ["cmpSampler", "sampler"], ["cmpScheduler", "scheduler"],
+  ]) {
+    if (!$(id).value && saved[key] != null && String(saved[key]).trim()) {
+      $(id).value = String(saved[key]).trim();
+    }
   }
 }
 
@@ -151,9 +164,31 @@ export function showSpecEditorMode(mode) {
   state.cmpSpecMode = mode === "raw" ? "raw" : "gui";
   $("spModeGui").classList.toggle("active-toggle", state.cmpSpecMode === "gui");
   $("spModeRaw").classList.toggle("active-toggle", state.cmpSpecMode === "raw");
+  $("spModeGui").setAttribute("aria-checked", String(state.cmpSpecMode === "gui"));
+  $("spModeRaw").setAttribute("aria-checked", String(state.cmpSpecMode === "raw"));
   $("cmpSpecGui").classList.toggle("hidden", state.cmpSpecMode !== "gui");
   $("cmpSpecRaw").classList.toggle("hidden", state.cmpSpecMode !== "raw");
   $("spAddSample").classList.toggle("hidden", state.cmpSpecMode !== "gui");
+}
+
+function updateSampleActionButtons() {
+  const cur = $("cmpSamples").value || "";
+  const isUser = isUserAsset(cur);
+  const saveBtn = $("saveSample");
+  if (saveBtn) {
+    saveBtn.textContent = isUser ? "Save" : "Save to user/";
+    saveBtn.title = isUser
+      ? "Save changes to this user sample spec"
+      : "Copy-on-write: saves a copy under user/samples/ without modifying the built-in preset";
+  }
+  if ($("renameSample")) {
+    $("renameSample").disabled = !isUser;
+    $("renameSample").title = isUser ? "Rename this user sample spec" : "Built-in presets are read-only";
+  }
+  if ($("deleteSample")) {
+    $("deleteSample").disabled = !isUser;
+    $("deleteSample").title = isUser ? "Delete this user sample spec" : "Built-in presets are read-only";
+  }
 }
 
 export async function loadSampleSpec(name) {
@@ -372,33 +407,56 @@ function updateSampleCounters() {
   syncSampleCardHighlights();
 }
 
+function renderSamplingHintBar() {
+  const bar = $("cmpSamplingHintBar");
+  const txt = $("cmpSamplingHintText");
+  const samp = state.cmpModelHints && state.cmpModelHints.sampling;
+  if (!bar || !txt) return;
+  if (!samp || !Object.keys(samp).length) {
+    bar.classList.add("hidden");
+    return;
+  }
+  const bits = [];
+  if (samp.steps != null) bits.push(`${samp.steps} steps`);
+  if (samp.cfg != null) bits.push(`cfg ${samp.cfg}`);
+  if (samp.width != null && samp.height != null) bits.push(`${samp.width}×${samp.height}`);
+  if (samp.sampler) bits.push(samp.sampler);
+  if (samp.scheduler && samp.scheduler !== "simple") bits.push(samp.scheduler);
+  txt.textContent = `meta: ${bits.join(" · ")}`;
+  txt.title = state.cmpModelHints.source ? `Calibration settings from ${state.cmpModelHints.source}` : "";
+  bar.classList.remove("hidden");
+}
+
 export async function refreshCompareModelHints() {
   const paths = [...state.cmpCandidates, $("cmpRef").value].filter(Boolean);
   if (!paths.length) {
     state.cmpModelHints = null;
     $("cmpHintsBadge").textContent = "";
+    renderSamplingHintBar();
     return;
   }
   try {
     const hints = await api.getModelHints(paths);
-    state.cmpModelHints = hints && (hints.clip || hints.vae) ? hints : null;
+    state.cmpModelHints = hints && (hints.clip || hints.vae || hints.sampling) ? hints : null;
     if (state.cmpModelHints) {
       const applied = [];
-      if (hints.clip && hints.clip.path) {
+      if (hints.clip && hints.clip.path && !$("cmpClipPath").value) {
         fillNamedFileSelect($("cmpClipPath"), state.clips, hints.clip.path, "(from spec / metadata)");
         applied.push("CLIP");
       }
-      if (hints.clip && hints.clip.type) {
+      if (hints.clip && hints.clip.type && !$("cmpClipType").value) {
         fillNamedFileSelect($("cmpClipType"), (state.schema && state.schema.clip_types) || [], hints.clip.type, "(auto / from metadata)");
       }
-      if (hints.vae && hints.vae.path) {
+      if (hints.vae && hints.vae.path && !$("cmpVaePath").value) {
         fillNamedFileSelect($("cmpVaePath"), state.vaes, hints.vae.path, "(from spec / metadata)");
         applied.push("VAE");
       }
       $("cmpHintsBadge").textContent = hints.source ? `hints: ${hints.source}` : "";
+      renderSamplingHintBar();
       if (applied.length) updateCompareUI();
     } else {
       $("cmpHintsBadge").textContent = "";
+      renderSamplingHintBar();
     }
   } catch (_) {}
 }
@@ -593,9 +651,13 @@ function comparePayload() {
   const ref = $("cmpRef").value;
   const cands = [...state.cmpCandidates];
   const { sliced, limit, isCustom } = effectiveCompareSampleCount();
+  const sampVal = $("cmpSamples").value;
+  const inputPath = sampVal
+    ? (isUserAsset(sampVal) ? "user/samples/" + stripUserPrefix(sampVal) : "samples/" + sampVal)
+    : "";
   const p = {
     models: ref ? [ref, ...cands] : cands,
-    input: $("cmpSamples").value ? "samples/" + $("cmpSamples").value : "",
+    input: inputPath,
     pixels: $("cmpPixels").value || "final",
     images: $("cmpImages").checked,
     images_steps: $("cmpImagesSteps").value || "auto",
@@ -623,6 +685,10 @@ function comparePayload() {
     const v = $(elId).value.trim();
     if (v) p[key] = Number(v);
   }
+  for (const [elId, key] of [["cmpSampler", "sampler"], ["cmpScheduler", "scheduler"]]) {
+    const v = $(elId).value.trim();
+    if (v) p[key] = v;
+  }
   return p;
 }
 
@@ -646,6 +712,7 @@ export function updateCompareUI() {
   const cands = state.cmpCandidates;
   $("cmpCandCount").textContent = `${cands.length} selected`;
   $("cmpImagesSteps").disabled = !$("cmpImages").checked;
+  updateSampleActionButtons();
   updateSampleCounters();
 
   const errs = [];
@@ -700,6 +767,9 @@ async function handleRunCompare() {
         const res = await api.saveSample($("cmpSamples").value, $("cmpSampleText").value);
         state.sampleDirty = false;
         $("sampleDirtyHint").textContent = "saved";
+        const specs = await api.listFiles("samples");
+        fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
+        $("cmpSamples").value = res.name;
         appendLog("compare", `saved sample spec ${res.name}`, "ok");
         updateCompareUI();
       } catch (err) {
@@ -759,30 +829,87 @@ export function initCompare() {
       const res = await api.saveSample($("cmpSamples").value, $("cmpSampleText").value);
       state.sampleDirty = false;
       $("sampleDirtyHint").textContent = "saved";
+      const specs = await api.listFiles("samples");
+      fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
+      $("cmpSamples").value = res.name;
       appendLog("compare", `saved sample spec ${res.name}`, "ok");
       updateCompareUI();
     } catch (err) {
       showErrorModal({ title: "Save sample spec failed", errors: [err.message] });
     } finally {
       btn.disabled = false;
-      btn.textContent = "Save";
+      updateSampleActionButtons();
     }
   });
   $("saveAsSample").addEventListener("click", async () => {
-    const name = window.prompt("Save sample spec under samples/ as (.json):", $("cmpSamples").value || "eval-64.json");
+    const suggested = stripUserPrefix($("cmpSamples").value || "eval-64.json");
+    const name = window.prompt("Save sample spec under user/samples/ as (.json):", suggested);
     if (!name) return;
     try {
       const res = await api.saveSample(name.trim(), $("cmpSampleText").value);
       state.sampleDirty = false;
       $("sampleDirtyHint").textContent = "saved";
       const specs = await api.listFiles("samples");
-      fillSelectOptions($("cmpSamples"), specs, { preserveValue: false });
+      fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
       $("cmpSamples").value = res.name;
       appendLog("compare", `saved sample spec ${res.name}`, "ok");
       updateCompareUI();
     } catch (err) {
       showErrorModal({ title: "Save As sample spec failed", errors: [err.message] });
     }
+  });
+  $("renameSample").addEventListener("click", async () => {
+    const cur = $("cmpSamples").value;
+    if (!isUserAsset(cur)) return;
+    const next = window.prompt("Rename user sample spec to (.json):", stripUserPrefix(cur));
+    if (!next || next.trim() === stripUserPrefix(cur)) return;
+    try {
+      const res = await api.renameUserFile("samples", cur, next.trim());
+      const specs = await api.listFiles("samples");
+      fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
+      $("cmpSamples").value = res.name;
+      appendLog("compare", `renamed ${res.old_name} -> ${res.name}`, "ok");
+      await loadSampleSpec(res.name);
+    } catch (err) {
+      showErrorModal({ title: "Rename sample spec failed", errors: [err.message] });
+    }
+  });
+  $("deleteSample").addEventListener("click", async () => {
+    const cur = $("cmpSamples").value;
+    if (!isUserAsset(cur)) return;
+    if (!window.confirm(`Delete user sample spec '${cur}'?`)) return;
+    try {
+      await api.deleteUserFile("samples", cur);
+      const specs = await api.listFiles("samples");
+      fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
+      const fallback = stripUserPrefix(cur);
+      $("cmpSamples").value = specs.includes(fallback)
+        ? fallback
+        : (specs.includes("dit-natural-64.json") ? "dit-natural-64.json" : (specs[0] || ""));
+      appendLog("compare", `deleted ${cur}`, "ok");
+      await loadSampleSpec($("cmpSamples").value);
+    } catch (err) {
+      showErrorModal({ title: "Delete sample spec failed", errors: [err.message] });
+    }
+  });
+  $("cmpApplySamplingHints").addEventListener("click", () => {
+    const samp = state.cmpModelHints && state.cmpModelHints.sampling;
+    if (!samp) return;
+    if (samp.steps != null) $("cmpSteps").value = String(samp.steps);
+    if (samp.cfg != null) $("cmpCfg").value = String(samp.cfg);
+    if (samp.width != null) $("cmpWidth").value = String(samp.width);
+    if (samp.height != null) $("cmpHeight").value = String(samp.height);
+    if (samp.sampler) $("cmpSampler").value = String(samp.sampler);
+    if (samp.scheduler) $("cmpScheduler").value = String(samp.scheduler);
+    saveRuntimeSelection();
+    updateCompareUI();
+  });
+  $("cmpClearSampling").addEventListener("click", () => {
+    for (const id of ["cmpSteps", "cmpCfg", "cmpWidth", "cmpHeight", "cmpSampler", "cmpScheduler"]) {
+      $(id).value = "";
+    }
+    saveRuntimeSelection();
+    updateCompareUI();
   });
 
   $("cmpMaxDropBtn").addEventListener("click", (e) => {
@@ -803,16 +930,21 @@ export function initCompare() {
     updateCompareUI();
   });
 
-  // Persist user's manual CLIP/CLIP type/VAE picks to localStorage
-  for (const id of ["cmpClipPath", "cmpClipType", "cmpVaePath"]) {
-    $(id).addEventListener("change", () => {
+  // Persist user's manual CLIP/VAE and sampling overrides to localStorage
+  for (const id of [
+    "cmpClipPath", "cmpClipType", "cmpVaePath",
+    "cmpSteps", "cmpWidth", "cmpHeight", "cmpCfg", "cmpSampler", "cmpScheduler",
+  ]) {
+    const persist = () => {
       saveRuntimeSelection();
       updateCompareUI();
-    });
+    };
+    $(id).addEventListener("change", persist);
+    if (!id.startsWith("cmpClip") && id !== "cmpVaePath") $(id).addEventListener("input", persist);
   }
   for (const id of [
     "cmpPixels", "cmpImages", "cmpImagesSteps",
-    "cmpRunName", "cmpSteps", "cmpWidth", "cmpHeight", "cmpCfg", "cmpSeed", "cmpNoCache", "cmpForce",
+    "cmpRunName", "cmpSeed", "cmpNoCache", "cmpForce",
   ]) {
     $(id).addEventListener("input", updateCompareUI);
     $(id).addEventListener("change", updateCompareUI);

@@ -16,12 +16,15 @@ from .config_cli import _config_calibration_hint, _parse_yaml_or_json, inspect_c
 from .env import (
     BridgeConfig,
     effective_hessians_dir,
+    effective_user_dir,
     iter_matching,
     list_prompts,
+    preset_asset_dir,
     resolve_config,
     resolve_model_path,
     resolve_prompt_file,
     resolve_under,
+    user_asset_dir,
 )
 
 # Hessian cache inspection & cleanup (`--hessians-dir`, default `output/hessians`)
@@ -136,35 +139,24 @@ def _load_prompt_lines(
     prompt_text: str | None = None,
     config_path: Path | None = None,
     max_prompts: int | None = None,
+    user_dir: Path | None = None,
 ) -> list[str]:
     """Resolve and parse calibration prompt lines identically to `ditquant.sample_input`."""
     if prompt_text is not None:
         raw_text = prompt_text
     else:
-        target: Path | None = None
-        if prompts_path:
-            p = Path(str(prompts_path)).expanduser()
-            if p.is_file():
-                target = p
-            elif not p.is_absolute():
-                for cand in (
-                    (config_path.parent / p) if config_path is not None else None,
-                    repo_root / p,
-                    repo_root / "prompts" / p,
-                    repo_root / "prompts" / f"{p}.txt",
-                ):
-                    if cand is not None and cand.is_file():
-                        target = cand
-                        break
-        else:
-            for cand in (
-                repo_root / "prompts" / "default-64.txt",
-                repo_root / "ditquant" / "data" / "prompts.txt",
-            ):
-                if cand.is_file():
-                    target = cand
-                    break
-        if target is None:
+        root_str = str(repo_root)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        from ditquant.sample_input import resolve_prompts_path
+
+        target = resolve_prompts_path(
+            prompts_path,
+            config_path=config_path,
+            repo_root=repo_root,
+            user_root=user_dir,
+        )
+        if not target.is_file():
             return []
         try:
             raw_text = target.read_text(encoding="utf-8")
@@ -181,11 +173,17 @@ def _load_prompt_lines(
 
 
 def _known_prompt_presets_by_hashes(cfg: BridgeConfig) -> list[tuple[str, list[str]]]:
-    """Map every `prompts/*.txt` preset to its per-line prompt hashes for friendly display."""
-    base = cfg.repo_root / "prompts"
+    """Map every user & built-in prompt preset to its per-line prompt hashes."""
+    udir = effective_user_dir(cfg)
     out: list[tuple[str, list[str]]] = []
-    for name in iter_matching(base, ("*.txt",)):
-        lines = _load_prompt_lines(cfg.repo_root, str(base / name))
+    ubase = user_asset_dir(cfg, "prompts")
+    for name in iter_matching(ubase, ("*.txt",)):
+        lines = _load_prompt_lines(cfg.repo_root, str(ubase / name), user_dir=udir)
+        if lines:
+            out.append((f"user/{name}", [_prompt_hash16(p) for p in lines]))
+    pbase = preset_asset_dir(cfg, "prompts")
+    for name in iter_matching(pbase, ("*.txt",)):
+        lines = _load_prompt_lines(cfg.repo_root, str(pbase / name), user_dir=udir)
         if lines:
             out.append((name, [_prompt_hash16(p) for p in lines]))
     return out
@@ -292,7 +290,8 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     if not cfg_text:
         return {"status": "none", "reason": "no config loaded"}
 
-    info = inspect_config_text(cfg.repo_root, cfg_text, suffix, config_path=cfg_path)
+    udir = effective_user_dir(cfg)
+    info = inspect_config_text(cfg.repo_root, cfg_text, suffix, config_path=cfg_path, user_dir=udir)
     if not info.get("ok"):
         return {"status": "none", "reason": "config has parse errors"}
 
@@ -360,6 +359,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         prompt_text=prompt_text,
         config_path=cfg_path,
         max_prompts=max_p,
+        user_dir=udir,
     )
     run_hashes = [_prompt_hash16(p) for p in prompts]
     prompts_hash = hashlib.sha256("\n".join(prompts).encode()).hexdigest()[:16]

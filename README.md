@@ -13,19 +13,25 @@ Quantize ComfyUI diffusion transformer checkpoints into single `.safetensors` fi
 ## Requirements & Installation
 
 - Python **3.12+**
-- A ComfyUI installation and its Python environment (provides PyTorch and `comfy_kitchen`)
-- Optional: CUDA GPU (Blackwell for native `nvfp4`/`mxfp8` kernels; RTX 30xx/40xx+ for `int8_tensorwise` and `w*a8_int8`)
+- A ComfyUI checkout (**v0.48+** recommended; `w*a8_int8` requires `v0.32+`) and its Python environment (provides PyTorch and `comfy_kitchen`, verified with `>= 0.2.43`)
+- Optional: CUDA GPU (Blackwell for native `nvfp4`/`mxfp8` kernels; RTX 30xx/40xx+ for `int8_tensorwise` and `w*a8_int8`; Triton kernels fall back to PyTorch automatically if Triton is unavailable, e.g. on Windows)
+
+Run directly from a repository checkout (`python main.py ...`) or install in editable mode (`-e .`) so `configs/`, `prompts/`, `samples/`, `tools/`, and `webui/` stay resolved from the checkout:
 
 ```bash
 git clone https://github.com/bedovyy/comfy-dit-quantizer.git
 cd comfy-dit-quantizer
 
-# Point to your ComfyUI checkout (optional for RTN-only quantization)
+# Linux / macOS: point to your ComfyUI checkout (optional for RTN-only quantization)
 export COMFYUI_PATH=/path/to/ComfyUI
-
-# Optional: install the `ditquant` console script into ComfyUI's venv
-# (or simply invoke `python main.py ...` directly)
+# Optional editable install for the `ditquant` command (checkout-only, not wheel)
 /path/to/ComfyUI/venv/bin/pip install --no-build-isolation --no-deps -e .
+```
+
+```powershell
+# Windows (PowerShell / ComfyUI Portable)
+$env:COMFYUI_PATH = "C:\path\to\ComfyUI"
+C:\path\to\ComfyUI_windows_portable\python_embeded\python.exe main.py webui --port 8765
 ```
 
 ## Quick Start

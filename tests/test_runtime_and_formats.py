@@ -1,4 +1,4 @@
-"""Phase 1 optimization tests: allocator, ComfyEnv cleanup, FP32 precision,
+"""Runtime and format fast-path tests: allocator, ComfyEnv cleanup, FP32 precision,
 block-diagonal ConvRot, NVFP4/MXFP8/W4A8 fast paths, hashing, compare_latents."""
 from __future__ import annotations
 

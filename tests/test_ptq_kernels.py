@@ -1,4 +1,4 @@
-"""Phase 2 optimization tests: Triton packed SYRK, FP32 precision safety,
+"""PTQ kernel and dedup tests: Triton packed SYRK, FP32 precision safety,
 shared-input Copy-on-Divergence dedup, packed bundle/merge & GPU unpack,
 and Triton fused GPTQ / LDLQ / GPTAQ block kernels."""
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Stage 2 tests: Triton-fused W4A8 fit_group (D_jj-weighted) and refit_channel modes."""
+"""Tests for Triton-fused W4A8 fit_group (D_jj-weighted) and refit_channel modes."""
 from __future__ import annotations
 
 import types

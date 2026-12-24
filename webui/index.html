@@ -163,17 +163,23 @@
           </div>
           <div class="flex-row" id="qEditorActions">
             <button class="xs active-toggle" id="toggleLayersBtn" type="button" title="Toggle Safetensors Layer Tree panel">Layers</button>
-            <button class="xs active-toggle" id="cfgModeGui">GUI</button>
-            <button class="xs" id="cfgModeRaw">Raw</button>
+            <div class="seg-toggle" role="radiogroup" aria-label="Config editor view mode">
+              <button class="xs active-toggle" id="cfgModeGui" role="radio" aria-checked="true">GUI</button>
+              <button class="xs" id="cfgModeRaw" role="radio" aria-checked="false">Raw</button>
+            </div>
             <button class="xs" id="reloadCfg" title="Reload from disk">Reload</button>
-            <button class="xs" id="saveCfg" title="Save to current config file">Save</button>
-            <button class="xs" id="saveAsCfg" title="Save as a new config file under configs/">Save As</button>
+            <button class="xs" id="saveCfg" title="Save config (built-in presets copy to user/)">Save</button>
+            <button class="xs" id="saveAsCfg" title="Save as a new config file under user/configs/">Save As</button>
+            <button class="xs" id="renameCfg" title="Rename user config" disabled>Rename</button>
+            <button class="xs danger" id="deleteCfg" title="Delete user config" disabled>Delete</button>
           </div>
           <div class="flex-row hidden" id="qPromptsActions">
             <span class="pill" id="promptFilePill">default-64.txt</span>
             <button class="xs" id="reloadPrompt" title="Reload prompt preset from disk">Reload</button>
-            <button class="xs" id="savePrompt" title="Save prompt preset">Save</button>
-            <button class="xs" id="saveAsPrompt" title="Save as a new preset under prompts/">Save As</button>
+            <button class="xs" id="savePrompt" title="Save prompt preset (built-in presets copy to user/)">Save</button>
+            <button class="xs" id="saveAsPrompt" title="Save as a new preset under user/prompts/">Save As</button>
+            <button class="xs" id="renamePrompt" title="Rename user prompt file" disabled>Rename</button>
+            <button class="xs danger" id="deletePrompt" title="Delete user prompt file" disabled>Delete</button>
           </div>
         </div>
 
@@ -479,6 +485,27 @@
             </div>
             <label class="field-lbl"><span>VAE file (ComfyUI)</span></label>
             <select id="cmpVaePath"></select>
+
+            <div class="flex-between mt-sm">
+              <span class="muted-sm">Sampling overrides (blank = Spec default)</span>
+              <button class="xs" id="cmpClearSampling" type="button" title="Clear sampling overrides back to Spec defaults">Reset</button>
+            </div>
+            <div class="sampling-hint-bar hidden" id="cmpSamplingHintBar">
+              <span class="hint-text" id="cmpSamplingHintText"></span>
+              <button class="xs" id="cmpApplySamplingHints" type="button" title="Apply sampling settings recorded in checkpoint metadata">Apply</button>
+            </div>
+            <div class="grid2 mt-sm">
+              <div><label class="field-lbl"><span>Steps</span></label><input id="cmpSteps" type="number" min="1" placeholder="spec"></div>
+              <div><label class="field-lbl"><span>CFG</span></label><input id="cmpCfg" type="number" min="0" step="0.5" placeholder="spec"></div>
+            </div>
+            <div class="grid2 mt-sm">
+              <div><label class="field-lbl"><span>Width</span></label><input id="cmpWidth" type="number" min="64" step="64" placeholder="spec"></div>
+              <div><label class="field-lbl"><span>Height</span></label><input id="cmpHeight" type="number" min="64" step="64" placeholder="spec"></div>
+            </div>
+            <div class="grid2 mt-sm">
+              <div><label class="field-lbl"><span>Sampler</span></label><input id="cmpSampler" placeholder="spec (euler)" spellcheck="false"></div>
+              <div><label class="field-lbl"><span>Scheduler</span></label><input id="cmpScheduler" placeholder="spec (simple)" spellcheck="false"></div>
+            </div>
           </div>
 
           <div class="grid2 mt-sm">
@@ -508,21 +535,11 @@
           <input id="cmpRunName" placeholder="(auto: YYYYmmdd-HHMMSS-models)" spellcheck="false">
 
           <details class="drawer">
-            <summary>Force override all samples (CLI)</summary>
+            <summary>Advanced CLI options (seed / cache / force)</summary>
             <div class="drawer-body">
-              <div class="muted-sm">
-                Non-blank values override <strong>every</strong> sample (even per-sample values). Leave blank to use Spec Defaults.
-              </div>
-              <div class="grid3 mt-sm">
-                <div><label class="field-lbl"><span>Steps</span></label><input id="cmpSteps" type="number" min="1" placeholder="spec"></div>
-                <div><label class="field-lbl"><span>Width</span></label><input id="cmpWidth" type="number" min="64" step="64" placeholder="spec"></div>
-                <div><label class="field-lbl"><span>Height</span></label><input id="cmpHeight" type="number" min="64" step="64" placeholder="spec"></div>
-              </div>
-              <div class="grid2 mt-sm">
-                <div><label class="field-lbl"><span>CFG</span></label><input id="cmpCfg" type="number" min="0" step="0.5" placeholder="spec"></div>
-                <div><label class="field-lbl"><span>Seed</span></label><input id="cmpSeed" type="number" min="0" placeholder="spec"></div>
-              </div>
-              <div class="checks">
+              <label class="field-lbl"><span>Base seed override</span></label>
+              <input id="cmpSeed" type="number" min="0" placeholder="spec (also seeds random sample order)">
+              <div class="checks mt-sm">
                 <label><input type="checkbox" id="cmpNoCache"> bypass compare cache / re-measure (--no-cache)</label>
                 <label><input type="checkbox" id="cmpForce"> overwrite existing run (--force)</label>
               </div>
@@ -559,12 +576,16 @@
             </button>
           </div>
           <div class="flex-row" id="cmpEditorActions">
-            <button class="xs active-toggle" id="spModeGui">GUI</button>
-            <button class="xs" id="spModeRaw">Raw JSON</button>
+            <div class="seg-toggle" role="radiogroup" aria-label="Sample editor view mode">
+              <button class="xs active-toggle" id="spModeGui" role="radio" aria-checked="true">GUI</button>
+              <button class="xs" id="spModeRaw" role="radio" aria-checked="false">Raw JSON</button>
+            </div>
             <button class="xs primary" id="spAddSample">+ Add Sample</button>
             <button class="xs" id="reloadSample">Reload</button>
-            <button class="xs" id="saveSample">Save</button>
-            <button class="xs" id="saveAsSample">Save As</button>
+            <button class="xs" id="saveSample" title="Save sample spec (built-in presets copy to user/)">Save</button>
+            <button class="xs" id="saveAsSample" title="Save as a new sample spec under user/samples/">Save As</button>
+            <button class="xs" id="renameSample" title="Rename user sample spec" disabled>Rename</button>
+            <button class="xs danger" id="deleteSample" title="Delete user sample spec" disabled>Delete</button>
           </div>
         </div>
 
@@ -716,9 +737,7 @@
               </div>
 
               <div class="ab-toolbar">
-                <div class="tool-group ab-fs-hide">
-                  <button class="xs" id="abBackBtn" title="Back to Run Overview (Esc)">← Back</button>
-                </div>
+                <button class="xs ab-fs-hide" id="abBackBtn" title="Back to Run Overview (Esc)">← Back</button>
                 <div class="tool-group">
                   <span class="hint ab-fs-hide">Sort</span>
                   <select id="abSortBy" class="ab-fs-hide" title="Sort samples (worst first)">

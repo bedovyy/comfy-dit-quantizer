@@ -12,15 +12,13 @@ runs without a checkpoint.
 
 ## Invariants of rule interpretation
 
-Application order: `skip` → `scope` → rules (first match from the top) → `default`.
+Application order: `scope` → rules (first match from the top) → `default`, filtered by `selection.py` structural defaults (`small-N`, `not-in-indexed-block`, `denylist`).
 
 - **A dead rule is an error.** `match: []` can never catch any layer, so it is rejected.
   Conversely `match: [""]` is a full match and is allowed (the empty string is contained in every name).
-- **`skip` comes before rules.** Embedding tables are not Linear, and packed formats
-  change shape. These are constraints the user must not be able to override with rules.
+- **Structural defaults protect broad patterns.** Physical kernel constraints (2-D shape, block alignment) always keep incompatible layers. Soft defaults (`small-N`, `not-in-indexed-block`, `denylist` in `selection.py`) keep embeddings, norms, heads, and `adaln`/`modulation` branches under catch-all patterns (`match: [""]` or `default`), while still letting a rule override them when it explicitly names the layer (and for `denylist`, contains the denied token).
 - **The first match wins.** So a broad rule placed above a narrow one silently shadows
   the narrow rule below it. The convention of putting `keep` at the top came from this.
-  (`configs/sdxl.yaml` really had this mistake — the order was fixed in December 2026.)
 
 ## Paths: a file name alone is fine
 
@@ -65,6 +63,7 @@ rewriting a model already distributed in that form.
 
 ## What was removed
 
+- `skip:` — top-level skip list was replaced by `selection.py` defaults + explicit `policy: keep` rules (decision 12).
 - `version:` — was never read once. If a schema version becomes needed, it will be introduced then, with meaning.
 - `auto:` — was a reserved key for automatic mixed-precision. Sensitivity depends on the architecture, so automatic
   selection does not hold, and it was dropped (decision 41, `14-keep-list.md`). Leaving a dead key behind

@@ -65,6 +65,7 @@ class BridgeConfig:
     models_dir_source: str = "default"
     save_dir: Path | None = None
     work_dir: Path | None = None
+    user_dir: Path | None = None
     hessians_dir: Path | None = None
     compare_cache_dir: Path | None = None
     model_dirs: tuple[str, ...] = MODEL_DIRS_DEFAULT
@@ -78,6 +79,54 @@ class BridgeConfig:
 def effective_save_dir(cfg: BridgeConfig) -> Path:
     """Base directory for relative quantization output paths."""
     return (cfg.save_dir or cfg.models_dir).resolve()
+
+
+def effective_user_dir(cfg: BridgeConfig) -> Path:
+    """Base directory for user-owned configs/, prompts/, and samples/."""
+    if cfg.user_dir is not None:
+        return cfg.user_dir.resolve()
+    env = os.environ.get("DITQUANT_USER_DIR", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return (cfg.repo_root / "user").resolve()
+
+
+_ASSET_EXTS: dict[str, tuple[str, ...]] = {
+    "configs": CONFIG_EXTS,
+    "prompts": (".txt",),
+    "samples": (".json",),
+}
+
+
+def normalize_asset_kind(kind: str) -> str | None:
+    k = str(kind or "").strip().lower()
+    if k in ("config", "configs"):
+        return "configs"
+    if k in ("prompt", "prompts"):
+        return "prompts"
+    if k in ("sample", "samples"):
+        return "samples"
+    return None
+
+
+def strip_asset_prefix(name: str, kind: str) -> tuple[bool, str]:
+    """Return `(is_user, relative_name)` for a config/prompt/sample selector value."""
+    s = str(name or "").strip().replace("\\", "/")
+    if s.startswith(f"user/{kind}/"):
+        return True, s[len(f"user/{kind}/"):].lstrip("/")
+    if s.startswith("user/"):
+        return True, s[len("user/"):].lstrip("/")
+    if s.startswith(f"{kind}/"):
+        return False, s[len(f"{kind}/"):].lstrip("/")
+    return False, s.lstrip("/")
+
+
+def user_asset_dir(cfg: BridgeConfig, kind: str) -> Path:
+    return (effective_user_dir(cfg) / kind).resolve()
+
+
+def preset_asset_dir(cfg: BridgeConfig, kind: str) -> Path:
+    return (cfg.repo_root / kind).resolve()
 
 
 def effective_hessians_dir(cfg: BridgeConfig) -> Path:
@@ -398,6 +447,30 @@ def read_model_hints(cfg: BridgeConfig, model_values: list[str]) -> dict[str, An
             }
         if vae.get("name"):
             out["vae"] = {"path": str(vae["name"])}
+        sampling: dict[str, Any] = {}
+        if cal.get("steps") is not None:
+            try:
+                sampling["steps"] = int(cal["steps"])
+            except (TypeError, ValueError):
+                pass
+        if cal.get("cfg") is not None:
+            try:
+                sampling["cfg"] = float(cal["cfg"])
+            except (TypeError, ValueError):
+                pass
+        if cal.get("resolution") is not None:
+            try:
+                res = int(cal["resolution"])
+                sampling["width"] = res
+                sampling["height"] = res
+            except (TypeError, ValueError):
+                pass
+        if cal.get("sampler"):
+            sampling["sampler"] = str(cal["sampler"])
+        if cal.get("scheduler"):
+            sampling["scheduler"] = str(cal["scheduler"])
+        if sampling:
+            out["sampling"] = sampling
         if out:
             out["source"] = p.name
             return out
@@ -495,16 +568,26 @@ def iter_matching(base: Path, patterns: tuple[str, ...]) -> list[str]:
 
 
 def resolve_config(cfg: BridgeConfig, rel: str) -> Path | None:
-    p = resolve_under(cfg.repo_root / "configs", rel)
+    is_user, clean = strip_asset_prefix(rel, "configs")
+    if not clean:
+        return None
+    base = user_asset_dir(cfg, "configs") if is_user else preset_asset_dir(cfg, "configs")
+    p = resolve_under(base, clean)
     return p if (p is not None and p.is_file()) else None
 
 
 def resolve_sample_spec(cfg: BridgeConfig, rel: str) -> Path | None:
-    """Accept a bare name under `samples/` or a relative repo path."""
+    """Accept `user/<name>`, bare preset name under `samples/`, or a relative repo path."""
     s = str(rel or "").strip()
     if not s:
         return None
-    p = resolve_under(cfg.repo_root / "samples", s)
+    is_user, clean = strip_asset_prefix(s, "samples")
+    if not clean:
+        return None
+    if is_user:
+        p = resolve_under(user_asset_dir(cfg, "samples"), clean)
+        return p if (p is not None and p.is_file()) else None
+    p = resolve_under(preset_asset_dir(cfg, "samples"), clean)
     if p is not None and p.is_file():
         return p
     p2 = resolve_under(cfg.repo_root, s)
@@ -512,14 +595,137 @@ def resolve_sample_spec(cfg: BridgeConfig, rel: str) -> Path | None:
 
 
 def resolve_prompt_file(cfg: BridgeConfig, rel: str) -> Path | None:
-    """Resolve a calibration prompt preset under `prompts/`."""
+    """Resolve a calibration prompt preset under `user/prompts/` or `prompts/`."""
     s = str(rel or "").strip()
     if not s:
         return None
-    if s.startswith("prompts/"):
-        s = s[len("prompts/"):]
-    p = resolve_under(cfg.repo_root / "prompts", s)
+    is_user, clean = strip_asset_prefix(s, "prompts")
+    if not clean:
+        return None
+    base = user_asset_dir(cfg, "prompts") if is_user else preset_asset_dir(cfg, "prompts")
+    p = resolve_under(base, clean)
     return p if (p is not None and p.is_file()) else None
+
+
+def save_user_asset(
+    cfg: BridgeConfig, kind: str, name: str, text: str
+) -> tuple[dict[str, Any] | None, tuple[dict[str, str], int] | None]:
+    """Copy-on-Write save: always writes under `<user_dir>/<kind>/`, never mutates built-in presets."""
+    k = normalize_asset_kind(kind)
+    if k is None:
+        return None, ({"error": f"invalid asset kind: {kind}"}, 400)
+    if not isinstance(text, str):
+        return None, ({"error": "text must be a string"}, 400)
+    _, clean = strip_asset_prefix(name, k)
+    exts = _ASSET_EXTS[k]
+    if not clean or Path(clean).suffix.lower() not in exts:
+        return None, ({"error": f"{k[:-1]} name must end in {'/'.join(exts)}"}, 400)
+    if k == "samples":
+        try:
+            obj = json.loads(text)
+            if not isinstance(obj, dict) or not isinstance(obj.get("samples"), list):
+                return None, ({"error": "sample spec must be a JSON object with a 'samples' list"}, 400)
+        except json.JSONDecodeError as exc:
+            return None, ({"error": f"invalid JSON: {exc}"}, 400)
+
+    base = user_asset_dir(cfg, k)
+    path = resolve_under(base, clean)
+    if path is None or path.suffix.lower() not in exts:
+        return None, ({"error": f"invalid {k[:-1]} name"}, 400)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    rel = str(path.relative_to(base)).replace("\\", "/")
+    canonical = f"user/{rel}"
+    try:
+        rel_repo = str(path.relative_to(cfg.repo_root)).replace("\\", "/")
+    except ValueError:
+        rel_repo = str(path)
+    out: dict[str, Any] = {
+        "ok": True,
+        "name": canonical,
+        "path": f"user/{k}/{rel}" if k == "prompts" else rel_repo,
+        "disk_path": str(path),
+        "scope": "user",
+    }
+    if k == "prompts":
+        out["count"] = count_prompts(cfg.repo_root, str(path), user_dir=effective_user_dir(cfg)) or 0
+    return out, None
+
+
+def rename_user_asset(
+    cfg: BridgeConfig, kind: str, old_name: str, new_name: str
+) -> tuple[dict[str, Any] | None, tuple[dict[str, str], int] | None]:
+    """Rename a user-owned file under `<user_dir>/<kind>/` (built-in presets are read-only)."""
+    k = normalize_asset_kind(kind)
+    if k is None:
+        return None, ({"error": f"invalid asset kind: {kind}"}, 400)
+    is_user, old_clean = strip_asset_prefix(old_name, k)
+    if not is_user or not old_clean:
+        return None, ({"error": "only user files under user/ can be renamed (built-in presets are read-only)"}, 400)
+    base = user_asset_dir(cfg, k)
+    src = resolve_under(base, old_clean)
+    if src is None or not src.is_file():
+        return None, ({"error": "source user file not found"}, 404)
+
+    _, new_clean = strip_asset_prefix(new_name, k)
+    exts = _ASSET_EXTS[k]
+    if new_clean and Path(new_clean).suffix.lower() not in exts:
+        new_clean = f"{new_clean}{src.suffix}"
+    if not new_clean or Path(new_clean).suffix.lower() not in exts:
+        return None, ({"error": f"new name must end in {'/'.join(exts)}"}, 400)
+    dst = resolve_under(base, new_clean)
+    if dst is None or dst.suffix.lower() not in exts:
+        return None, ({"error": "invalid target name"}, 400)
+    if dst == src:
+        return None, ({"error": "new name is identical to the current name"}, 400)
+    if dst.exists():
+        return None, ({"error": f"target already exists: user/{dst.relative_to(base)}"}, 409)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src.rename(dst)
+    parent = src.parent
+    while parent != base and parent.is_dir():
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+    old_rel = str(src.relative_to(base)).replace("\\", "/")
+    new_rel = str(dst.relative_to(base)).replace("\\", "/")
+    return {
+        "ok": True,
+        "old_name": f"user/{old_rel}",
+        "name": f"user/{new_rel}",
+        "path": f"user/{k}/{new_rel}",
+        "scope": "user",
+    }, None
+
+
+def delete_user_asset(
+    cfg: BridgeConfig, kind: str, name: str
+) -> tuple[dict[str, Any] | None, tuple[dict[str, str], int] | None]:
+    """Delete a user-owned file under `<user_dir>/<kind>/` (built-in presets are read-only)."""
+    k = normalize_asset_kind(kind)
+    if k is None:
+        return None, ({"error": f"invalid asset kind: {kind}"}, 400)
+    is_user, clean = strip_asset_prefix(name, k)
+    if not is_user or not clean:
+        return None, ({"error": "only user files under user/ can be deleted (built-in presets are read-only)"}, 400)
+    base = user_asset_dir(cfg, k)
+    target = resolve_under(base, clean)
+    if target is None or not target.is_file():
+        return None, ({"error": "user file not found"}, 404)
+    rel = str(target.relative_to(base)).replace("\\", "/")
+    target.unlink()
+    parent = target.parent
+    while parent != base and parent.is_dir():
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+    return {"ok": True, "deleted": f"user/{rel}"}, None
 
 
 def _config_folders(cfg: BridgeConfig, config: str | None) -> dict | None:
@@ -621,21 +827,32 @@ def resolve_model_path(cfg: BridgeConfig, value: str, config: str | None = None)
 
 
 def list_configs(cfg: BridgeConfig) -> list[str]:
-    return iter_matching(cfg.repo_root / "configs", tuple("*" + e for e in CONFIG_EXTS))
+    pats = tuple("*" + e for e in CONFIG_EXTS)
+    user_items = [f"user/{n}" for n in iter_matching(user_asset_dir(cfg, "configs"), pats)]
+    preset_items = iter_matching(preset_asset_dir(cfg, "configs"), pats)
+    return user_items + preset_items
 
 
 def list_samples(cfg: BridgeConfig) -> list[str]:
-    return iter_matching(cfg.repo_root / "samples", ("*.json",))
+    user_items = [f"user/{n}" for n in iter_matching(user_asset_dir(cfg, "samples"), ("*.json",))]
+    preset_items = iter_matching(preset_asset_dir(cfg, "samples"), ("*.json",))
+    return user_items + preset_items
 
 
 def list_prompts(cfg: BridgeConfig) -> list[dict[str, Any]]:
-    """List calibration prompt presets under `prompts/*.txt` with prompt counts."""
-    base = cfg.repo_root / "prompts"
+    """List calibration prompt presets from `user/prompts/*.txt` and `prompts/*.txt`."""
+    udir = effective_user_dir(cfg)
     items: list[dict[str, Any]] = []
-    for name in iter_matching(base, ("*.txt",)):
-        p = base / name
-        n = count_prompts(cfg.repo_root, str(p))
-        items.append({"name": name, "path": f"prompts/{name}", "count": n or 0})
+    ubase = user_asset_dir(cfg, "prompts")
+    for name in iter_matching(ubase, ("*.txt",)):
+        p = ubase / name
+        n = count_prompts(cfg.repo_root, str(p), user_dir=udir)
+        items.append({"name": f"user/{name}", "path": f"user/prompts/{name}", "count": n or 0, "scope": "user"})
+    pbase = preset_asset_dir(cfg, "prompts")
+    for name in iter_matching(pbase, ("*.txt",)):
+        p = pbase / name
+        n = count_prompts(cfg.repo_root, str(p), user_dir=udir)
+        items.append({"name": name, "path": f"prompts/{name}", "count": n or 0, "scope": "preset"})
     return items
 
 
@@ -645,25 +862,21 @@ def count_prompts(
     *,
     config_path: Path | None = None,
     max_prompts: int | None = None,
+    user_dir: Path | None = None,
 ) -> int | None:
     """Count non-empty, non-comment prompts in the resolved prompt file."""
-    target: Path | None = None
-    if prompts_path:
-        p = Path(str(prompts_path)).expanduser()
-        if p.is_file():
-            target = p
-        elif not p.is_absolute():
-            if config_path is not None and (config_path.parent / p).is_file():
-                target = config_path.parent / p
-            elif (repo_root / p).is_file():
-                target = repo_root / p
-            elif (repo_root / "prompts" / p).is_file():
-                target = repo_root / "prompts" / p
-    else:
-        default_p = repo_root / "prompts" / "default-64.txt"
-        if default_p.is_file():
-            target = default_p
-    if target is None:
+    root_str = str(repo_root)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    from ditquant.sample_input import resolve_prompts_path
+
+    target = resolve_prompts_path(
+        prompts_path,
+        config_path=config_path,
+        repo_root=repo_root,
+        user_root=user_dir,
+    )
+    if not target.is_file():
         return None
     try:
         n = sum(

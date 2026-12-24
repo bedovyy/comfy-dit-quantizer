@@ -138,9 +138,9 @@ rather than at the repo root so the decisions and the work left are read togethe
       refuse it rather than measure a stand-in. A fixture could carry `dXXT`
       alongside `H` -- it is one more k x k matrix -- if gptaq regressions start
       mattering enough to pay for it.
-- [ ] **Base (non-turbo) keep-list.** `configs/anima-base.yaml` still carries the
-      older hand-written list. The adaln-only preset was measured on Turbo only;
-      applying it to base without measuring would be a guess.
+- [ ] **Base (non-turbo) keep-list.** The `adaln_modulation`-only preset
+      (`configs/anima-int8.yaml`) was measured on Turbo only; whether base
+      (non-turbo) Anima needs additional kept layers remains unmeasured.
 
 ## Settled
 

@@ -3,7 +3,7 @@
 ## Local (no torch)
 
 ```bash
-python3 -m compileall -q ditquant quantize.py webui/server.py tools
+python3 -m compileall -q ditquant main.py webui tools
 ```
 
 ## Unit tests (no model needed)
@@ -30,47 +30,47 @@ M=/ai/data/sd/models/diffusion_models/anima-turbo-v1.2b.safetensors
 O=/ai/ditquant
 
 # 1. format smoke (synthetic tensors, no GPU needed)
-$P quantize.py configs/<any>.yaml --test
+$P main.py quantize configs/<any>.yaml --test
 
 # 2. config validation
-$P quantize.py configs/<any>.yaml --validate-only
+$P main.py quantize configs/<any>.yaml --validate-only
 
 # 3. full-model quantization
-$P quantize.py --policy nvfp4 $M $O/a-nvfp4.safetensors
+$P main.py quantize --policy nvfp4 $M $O/a-nvfp4.safetensors
 
 # 4. real ComfyUI load (key contract validation)
-$P tools/check_comfy_load.py $O/a-nvfp4.safetensors --comfyui ~/Servers/ComfyUI
+$P main.py check-load $O/a-nvfp4.safetensors --comfyui ~/Servers/ComfyUI
 
 # 5. calibration → GPTQ
-$P quantize.py cfg.yaml $M --calibrate-only --hessian-dir $O/hessians
-$P quantize.py cfg.yaml $M $O/x.safetensors --hessian-dir $O/hessians
+$P main.py quantize cfg.yaml $M --calibrate-only --hessian-dir $O/hessians
+$P main.py quantize cfg.yaml $M $O/x.safetensors --hessian-dir $O/hessians
 
 # 6. requantization
-$P quantize.py --policy nvfp4 $O/a-fp8.safetensors $O/a-nvfp4.safetensors --requantize
+$P main.py quantize --policy nvfp4 $O/a-fp8.safetensors $O/a-nvfp4.safetensors --requantize
 
-# 7. T1 comparison (weight space)
-$P tools/compare_weights.py $M $O/hessians/<sha16>-<key>.safetensors \
+# 7. weight-space comparison
+$P main.py compare-weights $M $O/hessians/<sha16>-<key>.safetensors \
     $O/a-rtn.safetensors $O/a-gptq.safetensors
 
-# 8. T2 comparison (latent space + images)
-$P tools/compare_latents.py $M $O/a-gptq.safetensors --input webui/samples/anima-basic.json \
-    --comfyui ~/Servers/ComfyUI --json $O/t2/results.json --images $O/t2/images
+# 8. latent + pixel comparison
+$P main.py compare $M $O/a-gptq.safetensors --input samples/anima-danbooru-64.json \
+    --clip qwen_3_06b_base.safetensors --clip-type qwen_image --vae qwen_image_vae.safetensors \
+    --comfyui ~/Servers/ComfyUI --max-samples 16 --pixels final \
+    --json $O/compare/results.json --images $O/compare/images
 ```
 
-## T2 — latent evaluation harness
+## Latent & pixel evaluation harness
 
 Sample the original and the quantized model with the same prompt, seed, and steps,
 **comparing the latents at every step**. The first model is the reference.
 
-Sample input is taken from a file (`webui/samples/anima-basic.json`):
+Sample inputs are model-agnostic presets under `samples/*.json` (e.g. `samples/dit-natural-64.json`, `samples/anima-danbooru-64.json`), with CLIP/VAE passed on the CLI (`--clip`, `--clip-type`, `--vae`) or inherited from quantized checkpoint metadata:
 
 ```json
 {
-  "clip": {"path": "/ai/data/sd/models/text_encoders/qwen_3_06b_base.safetensors", "type": "qwen_image"},
-  "vae":  {"path": "/ai/data/sd/models/VAE/qwen_image_vae.safetensors"},
+  "defaults": {"negative": "", "steps": 8, "cfg": 1.0, "width": 1024, "height": 1024, "sampler": "euler", "scheduler": "simple"},
   "samples": [
-    {"name": "fox", "prompt": "a red fox in a snowy forest", "negative": "",
-     "seed": 0, "steps": 8, "width": 512, "height": 512}
+    {"name": "fox", "prompt": "a red fox in a snowy forest", "seed": 0}
   ]
 }
 ```
@@ -89,8 +89,8 @@ Per-step latents are captured via a sampler callback, but the last callback valu
   and image passes one each; ComfyUI's own per-call bar is off. Piped output (the WebUI)
   gets the same progress as one-line `PROGRESS {...}` / `PIXELS {...}` JSON instead.
 
-The T2 tab in the WebUI runs this tool as a subprocess and shows the result table and images
-(`/api/t2`, `/api/t2/runs`, `/api/t2/result`, `/api/t2/image`). No separate HTML report is produced.
+The Compare / Results & Visual tabs in the WebUI run this tool as a subprocess and show the result table and images
+(`/api/compare`, `/api/compare/runs`, `/api/compare/result`, `/api/compare/image`). No separate HTML report is produced.
 
 Measured (anima-turbo original vs int8 rowwise GPTQ, 8 steps 512², 2 samples): snr 24.07dB,
 cos 0.9823, rel_rmse 1.33e-01.
