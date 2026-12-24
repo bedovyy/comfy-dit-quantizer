@@ -1,10 +1,20 @@
 #!/usr/bin/env python3
-"""Compare quantized checkpoints against the original with the GPTQ objective.
+"""Compare quantized checkpoints against the original (weight-space + Hessian metrics).
 
-NMSE = Tr(dW H dW^T) / Tr(W H W^T), computed per layer from the calibration
-bundle. This is the error GPTQ/LDLQ actually minimizes; weight-space SQNR is not.
+Weight-space metrics are always computed: SQNR (dB), Rel L2, Max Abs, Cosine
+Similarity. With a calibration bundle the Hessian-weighted
+NMSE = Tr(dW H dW^T) / Tr(W H W^T) is added -- that is the error GPTQ/LDLQ
+actually minimizes; weight-space SQNR is not.
 
-usage: python tools/compare_weights.py ORIG BUNDLE CKPT [CKPT...]
+usage:
+  python main.py compare-weights ORIG BUNDLE CKPT [CKPT...]            # legacy positional
+  python main.py compare-weights --orig ORIG [--bundle BUNDLE] --ckpts CKPT [CKPT...]
+
+Third-party checkpoints without comfy_quant metadata but with a legacy
+`.weight_scale` / `.scale_weight` tensor next to a float8 / int8 weight are
+dequantized with `weight.float() * scale.float()` (per-tensor or rowwise);
+anything that cannot be dequantized is recorded per layer as `dequant_error`
+instead of aborting the run.
 
 Optimizations:
 - Reads both `ORIG` and every `CKPT` via `Source` (`ColdSafetensorsReader`, zero
@@ -35,6 +45,9 @@ from ditquant.ptq.hessian import load_bundle  # noqa: E402
 from ditquant.ptq.progress import Bar  # noqa: E402
 from ditquant.source import Source  # noqa: E402
 
+_LEGACY_QUANT_DTYPES = ("float8_e4m3fn", "float8_e5m2", "int8")
+_LEGACY_SCALE_SUFFIXES = (".weight_scale", ".scale_weight")
+
 
 def nmse(W: torch.Tensor, Wq: torch.Tensor, H: torch.Tensor, device) -> float:
     """Single-pair Hessian-weighted NMSE helper (also kept for external callers)."""
@@ -63,28 +76,114 @@ def _group_layers_by_canonical(layers: list[str], H) -> list[tuple[str, list[str
     return [(c, by_canon[c]) for c in order]
 
 
-def main(argv: list[str] | None = None) -> int:
+def _weight_metrics(w_orig: torch.Tensor, wq: torch.Tensor) -> dict:
+    """SQNR / Rel L2 / Max Abs / Cosine (exact-match kept layers serialized as null SQNR)."""
+    if torch.equal(w_orig, wq):
+        return {"exact": True, "sqnr_db": None, "rel_l2": 0.0, "max_abs": 0.0, "cos_sim": 1.0}
+    d = w_orig - wq
+    sig = float((w_orig * w_orig).sum())
+    err2 = float((d * d).sum())
+    sqnr = (10.0 * math.log10(sig / err2)) if (sig > 0.0 and err2 > 0.0) else None
+    rel = math.sqrt(err2 / sig) if sig > 0.0 else None
+    max_abs = float(d.abs().max()) if d.numel() else 0.0
+    n1 = float(w_orig.norm())
+    n2 = float(wq.norm())
+    cos = (float((w_orig * wq).sum()) / (n1 * n2)) if (n1 > 0.0 and n2 > 0.0) else None
+    return {"exact": False, "sqnr_db": sqnr, "rel_l2": rel, "max_abs": max_abs, "cos_sim": cos}
+
+
+def _legacy_scale_key(keys: set[str], layer: str) -> str | None:
+    for suf in _LEGACY_SCALE_SUFFIXES:
+        key = f"{layer}{suf}"
+        if key in keys:
+            return key
+    return None
+
+
+def _dequantize_legacy(src: Source, layer: str, scale_key: str, device) -> torch.Tensor:
+    """Third-party fallback: weight.float() * scale.float() (per-tensor or rowwise)."""
+    w = src.get_on_device(f"{layer}.weight", device).float()
+    s = src.get_on_device(scale_key, device).float()
+    if s.numel() == 1:
+        return w * s.reshape(())
+    if s.ndim == 2 and s.shape[1] == 1 and s.shape[0] == w.shape[0]:
+        return w * s
+    if s.ndim == 1 and s.shape[0] == w.shape[0]:
+        return w * s.reshape(-1, 1)
+    if tuple(s.shape) == tuple(w.shape):
+        return w * s
+    raise ValueError(f"unsupported legacy scale shape {tuple(s.shape)} for weight {tuple(w.shape)}")
+
+
+def _load_candidate(src: Source, keys: set[str], layer: str, device):
+    """Dequantize one candidate layer -> (wq_float32 | None, dequant_error | None, kept)."""
+    wkey = f"{layer}.weight"
+    if layer in src.conf:
+        try:
+            wq = src.dequantize(layer, device=device)
+            return wq.to(device=device, dtype=torch.float32), None, False
+        except Exception as exc:  # unsupported format / bad sidecars: record, keep going
+            return None, f"{type(exc).__name__}: {exc}", False
+    dtype_name = str(src.dtype(wkey)).replace("torch.", "")
+    scale_key = _legacy_scale_key(keys, layer)
+    if dtype_name in _LEGACY_QUANT_DTYPES and scale_key is not None:
+        try:
+            return _dequantize_legacy(src, layer, scale_key, device), None, False
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}", False
+    if dtype_name == "int8":
+        return None, "int8 weight without legacy .weight_scale / .scale_weight", False
+    return src.get_on_device(wkey, device).float(), None, True
+
+
+def _parse_args(argv: list[str] | None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("orig", help="original checkpoint")
-    ap.add_argument("bundle", help="one Hessian bundle file from the calibration cache")
-    ap.add_argument("ckpts", nargs="+", help="quantized checkpoints to score")
+    ap.add_argument("pos", nargs="*", help="ORIG [BUNDLE] CKPT [CKPT...] (legacy positional form)")
+    ap.add_argument("--orig", help="original (reference) checkpoint")
+    ap.add_argument("--bundle", help="one Hessian bundle file (optional; enables NMSE / w_err)")
+    ap.add_argument("--ckpts", nargs="+", help="quantized checkpoints to score")
     ap.add_argument("--worst", type=int, default=5, help="show worst N layers per checkpoint (0 to hide)")
     ap.add_argument("--json", metavar="FILE", help="write full per-layer results JSON here")
     args = ap.parse_args(argv)
+    if args.orig is not None or args.ckpts is not None:
+        if args.pos:
+            ap.error("use either the positional form ORIG BUNDLE CKPT... or --orig/--ckpts")
+        if not args.orig:
+            ap.error("--orig is required with --ckpts")
+        if not args.ckpts:
+            ap.error("--ckpts is required with --orig")
+        return args.orig, args.bundle, list(args.ckpts), args
+    if len(args.pos) < 3:
+        ap.error("expected ORIG BUNDLE CKPT [CKPT...] (or --orig ORIG [--bundle BUNDLE] --ckpts CKPT...)")
+    return args.pos[0], args.pos[1], args.pos[2:], args
 
-    if Path(args.bundle).is_dir():
+
+def _stat(vals: list[float], fn) -> float | None:
+    if not vals:
+        return None
+    return float(fn(torch.tensor(vals, dtype=torch.float64)))
+
+
+def _fmt_sqnr(v) -> str:
+    return "–" if v is None else f"{v:.2f}dB"
+
+
+def main(argv: list[str] | None = None) -> int:
+    orig_path, bundle_path, ckpts, args = _parse_args(argv)
+
+    if bundle_path and Path(bundle_path).is_dir():
         raise SystemExit(
-            f"{args.bundle}: that is a directory; pass one bundle file from it"
+            f"{bundle_path}: that is a directory; pass one bundle file from it"
         )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    H = load_bundle(args.bundle)
-    orig = Source(args.orig)
-    srcs = [(ckpt, Source(ckpt)) for ckpt in args.ckpts]
+    H = load_bundle(bundle_path) if bundle_path else None
+    orig = Source(orig_path)
+    srcs = [(ckpt, Source(ckpt)) for ckpt in ckpts]
 
     try:
-        # Union of comparable 2-D weights present in H and in at least one checkpoint.
         orig_weight_keys = {k for k in orig.weights() if k.endswith(".weight")}
+        ckpt_keys: dict[str, set[str]] = {ckpt: set(src.keys) for ckpt, src in srcs}
         ckpt_layers: dict[str, set[str]] = {}
         kept_counts: dict[str, int] = {}
         all_target_layers: list[str] = []
@@ -93,13 +192,18 @@ def main(argv: list[str] | None = None) -> int:
         for ckpt, src in srcs:
             mine: set[str] = set()
             kept = 0
+            keys = ckpt_keys[ckpt]
             for key in src.weights():
                 if not key.endswith(".weight") or key not in orig_weight_keys:
                     continue
                 layer = key[: -len(".weight")]
-                if layer not in src.conf:
+                dtype_name = str(src.dtype(key)).replace("torch.", "")
+                legacy_quant = (
+                    dtype_name in _LEGACY_QUANT_DTYPES and _legacy_scale_key(keys, layer) is not None
+                )
+                if layer not in src.conf and not legacy_quant:
                     kept += 1
-                if layer in H and len(orig.shape(key)) == 2:
+                if len(orig.shape(key)) == 2:
                     mine.add(layer)
                     if layer not in seen_layers:
                         seen_layers.add(layer)
@@ -107,92 +211,161 @@ def main(argv: list[str] | None = None) -> int:
             ckpt_layers[ckpt] = mine
             kept_counts[ckpt] = kept
 
-        groups = _group_layers_by_canonical(all_target_layers, H)
-        per_ckpt: dict[str, list[tuple[str, int, float]]] = {ckpt: [] for ckpt, _ in srcs}
+        if H is not None:
+            groups = _group_layers_by_canonical(all_target_layers, H)
+        else:
+            groups = [(layer, [layer]) for layer in all_target_layers]
 
+        per_ckpt: dict[str, list[dict]] = {ckpt: [] for ckpt, _ in srcs}
         total_work = sum(len(v) for v in ckpt_layers.values())
         bar = Bar(total_work, desc="compare_weights")
         try:
             with torch.inference_mode():
                 for _canon, group_layers in groups:
                     # Unpack canonical H ONCE directly on GPU for all siblings & checkpoints.
-                    first = group_layers[0]
-                    if hasattr(H, "get_on_device"):
-                        h_gpu = H.get_on_device(first, device).float()
-                    else:
-                        h_gpu = H[first].to(device=device, dtype=torch.float32)
-
+                    h_gpu = None
+                    if H is not None:
+                        in_h = next((l for l in group_layers if l in H), None)
+                        if in_h is not None:
+                            h_gpu = H.get_on_device(in_h, device)
+                            if h_gpu is not None:
+                                h_gpu = h_gpu.float()
                     for layer in group_layers:
                         key = f"{layer}.weight"
                         w_orig = orig.get_on_device(key, device).float()
-                        base = float((w_orig @ h_gpu * w_orig).sum())
                         k_dim = int(w_orig.shape[1])
+                        has_h = h_gpu is not None and H is not None and layer in H
+                        base = float((w_orig @ h_gpu * w_orig).sum()) if has_h else None
 
                         for ckpt, src in srcs:
                             if layer not in ckpt_layers[ckpt]:
                                 continue
                             bar.set_desc(f"{Path(ckpt).stem}/{layer}")
-                            if layer in src.conf:
-                                wq = src.dequantize(layer, device=device).to(
-                                    device=device, dtype=torch.float32, non_blocking=True
-                                )
-                            else:
-                                wq = src.get_on_device(key, device).float()
-                            if base <= 0.0:
-                                val = 0.0
-                            else:
-                                d = w_orig - wq
-                                val = float((d @ h_gpu * d).sum()) / base
-                                del d
-                            per_ckpt[ckpt].append((layer, k_dim, val))
-                            del wq
+                            wq, deq_err, kept_flag = _load_candidate(src, ckpt_keys[ckpt], layer, device)
+                            row = {
+                                "layer": layer, "k": k_dim, "kept": kept_flag, "exact": False,
+                                "sqnr_db": None, "rel_l2": None, "max_abs": None, "cos_sim": None,
+                                "nmse": None, "dequant_error": deq_err,
+                            }
+                            if wq is not None:
+                                row.update(_weight_metrics(w_orig, wq))
+                                if has_h:
+                                    if base is not None and base > 0.0:
+                                        d = w_orig - wq
+                                        row["nmse"] = float((d @ h_gpu * d).sum()) / base
+                                        del d
+                                    else:
+                                        row["nmse"] = 0.0
+                            per_ckpt[ckpt].append(row)
+                            if wq is not None:
+                                del wq
                             bar.step()
                         del w_orig
-                    del h_gpu
+                    if h_gpu is not None:
+                        del h_gpu
         finally:
             bar.close()
     finally:
         orig.close()
         for _, src in srcs:
             src.close()
-        if hasattr(H, "close"):
+        if H is not None and hasattr(H, "close"):
             H.close()
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    json_out: dict[str, dict] = {}
-    for ckpt in args.ckpts:
+    json_out: dict = {
+        "orig": str(orig_path),
+        "bundle": str(bundle_path) if bundle_path else None,
+    }
+    for ckpt in ckpts:
         rows = per_ckpt[ckpt]
         if not rows:
             print(f"{ckpt}: no comparable layers")
             continue
-        vals = torch.tensor([r[2] for r in rows], dtype=torch.float64)
-        w_errs = vals.clamp_min(0.0).sqrt()
-        by_k: dict[int, list[float]] = {}
-        for _, k, v in rows:
-            by_k.setdefault(k, []).append(v)
-        detail = " ".join(
-            f"K{k}={torch.tensor(v).mean():.2e}" for k, v in sorted(by_k.items())
-        )
-        print(
-            f"{ckpt}\n  layers={len(rows)} kept={kept_counts[ckpt]} "
-            f"mean_nmse={vals.mean():.3e} median={vals.median():.3e} max={vals.max():.3e} "
-            f"mean_w_err={w_errs.mean()*100:.2f}%\n  {detail}"
-        )
-        worst = sorted(rows, key=lambda r: r[2], reverse=True)
-        if args.worst > 0:
-            for lname, _, v in worst[: args.worst]:
-                print(f"    worst {lname}: nmse={v:.3e} (w_err={math.sqrt(max(0.0, v))*100:.2f}%)")
-        json_out[ckpt] = {
+        scored_rows = [r for r in rows if r["dequant_error"] is None]
+        sqnrs = [r["sqnr_db"] for r in scored_rows if r["sqnr_db"] is not None]
+        rels = [r["rel_l2"] for r in scored_rows if r["rel_l2"] is not None]
+        maxabs = [r["max_abs"] for r in scored_rows if r["max_abs"] is not None]
+        coss = [r["cos_sim"] for r in scored_rows if r["cos_sim"] is not None]
+
+        entry: dict = {
             "layers": len(rows),
             "kept": kept_counts[ckpt],
-            "mean_nmse": float(vals.mean()),
-            "median_nmse": float(vals.median()),
-            "max_nmse": float(vals.max()),
-            "mean_w_err": float(w_errs.mean()),
-            "by_k": {str(k): float(torch.tensor(v).mean()) for k, v in sorted(by_k.items())},
-            "per_layer": [{"layer": n, "k": k, "nmse": v} for n, k, v in rows],
+            "scored": len(scored_rows),
+            "mean_sqnr_db": _stat(sqnrs, lambda t: t.mean()),
+            "median_sqnr_db": _stat(sqnrs, lambda t: t.median()),
+            "min_sqnr_db": _stat(sqnrs, lambda t: t.min()),
+            "mean_rel_l2": _stat(rels, lambda t: t.mean()),
+            "max_abs": _stat(maxabs, lambda t: t.max()),
+            "mean_cos_sim": _stat(coss, lambda t: t.mean()),
         }
+        if H is not None:
+            nmses = [r["nmse"] for r in rows if r["nmse"] is not None]
+            if nmses:
+                vals = torch.tensor(nmses, dtype=torch.float64)
+                w_errs = vals.clamp_min(0.0).sqrt()
+                by_k: dict[int, list[float]] = {}
+                for r in rows:
+                    if r["nmse"] is not None:
+                        by_k.setdefault(r["k"], []).append(r["nmse"])
+                entry.update({
+                    "mean_nmse": float(vals.mean()),
+                    "median_nmse": float(vals.median()),
+                    "max_nmse": float(vals.max()),
+                    "mean_w_err": float(w_errs.mean()),
+                    "by_k": {
+                        str(k): float(torch.tensor(v, dtype=torch.float64).mean())
+                        for k, v in sorted(by_k.items())
+                    },
+                })
+
+        parts = [f"layers={len(rows)}", f"kept={kept_counts[ckpt]}", f"scored={len(scored_rows)}"]
+        if entry["mean_sqnr_db"] is not None:
+            parts.append(f"mean_sqnr={entry['mean_sqnr_db']:.2f}dB")
+            parts.append(f"min_sqnr={entry['min_sqnr_db']:.2f}dB")
+        if entry["mean_rel_l2"] is not None:
+            parts.append(f"mean_rel_l2={entry['mean_rel_l2']:.3e}")
+        if entry["max_abs"] is not None:
+            parts.append(f"max_abs={entry['max_abs']:.3e}")
+        if entry["mean_cos_sim"] is not None:
+            parts.append(f"mean_cos={entry['mean_cos_sim']:.6f}")
+        if "mean_nmse" in entry:
+            parts.append(f"mean_nmse={entry['mean_nmse']:.3e}")
+            parts.append(f"median={entry['median_nmse']:.3e}")
+            parts.append(f"max={entry['max_nmse']:.3e}")
+            parts.append(f"mean_w_err={entry['mean_w_err']*100:.2f}%")
+        print(f"{ckpt}\n  " + " ".join(parts))
+        if "by_k" in entry:
+            detail = " ".join(f"K{k}={v:.2e}" for k, v in entry["by_k"].items())
+            print(f"  {detail}")
+        if args.worst > 0:
+            if "mean_nmse" in entry:
+                worst = sorted(
+                    [r for r in rows if r["nmse"] is not None], key=lambda r: r["nmse"], reverse=True
+                )
+                for r in worst[: args.worst]:
+                    print(
+                        f"    worst {r['layer']}: nmse={r['nmse']:.3e} "
+                        f"(w_err={math.sqrt(max(0.0, r['nmse']))*100:.2f}%) sqnr={_fmt_sqnr(r['sqnr_db'])}"
+                    )
+            else:
+                worst = sorted(
+                    [r for r in rows if r["sqnr_db"] is not None], key=lambda r: r["sqnr_db"]
+                )
+                for r in worst[: args.worst]:
+                    print(
+                        f"    worst {r['layer']}: sqnr={r['sqnr_db']:.2f}dB "
+                        f"rel_l2={r['rel_l2']:.3e} max_abs={r['max_abs']:.3e}"
+                    )
+        errs = [r for r in rows if r["dequant_error"]]
+        if errs:
+            print(
+                f"  {len(errs)} layer(s) could not be dequantized "
+                f"(e.g. {errs[0]['layer']}: {errs[0]['dequant_error']})"
+            )
+        entry["per_layer"] = rows
+        json_out[ckpt] = entry
 
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
