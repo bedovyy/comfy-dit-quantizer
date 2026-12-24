@@ -471,7 +471,7 @@ def inspect_model(
     weight_entries = [e for e in entries.values() if e.get("is_weight", True)]
     for e in weight_entries:
         n = 1
-        for d in e["shape"]:
+        for d in e.get("logical_shape") or e["shape"]:
             n *= d
         total_params += n
         c = format_counts.setdefault(e["format"], {"layers": 0, "params": 0})

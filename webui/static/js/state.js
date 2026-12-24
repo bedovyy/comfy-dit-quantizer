@@ -98,6 +98,7 @@ export const hooks = {
   checkHessianCache: async () => {},
   inspectorMetricsReady: async () => {},
   updateInspectorUI: () => {},
+  restoreInspectorSelection: () => {},
 };
 
 // ---------------------------------------------------------------------------

@@ -337,6 +337,7 @@ async function loadModels({ refresh = false } = {}) {
     renderQuantizeModelList();
     renderCompareModelControls();
     renderInspectorModels();
+    refreshInspector();
     updateQuantizeUI();
     updateCompareUI();
   } catch (err) {

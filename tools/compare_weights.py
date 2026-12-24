@@ -46,6 +46,7 @@ from ditquant.ptq.progress import Bar  # noqa: E402
 from ditquant.source import Source  # noqa: E402
 
 _LEGACY_QUANT_DTYPES = ("float8_e4m3fn", "float8_e5m2", "int8")
+_FLOAT8_DTYPES = ("float8_e4m3fn", "float8_e5m2")
 _LEGACY_SCALE_SUFFIXES = (".weight_scale", ".scale_weight")
 
 
@@ -126,12 +127,15 @@ def _load_candidate(src: Source, keys: set[str], layer: str, device):
             return None, f"{type(exc).__name__}: {exc}", False
     dtype_name = str(src.dtype(wkey)).replace("torch.", "")
     scale_key = _legacy_scale_key(keys, layer)
-    if dtype_name in _LEGACY_QUANT_DTYPES and scale_key is not None:
-        try:
-            return _dequantize_legacy(src, layer, scale_key, device), None, False
-        except Exception as exc:
-            return None, f"{type(exc).__name__}: {exc}", False
-    if dtype_name == "int8":
+    if dtype_name in _LEGACY_QUANT_DTYPES:
+        if scale_key is not None:
+            try:
+                return _dequantize_legacy(src, layer, scale_key, device), None, False
+            except Exception as exc:
+                return None, f"{type(exc).__name__}: {exc}", False
+        if dtype_name in _FLOAT8_DTYPES:
+            # unscaled FP8 is still quantized: implicit scale 1.0, never "kept"
+            return src.get_on_device(wkey, device).float(), None, False
         return None, "int8 weight without legacy .weight_scale / .scale_weight", False
     return src.get_on_device(wkey, device).float(), None, True
 
@@ -198,10 +202,7 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 layer = key[: -len(".weight")]
                 dtype_name = str(src.dtype(key)).replace("torch.", "")
-                legacy_quant = (
-                    dtype_name in _LEGACY_QUANT_DTYPES and _legacy_scale_key(keys, layer) is not None
-                )
-                if layer not in src.conf and not legacy_quant:
+                if layer not in src.conf and dtype_name not in _LEGACY_QUANT_DTYPES:
                     kept += 1
                 if len(orig.shape(key)) == 2:
                     mine.add(layer)

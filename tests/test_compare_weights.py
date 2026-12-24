@@ -153,6 +153,24 @@ def test_compare_weights_conf_format_that_cannot_be_dequantized_records_error(tm
     assert res["scored"] == 0
 
 
+def test_compare_weights_unscaled_fp8_is_quantized_not_kept(tmp_path):
+    torch.manual_seed(4)
+    w = _bf16(torch.randn(8, 16) * 0.1)
+    orig = _save(tmp_path / "orig.safetensors", {"blocks.0.a.weight": w})
+    wq = w.float().to(torch.float8_e4m3fn)
+    ckpt = _save(tmp_path / "fp8.safetensors", {"blocks.0.a.weight": wq})
+    out = tmp_path / "out.json"
+    assert cw.main(["--orig", str(orig), "--ckpts", str(ckpt), "--json", str(out), "--worst", "0"]) == 0
+    res = json.loads(out.read_text(encoding="utf-8"))[str(ckpt)]
+    assert res["kept"] == 0
+    row = res["per_layer"][0]
+    assert row["kept"] is False and row["dequant_error"] is None
+    w_orig = w.float()
+    d = w_orig - wq.float()
+    exp = 10.0 * math.log10(float((w_orig ** 2).sum()) / float((d ** 2).sum()))
+    assert row["sqnr_db"] == pytest.approx(exp, rel=1e-4)
+
+
 def test_compare_weights_rejects_mixed_or_incomplete_forms():
     with pytest.raises(SystemExit):
         cw.main(["--orig", "a.safetensors"])

@@ -16,6 +16,7 @@ const _openPaths = new Set();
 let _seededKey = "";
 let _refreshTimer = null;
 let _seq = 0;
+let _inspectPromise = null;
 
 const SHORT_FORMAT = {
   int8_tensorwise: "int8",
@@ -152,6 +153,8 @@ function updateWeightHint() {
 export async function loadWeightMetrics() {
   const ins = state.inspector;
   if (!ins.resultId) return;
+  const res = await ensureInspectorResult();
+  if (!res || !res.models) return;
   let data;
   try {
     data = await api.weightCompareResult(ins.resultId);
@@ -164,8 +167,6 @@ export async function loadWeightMetrics() {
     }
     return;
   }
-  const res = ins.result;
-  if (!res || !res.models) return;
   const models = res.models;
   const byPath = new Map();
   models.forEach((m, i) => byPath.set(m.path, i));
@@ -193,9 +194,15 @@ export async function loadWeightMetrics() {
   }
   ins.metrics = { byLayer, byModel, bundle: data ? data.bundle : null };
   ins._metricsKey = _selectionKey();
+  const hasNmse = Boolean(data && data.bundle)
+    || [...byLayer.values()].some((arr) => (arr || []).some((m) => m && m.nmse !== null && m.nmse !== undefined));
   const sort = $("insSort");
   if (sort) {
-    for (const opt of sort.options) if (opt.value !== "tree") opt.disabled = false;
+    for (const opt of sort.options) {
+      if (opt.value === "tree") continue;
+      opt.disabled = opt.value === "h_nmse" ? !hasNmse : false;
+    }
+    if (sort.value === "h_nmse" && !hasNmse) sort.value = "tree";
   }
   renderInspectorSummary();
   renderInspectorTree();
@@ -221,21 +228,20 @@ export function renderInspectorModels() {
   if (want && [...sel.options].some((o) => o.value === want)) {
     sel.value = want;
   } else if (want) {
+    // keep the current selection selectable even when the filter hides it
     const orig = models.find((m) => m.path === want);
-    if (orig) {
-      const o = document.createElement("option");
-      o.value = orig.path;
-      o.textContent = orig.name;
-      sel.insertBefore(o, none.nextSibling);
-      sel.value = want;
-    } else {
-      sel.value = "";
-    }
+    const o = document.createElement("option");
+    o.value = want;
+    o.textContent = orig ? orig.name : String(want).split(/[\\/]/).pop();
+    sel.insertBefore(o, none.nextSibling);
+    sel.value = want;
   } else {
     sel.value = "";
   }
   ins.ref = sel.value || "";
-  ins.candidates = ins.candidates.filter((p) => p !== ins.ref && models.some((m) => m.path === p));
+  if (models.length) {
+    ins.candidates = ins.candidates.filter((p) => p !== ins.ref && models.some((m) => m.path === p));
+  }
 
   const chips = $("insCandChips");
   if (chips) {
@@ -288,12 +294,24 @@ export function renderInspectorModels() {
       });
     }
   }
-  if (ins.ref || ins.candidates.length) refreshInspector();
 }
 
 export function refreshInspector() {
   clearTimeout(_refreshTimer);
-  _refreshTimer = setTimeout(() => { _runInspect(); }, 140);
+  _refreshTimer = setTimeout(() => { _inspectPromise = _runInspect(); }, 140);
+}
+
+/**
+ * Resolve with the Phase 1 inspection result, running one now if it is missing
+ * (e.g. after a page reload that reconnected to a running weight-compare job).
+ */
+export async function ensureInspectorResult() {
+  const ins = state.inspector;
+  if (ins.result && ins.result.models) return ins.result;
+  clearTimeout(_refreshTimer);
+  _inspectPromise = _runInspect();
+  await _inspectPromise;
+  return ins.result;
 }
 
 async function _runInspect() {
@@ -357,6 +375,23 @@ export function renderInspectorSummary() {
   box.innerHTML = res.models.map((m, idx) => _summaryCard(m, idx, res)).join("");
 }
 
+function _modelTag(m, idx, models) {
+  if (m && m.is_ref) return "Ref";
+  const before = (models || []).slice(0, idx).filter((x) => x && !x.is_ref).length;
+  return `#${before + 1}`;
+}
+
+function _headerRow(models) {
+  const cells = (models || []).map((m, i) =>
+    `<span class="ins-cell ins-hcell" title="${esc(m.name)}">` +
+    `<span class="ins-hname">${esc(_modelTag(m, i, models))}</span>` +
+    `<span class="ins-hfile">${esc(m.name)}</span></span>`
+  ).join("");
+  return `<div class="lt-row ins-row ins-header" style="padding-left:6px;--ins-n:${(models || []).length}">` +
+    `<span class="ins-namecell"><span class="lt-name">Layer</span></span>` +
+    `<span class="lt-shape ins-shape">Shape</span>${cells}</div>`;
+}
+
 function _summaryCard(m, idx, res) {
   const counts = Object.entries(m.format_counts || {});
   const segs = counts.map(([fmt, c]) =>
@@ -399,7 +434,7 @@ function _summaryCard(m, idx, res) {
   return `<div class="ins-model-card${m.is_ref ? " ref" : ""}">
     <div class="ins-model-head">
       <span class="ins-model-name" title="${esc(m.path)}">${esc(m.name)}</span>
-      ${m.is_ref ? '<span class="pill cyan">ref</span>' : `<span class="pill">#${idx + 1}</span>`}
+      ${m.is_ref ? '<span class="pill cyan">ref</span>' : `<span class="pill">${esc(_modelTag(m, idx, res.models))}</span>`}
       <span class="ins-model-size">${esc(fmtBytes(m.size_bytes))}</span>
     </div>
     <div class="ins-bar">${segs}</div>
@@ -620,7 +655,7 @@ export function renderInspectorTree() {
       if (va === null && vb === null) return a.name.localeCompare(b.name);
       if (va === null) return 1;
       if (vb === null) return -1;
-      return va - vb;
+      return sort === "sqnr" ? va - vb : vb - va;
     });
     for (const L of sorted) html.push(_leafRow(L, 0, nModels));
   } else {
@@ -648,6 +683,7 @@ export function renderInspectorTree() {
     const top = [...tree.children.values()].sort((a, b) => _naturalCompare(a.key, b.key));
     for (const ch of top) emit(ch, 0);
   }
+  html.unshift(_headerRow(res.models || []));
   body.innerHTML = html.join("");
 }
 
@@ -795,3 +831,12 @@ hooks.inspectorMetricsReady = async () => {
   await loadWeightMetrics();
 };
 hooks.updateInspectorUI = updateWeightHint;
+hooks.restoreInspectorSelection = (meta) => {
+  const ins = state.inspector;
+  if (!meta || !meta.orig || !Array.isArray(meta.ckpts) || !meta.ckpts.length) return;
+  ins.ref = meta.orig;
+  ins.candidates = [...meta.ckpts];
+  ins.resultId = meta.result_id || ins.resultId || null;
+  renderInspectorModels();
+  refreshInspector();
+};

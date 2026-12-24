@@ -411,6 +411,7 @@ export async function reconnectActiveJob() {
     resetCompareOutput();
   } else if (kind === "weight-compare") {
     resetInspectorOutput("running", "Reconnected to running job…");
+    hooks.restoreInspectorSelection(st.meta || {});
   } else {
     hooks.showQuantizeRightTab("output");
     resetQuantizeOutput("running", "Reconnected to running job…");

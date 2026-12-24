@@ -1625,6 +1625,19 @@ pre.cmdpreview {
   align-items: center;
   gap: 6px;
 }
+.ins-tree .ins-row.ins-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel-alt);
+  border-bottom: 1px solid var(--border);
+  cursor: default;
+  font-weight: 600;
+  color: var(--muted);
+}
+.ins-hcell { gap: 5px; }
+.ins-hname { flex: 0 0 auto; font: 600 10px var(--mono); color: var(--text-strong); }
+.ins-hfile { font: 9.5px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ins-namecell { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .ins-namecell .lt-name { flex: 1 1 auto; }
 .ins-gcount { display: inline-flex; align-items: center; gap: 4px; font: 10px var(--mono); color: var(--muted); }

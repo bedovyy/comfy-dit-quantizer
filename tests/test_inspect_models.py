@@ -218,6 +218,24 @@ def test_classifies_a_mixed_comfy_quant_model(tmp_path):
     assert sum(c["layers"] for c in counts.values()) == 5
 
 
+def test_format_counts_use_logical_shapes_for_packed_formats(tmp_path):
+    p = _write(tmp_path / "mixed.safetensors", {
+        # packed nvfp4: U8 (4, 16) -> logical (4, 32) = 128 params
+        "blocks.0.mlp.layer1.weight": ("U8", [4, 16], _u8([0] * 64)),
+        "blocks.0.mlp.layer1.weight_scale": ("F8_E4M3", [4, 2], _e4m3(*([0x38] * 8))),
+        "blocks.0.mlp.layer1.weight_scale_2": ("F32", [], _f32([0.5])),
+        "blocks.0.mlp.layer1.comfy_quant": _cq({"format": "nvfp4"}),
+        # keep layer with the same logical size (4 x 32)
+        "blocks.0.mlp.layer2.weight": ("BF16", [4, 32], _bf16([0.1] * 128)),
+    })
+    summary, _ = insp.inspect_model(p)
+    counts = summary["format_counts"]
+    assert counts["nvfp4"]["params"] == 128
+    assert counts["keep"]["params"] == 128
+    assert counts["nvfp4"]["pct"] == pytest.approx(50.0)
+    assert counts["keep"]["pct"] == pytest.approx(50.0)
+
+
 def test_metadata_container_and_inferred_legacy_formats(tmp_path):
     meta = _metadata_model(tmp_path)
     _, entries = insp.inspect_model(meta)
