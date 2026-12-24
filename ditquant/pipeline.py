@@ -238,13 +238,19 @@ def _quantize(
             and qtype.name != "nvfp4"
             and ctx.algorithm in ("ldlq", "gptq")
         )
+        dxxt_raw = extra.get("dXXT") if extra else None
+        dxxt_key = (
+            (dxxt_raw.data_ptr(), dxxt_raw.storage_offset())
+            if torch.is_tensor(dxxt_raw)
+            else None
+        )
         can_cache = (
             state_cache is not None
-            and extra is None
             and pqs_f is None
             and not refit
-            and ctx.algorithm in ("ldlq", "gptq")
+            and ctx.algorithm in ("ldlq", "gptq", "gptaq")
             and canon_key is not None
+            and (ctx.algorithm == "gptaq" or extra is None)
         )
         cache_key = None
         if can_cache:
@@ -252,6 +258,7 @@ def _quantize(
             rot_sig = rot_bs if rot_bs is not None else (qtype.name, tuple(sorted(ctx.options.items())))
             cache_key = (
                 canon_key,
+                dxxt_key,
                 ctx.algorithm,
                 float(getattr(algorithm, "damp", 0.01)),
                 bool(getattr(algorithm, "actorder", False)),
@@ -297,7 +304,7 @@ def _quantize(
                 raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
             if H.device != device:
                 H = H.to(device, non_blocking=True)
-            if extra and "dXXT" in extra:
+            if extra and extra.get("dXXT") is not None:
                 # The cross product follows the weight to the device, and later through
                 # the rotation; a format without a rotation still needs the first step.
                 extra = {**extra, "dXXT": extra["dXXT"].to(w_work.device, non_blocking=True).float()}
@@ -306,14 +313,14 @@ def _quantize(
                 # H' = diag(pqs) H diag(pqs), dXXT' = diag(pqs) dXXT diag(pqs).
                 # Creates fresh tensors so any cached unscaled H stays intact.
                 H = H.float() * pqs_f[:, None] * pqs_f[None, :]
-                if extra and "dXXT" in extra:
+                if extra and extra.get("dXXT") is not None:
                     extra = {
                         **extra,
                         "dXXT": extra["dXXT"].float() * pqs_f[:, None] * pqs_f[None, :],
                     }
             if qtype.rotation_block_size(ctx) is not None or qtype.rotation(w_work.shape[1], ctx) is not None:
                 H = qtype.rotate_matrix(H, ctx)
-                if extra and "dXXT" in extra:
+                if extra and extra.get("dXXT") is not None:
                     # The activations went through the same rotation, so does the pair.
                     extra = {**extra, "dXXT": qtype.rotate_matrix(extra["dXXT"], ctx)}
             if cache_diag16_only:
@@ -340,15 +347,18 @@ def _quantize(
             else:
                 grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
             if not cache_hit:
-                if extra and "dXXT" in extra:
+                if extra and extra.get("dXXT") is not None:
                     # The trust region bounds the correction against the grid it lands on.
                     extra = {**extra, "grid_step": qtype.grid_step(grid)}
                 state = algorithm.prepare(w_work, H, extra)
                 if cache_key is not None and cache_state:
                     state_cache["key"] = cache_key
                     state_cache["state"] = state
-                    if cache_diag16_only:
+                    if cache_diag16_only or (needs_h_freeze and not use_state_diag_mse):
                         state_cache["H_freeze"] = H_for_freeze
+            elif ctx.algorithm == "gptaq" and extra and extra.get("dXXT") is not None:
+                # Refresh per-layer grid_step while reusing shared (U, perm, H, dXXT, use_double).
+                state = (*state[:5], qtype.grid_step(grid))
 
         wq = algorithm.run(w_work, grid, qtype, state)
         if refit_mode:

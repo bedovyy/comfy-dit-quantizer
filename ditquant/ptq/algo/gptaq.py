@@ -196,7 +196,7 @@ class GPTAQ(Algorithm):
         if not extra or "dXXT" not in extra:
             raise ValueError("gptaq needs the (X - X~)^T X~ cross product; calibrate with stages")
         dXXT = extra["dXXT"]
-        if dXXT.shape != (k, k):
+        if dXXT is not None and dXXT.shape != (k, k):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
         perm = None
         H_work = H
@@ -218,7 +218,7 @@ class GPTAQ(Algorithm):
     def run(self, w, grid, qtype, state):
         U, perm, H, dXXT, use_double, grid_step = state
         base = w.detach().float()
-        if self.alpha == 0.0 or not bool(dXXT.abs().any()):
+        if self.alpha == 0.0 or dXXT is None or not bool(dXXT.abs().any()):
             STATS["skipped"] += 1
             W_in = base[:, perm].clone() if perm is not None else base.clone()
             return self._run_branch(W_in, U, perm, qtype, grid).to(w.dtype)

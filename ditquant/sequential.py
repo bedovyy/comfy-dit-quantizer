@@ -1,6 +1,7 @@
 """Block-by-block sequential quantization (calibrating each block on quantized prefixes)."""
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -39,6 +40,9 @@ def stage_hessian(
     awq_shapes: dict[str, tuple[int, ...]] | None = None,
     awq_cfg: dict | None = None,
     awq_out: dict | None = None,
+    *,
+    consume_native: bool = False,
+    return_packed: bool = False,
 ):
     """GPTAQ's per-stage pair, measured in one pass on the quantized-side input.
 
@@ -55,6 +59,7 @@ def stage_hessian(
         delta_only=False,
         device=device,
         compute_dtype=compute_dtype,
+        consume_native=consume_native,
     )
     collector.attach(model)
     awq_col = None
@@ -66,9 +71,19 @@ def stage_hessian(
             max_calls=int(cfg_awq.get("max_calls", 16)),
         )
         awq_col.attach(model)
-    sample()
-    dXXT = collector.take_delta()
-    H = collector.finish(allow_unseen=True)
+    try:
+        sample()
+    except Exception:
+        collector.detach()
+        if awq_col is not None:
+            awq_col.detach()
+        raise
+    dXXT = collector.take_delta() if native is not None else None
+    H = (
+        collector.finish_packed("fp32", allow_unseen=True)
+        if return_packed
+        else collector.finish(allow_unseen=True)
+    )
     if awq_col is not None:
         stats = awq_col.finish(allow_unseen=True)
         if awq_out is not None:
@@ -76,6 +91,126 @@ def stage_hessian(
     if input_amax_out is not None:
         input_amax_out.update(collector.input_amax)
     return H, dXXT
+
+
+def stage_hessian_block_replay(
+    stage,
+    model,
+    block_mod,
+    block_cap,
+    prior_modules: dict[str, object],
+    orig_weights: dict[str, torch.Tensor],
+    max_bytes: int,
+    device=None,
+    compute_dtype: str = "auto",
+    input_amax_out: dict[str, float] | None = None,
+    awq_shapes: dict[str, tuple[int, ...]] | None = None,
+    awq_cfg: dict | None = None,
+    awq_out: dict | None = None,
+):
+    """Measure `(H, dXXT)` for one GPTAQ stage via isolated single-block streaming dual-forward.
+
+    Replays only `block_mod` over the block-entry calls recorded in `block_cap`
+    instead of re-running the entire diffusion model. For stages > 0 (`orig_weights`
+    non-empty), each call runs once with original weights on prior stages to capture
+    on-GPU `X_ref` (~1 call transient VRAM, zero host RAM), then once with quantized
+    weights to accumulate `H` and `dXXT = (X_ref - X_q)^T X_q` immediately on GPU.
+    """
+    from .ptq.hooks import (
+        AWQCollector,
+        HessianCollector,
+        SingleCallInputCapture,
+        override_linear_weights,
+        resolve_modules,
+    )
+
+    stage_shapes = {layer: shape for (layer, _, _, _, shape) in stage}
+    has_delta = bool(orig_weights)
+    stage_modules = resolve_modules(model, stage_shapes) if has_delta else {}
+    collector = HessianCollector(
+        stage_shapes,
+        max_bytes=max_bytes,
+        streaming_native=has_delta,
+        delta_only=False,
+        device=device,
+        compute_dtype=compute_dtype,
+    )
+    collector.attach(model)
+    awq_col = None
+    if awq_shapes:
+        cfg_awq = awq_cfg or {}
+        awq_col = AWQCollector(
+            awq_shapes,
+            tokens_per_step=int(cfg_awq.get("tokens_per_step", 128)),
+            max_calls=int(cfg_awq.get("max_calls", 16)),
+        )
+        awq_col.attach(model)
+    try:
+        with torch.inference_mode():
+            for idx in range(len(block_cap.calls)):
+                call_q = block_cap.materialize_call(idx)
+                if has_delta:
+                    call_r = block_cap.clone_call(call_q)
+                    collector.paused = True
+                    if awq_col is not None:
+                        awq_col.paused = True
+                    try:
+                        with override_linear_weights(prior_modules, orig_weights):
+                            with SingleCallInputCapture(stage_modules, stage_shapes) as ref_cap:
+                                block_mod(*call_r[0], **call_r[1])
+                    finally:
+                        collector.paused = False
+                        if awq_col is not None:
+                            awq_col.paused = False
+                    del call_r
+                    collector.set_step_native(ref_cap.inputs)
+                    try:
+                        block_mod(*call_q[0], **call_q[1])
+                    finally:
+                        collector.clear_step_native()
+                        ref_cap.clear()
+                else:
+                    block_mod(*call_q[0], **call_q[1])
+                del call_q
+    except Exception:
+        collector.clear_step_native()
+        collector.detach()
+        if awq_col is not None:
+            awq_col.detach()
+        raise
+    dXXT = collector.take_delta() if has_delta else None
+    H = collector.finish_packed("fp32", allow_unseen=True)
+    if awq_col is not None:
+        stats = awq_col.finish(allow_unseen=True)
+        if awq_out is not None:
+            awq_out.update(stats)
+    if input_amax_out is not None:
+        input_amax_out.update(collector.input_amax)
+    return H, dXXT
+
+
+def _verify_block_replay(
+    block_mod,
+    block_cap,
+    model,
+    stage_shapes: dict[str, tuple[int, ...]],
+) -> bool:
+    """Self-test call 0 of isolated block replay before committing to it."""
+    if not block_cap.replay_safe or not block_cap.calls:
+        return False
+    from .ptq.hooks import SingleCallInputCapture, resolve_modules
+
+    try:
+        mods = resolve_modules(model, stage_shapes)
+        call0 = block_cap.materialize_call(0)
+        with torch.inference_mode(), SingleCallInputCapture(mods, stage_shapes) as probe_cap:
+            block_mod(*call0[0], **call0[1])
+        ok = any(len(v) > 0 for v in probe_cap.inputs.values())
+        probe_cap.clear()
+        del call0
+        return ok
+    except Exception:
+        return False
 
 
 def _load_stage_h(H, layer: str, device: torch.device) -> torch.Tensor | None:
@@ -93,21 +228,32 @@ def _load_stage_h(H, layer: str, device: torch.device) -> torch.Tensor | None:
     return entry.to(device, non_blocking=True)
 
 
-def _stage_canon_key(H, layer: str):
+def _stage_canon_key(H, layer: str, extra: dict | None = None):
     if not H or layer not in H:
         return None
     entry = H[layer]
     from .ptq.hessian import PackedTriangle
 
+    h_key = None
     if isinstance(entry, PackedTriangle):
-        return (
+        h_key = (
             entry.data.data_ptr(),
             entry.data.storage_offset(),
             None if entry.scale is None else entry.scale.data_ptr(),
         )
-    if torch.is_tensor(entry):
-        return (entry.data_ptr(), entry.storage_offset())
-    return None
+    elif torch.is_tensor(entry):
+        h_key = (entry.data_ptr(), entry.storage_offset())
+    if h_key is None:
+        return None
+    if extra is None:
+        return h_key
+    dmap = extra.get("dXXT")
+    if dmap is None:
+        return (h_key, None)
+    d = dmap.get(layer) if isinstance(dmap, dict) else None
+    if torch.is_tensor(d):
+        return (h_key, (d.data_ptr(), d.storage_offset()))
+    return (h_key, None)
 
 
 def _quantize_stage(
@@ -125,9 +271,10 @@ def _quantize_stage(
     model,
     input_amax: dict[str, float] | None = None,
     awq_stats: dict | None = None,
+    capture_orig_out: dict[str, torch.Tensor] | None = None,
 ):
     from .pipeline import _quantize, log
-    from .ptq.hooks import resolve_modules
+    from .ptq.hooks import _free_vram, resolve_modules
 
     cal = calibration_settings(cfg)
     awq_alpha_step = float(cal["awq"]["alpha_step"])
@@ -135,15 +282,15 @@ def _quantize_stage(
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     fp32_bf16_count = 0
 
-    # Group siblings sharing the same in-memory Hessian storage when no per-layer
-    # delta is present so Cholesky factors and GPU-unpacked H are reused.
+    # Group siblings sharing the same in-memory Hessian (and dXXT for GPTAQ)
+    # storage so Cholesky factors and GPU-unpacked H are reused.
     ordered_stage = list(stage)
     canon_counts: dict = {}
-    if extra is None and H:
+    if H:
         by_canon: dict = {}
         item_canon: list = []
         for item in ordered_stage:
-            ck = _stage_canon_key(H, item[0])
+            ck = _stage_canon_key(H, item[0], extra)
             item_canon.append(ck)
             if ck is not None:
                 by_canon.setdefault(ck, []).append(item)
@@ -160,6 +307,11 @@ def _quantize_stage(
                     reordered.append(item)
             ordered_stage = reordered
 
+    keep_orig_on_gpu = (
+        capture_orig_out is not None
+        and device.type == "cuda"
+        and _free_vram() > (2 << 30)
+    )
     canon_seen: dict = {}
     state_cache: dict = {}
     h_cache_key = None
@@ -177,11 +329,21 @@ def _quantize_stage(
                 writer.add_plain(key, _downcast(w.cpu(), cfg))
                 del w
                 continue
+            if capture_orig_out is not None:
+                # Snapshot original weight before quantizing for streaming GPTAQ ref replay.
+                capture_orig_out[layer] = (
+                    w.detach().clone() if keep_orig_on_gpu else w.detach().cpu().clone()
+                )
             if compute_dtype == "bf16" and w.dtype == torch.float32:
                 fp32_bf16_count += 1
             # `extra` mirrors `H`: one entry per layer, selected here.
-            layer_extra = {"dXXT": extra["dXXT"][layer]} if extra is not None else None
-            ck = _stage_canon_key(H, layer) if extra is None else None
+            if extra is None:
+                layer_extra = None
+            elif extra.get("dXXT") is None:
+                layer_extra = {"dXXT": None}
+            else:
+                layer_extra = {"dXXT": extra["dXXT"].get(layer)}
+            ck = _stage_canon_key(H, layer, extra)
             has_more_sibs = False
             if ck is not None:
                 canon_seen[ck] = canon_seen.get(ck, 0) + 1
@@ -224,7 +386,7 @@ def _quantize_stage(
                 quiet,
                 layer_extra,
                 H_preloaded=H_gpu,
-                state_cache=state_cache if extra is None else None,
+                state_cache=state_cache,
                 canon_key=ck,
                 cache_state=has_more_sibs,
                 pre_quant_scale=pqs_bf16,
@@ -340,7 +502,15 @@ def run_sequential(
     from .ptq import algo as algos
     from .ptq import inputs
     from .ptq.algo import gptaq as gptaq_mod
-    from .ptq.hooks import AWQCollector, HessianCollector, InputAmaxCollector, NativeCapture
+    from .ptq.hooks import (
+        AWQCollector,
+        BlockInputCapture,
+        HessianCollector,
+        InputAmaxCollector,
+        NativeCapture,
+        resolve_block_module,
+        resolve_modules,
+    )
     from .ptq.progress import Bars
     from .ptq.stages import StageProbe, load_arch, split_stages
 
@@ -583,80 +753,287 @@ def run_sequential(
                         end_block()
                         continue
 
-                    cap = NativeCapture(shapes, max_bytes=max_bytes)
-                    probe = StageProbe(shapes)
-                    cap.attach(model)
-                    probe.attach(model)
-                    try:
-                        sample_block(gi)
-                    finally:
-                        cap.detach()
-                        probe.detach()
-                    native = cap.finish()
-                    exec_order, inputs_seen = probe.finish()
-
-                    stages_list, stage_source = split_stages(
-                        group, arch=arch, order=exec_order, inputs=inputs_seen
+                    disable_replay = os.environ.get("DITQUANT_DISABLE_BLOCK_REPLAY", "").lower() in (
+                        "1",
+                        "true",
+                        "yes",
                     )
-                    if len(stages_list) < 2:
-                        log(
-                            f"  WARNING: {name}: gptaq sees one stage for {len(group)} layers "
-                            f"({stage_source}); the delta is zero and gptaq equals gptq here",
-                            quiet,
-                        )
+                    stages_yaml, yaml_src = split_stages(group, arch=arch)
+                    has_yaml = yaml_src == "yaml"
+                    block_info = None if disable_replay else resolve_block_module(model, shapes)
+                    used_replay = False
+                    stages_list: list[list] = []
+                    stage_source = "list"
                     any_delta = False
-                    for stage in stages_list:
-                        stage_amax: dict[str, float] = {}
-                        stage_awq: dict = {}
-                        stage_awq_shapes = {
-                            layer: shape
-                            for (layer, _, qtype, ctx, shape) in stage
-                            if qtype.uses_awq(ctx)
-                        }
-                        H, dXXT = stage_hessian(
-                            stage,
+
+                    if block_info is not None:
+                        _block_path, block_mod = block_info
+                        block_cap = BlockInputCapture(block_mod, max_bytes=max_bytes)
+                        probe = None if has_yaml else StageProbe(shapes)
+                        stage0_col = None
+                        stage0_awq_col = None
+                        if has_yaml:
+                            s0 = stages_yaml[0]
+                            s0_shapes = {layer: shape for (layer, _, _, _, shape) in s0}
+                            s0_awq_shapes = {
+                                layer: shape
+                                for (layer, _, qtype, ctx, shape) in s0
+                                if qtype.uses_awq(ctx)
+                            }
+                            stage0_col = HessianCollector(
+                                s0_shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
+                            )
+                            stage0_col.attach(model)
+                            if s0_awq_shapes:
+                                stage0_awq_col = AWQCollector(
+                                    s0_awq_shapes,
+                                    tokens_per_step=int(cal["awq"]["tokens_per_step"]),
+                                    max_calls=int(cal["awq"]["max_calls"]),
+                                )
+                                stage0_awq_col.attach(model)
+                        block_cap.attach()
+                        if probe is not None:
+                            probe.attach(model)
+                        try:
+                            sample_block(gi)
+                        finally:
+                            block_cap.detach()
+                            if probe is not None:
+                                probe.detach()
+                            if stage0_col is not None:
+                                stage0_col.detach()
+                            if stage0_awq_col is not None:
+                                stage0_awq_col.detach()
+                        if has_yaml:
+                            stages_list, stage_source = stages_yaml, yaml_src
+                        else:
+                            exec_order, inputs_seen = probe.finish()
+                            stages_list, stage_source = split_stages(
+                                group, arch=arch, order=exec_order, inputs=inputs_seen
+                            )
+                        need_replay_passes = (len(stages_list) >= 2) or (not has_yaml)
+                        replay_ok = (not need_replay_passes) or _verify_block_replay(
+                            block_mod,
+                            block_cap,
                             model,
-                            native,
-                            lambda: sample_block(gi),
-                            max_bytes,
-                            compute_dtype=compute_dtype,
-                            input_amax_out=stage_amax,
-                            awq_shapes=stage_awq_shapes or None,
-                            awq_cfg=cal["awq"],
-                            awq_out=stage_awq,
+                            {layer: shape for (layer, _, _, _, shape) in stages_list[0]},
                         )
-                        if not any_delta and any(bool(v.abs().any()) for v in dXXT.values()):
-                            any_delta = True
-                        fp32_bf16_layers += _quantize_stage(
-                            stage,
-                            s,
-                            H,
-                            {"dXXT": dXXT},
-                            cfg,
-                            device,
-                            quiet,
-                            writer,
-                            resolved,
-                            rows,
-                            metrics_mode,
-                            model,
-                            input_amax=stage_amax,
-                            awq_stats=stage_awq or None,
+                        if replay_ok:
+                            used_replay = True
+                            if len(stages_list) < 2:
+                                log(
+                                    f"  WARNING: {name}: gptaq sees one stage for {len(group)} layers "
+                                    f"({stage_source}); the delta is zero and gptaq equals gptq here",
+                                    quiet,
+                                )
+                            block_modules = resolve_modules(model, shapes)
+                            orig_weights: dict[str, torch.Tensor] = {}
+                            for si, stage in enumerate(stages_list):
+                                stage_amax: dict[str, float] = {}
+                                stage_awq: dict = {}
+                                stage_awq_shapes = {
+                                    layer: shape
+                                    for (layer, _, qtype, ctx, shape) in stage
+                                    if qtype.uses_awq(ctx)
+                                }
+                                if si == 0 and stage0_col is not None:
+                                    H = stage0_col.finish_packed("fp32", allow_unseen=True)
+                                    stage_amax.update(stage0_col.input_amax)
+                                    if stage0_awq_col is not None:
+                                        stage_awq.update(stage0_awq_col.finish(allow_unseen=True))
+                                    dXXT = None
+                                    stage0_col = None
+                                    stage0_awq_col = None
+                                else:
+                                    H, dXXT = stage_hessian_block_replay(
+                                        stage,
+                                        model,
+                                        block_mod,
+                                        block_cap,
+                                        block_modules,
+                                        orig_weights if si > 0 else {},
+                                        max_bytes,
+                                        compute_dtype=compute_dtype,
+                                        input_amax_out=stage_amax,
+                                        awq_shapes=stage_awq_shapes or None,
+                                        awq_cfg=cal["awq"],
+                                        awq_out=stage_awq,
+                                    )
+                                if dXXT and not any_delta and any(
+                                    bool(v.abs().any()) for v in dXXT.values()
+                                ):
+                                    any_delta = True
+                                fp32_bf16_layers += _quantize_stage(
+                                    stage,
+                                    s,
+                                    H,
+                                    {"dXXT": dXXT},
+                                    cfg,
+                                    device,
+                                    quiet,
+                                    writer,
+                                    resolved,
+                                    rows,
+                                    metrics_mode,
+                                    model,
+                                    input_amax=stage_amax,
+                                    awq_stats=stage_awq or None,
+                                    capture_orig_out=(
+                                        orig_weights if si < len(stages_list) - 1 else None
+                                    ),
+                                )
+                                del H, dXXT, stage_awq
+                                if device.type == "cuda":
+                                    torch.cuda.empty_cache()
+                            orig_weights.clear()
+                            block_cap.clear()
+                            del orig_weights, block_cap
+                        else:
+                            block_cap.clear()
+                            del block_cap, stage0_col, stage0_awq_col
+                            if device.type == "cuda":
+                                torch.cuda.empty_cache()
+                            log(
+                                f"  note: {name}: block-replay unsupported; using full-model GPTAQ passes",
+                                quiet,
+                            )
+
+                    if not used_replay:
+                        # Stage-1 optimized fallback: merge stage 0 into Pass 0 when YAML
+                        # stages are known, skip stage 0 native RAM, and free native per stage.
+                        native_shapes = (
+                            {
+                                layer: shape
+                                for stg in stages_yaml[1:]
+                                for (layer, _, _, _, shape) in stg
+                            }
+                            if has_yaml
+                            else shapes
                         )
-                        del H, dXXT, stage_awq
-                        if device.type == "cuda":
-                            torch.cuda.empty_cache()
+                        cap = NativeCapture(native_shapes, max_bytes=max_bytes) if native_shapes else None
+                        probe = None if has_yaml else StageProbe(shapes)
+                        stage0_col = None
+                        stage0_awq_col = None
+                        if has_yaml:
+                            s0 = stages_yaml[0]
+                            s0_shapes = {layer: shape for (layer, _, _, _, shape) in s0}
+                            s0_awq_shapes = {
+                                layer: shape
+                                for (layer, _, qtype, ctx, shape) in s0
+                                if qtype.uses_awq(ctx)
+                            }
+                            stage0_col = HessianCollector(
+                                s0_shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
+                            )
+                            stage0_col.attach(model)
+                            if s0_awq_shapes:
+                                stage0_awq_col = AWQCollector(
+                                    s0_awq_shapes,
+                                    tokens_per_step=int(cal["awq"]["tokens_per_step"]),
+                                    max_calls=int(cal["awq"]["max_calls"]),
+                                )
+                                stage0_awq_col.attach(model)
+                        if cap is not None:
+                            cap.attach(model)
+                        if probe is not None:
+                            probe.attach(model)
+                        try:
+                            sample_block(gi)
+                        finally:
+                            if cap is not None:
+                                cap.detach()
+                            if probe is not None:
+                                probe.detach()
+                            if stage0_col is not None:
+                                stage0_col.detach()
+                            if stage0_awq_col is not None:
+                                stage0_awq_col.detach()
+                        native = cap.finish() if cap is not None else {}
+                        if has_yaml:
+                            stages_list, stage_source = stages_yaml, yaml_src
+                        else:
+                            exec_order, inputs_seen = probe.finish()
+                            stages_list, stage_source = split_stages(
+                                group, arch=arch, order=exec_order, inputs=inputs_seen
+                            )
+                        if len(stages_list) < 2:
+                            log(
+                                f"  WARNING: {name}: gptaq sees one stage for {len(group)} layers "
+                                f"({stage_source}); the delta is zero and gptaq equals gptq here",
+                                quiet,
+                            )
+                        for si, stage in enumerate(stages_list):
+                            stage_amax = {}
+                            stage_awq = {}
+                            stage_awq_shapes = {
+                                layer: shape
+                                for (layer, _, qtype, ctx, shape) in stage
+                                if qtype.uses_awq(ctx)
+                            }
+                            if si == 0 and stage0_col is not None:
+                                H = stage0_col.finish_packed("fp32", allow_unseen=True)
+                                stage_amax.update(stage0_col.input_amax)
+                                if stage0_awq_col is not None:
+                                    stage_awq.update(stage0_awq_col.finish(allow_unseen=True))
+                                dXXT = None
+                                stage0_col = None
+                                stage0_awq_col = None
+                            else:
+                                if si == 0:
+                                    for (layer, _, _, _, _) in stage:
+                                        native.pop(layer, None)
+                                H, dXXT = stage_hessian(
+                                    stage,
+                                    model,
+                                    None if si == 0 else native,
+                                    lambda: sample_block(gi),
+                                    max_bytes,
+                                    compute_dtype=compute_dtype,
+                                    input_amax_out=stage_amax,
+                                    awq_shapes=stage_awq_shapes or None,
+                                    awq_cfg=cal["awq"],
+                                    awq_out=stage_awq,
+                                    consume_native=(si > 0),
+                                    return_packed=True,
+                                )
+                                for (layer, _, _, _, _) in stage:
+                                    native.pop(layer, None)
+                            if dXXT and not any_delta and any(
+                                bool(v.abs().any()) for v in dXXT.values()
+                            ):
+                                any_delta = True
+                            fp32_bf16_layers += _quantize_stage(
+                                stage,
+                                s,
+                                H,
+                                {"dXXT": dXXT},
+                                cfg,
+                                device,
+                                quiet,
+                                writer,
+                                resolved,
+                                rows,
+                                metrics_mode,
+                                model,
+                                input_amax=stage_amax,
+                                awq_stats=stage_awq or None,
+                            )
+                            del H, dXXT, stage_awq
+                            if device.type == "cuda":
+                                torch.cuda.empty_cache()
+                        native = None
+                        del native
+
                     if len(stages_list) > 1 and not any_delta:
                         log(
                             f"  WARNING: {name}: gptaq delta is zero at every stage "
                             f"({stage_source}); the correction does nothing for this block",
                             quiet,
                         )
-                    native = None
-                    del native
+                    mode_tag = "block-replay" if used_replay else "full-model"
                     log(
                         f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers in "
-                        f"{len(stages_list)} stage(s) via {stage_source}, "
+                        f"{len(stages_list)} stage(s) via {stage_source} ({mode_tag}), "
                         f"{time.time() - started:.0f}s elapsed",
                         quiet,
                     )

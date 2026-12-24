@@ -206,3 +206,250 @@ def test_native_capture_stops_at_its_ram_cap():
         assert "per_block" in str(exc)
     else:
         raise AssertionError("the cap was not enforced")
+
+
+class _InPlaceMultiStageBlock(torch.nn.Module):
+    """Block with shared-input siblings in stage 0 and stage 2 plus in-place residual."""
+
+    def __init__(self, d: int = 8, mlp_dim: int = 32):
+        super().__init__()
+        self.q = torch.nn.Linear(d, d, bias=True)
+        self.k = torch.nn.Linear(d, d, bias=False)
+        self.out = torch.nn.Linear(d, d, bias=False)
+        self.gate = torch.nn.Linear(d, mlp_dim, bias=False)
+        self.up = torch.nn.Linear(d, mlp_dim, bias=False)
+        self.down = torch.nn.Linear(mlp_dim, d, bias=False)
+
+    def forward(self, x, cond, *, rope=None):
+        # In-place add tests clone_call protection between ref and quant passes.
+        x = x.clone()
+        x += 0.1 * cond
+        if rope is not None:
+            x = x + 0.01 * rope
+        h = self.q(x) + self.k(x)
+        x = x + self.out(h)
+        m = torch.nn.functional.silu(self.gate(x)) * self.up(x)
+        return x + self.down(m)
+
+
+def test_resolve_block_module_finds_indexed_block_and_rejects_top_level():
+    from ditquant.ptq.hooks import resolve_block_module
+
+    block = _Block(8)
+    model = _Model(_Net(block))
+    shapes = {"blocks.0.q": (8, 8), "blocks.0.out": (8, 8)}
+    got = resolve_block_module(model, shapes)
+    assert got is not None
+    path, mod = got
+    assert path == "blocks.0" and mod is block
+
+    # Non-indexed top-level linear must return None (never replay the root model).
+    class _TopOnly(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(8, 8, bias=False)
+
+    assert resolve_block_module(_Model(_TopOnly()), {"proj": (8, 8)}) is None
+
+
+def test_block_input_capture_dedups_shared_conditioning_and_flags_out_kwargs():
+    from ditquant.ptq.hooks import BlockInputCapture
+
+    block = _InPlaceMultiStageBlock(8, 32)
+    cap = BlockInputCapture(block, max_bytes=1 << 20)
+    cap.attach()
+    rope = torch.randn(4, 8)
+    cond = torch.randn(4, 8)
+    for _ in range(4):
+        block(torch.randn(4, 8), cond, rope=rope)
+    cap.detach()
+
+    # 4 calls x (4*8*4=128 B) for x + 1x128 B for cond + 1x128 B for rope = 768 B
+    # (without dedup it would be 4 * 3 * 128 = 1536 B).
+    assert len(cap.calls) == 4
+    assert cap.replay_safe is True
+    assert cap.bytes == 6 * 128
+
+    # Mutating `*_out` kwarg marks capture unsafe for isolated replay.
+    class _KvBlock(torch.nn.Module):
+        def forward(self, x, kv_out=None):
+            return x
+
+    kv_cap = BlockInputCapture(_KvBlock())
+    kv_cap.attach()
+    kv_cap.block_module(torch.randn(2, 4), kv_out=torch.zeros(2, 4))
+    kv_cap.detach()
+    assert kv_cap.replay_safe is False
+
+
+def test_stage_hessian_block_replay_matches_native_capture_and_dedups_siblings():
+    from ditquant.ptq.hooks import BlockInputCapture, NativeCapture, resolve_modules
+    from ditquant.sequential import stage_hessian, stage_hessian_block_replay
+
+    torch.manual_seed(42)
+    block = _InPlaceMultiStageBlock(8, 32)
+    model = _Model(_Net(block))
+    names = ("q", "k", "out", "gate", "up", "down")
+    shapes = {
+        "blocks.0.q": (8, 8),
+        "blocks.0.k": (8, 8),
+        "blocks.0.out": (8, 8),
+        "blocks.0.gate": (32, 8),
+        "blocks.0.up": (32, 8),
+        "blocks.0.down": (8, 32),
+    }
+    group = [(n, n + ".weight", "int8_tensorwise", {}, shapes[n]) for n in shapes]
+    rope = torch.randn(4, 8)
+    cond = torch.randn(4, 8)
+    xs = [torch.randn(4, 8) for _ in range(3)]
+
+    def run_all():
+        for x in xs:
+            block(x, cond, rope=rope)
+
+    # Pass 0: capture BOTH NativeCapture (reference) and BlockInputCapture (Stage 2)
+    nat_cap = NativeCapture(shapes)
+    blk_cap = BlockInputCapture(block)
+    nat_cap.attach(model)
+    blk_cap.attach()
+    run_all()
+    native = nat_cap.finish()
+    blk_cap.detach()
+
+    # Block-entry capture stores much less RAM than internal NativeCapture (which stores 32-ch `down`).
+    assert blk_cap.bytes < nat_cap.bytes
+
+    # Save original stage 0+1 weights, then perturb them (simulating quantization of earlier stages).
+    block_mods = resolve_modules(model, shapes)
+    orig_weights = {
+        "blocks.0.q": block.q.weight.detach().clone(),
+        "blocks.0.k": block.k.weight.detach().clone(),
+        "blocks.0.out": block.out.weight.detach().clone(),
+    }
+    with torch.no_grad():
+        block.q.weight.mul_(0.7)
+        block.k.weight.mul_(1.2)
+        block.out.weight.mul_(0.8)
+
+    # Stage 2: siblings `gate` and `up` share BOTH X_q and X_ref
+    stage2 = [item for item in group if item[0] in ("blocks.0.gate", "blocks.0.up")]
+    H_ref, D_ref = stage_hessian(stage2, model, native, run_all, 1 << 30, device="cpu")
+    H_rep, D_rep = stage_hessian_block_replay(
+        stage2, model, block, blk_cap, block_mods, orig_weights, 1 << 30, device="cpu"
+    )
+    for lname in ("blocks.0.gate", "blocks.0.up"):
+        assert torch.allclose(H_rep[lname].unpack(), H_ref[lname], atol=1e-4)
+        assert torch.allclose(D_rep[lname], D_ref[lname], atol=1e-4)
+        assert bool(D_rep[lname].abs().any())
+    # CoD dedup: siblings share identical underlying storage for both H and dXXT!
+    assert H_rep["blocks.0.gate"].data.data_ptr() == H_rep["blocks.0.up"].data.data_ptr()
+    assert D_rep["blocks.0.gate"].data_ptr() == D_rep["blocks.0.up"].data_ptr()
+
+    # Stage 3: `down` (wide 32-ch MLP input) after also perturbing gate/up
+    orig_weights["blocks.0.gate"] = block.gate.weight.detach().clone()
+    orig_weights["blocks.0.up"] = block.up.weight.detach().clone()
+    with torch.no_grad():
+        block.gate.weight.mul_(0.9)
+        block.up.weight.mul_(1.1)
+    stage3 = [item for item in group if item[0] == "blocks.0.down"]
+    H_ref3, D_ref3 = stage_hessian(stage3, model, native, run_all, 1 << 30, device="cpu")
+    H_rep3, D_rep3 = stage_hessian_block_replay(
+        stage3, model, block, blk_cap, block_mods, orig_weights, 1 << 30, device="cpu"
+    )
+    assert torch.allclose(H_rep3["blocks.0.down"].unpack(), H_ref3["blocks.0.down"], atol=1e-4)
+    assert torch.allclose(D_rep3["blocks.0.down"], D_ref3["blocks.0.down"], atol=1e-4)
+
+
+def test_delta_shared_tracker_materializes_on_divergence():
+    """If two layers share inputs on step 0 but diverge on step 1, both stay exact."""
+    from ditquant.ptq.hooks import HessianCollector
+
+    class _DivBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a = torch.nn.Linear(8, 8, bias=False)
+            self.b = torch.nn.Linear(8, 8, bias=False)
+
+        def forward(self, x1, x2):
+            return self.a(x1) + self.b(x2)
+
+    torch.manual_seed(7)
+    blk = _DivBlock()
+    model = _Model(_Net(blk))
+    shapes = {"blocks.0.a": (8, 8), "blocks.0.b": (8, 8)}
+
+    x0 = torch.randn(4, 8)
+    r0 = torch.randn(4, 8)
+    x1a, x1b = torch.randn(4, 8), torch.randn(4, 8)
+    r1a, r1b = torch.randn(4, 8), torch.randn(4, 8)
+
+    col = HessianCollector(shapes, streaming_native=True, device="cpu", dedup=True)
+    col.attach(model)
+    # Step 0: identical x and identical ref -> b aliases a
+    col.set_step_native({"blocks.0.a": [r0], "blocks.0.b": [r0]})
+    blk(x0, x0)
+    col.clear_step_native()
+    assert col.aliased_layers == 1
+    # Step 1: diverge -> b materializes and computes exact independent H and dXXT
+    col.set_step_native({"blocks.0.a": [r1a], "blocks.0.b": [r1b]})
+    blk(x1a, x1b)
+    col.clear_step_native()
+    D = col.take_delta()
+    H = col.finish()
+
+    assert torch.allclose(H["blocks.0.a"], x0.T @ x0 + x1a.T @ x1a, atol=1e-4)
+    assert torch.allclose(H["blocks.0.b"], x0.T @ x0 + x1b.T @ x1b, atol=1e-4)
+    assert torch.allclose(D["blocks.0.a"], (r0 - x0).T @ x0 + (r1a - x1a).T @ x1a, atol=1e-4)
+    assert torch.allclose(D["blocks.0.b"], (r0 - x0).T @ x0 + (r1b - x1b).T @ x1b, atol=1e-4)
+
+
+def test_gptaq_none_delta_matches_gptq_and_reuses_state_cache():
+    from ditquant.ptq.algo.gptaq import GPTAQ, reset_stats, STATS
+    from ditquant.ptq.algo.gptq import GPTQ
+    from ditquant.quant_type import get as get_type
+    from ditquant.quant_type.base import QuantContext
+
+    torch.manual_seed(0)
+    w = torch.randn(16, 16)
+    x = torch.randn(32, 16)
+    H = x.T @ x
+    qt = get_type("int8_tensorwise")
+    ctx = QuantContext(scale="amax", algorithm="gptaq", options={"convrot": False})
+    grid = qt.freeze(w, ctx)
+
+    reset_stats()
+    ga = GPTAQ()
+    st_a = ga.prepare(w, H, {"dXXT": None})
+    out_a = ga.run(w, grid, qt, st_a)
+    assert STATS["skipped"] == 1
+
+    gq = GPTQ()
+    st_q = gq.prepare(w, H)
+    out_q = gq.run(w, grid, qt, st_q)
+    assert torch.equal(out_a, out_q)
+
+    # Verify pipeline._quantize reuses state_cache across siblings sharing H and dXXT.
+    from ditquant.config import Config
+    from ditquant.pipeline import _quantize
+
+    cfg = Config(default="keep", rules=(), algorithm="gptaq", calibration={"mode": "sequential"})
+    dxxt = torch.randn(16, 16) * 0.05
+    w2 = torch.randn(16, 16) * 3.0  # distinct weight scale -> distinct grid_step
+    cache: dict = {}
+    ck = (H.data_ptr(), dxxt.data_ptr())
+    q1 = _quantize(
+        w, qt, ctx, "blocks.0.q", {"blocks.0.q": H}, cfg, torch.device("cpu"), True,
+        {"dXXT": dxxt}, H_preloaded=H, state_cache=cache, canon_key=ck, cache_state=True,
+    )
+    assert "key" in cache and cache["key"][0] == ck
+    cached_u_ptr = cache["state"][0].data_ptr()
+    q2_cached = _quantize(
+        w2, qt, ctx, "blocks.0.k", {"blocks.0.k": H}, cfg, torch.device("cpu"), True,
+        {"dXXT": dxxt}, H_preloaded=H, state_cache=cache, canon_key=ck, cache_state=False,
+    )
+    assert cache["state"][0].data_ptr() == cached_u_ptr
+    q2_fresh = _quantize(
+        w2, qt, ctx, "blocks.0.k", {"blocks.0.k": H}, cfg, torch.device("cpu"), True,
+        {"dXXT": dxxt}, H_preloaded=H, state_cache=None,
+    )
+    assert torch.equal(q2_cached.dequantize(), q2_fresh.dequantize())

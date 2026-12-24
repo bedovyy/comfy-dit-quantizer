@@ -116,7 +116,7 @@ class ModuleIndex:
             for i in range(len(parts)):
                 self._suffix.setdefault(".".join(parts[i:]), []).append(name)
 
-    def resolve(self, layer: str, shape: tuple[int, ...]):
+    def resolve_name(self, layer: str, shape: tuple[int, ...]) -> str:
         parts = layer.split(".")
         for i in range(len(parts)):
             hits = self._suffix.get(".".join(parts[i:]))
@@ -128,7 +128,7 @@ class ModuleIndex:
                 # A module with no 2-D weight cannot be checked; accept it only
                 # when the name alone is unambiguous.
                 if len(hits) == 1 and self._shape[hits[0]] is None:
-                    return self._modules[hits[0]]
+                    return hits[0]
                 known = next((self._shape[n] for n in hits if self._shape[n] is not None), None)
                 raise KeyError(
                     f"layer {layer!r}: the model has {hits[0]!r} with weight "
@@ -137,14 +137,54 @@ class ModuleIndex:
             exact.sort(key=lambda n: n.count("."))
             if len(exact) > 1 and exact[0].count(".") == exact[1].count("."):
                 raise KeyError(f"layer {layer!r} matches several modules: {exact[:4]}")
-            return self._modules[exact[0]]
+            return exact[0]
         raise KeyError(f"layer {layer!r} is not a module in the loaded model")
+
+    def resolve(self, layer: str, shape: tuple[int, ...]):
+        return self._modules[self.resolve_name(layer, shape)]
 
 
 def resolve_modules(model, shapes: dict[str, tuple[int, ...]]) -> dict[str, object]:
     """Layer name -> module, for the layers that are about to be calibrated."""
     index = ModuleIndex(model)
     return {layer: index.resolve(layer, shape) for layer, shape in shapes.items()}
+
+
+def resolve_block_module(
+    model, shapes: dict[str, tuple[int, ...]]
+) -> tuple[str, object] | None:
+    """Resolve the enclosing indexed transformer block module for a sequential group.
+
+    Returns `(module_path, module)` when every layer in `shapes` sits strictly
+    under one common indexed block submodule (e.g. `diffusion_model.blocks.0`),
+    or `None` for tail / top-level layers that cannot be replayed in isolation.
+    """
+    if not shapes:
+        return None
+    index = ModuleIndex(model)
+    try:
+        full_names = [index.resolve_name(layer, shape) for layer, shape in shapes.items()]
+    except KeyError:
+        return None
+    split_parts = [n.split(".") for n in full_names]
+    common: list[str] = []
+    for segs in zip(*split_parts):
+        if len(set(segs)) == 1:
+            common.append(segs[0])
+        else:
+            break
+    # Require an indexed block segment (a numeric index like `blocks.0`) so we
+    # never replay the entire diffusion model as a "block".
+    while common:
+        prefix = ".".join(common)
+        if (
+            any(seg.isdigit() for seg in common)
+            and prefix in index._modules
+            and all(n.startswith(prefix + ".") for n in full_names)
+        ):
+            return prefix, index._modules[prefix]
+        common.pop()
+    return None
 
 
 def linear_shapes(model, shapes: dict[str, tuple[int, ...]]) -> tuple[dict[str, tuple[int, ...]], list[str]]:
@@ -288,6 +328,238 @@ def _tf32(device: torch.device):
         torch.backends.cuda.matmul.allow_tf32 = prev
 
 
+class BlockInputCapture:
+    """Capture a single transformer block's entry `(args, kwargs)` on CPU.
+
+    Stores only the block-entry tensors (typically 1x `D` hidden state plus
+    deduplicated conditioning tensors like RoPE / cross-attn embeddings) rather
+    than every internal linear layer's input (which includes 4x `D` MLP
+    activations). Allows GPTAQ stages 1..S-1 to replay only this single block
+    in isolation with streaming on-GPU `X_ref` instead of re-running the full
+    diffusion model and hoarding multi-GB internal activations in host RAM.
+    """
+
+    def __init__(self, block_module, max_bytes: int | None = None):
+        self.block_module = block_module
+        self.max_bytes = max_bytes
+        self.bytes = 0
+        self.calls: list[tuple[tuple, dict]] = []
+        self.replay_safe = True
+        self._handle = None
+        # Live-tensor weakref dedup across calls for read-only conditioning
+        # tensors (e.g. RoPE embeddings, cross-attention context, masks).
+        self._dedup: OrderedDict[
+            int, tuple[weakref.ref, tuple, torch.Tensor | None, tuple[torch.Tensor, torch.device]]
+        ] = OrderedDict()
+
+    def _snapshot_tensor(self, t: torch.Tensor) -> tuple[str, torch.Tensor, torch.device]:
+        raw = t.detach()
+        sig = _input_sig(raw)
+        flat = _flatten(raw) if raw.ndim >= 2 and raw.numel() > 0 else raw.reshape(-1)
+        for rid, (cref, csig, cprobe, cached) in list(reversed(self._dedup.items())):
+            if cref() is None:
+                self._dedup.pop(rid, None)
+                continue
+            if sig == csig and (
+                cprobe is None or (flat.ndim >= 2 and _sig_matches(flat, sig, csig, cprobe))
+            ):
+                return ("__dq_tensor__", cached[0], cached[1])
+
+        cpu_t = raw.to("cpu", copy=True)
+        self.bytes += cpu_t.numel() * cpu_t.element_size()
+        if self.max_bytes is not None and self.bytes > self.max_bytes:
+            from ..config import ConfigError
+
+            raise ConfigError(
+                f"gptaq's block-input capture passed its host-RAM cap "
+                f"({self.max_bytes / 2**30:.1f} GiB): lower "
+                f"calibration.sequential.per_block or raise calibration.max_ram_gb."
+            )
+        orig_dev = raw.device
+        try:
+            ref = weakref.ref(t)
+        except TypeError:
+            ref = None
+        if ref is not None:
+            probe = (
+                _tensor_probe(flat)
+                if (sig[4] is None and flat.ndim == 2 and flat.shape[0] > 0 and flat.shape[1] > 0)
+                else None
+            )
+            self._dedup[id(t)] = (ref, sig, probe, (cpu_t, orig_dev))
+            self._dedup.move_to_end(id(t))
+            while len(self._dedup) > 32:
+                self._dedup.popitem(last=False)
+        return ("__dq_tensor__", cpu_t, orig_dev)
+
+    def _snapshot_val(self, val):
+        if isinstance(val, torch.Tensor):
+            return self._snapshot_tensor(val)
+        if isinstance(val, tuple):
+            return tuple(self._snapshot_val(v) for v in val)
+        if isinstance(val, list):
+            return [self._snapshot_val(v) for v in val]
+        if isinstance(val, dict):
+            return {k: self._snapshot_val(v) for k, v in val.items()}
+        return val
+
+    def attach(self) -> None:
+        def hook(_module, args, kwargs):
+            with _pause_malloc_graph():
+                for k, v in (kwargs or {}).items():
+                    if k.endswith("_out") and isinstance(v, torch.Tensor):
+                        self.replay_safe = False
+                snap_args = self._snapshot_val(args)
+                snap_kwargs = self._snapshot_val(kwargs or {})
+                self.calls.append((snap_args, snap_kwargs))
+
+        self._handle = self.block_module.register_forward_pre_hook(hook, with_kwargs=True)
+
+    def detach(self) -> None:
+        if self._handle is not None:
+            self._handle.remove()
+            self._handle = None
+        self._dedup.clear()
+
+    def materialize_call(self, idx: int) -> tuple[tuple, dict]:
+        """Restore captured call `idx` back onto each tensor's original device."""
+        memo: dict[int, torch.Tensor] = {}
+
+        def _restore(val):
+            if (
+                isinstance(val, tuple)
+                and len(val) == 3
+                and val[0] == "__dq_tensor__"
+                and isinstance(val[1], torch.Tensor)
+            ):
+                cpu_t, orig_dev = val[1], val[2]
+                key = id(cpu_t)
+                got = memo.get(key)
+                if got is None:
+                    got = cpu_t.to(orig_dev) if orig_dev.type != "cpu" else cpu_t.clone()
+                    memo[key] = got
+                return got
+            if isinstance(val, tuple):
+                return tuple(_restore(v) for v in val)
+            if isinstance(val, list):
+                return [_restore(v) for v in val]
+            if isinstance(val, dict):
+                return {k: _restore(v) for k, v in val.items()}
+            return val
+
+        args, kwargs = self.calls[idx]
+        return _restore(args), _restore(kwargs)
+
+    @staticmethod
+    def clone_call(call: tuple[tuple, dict]) -> tuple[tuple, dict]:
+        """Clone tensor values in a materialized call to guard against in-place block ops."""
+        memo: dict[int, torch.Tensor] = {}
+
+        def _clone(val):
+            if isinstance(val, torch.Tensor):
+                key = id(val)
+                got = memo.get(key)
+                if got is None:
+                    got = val.clone()
+                    memo[key] = got
+                return got
+            if isinstance(val, tuple):
+                return tuple(_clone(v) for v in val)
+            if isinstance(val, list):
+                return [_clone(v) for v in val]
+            if isinstance(val, dict):
+                return {k: _clone(v) for k, v in val.items()}
+            return val
+
+        return _clone(call[0]), _clone(call[1])
+
+    def clear(self) -> None:
+        self.detach()
+        self.calls.clear()
+        self.bytes = 0
+
+
+class SingleCallInputCapture:
+    """Capture one single block call's linear inputs directly on GPU (zero host RAM)."""
+
+    def __init__(self, modules: dict[str, object], shapes: dict[str, tuple[int, ...]]):
+        self.modules = modules
+        self.k = {n: s[-1] for n, s in shapes.items()}
+        self.inputs: dict[str, list[torch.Tensor]] = {n: [] for n in self.k}
+        self._handles: list = []
+        self._forced: list = []
+
+    def __enter__(self) -> "SingleCallInputCapture":
+        for name, mod in self.modules.items():
+            if enable_force_forward(mod):
+                self._forced.append(mod)
+            want = self.k[name]
+
+            def _make_hook(lname: str, w: int):
+                def _hook(_m, args):
+                    raw_x = args[0]
+                    if isinstance(raw_x, torch.Tensor) and raw_x.shape[-1] == w:
+                        self.inputs[lname].append(raw_x.detach())
+
+                return _hook
+
+            self._handles.append(mod.register_forward_pre_hook(_make_hook(name, want)))
+        return self
+
+    def __exit__(self, *exc) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+        for mod in self._forced:
+            disable_force_forward(mod)
+        self._forced.clear()
+
+    def clear(self) -> None:
+        for lst in self.inputs.values():
+            lst.clear()
+
+
+@contextmanager
+def override_linear_weights(
+    modules: dict[str, object], orig_weights: dict[str, torch.Tensor]
+):
+    """Temporarily run `modules` with unquantized `orig_weights` without touching VBAR/pins.
+
+    Uses the same `comfy_force_forward` + `module.forward` override pattern as
+    ComfyUI's own bypass adapter, avoiding DynamicVRAM `_v_signature` / `_pins`
+    invalidation during streaming dual-forward GPTAQ stage replay.
+    """
+    saved: list[tuple[object, object, bool]] = []
+    try:
+        for name, w_ref in orig_weights.items():
+            mod = modules.get(name)
+            if mod is None:
+                continue
+            forced = enable_force_forward(mod)
+            prev_fwd = mod.forward
+
+            def _make_fwd(m, w_src):
+                def _ref_forward(x, *_args, **_kwargs):
+                    w = w_src if (w_src.device == x.device and w_src.dtype == x.dtype) else w_src.to(
+                        device=x.device, dtype=x.dtype, non_blocking=True
+                    )
+                    b = getattr(m, "bias", None)
+                    if b is not None and (b.device != x.device or b.dtype != x.dtype):
+                        b = b.to(device=x.device, dtype=x.dtype, non_blocking=True)
+                    return torch.nn.functional.linear(x, w, b)
+
+                return _ref_forward
+
+            mod.forward = _make_fwd(mod, w_ref)
+            saved.append((mod, prev_fwd, forced))
+        yield
+    finally:
+        for mod, prev_fwd, forced in reversed(saved):
+            mod.forward = prev_fwd
+            if forced:
+                disable_force_forward(mod)
+
+
 class NativeCapture:
     """Record each layer's input before that block's own stages are quantized.
 
@@ -397,6 +669,203 @@ class NativeCapture:
         return self.out
 
 
+class _DeltaSharedTracker:
+    """Copy-on-Divergence dedup for GPTAQ stages where siblings share both `X_q` and `X_ref`."""
+
+    def __init__(self, layers: list[str] | dict[str, int]):
+        self.alias_of: dict[str, str | None] = {n: None for n in layers}
+        self._aliases: dict[str, set[str]] = {}
+        # owner -> (x_wref, x_sig, x_probe, ref_wref_or_None, ref_sig_or_None, ref_probe_or_None, n_toks)
+        self._discover: OrderedDict[str, tuple] = OrderedDict()
+        # owner -> (x_flat, x_sig, x_probe, ref_flat_or_None, ref_sig_or_None, ref_probe_or_None, n_toks)
+        self._rewind: dict[str, tuple] = {}
+        self.hits = 0
+
+    @staticmethod
+    def _ref_sig_probe(ref_raw: torch.Tensor | None):
+        if ref_raw is None:
+            return None, None, None
+        rf = _flatten(ref_raw.detach())
+        rsig = _input_sig(ref_raw)
+        rprobe = _tensor_probe(rf) if rsig[4] is None else None
+        return rf, rsig, rprobe
+
+    @staticmethod
+    def _ref_matches(
+        ref_raw: torch.Tensor | None,
+        rf: torch.Tensor | None,
+        rsig: tuple | None,
+        saved_ref_obj: torch.Tensor | None,
+        saved_rsig: tuple | None,
+        saved_rprobe: torch.Tensor | None,
+    ) -> bool:
+        if ref_raw is None and saved_rsig is None:
+            return True
+        if ref_raw is None or saved_rsig is None:
+            return False
+        if saved_ref_obj is not None and ref_raw is saved_ref_obj:
+            return True
+        assert rf is not None and rsig is not None
+        return _sig_matches(rf, rsig, saved_rsig, saved_rprobe)
+
+    def _maybe_release_rewind(self, owner: str, tokens: dict[str, int]) -> None:
+        if owner not in self._rewind:
+            return
+        group = self._aliases.get(owner)
+        if not group or all(tokens[a] == tokens[owner] for a in group):
+            self._rewind.pop(owner, None)
+
+    def materialize(
+        self,
+        alias_name: str,
+        owner: str,
+        H: dict[str, torch.Tensor],
+        dXXT: dict[str, torch.Tensor],
+        tokens: dict[str, int],
+        accum_h_fn,
+        accum_d_fn,
+    ) -> None:
+        H[alias_name] = H[owner].clone()
+        dXXT[alias_name] = dXXT[owner].clone()
+        rec = self._rewind.get(owner)
+        if rec is not None and tokens[alias_name] + rec[6] == tokens[owner]:
+            accum_h_fn(alias_name, rec[0], -1.0)
+            if rec[3] is not None:
+                accum_d_fn(alias_name, rec[0], rec[3], -1.0)
+        self.alias_of[alias_name] = None
+        group = self._aliases.get(owner)
+        if group is not None:
+            group.discard(alias_name)
+            if not group:
+                self._aliases.pop(owner, None)
+        self._maybe_release_rewind(owner, tokens)
+
+    def flush_lagging(
+        self,
+        owner: str,
+        H: dict[str, torch.Tensor],
+        dXXT: dict[str, torch.Tensor],
+        tokens: dict[str, int],
+        accum_h_fn,
+        accum_d_fn,
+    ) -> None:
+        group = self._aliases.get(owner)
+        if not group:
+            self._rewind.pop(owner, None)
+            return
+        owner_toks = tokens[owner]
+        for alias_name in [a for a in list(group) if tokens[a] < owner_toks]:
+            self.materialize(alias_name, owner, H, dXXT, tokens, accum_h_fn, accum_d_fn)
+        self._maybe_release_rewind(owner, tokens)
+
+    def flush_all(
+        self,
+        H: dict[str, torch.Tensor],
+        dXXT: dict[str, torch.Tensor],
+        tokens: dict[str, int],
+        accum_h_fn,
+        accum_d_fn,
+    ) -> None:
+        for owner in list(self._aliases):
+            self.flush_lagging(owner, H, dXXT, tokens, accum_h_fn, accum_d_fn)
+
+    def try_dedup(
+        self,
+        name: str,
+        raw_x: torch.Tensor,
+        x: torch.Tensor,
+        ref_raw: torch.Tensor | None,
+        H: dict[str, torch.Tensor],
+        dXXT: dict[str, torch.Tensor],
+        tokens: dict[str, int],
+        accum_h_fn,
+        accum_d_fn,
+    ) -> tuple[bool, tuple, torch.Tensor | None, tuple | None]:
+        xsig = _input_sig(raw_x)
+        rf, rsig, _ = self._ref_sig_probe(ref_raw)
+        n_toks = x.shape[0]
+        owner = self.alias_of[name]
+        if owner is not None:
+            rec = self._rewind.get(owner)
+            if (
+                rec is not None
+                and tokens[name] + n_toks == tokens[owner]
+                and _sig_matches(x, xsig, rec[1], rec[2])
+                and self._ref_matches(ref_raw, rf, rsig, rec[3], rec[4], rec[5])
+            ):
+                tokens[name] += n_toks
+                self.hits += 1
+                self._maybe_release_rewind(owner, tokens)
+                return True, xsig, rf, rsig
+            self.materialize(name, owner, H, dXXT, tokens, accum_h_fn, accum_d_fn)
+
+        if name in self._aliases:
+            self.flush_lagging(name, H, dXXT, tokens, accum_h_fn, accum_d_fn)
+
+        if tokens[name] == 0:
+            for cand_owner, drec in reversed(self._discover.items()):
+                xref, cxsig, cxprobe, rref, crsig, crprobe, _cn = drec
+                if xref() is None:
+                    continue
+                saved_ref = rref() if rref is not None else None
+                if (
+                    tokens[cand_owner] == n_toks
+                    and _sig_matches(x, xsig, cxsig, cxprobe)
+                    and self._ref_matches(ref_raw, rf, rsig, saved_ref, crsig, crprobe)
+                ):
+                    self.alias_of[name] = cand_owner
+                    self._aliases.setdefault(cand_owner, set()).add(name)
+                    tokens[name] = n_toks
+                    self.hits += 1
+                    return True, xsig, rf, rsig
+
+        return False, xsig, rf, rsig
+
+    def record_owner(
+        self,
+        owner: str,
+        raw_x: torch.Tensor,
+        x: torch.Tensor,
+        xsig: tuple,
+        ref_raw: torch.Tensor | None,
+        rf: torch.Tensor | None,
+        rsig: tuple | None,
+        n_toks: int,
+        owner_total_tokens: int,
+    ) -> None:
+        xprobe = _tensor_probe(x) if xsig[4] is None else None
+        rprobe = (_tensor_probe(rf) if (rsig is not None and rsig[4] is None and rf is not None) else None)
+        if owner in self._aliases:
+            self._rewind[owner] = (x, xsig, xprobe, rf, rsig, rprobe, n_toks)
+        if owner_total_tokens == n_toks:
+            try:
+                xref = weakref.ref(raw_x)
+            except TypeError:
+                xref = None
+            rref = None
+            if ref_raw is not None:
+                try:
+                    rref = weakref.ref(ref_raw)
+                except TypeError:
+                    rref = None
+            if xref is not None:
+                self._discover[owner] = (xref, xsig, xprobe, rref, rsig, rprobe, n_toks)
+                self._discover.move_to_end(owner)
+                for k_old in list(self._discover):
+                    if self._discover[k_old][0]() is None:
+                        self._discover.pop(k_old, None)
+                while len(self._discover) > 8:
+                    self._discover.popitem(last=False)
+
+    def clear_ephemeral(self) -> None:
+        self._discover.clear()
+        self._rewind.clear()
+
+    def clear_all(self) -> None:
+        self.clear_ephemeral()
+        self._aliases.clear()
+
+
 class HessianCollector:
     """H = X^T X per layer, kept wherever the arithmetic happens.
 
@@ -426,6 +895,8 @@ class HessianCollector:
         device: str | None = None,
         compute_dtype: str = "auto",
         dedup: bool = True,
+        streaming_native: bool = False,
+        consume_native: bool = False,
     ):
         self.compute_dtype = compute_dtype
         self._warned_fp32_bf16 = False
@@ -433,6 +904,12 @@ class HessianCollector:
         self.k = {n: s[-1] for n, s in shapes.items()}
         self.delta_only = delta_only
         self.native = native
+        self.streaming_native = bool(streaming_native)
+        self.consume_native = bool(consume_native)
+        self._step_native: dict[str, list[torch.Tensor]] | None = None
+        self._step_calls: dict[str, int] = {}
+        self.paused = False
+        has_delta = (native is not None) or self.streaming_native
 
         # Packed lower-triangle Triton SYRK cuts GPU accumulator VRAM in half
         # (~2*K^2 vs 4*K^2) and eliminates the temporary fp32 activation cast.
@@ -442,7 +919,7 @@ class HessianCollector:
             for k in self.k.values()
         )
         host_total = sum(k * k * 4 for k in self.k.values())
-        factor = 2 if native else 1
+        factor = 2 if has_delta else 1
         if device is None:
             device = "cuda" if _fits_vram(gpu_total * factor) else "cpu"
         self.device = torch.device(device)
@@ -460,27 +937,33 @@ class HessianCollector:
             n: bool(self._use_packed and k >= MIN_PACKED_K) for n, k in self.k.items()
         }
         # Shared-input deduplication via Copy-on-Divergence (dedup.py).
-        # Disabled when native delta capture is active or with a single layer.
         self._tracker: SharedInputTracker | None = (
             SharedInputTracker(self.k)
-            if (dedup and native is None and not delta_only and len(self.k) > 1)
+            if (dedup and not has_delta and not delta_only and len(self.k) > 1)
+            else None
+        )
+        self._delta_tracker: _DeltaSharedTracker | None = (
+            _DeltaSharedTracker(self.k)
+            if (dedup and has_delta and not delta_only and len(self.k) > 1)
             else None
         )
 
-        if self._tracker is not None:
+        if self._tracker is not None or self._delta_tracker is not None:
             self.H: dict[str, torch.Tensor] = {}
         else:
             self.H = {n: self._alloc_h(n) for n in self.k}
         self.tokens = {n: 0 for n in self.k}
         self.chunk_bytes = chunk_bytes
-        self.dXXT = (
-            {
-                n: torch.zeros(k, k, dtype=torch.float32, device=self.device)
-                for n, k in self.k.items()
-            }
-            if native is not None
-            else None
-        )
+        if has_delta:
+            if self._delta_tracker is not None:
+                self.dXXT: dict[str, torch.Tensor] | None = {}
+            else:
+                self.dXXT = {
+                    n: torch.zeros(k, k, dtype=torch.float32, device=self.device)
+                    for n, k in self.k.items()
+                }
+        else:
+            self.dXXT = None
         self._calls = {n: 0 for n in self.k}
         self._handles = []
         self._forced_modules = []
@@ -491,6 +974,15 @@ class HessianCollector:
         self._last_owner_amax: dict[str, torch.Tensor] = {}
         self.input_amax: dict[str, float] = {}
 
+    def set_step_native(self, refs: dict[str, list[torch.Tensor]]) -> None:
+        """Supply on-device reference inputs for the current streaming block call."""
+        self._step_native = refs
+        self._step_calls = {n: 0 for n in self.k}
+
+    def clear_step_native(self) -> None:
+        self._step_native = None
+        self._step_calls.clear()
+
     def _alloc_h(self, name: str) -> torch.Tensor:
         k = self.k[name]
         if self._is_packed[name]:
@@ -498,13 +990,50 @@ class HessianCollector:
             return torch.zeros((nt, SYRK_TILE, SYRK_TILE), dtype=torch.float32, device=self.device)
         return torch.zeros((k, k), dtype=torch.float32, device=self.device)
 
+    def _alloc_d(self, name: str) -> torch.Tensor:
+        k = self.k[name]
+        return torch.zeros((k, k), dtype=torch.float32, device=self.device)
+
+    def _accum_dxxt(
+        self, name: str, x: torch.Tensor, ref: torch.Tensor, alpha: float = 1.0
+    ) -> None:
+        assert self.dXXT is not None
+        D = self.dXXT[name]
+        want = self.k[name]
+        host = self.device.type == "cpu"
+        step = max(1, self.chunk_bytes // (4 * want))
+        use_tf32 = (not host) and (x.dtype != torch.float32 or self.compute_dtype == "bf16")
+        ctx = _tf32(self.device) if use_tf32 else _tf32(torch.device("cpu"))
+        ref_flat = _flatten(ref) if ref.ndim > 2 else ref
+        if ref_flat.shape != x.shape:
+            return
+        with ctx:
+            for a in range(0, x.shape[0], step):
+                part = x[a : a + step].float()
+                ref_part = ref_flat[a : a + step]
+                if ref_part.device != x.device or ref_part.dtype != torch.float32:
+                    ref_part = ref_part.to(device=x.device, dtype=torch.float32)
+                diff = ref_part - part
+                if host:
+                    D.add_((diff.T @ part).cpu(), alpha=alpha)
+                else:
+                    D.addmm_(diff.T, part, alpha=alpha)
+
     @property
     def aliased_layers(self) -> int:
-        return 0 if self._tracker is None else self._tracker.aliased_layers
+        if self._tracker is not None:
+            return self._tracker.aliased_layers
+        if self._delta_tracker is not None:
+            return sum(1 for v in self._delta_tracker.alias_of.values() if v is not None)
+        return 0
 
     @property
     def dedup_hits(self) -> int:
-        return 0 if self._tracker is None else self._tracker.hits
+        if self._tracker is not None:
+            return self._tracker.hits
+        if self._delta_tracker is not None:
+            return self._delta_tracker.hits
+        return 0
 
     @property
     def pending_rewinds(self) -> int:
@@ -573,21 +1102,54 @@ class HessianCollector:
             t = self._amax_tensors.get(name)
             if t is not None:
                 out[name] = float(t.item())
-        if self._tracker is not None:
-            for name, owner in self._tracker.alias_of.items():
+        alias_map = (
+            self._tracker.alias_of
+            if self._tracker is not None
+            else (self._delta_tracker.alias_of if self._delta_tracker is not None else None)
+        )
+        if alias_map is not None:
+            for name, owner in alias_map.items():
                 if name in active_layers and name not in out and owner in out:
                     out[name] = out[owner]
         self.input_amax = out
         self._amax_tensors.clear()
         self._last_owner_amax.clear()
 
+    def _next_native_ref(self, name: str, want_shape: tuple[int, ...]) -> torch.Tensor | None:
+        if self.streaming_native:
+            if not self._step_native:
+                return None
+            lst = self._step_native.get(name) or []
+            idx = self._step_calls.get(name, 0)
+            self._step_calls[name] = idx + 1
+            if idx < len(lst):
+                ref = lst[idx]
+                rf = _flatten(ref) if ref.ndim > 2 else ref
+                if rf.shape == want_shape:
+                    return ref
+            return None
+        if self.native is None:
+            return None
+        captured = self.native.get(name) or []
+        idx = self._calls[name]
+        self._calls[name] = idx + 1
+        if idx < len(captured):
+            ref = captured[idx]
+            if self.consume_native:
+                captured[idx] = None
+            if ref is not None:
+                rf = _flatten(ref) if ref.ndim > 2 else ref
+                if rf.shape == want_shape:
+                    return ref
+        return None
+
     def _hook(self, name: str):
         want = self.k[name]
-        D = self.dXXT[name] if self.dXXT is not None else None
-        host = self.device.type == "cpu"
-        step = max(1, self.chunk_bytes // (4 * want))
+        has_delta = self.dXXT is not None
 
         def hook(_module, args):
+            if self.paused:
+                return
             raw_x = args[0]
             if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want:
                 return
@@ -595,7 +1157,7 @@ class HessianCollector:
                 x = _flatten(raw_x.detach())
 
                 # Fast path: shared-input dedup + packed-tile SYRK (when no native delta)
-                if D is None and not self.delta_only:
+                if not has_delta and not self.delta_only:
                     tracker = self._tracker
                     if tracker is not None:
                         deduped, sig = tracker.try_dedup(
@@ -626,40 +1188,53 @@ class HessianCollector:
                     self.tokens[name] += x.shape[0]
                     return
 
+                # GPTAQ path (streaming GPU or legacy CPU reference inputs for dXXT)
+                ref_raw = self._next_native_ref(name, tuple(x.shape)) if has_delta else None
+                dtracker = self._delta_tracker
+                if dtracker is not None and not self.delta_only:
+                    assert self.dXXT is not None
+                    deduped, xsig, rf, rsig = dtracker.try_dedup(
+                        name,
+                        raw_x,
+                        x,
+                        ref_raw,
+                        self.H,
+                        self.dXXT,
+                        self.tokens,
+                        self._accum_h,
+                        self._accum_dxxt,
+                    )
+                    if deduped:
+                        owner = dtracker.alias_of.get(name)
+                        owner_amax = self._last_owner_amax.get(owner) if owner is not None else None
+                        if owner_amax is not None:
+                            self._update_amax(name, owner_amax)
+                        elif x.numel() > 0:
+                            self._update_amax(name, x.abs().amax().float())
+                        return
+                    if x.numel() > 0:
+                        v_amax = x.abs().amax().float()
+                        self._update_amax(name, v_amax)
+                        self._last_owner_amax[name] = v_amax
+                    if name not in self.H:
+                        self.H[name] = self._alloc_h(name)
+                    if name not in self.dXXT:
+                        self.dXXT[name] = self._alloc_d(name)
+                    self._accum_h(name, x, alpha=1.0)
+                    if ref_raw is not None:
+                        self._accum_dxxt(name, x, ref_raw, alpha=1.0)
+                    self.tokens[name] += x.shape[0]
+                    dtracker.record_owner(
+                        name, raw_x, x, xsig, ref_raw, rf, rsig, x.shape[0], self.tokens[name]
+                    )
+                    return
+
                 if x.numel() > 0:
                     self._update_amax(name, x.abs().amax().float())
-
-                # GPTAQ path (with native reference inputs for dXXT)
-                nat = None
-                if D is not None:
-                    captured = self.native.get(name) or []
-                    idx = self._calls[name]
-                    self._calls[name] = idx + 1
-                    if idx < len(captured):
-                        nat = captured[idx].to(x.device, torch.float32)
-                        if nat.shape != x.shape:
-                            nat = None  # token counts differ; skip the correction
-                if not self.delta_only and self._is_packed[name]:
+                if not self.delta_only:
                     self._accum_h(name, x, alpha=1.0)
-                use_tf32 = (not host) and (x.dtype != torch.float32 or self.compute_dtype == "bf16")
-                ctx = _tf32(self.device) if use_tf32 else _tf32(torch.device("cpu"))
-                H = self.H[name]
-                with ctx:
-                    for a in range(0, x.shape[0], step):
-                        part = x[a : a + step].float()
-                        if not self.delta_only and not self._is_packed[name]:
-                            if host:
-                                H.add_((part.T @ part).cpu())
-                            else:
-                                H.addmm_(part.T, part)
-                        if nat is not None and D is not None:
-                            ref = nat[a : a + step]
-                            if ref.shape[0] == part.shape[0]:
-                                diff = ref - part
-                                if host:
-                                    D.add_((diff.T @ part).cpu())
-                                else:
-                                    D.addmm_(diff.T, part)
+                if ref_raw is not None and self.dXXT is not None:
+                    self._accum_dxxt(name, x, ref_raw, alpha=1.0)
                 self.tokens[name] += x.shape[0]
 
         return hook
@@ -673,6 +1248,8 @@ class HessianCollector:
         self._forced_modules.clear()
         if self._tracker is not None:
             self._tracker.clear_ephemeral()
+        if self._delta_tracker is not None:
+            self._delta_tracker.clear_ephemeral()
 
     def take_delta(self) -> dict[str, torch.Tensor]:
         """The `(X - X~)ᵀX~` cross product, on the host, released on read.
@@ -682,7 +1259,15 @@ class HessianCollector:
         """
         if not self.dXXT:
             return {}
+        if self._delta_tracker is not None:
+            self._delta_tracker.flush_all(
+                self.H, self.dXXT, self.tokens, self._accum_h, self._accum_dxxt
+            )
         out = {n: t.cpu() for n, t in self.dXXT.items()}
+        if self._delta_tracker is not None:
+            for name, owner in self._delta_tracker.alias_of.items():
+                if owner is not None and owner in out:
+                    out[name] = out[owner]
         self.dXXT = None
         return out
 
@@ -705,6 +1290,8 @@ class HessianCollector:
                 self.dXXT.pop(name, None)
             if self._tracker is not None:
                 self._tracker.alias_of.pop(name, None)
+            if self._delta_tracker is not None:
+                self._delta_tracker.alias_of.pop(name, None)
         self.unseen_layers = empty
         return empty
 
@@ -712,6 +1299,10 @@ class HessianCollector:
         """Return dense CPU FP32 Hessians `[K, K]` and release GPU buffers."""
         if self._tracker is not None:
             self._tracker.flush_all(self.H, self.tokens, self._accum_h)
+        if self._delta_tracker is not None and self.dXXT is not None:
+            self._delta_tracker.flush_all(
+                self.H, self.dXXT, self.tokens, self._accum_h, self._accum_dxxt
+            )
         self.detach()
         self._validate_captured(allow_unseen=allow_unseen)
         out: dict[str, torch.Tensor] = {}
@@ -730,6 +1321,12 @@ class HessianCollector:
                     out[name] = out[owner].clone()
             self._finalize_input_amax(out)
             self._tracker.clear_all()
+        elif self._delta_tracker is not None:
+            for name, owner in self._delta_tracker.alias_of.items():
+                if owner is not None and owner in out:
+                    out[name] = out[owner]
+            self._finalize_input_amax(out)
+            self._delta_tracker.clear_all()
         else:
             self._finalize_input_amax(out)
         self.H = {}
@@ -747,6 +1344,10 @@ class HessianCollector:
 
         if self._tracker is not None:
             self._tracker.flush_all(self.H, self.tokens, self._accum_h)
+        if self._delta_tracker is not None and self.dXXT is not None:
+            self._delta_tracker.flush_all(
+                self.H, self.dXXT, self.tokens, self._accum_h, self._accum_dxxt
+            )
         self.detach()
         self._validate_captured(allow_unseen=allow_unseen)
         half = dtype == "fp16"
@@ -779,6 +1380,13 @@ class HessianCollector:
                     out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k)
             self._finalize_input_amax(out)
             self._tracker.clear_all()
+        elif self._delta_tracker is not None:
+            for name, owner in self._delta_tracker.alias_of.items():
+                if owner is not None and owner in out:
+                    ref = out[owner]
+                    out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k)
+            self._finalize_input_amax(out)
+            self._delta_tracker.clear_all()
         else:
             self._finalize_input_amax(out)
         self.H = {}
@@ -801,6 +1409,7 @@ class InputAmaxCollector:
         self._handles = []
         self._forced_modules = []
         self.unseen_layers: list[str] = []
+        self.paused = False
 
     def attach(self, model) -> None:
         for name, module in resolve_modules(model, self.shapes).items():
@@ -812,6 +1421,8 @@ class InputAmaxCollector:
         want = self.k[name]
 
         def hook(_module, args):
+            if self.paused:
+                return
             raw_x = args[0]
             if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want or raw_x.numel() == 0:
                 return
@@ -884,6 +1495,7 @@ class AWQCollector:
         self._forced_modules = []
         self.unseen_layers: list[str] = []
         self.input_amax: dict[str, float] = {}
+        self.paused = False
 
     def attach(self, model) -> None:
         for name, module in resolve_modules(model, self.shapes).items():
@@ -897,6 +1509,8 @@ class AWQCollector:
         call_cap = self.max_calls
 
         def hook(_module, args):
+            if self.paused:
+                return
             raw_x = args[0]
             if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want or raw_x.numel() == 0:
                 return
