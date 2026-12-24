@@ -47,6 +47,7 @@ from ditquant.source import Source  # noqa: E402
 
 _LEGACY_QUANT_DTYPES = ("float8_e4m3fn", "float8_e5m2", "int8")
 _FLOAT8_DTYPES = ("float8_e4m3fn", "float8_e5m2")
+_FP_DTYPES = frozenset({"bfloat16", "float16", "float32", "float64"})
 _LEGACY_SCALE_SUFFIXES = (".weight_scale", ".scale_weight")
 
 
@@ -137,6 +138,8 @@ def _load_candidate(src: Source, keys: set[str], layer: str, device):
             # unscaled FP8 is still quantized: implicit scale 1.0, never "kept"
             return src.get_on_device(wkey, device).float(), None, False
         return None, "int8 weight without legacy .weight_scale / .scale_weight", False
+    if dtype_name not in _FP_DTYPES:
+        return None, f"packed/integer {dtype_name} weight without comfy_quant metadata", False
     return src.get_on_device(wkey, device).float(), None, True
 
 
@@ -189,28 +192,21 @@ def main(argv: list[str] | None = None) -> int:
         orig_weight_keys = {k for k in orig.weights() if k.endswith(".weight")}
         ckpt_keys: dict[str, set[str]] = {ckpt: set(src.keys) for ckpt, src in srcs}
         ckpt_layers: dict[str, set[str]] = {}
-        kept_counts: dict[str, int] = {}
         all_target_layers: list[str] = []
         seen_layers: set[str] = set()
 
         for ckpt, src in srcs:
             mine: set[str] = set()
-            kept = 0
-            keys = ckpt_keys[ckpt]
             for key in src.weights():
                 if not key.endswith(".weight") or key not in orig_weight_keys:
                     continue
-                layer = key[: -len(".weight")]
-                dtype_name = str(src.dtype(key)).replace("torch.", "")
-                if layer not in src.conf and dtype_name not in _LEGACY_QUANT_DTYPES:
-                    kept += 1
                 if len(orig.shape(key)) == 2:
+                    layer = key[: -len(".weight")]
                     mine.add(layer)
                     if layer not in seen_layers:
                         seen_layers.add(layer)
                         all_target_layers.append(layer)
             ckpt_layers[ckpt] = mine
-            kept_counts[ckpt] = kept
 
         if H is not None:
             groups = _group_layers_by_canonical(all_target_layers, H)
@@ -243,6 +239,11 @@ def main(argv: list[str] | None = None) -> int:
                                 continue
                             bar.set_desc(f"{Path(ckpt).stem}/{layer}")
                             wq, deq_err, kept_flag = _load_candidate(src, ckpt_keys[ckpt], layer, device)
+                            if wq is not None and tuple(wq.shape) != tuple(w_orig.shape):
+                                deq_err = f"shape mismatch: ckpt {tuple(wq.shape)} vs orig {tuple(w_orig.shape)}"
+                                del wq
+                                wq = None
+                                kept_flag = False
                             row = {
                                 "layer": layer, "k": k_dim, "kept": kept_flag, "exact": False,
                                 "sqnr_db": None, "rel_l2": None, "max_abs": None, "cos_sim": None,
@@ -285,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{ckpt}: no comparable layers")
             continue
         scored_rows = [r for r in rows if r["dequant_error"] is None]
+        kept_n = sum(1 for r in rows if r["kept"])
         sqnrs = [r["sqnr_db"] for r in scored_rows if r["sqnr_db"] is not None]
         rels = [r["rel_l2"] for r in scored_rows if r["rel_l2"] is not None]
         maxabs = [r["max_abs"] for r in scored_rows if r["max_abs"] is not None]
@@ -292,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
 
         entry: dict = {
             "layers": len(rows),
-            "kept": kept_counts[ckpt],
+            "kept": kept_n,
             "scored": len(scored_rows),
             "mean_sqnr_db": _stat(sqnrs, lambda t: t.mean()),
             "median_sqnr_db": _stat(sqnrs, lambda t: t.median()),
@@ -321,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
                     },
                 })
 
-        parts = [f"layers={len(rows)}", f"kept={kept_counts[ckpt]}", f"scored={len(scored_rows)}"]
+        parts = [f"layers={len(rows)}", f"kept={kept_n}", f"scored={len(scored_rows)}"]
         if entry["mean_sqnr_db"] is not None:
             parts.append(f"mean_sqnr={entry['mean_sqnr_db']:.2f}dB")
             parts.append(f"min_sqnr={entry['min_sqnr_db']:.2f}dB")

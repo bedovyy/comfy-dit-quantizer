@@ -510,7 +510,7 @@ class Handler(BaseHTTPRequestHandler):
             if bp is None or not bp.is_file():
                 return self._json({"error": f"hessian bundle not found: {bundle_arg}"}, 404)
             bundle_path = str(bp)
-        cache_dir = bridge.effective_save_dir(b) / "_inspect_cache"
+        cache_dir = bridge.effective_inspect_cache_dir(b)
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -540,7 +540,7 @@ class Handler(BaseHTTPRequestHandler):
         result_id = str(q.get("id", [""])[0] or "").strip()
         if not result_id or not all(c.isalnum() or c in "-_" for c in result_id):
             return self._json({"error": "invalid result id"}, 400)
-        cache_dir = bridge.effective_save_dir(b) / "_inspect_cache"
+        cache_dir = bridge.effective_inspect_cache_dir(b)
         path = bridge.resolve_under(cache_dir, f"{result_id}.json")
         if path is None or not path.is_file():
             return self._json({"error": "result not found"}, 404)

@@ -143,6 +143,10 @@ def effective_compare_cache_dir(cfg: BridgeConfig) -> Path:
     return ((cfg.work_dir or (cfg.repo_root / "output")) / "compare_cache").resolve()
 
 
+def effective_inspect_cache_dir(cfg: BridgeConfig) -> Path:
+    """Base directory for WebUI-managed Phase 2 `compare-weights` JSON results."""
+    return ((cfg.work_dir or (cfg.repo_root / "output")) / "inspect_cache").resolve()
+
 
 def resolve_save_dir(
     models_dir: Path,

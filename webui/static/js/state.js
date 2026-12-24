@@ -255,7 +255,7 @@ export function renderPreflight(box, errs, warns, okText) {
 // ---------------------------------------------------------------------------
 // Console output helpers
 // ---------------------------------------------------------------------------
-const stickMap = { quantize: true, compare: true };
+const stickMap = { quantize: true, compare: true, "weight-compare": true };
 
 export function bindConsoleScroll(el, key) {
   el.addEventListener("scroll", () => {

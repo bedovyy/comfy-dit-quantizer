@@ -178,3 +178,40 @@ def test_compare_weights_rejects_mixed_or_incomplete_forms():
         cw.main(["a.safetensors", "b.safetensors"])
     with pytest.raises(SystemExit):
         cw.main(["a.safetensors", "b.safetensors", "c.safetensors", "--orig", "a.safetensors", "--ckpts", "c.safetensors"])
+
+
+def test_compare_weights_unannotated_uint8_records_error_not_kept(tmp_path):
+    torch.manual_seed(5)
+    w = _bf16(torch.randn(8, 16) * 0.1)
+    orig = _save(tmp_path / "orig.safetensors", {"blocks.0.a.weight": w})
+    packed = torch.zeros(8, 8, dtype=torch.uint8)
+    ckpt = _save(tmp_path / "raw_u8.safetensors", {"blocks.0.a.weight": packed})
+    out = tmp_path / "out.json"
+    assert cw.main(["--orig", str(orig), "--ckpts", str(ckpt), "--json", str(out), "--worst", "0"]) == 0
+    res = json.loads(out.read_text(encoding="utf-8"))[str(ckpt)]
+    assert res["kept"] == 0
+    assert res["scored"] == 0
+    row = res["per_layer"][0]
+    assert row["kept"] is False
+    assert row["dequant_error"] and "uint8" in row["dequant_error"]
+
+
+def test_compare_weights_shape_mismatch_records_error_without_crashing(tmp_path):
+    torch.manual_seed(6)
+    w1 = _bf16(torch.randn(8, 16) * 0.1)
+    w2 = _bf16(torch.randn(8, 16) * 0.1)
+    orig = _save(tmp_path / "orig.safetensors", {"blocks.0.a.weight": w1, "blocks.0.b.weight": w2})
+    ckpt = _save(tmp_path / "mismatch.safetensors", {
+        "blocks.0.a.weight": _bf16(torch.randn(8, 32) * 0.1),
+        "blocks.0.b.weight": w2,
+    })
+    out = tmp_path / "out.json"
+    assert cw.main(["--orig", str(orig), "--ckpts", str(ckpt), "--json", str(out), "--worst", "0"]) == 0
+    res = json.loads(out.read_text(encoding="utf-8"))[str(ckpt)]
+    by_layer = {r["layer"]: r for r in res["per_layer"]}
+    assert by_layer["blocks.0.a"]["kept"] is False
+    assert by_layer["blocks.0.a"]["dequant_error"] and "shape mismatch" in by_layer["blocks.0.a"]["dequant_error"]
+    assert by_layer["blocks.0.b"]["kept"] is True
+    assert by_layer["blocks.0.b"]["exact"] is True
+    assert res["scored"] == 1
+    assert res["kept"] == 1

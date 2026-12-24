@@ -40,6 +40,17 @@ SIDECAR_SUFFIXES = (
 )
 #: Which sidecar is the weight grid scale (granularity is read from its shape).
 _WEIGHT_SCALE_PRIORITY = ("weight_scale", "scale_weight", "weight_s_rel", "weight_s_channel")
+#: Sidecars that represent multiplicative scales (zero entries indicate degenerate scales).
+_SCALE_ANOMALY_SUFFIXES = frozenset({
+    "weight_scale",
+    "scale_weight",
+    "weight_scale_2",
+    "weight_s_rel",
+    "weight_s_channel",
+    "input_scale",
+    "scale_input",
+    "pre_quant_scale",
+})
 _QUANT_DTYPES = frozenset({"F8_E4M3", "F8_E5M2", "I8", "U8"})
 _FP_DTYPES = frozenset({"BF16", "F16", "F32"})
 #: Group size a blockwise scale tensor implies when its shape cannot tell.
@@ -97,8 +108,14 @@ def _e5m2_lut() -> tuple[float, ...]:
     return tuple(out)
 
 
+def _e8m0_lut() -> tuple[float, ...]:
+    """float8_e8m0fnu decode table (MXFP8 block scales: 2^(b - 127), 0xFF = NaN)."""
+    return tuple(math.nan if b == 0xFF else 2.0 ** (b - 127) for b in range(256))
+
+
 _E4M3_LUT = _e4m3_lut()
 _E5M2_LUT = _e5m2_lut()
+_E8M0_LUT = _e8m0_lut()
 
 
 # ---------------------------------------------------------------------------
@@ -121,11 +138,17 @@ def read_header(path: str | Path) -> tuple[dict, int]:
     return header, 8 + length
 
 
-def _read_tensor_bytes(path: str | Path, data_start: int, info: dict, cap: int) -> tuple[bytes, int]:
+def _read_tensor_bytes(
+    path: str | Path, data_start: int, info: dict, cap: int, *, fh=None
+) -> tuple[bytes, int]:
     """Read at most *cap* bytes of one tensor; returns (bytes, total_tensor_bytes)."""
     begin, end = info.get("data_offsets") or (0, 0)
     nbytes = max(0, int(end) - int(begin))
     read_len = min(nbytes, cap)
+    if fh is not None:
+        fh.seek(data_start + int(begin))
+        raw = fh.read(read_len)
+        return raw, nbytes
     with Path(path).open("rb") as f:
         f.seek(data_start + int(begin))
         raw = f.read(read_len)
@@ -165,6 +188,11 @@ def _decode_values(raw: bytes, dtype: str) -> list[float] | None:
             idx = np.frombuffer(raw, dtype="uint8")
             return np.asarray(_E5M2_LUT, dtype="float64")[idx].tolist()
         return [_E5M2_LUT[b] for b in raw]
+    if dtype == "F8_E8M0":
+        if np is not None:
+            idx = np.frombuffer(raw, dtype="uint8")
+            return np.asarray(_E8M0_LUT, dtype="float64")[idx].tolist()
+        return [_E8M0_LUT[b] for b in raw]
     if dtype == "I8":
         return [float(v) for v in struct.unpack(f"<{len(raw)}b", raw)]
     if dtype == "U8":
@@ -172,7 +200,9 @@ def _decode_values(raw: bytes, dtype: str) -> list[float] | None:
     return None
 
 
-def _tensor_stats(path: str | Path, data_start: int, info: dict, cap: int = SCALE_READ_CAP) -> dict | None:
+def _tensor_stats(
+    path: str | Path, data_start: int, info: dict, cap: int = SCALE_READ_CAP, *, fh=None
+) -> dict | None:
     """Compact summary stats for a small sidecar tensor (no torch)."""
     dtype = str(info.get("dtype") or "")
     shape = [int(v) for v in (info.get("shape") or ())]
@@ -180,7 +210,7 @@ def _tensor_stats(path: str | Path, data_start: int, info: dict, cap: int = SCAL
     for d in shape:
         numel *= d
     try:
-        raw, nbytes = _read_tensor_bytes(path, data_start, info, cap)
+        raw, nbytes = _read_tensor_bytes(path, data_start, info, cap, fh=fh)
     except OSError:
         return None
     vals = _decode_values(raw, dtype)
@@ -287,6 +317,8 @@ def _classify_layer(
     conf_layers: dict,
     path: str | Path,
     data_start: int,
+    *,
+    fh=None,
 ) -> dict:
     winfo = tensors[wkey]
     dtype = str(winfo.get("dtype") or "")
@@ -297,7 +329,7 @@ def _classify_layer(
     format_source = "inferred"
     if cq_key is not None:
         try:
-            raw, _ = _read_tensor_bytes(path, data_start, tensors[cq_key], SCALE_READ_CAP)
+            raw, _ = _read_tensor_bytes(path, data_start, tensors[cq_key], SCALE_READ_CAP, fh=fh)
             conf = _decode_conf_bytes(raw)
         except OSError:
             conf = None
@@ -316,7 +348,7 @@ def _classify_layer(
             "shape": [int(v) for v in (info.get("shape") or ())],
             "dtype": str(info.get("dtype") or ""),
         }
-        stats = _tensor_stats(path, data_start, info)
+        stats = _tensor_stats(path, data_start, info, fh=fh)
         if stats is not None:
             item["stats"] = stats
         scales[suf] = item
@@ -355,7 +387,9 @@ def _classify_layer(
     ):
         anomalies.append("nan_or_inf_scale")
     zero_scale = False
-    for s in scales.values():
+    for suf, s in scales.items():
+        if suf not in _SCALE_ANOMALY_SUFFIXES:
+            continue
         st = s.get("stats") or {}
         shp = s.get("shape") or []
         # A zero block scale in a 2-D blockwise tensor can be a legitimate zero /
@@ -438,11 +472,12 @@ def inspect_model(
                 break
 
     entries: dict[str, dict] = {}
-    for layer, wkey in weights.items():
-        entries[layer] = _classify_layer(
-            layer, wkey, tensors, sidecars.get(layer, []), cq_tensors.get(layer),
-            conf_layers, p, data_start,
-        )
+    with p.open("rb") as fh:
+        for layer, wkey in weights.items():
+            entries[layer] = _classify_layer(
+                layer, wkey, tensors, sidecars.get(layer, []), cq_tensors.get(layer),
+                conf_layers, p, data_start, fh=fh,
+            )
 
     if all_tensors:
         for key in tensors:

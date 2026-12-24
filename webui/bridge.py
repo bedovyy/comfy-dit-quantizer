@@ -18,6 +18,7 @@ from .services.env import (  # noqa: F401
     effective_user_dir,
     effective_hessians_dir,
     effective_compare_cache_dir,
+    effective_inspect_cache_dir,
     normalize_asset_kind,
     strip_asset_prefix,
     user_asset_dir,

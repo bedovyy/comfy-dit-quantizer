@@ -1344,6 +1344,16 @@ def test_webui_js_imports_api_methods_and_dom_ids_integrity():
                 f"{p.name}: missing DOM id #{eid}"
             )
 
+    # 5. Every console bound via bindConsoleScroll(..., key) starts sticky in state.js
+    state_txt = (js_dir / "state.js").read_text(encoding="utf-8")
+    stick_m = re.search(r"const\s+stickMap\s*=\s*\{([^}]+)\}", state_txt)
+    assert stick_m, "state.js missing stickMap"
+    stick_keys = set(re.findall(r"""(?:["']([^"']+)["']|\b([A-Za-z0-9_]+))\s*:\s*true""", stick_m.group(1)))
+    stick_names = {a or b for a, b in stick_keys}
+    main_txt = (js_dir / "main.js").read_text(encoding="utf-8")
+    for m in re.finditer(r'bindConsoleScroll\([^,]+,\s*"([^"]+)"\)', main_txt):
+        assert m.group(1) in stick_names, f"stickMap in state.js missing initial key {m.group(1)!r}"
+
 
 # ---------------------------------------------------------------------------
 # Model Compare (Phase 1 checkpoint inspector)
@@ -1484,6 +1494,9 @@ def test_model_compare_weights_endpoint_validation_and_result(tmp_path, monkeypa
     res_dir.mkdir()
     hess_dir = tmp_path / "hessians"
     hess_dir.mkdir()
+    work_dir = tmp_path / "work"
+    save_dir = tmp_path / "models_save"
+    save_dir.mkdir()
 
     def _bf16(n):
         return struct.pack(f"<{n}H", *([0x3F80] * n))
@@ -1510,10 +1523,10 @@ def test_model_compare_weights_endpoint_validation_and_result(tmp_path, monkeypa
 
     srv_mod.CFG = argparse.Namespace(
         repo_root=REPO, models_dir=tmp_path, results_dir=res_dir, comfyui=None,
-        hessians_dir=hess_dir,
+        hessians_dir=hess_dir, work_dir=work_dir,
         _bridge=br.BridgeConfig(
             repo_root=REPO, models_dir=tmp_path, results_dir=res_dir, comfyui=None,
-            save_dir=tmp_path, hessians_dir=hess_dir,
+            save_dir=save_dir, hessians_dir=hess_dir, work_dir=work_dir,
         ),
     )
     monkeypatch.setattr(srv_mod.JOBS, "start", _fake_start)
@@ -1570,7 +1583,8 @@ def test_model_compare_weights_endpoint_validation_and_result(tmp_path, monkeypa
         assert captured["argv"][2] == "compare-weights"
         assert "--orig" in captured["argv"] and "--ckpts" in captured["argv"]
         json_arg = captured["argv"][captured["argv"].index("--json") + 1]
-        assert json_arg.endswith(f"_inspect_cache/{rid}.json")
+        assert json_arg == str((work_dir / "inspect_cache" / f"{rid}.json").resolve())
+        assert not (save_dir / "_inspect_cache").exists()
 
         # result endpoint: unknown id -> 404, bad id -> 400
         with pytest.raises(HTTPError) as exc:

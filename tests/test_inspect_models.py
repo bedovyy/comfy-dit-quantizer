@@ -394,3 +394,56 @@ def test_main_py_dispatches_inspect_models(tmp_path):
     )
     assert out.returncode == 0, out.stderr
     assert "Models" in out.stdout and "nvfp4" in out.stdout
+
+
+def test_mxfp8_e8m0_scale_stats_decoded(tmp_path):
+    # E8M0 codes: 126 -> 0.5, 127 -> 1.0, 128 -> 2.0, 255 -> NaN
+    p = _write(tmp_path / "mxfp8.safetensors", {
+        "blocks.0.mlp.layer1.weight": ("F8_E4M3", [2, 64], _e4m3(*([0x38] * 128))),
+        "blocks.0.mlp.layer1.weight_scale": ("F8_E8M0", [2, 2], _u8([126, 127, 128, 255])),
+        "blocks.0.mlp.layer1.comfy_quant": _cq({"format": "mxfp8"}),
+        "blocks.0.mlp.layer2.weight": ("F8_E4M3", [2, 64], _e4m3(*([0x38] * 128))),
+        "blocks.0.mlp.layer2.weight_scale": ("F8_E8M0", [2, 2], _u8([126, 127, 127, 128])),
+        "blocks.0.mlp.layer2.comfy_quant": _cq({"format": "mxfp8"}),
+    })
+    summary, entries = insp.inspect_model(p)
+
+    e1 = entries["blocks.0.mlp.layer1"]
+    assert e1["format"] == "mxfp8"
+    assert e1["granularity"] == "blockwise"
+    assert e1["group_size"] == 32
+    st1 = e1["scales"]["weight_scale"]["stats"]
+    assert st1 is not None
+    assert st1["numel"] == 4
+    assert st1["nan_count"] == 1
+    assert st1["min"] == pytest.approx(0.5)
+    assert st1["median"] == pytest.approx(1.0)
+    assert st1["max"] == pytest.approx(2.0)
+    assert "nan_or_inf_scale" in e1["anomalies"]
+
+    e2 = entries["blocks.0.mlp.layer2"]
+    st2 = e2["scales"]["weight_scale"]["stats"]
+    assert st2 is not None
+    assert st2["nan_count"] == 0
+    assert st2["min"] == pytest.approx(0.5)
+    assert st2["median"] == pytest.approx(1.0)
+    assert st2["max"] == pytest.approx(2.0)
+    assert e2["anomalies"] == []
+    assert summary["anomaly_count"] == 1
+
+
+def test_zero_in_weight_zeros_or_codebook_is_not_zero_scale_anomaly(tmp_path):
+    p = _write(tmp_path / "asym.safetensors", {
+        "blocks.0.mlp.layer1.weight": ("I8", [4, 8], _i8([1] * 32)),
+        "blocks.0.mlp.layer1.weight_scale": ("F32", [4, 1], _f32([0.1, 0.2, 0.3, 0.4])),
+        "blocks.0.mlp.layer1.weight_zeros": ("F32", [4, 1], _f32([0.0, 0.0, 0.0, 0.0])),
+        "blocks.0.mlp.layer1.weight_correction": ("F32", [4, 1], _f32([0.0, 0.0, 0.0, 0.0])),
+        "blocks.0.mlp.layer1.weight_codebook": ("F32", [4], _f32([-1.0, 0.0, 0.5, 1.0])),
+        "blocks.0.mlp.layer1.comfy_quant": _cq({"format": "asym_w4a8_int8"}),
+    })
+    summary, entries = insp.inspect_model(p)
+    e = entries["blocks.0.mlp.layer1"]
+    assert e["flags"]["has_zeros"] is True
+    assert e["flags"]["has_correction"] is True
+    assert "zero_scale" not in e["anomalies"]
+    assert summary["anomaly_count"] == 0
