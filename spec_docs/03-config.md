@@ -68,3 +68,25 @@ rewriting a model already distributed in that form.
 - `auto:` — was a reserved key for automatic mixed-precision. Sensitivity depends on the architecture, so automatic
   selection does not hold, and it was dropped (decision 41, `14-keep-list.md`). Leaving a dead key behind
   becomes a lie that "it will do it automatically someday".
+
+## Text encoder CLI notes
+
+`configs/` ships diffusion presets only (matching the tool's DiT focus and the WebUI's `diffusion_models` picker). CLI RTN quantization of sharded Hugging Face text encoders still works via multi-file `SRC...`, `scope`, and `replace_names` (and `container: metadata` when targeting legacy loaders). Reference recipe (formerly `configs/te_gemma-4-fp8.yaml`):
+
+```yaml
+scope: ["language_model"]
+replace_names:
+  "model.audio_tower": "audio_model"
+  "model.embed_audio": "audio_projector"
+  "model.language_model": "model"
+  "model.embed_vision": "multi_modal_projector"
+  "model.vision_tower": "vision_model"
+rules:
+  - {match: ["k_proj", "o_proj", "q_proj", "v_proj", "per_layer_input_gate", "per_layer_projection"], policy: "keep"}
+  - {match: ["embed_tokens", "embed_tokens_per_layer", "per_layer_model_projection", "down_proj", "gate_proj", "up_proj"], policy: "float8_e4m3fn"}
+```
+
+```bash
+python main.py quantize my-te.yaml shard-00001-of-00003.safetensors shard-00002-of-00003.safetensors shard-00003-of-00003.safetensors te-fp8.safetensors
+```
+

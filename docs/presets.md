@@ -15,24 +15,10 @@ without editing it.
 
 | preset | what it does |
 |---|---|
-| `anima-int8.yaml` | Anima Turbo: `int8_tensorwise` + global LDLQ (4 steps, `cfg: 1.0`, first 32 prompts), `adaln_modulation` kept in BF16. |
+| `anima-int8.yaml` | Anima Turbo: `int8_tensorwise` + global LDLQ (8 steps, `cfg: 1.0`, first 32 prompts), `adaln_modulation` kept in BF16. |
 | `flux2-klein-int8.yaml` | Flux 2 Klein: `int8_tensorwise` + sequential GPTQ (`per_block: 1`, `actorder: true`, 4 steps, `cfg: 1.0`). |
-| `moss-image-int8.yaml` | Moss Image: `int8_tensorwise` + global LDLQ (`moss_image` CLIP + `flux2-vae`). |
 
-## Text encoders
-
-These quantize a Hugging Face style text encoder into the layout ComfyUI loads.
-`te_gemma-4-*` additionally use `replace_names` to rename the multimodal towers,
-and `te_gemma-4-nvfp4` writes `container: metadata`, the older layout.
-
-| preset | what it does |
-|---|---|
-| `te_gemma-4-fp8.yaml` | Gemma 4 text encoder: FP8, with the multimodal towers renamed. |
-| `te_gemma-4-nvfp4.yaml` | Gemma 4: NVFP4, metadata container. |
-| `te_mistral3-fp8.yaml` | Mistral 3: FP8 on the MLP and attention. |
-| `te_qwen2.5-vl-7b-mixed.yaml` | Qwen2.5-VL 7B: NVFP4 on attention, FP8 on the MLP, the merger kept. |
-| `te_qwen3.5-fp8.yaml` | Qwen 3.5: FP8 on every projection. |
-| `te_qwen3.5-nvfp4mixed.yaml` | Qwen 3.5: NVFP4 on the attention and MLP, FP8 on the fused projections. |
+*(CLI RTN quantization of Hugging Face text encoders via `replace_names` and multi-shard merging remains supported; see [spec_docs/03-config.md](../spec_docs/03-config.md#text-encoder-cli-notes) for a reference recipe.)*
 
 ## Generic
 

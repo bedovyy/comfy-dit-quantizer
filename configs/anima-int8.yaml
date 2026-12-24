@@ -13,7 +13,7 @@ calibration:
   vae:
     path: qwen_image_vae.safetensors
   cfg: 1.0
-  steps: 4
+  steps: 8
   resolution: 1024
   max_ram_gb: 16
   ptq:

@@ -1,4 +1,0 @@
-rules:
-  - {match: ["merger"], policy: "keep"}
-  - {match: ["mlp"], policy: "float8_e4m3fn"}
-  - {match: ["attn"], policy: "nvfp4"}

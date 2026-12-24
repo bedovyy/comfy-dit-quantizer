@@ -5,7 +5,7 @@
 import { api } from "../api.js";
 import {
   $, appendLog, bindConsoleScroll, esc, fillGroupedAssetSelect, fillNamedFileSelect,
-  fmtBytes, hooks, state,
+  fillSelectOptions, fmtBytes, hooks, state,
 } from "./state.js";
 import { initModals, openCompareCacheModal, openHessianModal, showErrorModal } from "./modals.js";
 import { reconnectActiveJob } from "./jobs.js";

@@ -1296,3 +1296,52 @@ def test_model_hints_include_sampling_and_compare_passes_sampler_scheduler(tmp_p
     assert "--scheduler" in argv and argv[argv.index("--scheduler") + 1] == "beta"
 
 
+def test_webui_js_imports_api_methods_and_dom_ids_integrity():
+    """Catch missing ES-module imports, unknown `api.*` calls, and missing DOM IDs without a browser."""
+    import re
+
+    js_dir = REPO / "webui" / "static" / "js"
+    html = (REPO / "webui" / "index.html").read_text(encoding="utf-8")
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+
+    exports_by_file = {
+        p.name: set(re.findall(r"export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)", p.read_text(encoding="utf-8")))
+        for p in sorted(js_dir.glob("*.js"))
+    }
+    state_exports = exports_by_file["state.js"]
+
+    api_txt = (REPO / "webui" / "static" / "api.js").read_text(encoding="utf-8")
+    api_methods = set(re.findall(r"^\s+([A-Za-z0-9_$]+)\s*[:(]", api_txt.split("export const api = {", 1)[1], re.M))
+
+    for p in sorted(js_dir.glob("*.js")):
+        txt = p.read_text(encoding="utf-8")
+        # 1. Cross-module relative imports exist in target exports
+        state_imported: set[str] = set()
+        for m in re.finditer(r'import\s*\{([^}]*)\}\s*from\s*"\.\/([^"]+\.js)"', txt, re.S):
+            names = re.findall(r"[A-Za-z0-9_$]+", m.group(1))
+            target = m.group(2)
+            assert target in exports_by_file, f"{p.name}: unknown module ./{target}"
+            for n in names:
+                assert n in exports_by_file[target], f"{p.name}: {n!r} not exported by ./{target}"
+            if target == "state.js":
+                state_imported.update(names)
+        # 2. Every state.js helper called directly must be imported
+        if p.name != "state.js":
+            local_defs = set(re.findall(r"(?:function|const|let|var)\s+([A-Za-z0-9_$]+)", txt))
+            for sym in state_exports - {"$", "state", "hooks"}:
+                if re.search(rf"(?<![.\w$]){re.escape(sym)}\s*\(", txt):
+                    assert sym in state_imported or sym in local_defs, (
+                        f"{p.name}: calls {sym}() without importing it from ./state.js"
+                    )
+        # 3. Every api.<method>() exists in api.js
+        for m in re.finditer(r"\bapi\.([A-Za-z0-9_$]+)\s*\(", txt):
+            assert m.group(1) in api_methods, f"{p.name}: unknown api.{m.group(1)}()"
+        # 4. Every $("id") exists in index.html or is created dynamically in the module
+        for m in re.finditer(r'\$\("([^"]+)"\)', txt):
+            eid = m.group(1)
+            assert eid in html_ids or f'id="{eid}"' in txt or f"id='{eid}'" in txt, (
+                f"{p.name}: missing DOM id #{eid}"
+            )
+
+
+

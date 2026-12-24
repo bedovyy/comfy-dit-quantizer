@@ -126,10 +126,10 @@ python main.py quantize configs/all-nvfp4.yaml model.safetensors out-nvfp4.safet
 python main.py quantize configs/anima-int8.yaml model.safetensors out.safetensors \
     --fail-under sqnr=32 --metrics-json out.json
 
-# Merge & quantize a sharded Hugging Face text encoder into one ComfyUI file
-python main.py quantize configs/te_gemma-4-fp8.yaml \
+# Merge & quantize sharded safetensors checkpoints into one file
+python main.py quantize configs/all-fp8.yaml \
     model-00001-of-00003.safetensors model-00002-of-00003.safetensors model-00003-of-00003.safetensors \
-    gemma-4-fp8.safetensors
+    model-fp8.safetensors
 
 # Validate config and inspect resolved model paths
 python main.py quantize configs/anima-int8.yaml --validate-only
