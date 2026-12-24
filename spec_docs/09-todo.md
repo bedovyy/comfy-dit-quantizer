@@ -127,9 +127,11 @@ rather than at the repo root so the decisions and the work left are read togethe
 
 - [ ] **Is the `refit_channel` gain worth keeping?** Its multipliers land within a
       couple of percent, so it may be inert. Compare with it off on 32 prompts.
-- [ ] **GPTAQ's `alpha`.** 0.25 is the reference default and 1.0 won the synthetic
-      sweep. With the accept-if-better gate the risk is bounded, but the value is
-      untuned on real layers.
+- [x] **GPTAQ's `alpha`.** Default changed from `1.0` to `0.25` (matching
+      reference GPTAQ `fasterquant(..., alpha=0.25)` and `GPTQModel`
+      `GPTAQConfig.alpha = 0.25`) after auto-chained dual-stream `FP+Q`
+      benchmarks on Anima Turbo 1.2B and Flux 2 Klein 4B confirmed `1.0`
+      over-corrects while `0.25`–`0.5` is robust.
 - [ ] **Fixtures for gptaq.** `tools/quant_fixtures.py` pins gptq and ldlq (the
       format and the knobs come from a config, per layer), but gptaq needs a
       delta cross-product that a fixture of (w, H) cannot carry; both tools

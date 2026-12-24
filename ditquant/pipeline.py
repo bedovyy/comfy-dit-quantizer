@@ -216,7 +216,7 @@ def _quantize(
             block=block,
             carry=bool(cal.get("carry", True)),
             actorder=bool(cal.get("actorder", False)),
-            alpha=float(cal.get("alpha", 1.0)),
+            alpha=float(cal.get("alpha", 0.25)),
             trust=bool(cal.get("trust", True)),
             compute_dtype=compute_dtype,
             weight_dtype=orig_dtype,

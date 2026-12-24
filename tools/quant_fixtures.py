@@ -41,7 +41,7 @@ DEFAULTS = {
     "scale": "amax",
     "block": 128,
     "damp": 0.01,
-    "alpha": 1.0,
+    "alpha": 0.25,
     "carry": True,
     "actorder": False,
     "trust": True,
@@ -141,7 +141,7 @@ def main() -> int:
     # --check keeps whatever the fixture was written with.
     ap.add_argument("--block", type=int, default=None, help="default 128")
     ap.add_argument("--damp", type=float, default=None, help="default 0.01")
-    ap.add_argument("--alpha", type=float, default=None, help="default 1.0")
+    ap.add_argument("--alpha", type=float, default=None, help="default 0.25")
     ap.add_argument("--tol", type=float, default=0.0, help="allowed max abs diff when checking")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--check", action="store_true")

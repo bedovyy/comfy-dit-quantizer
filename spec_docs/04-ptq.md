@@ -676,7 +676,8 @@ Two things in that table are worth reading twice:
 `fasterquant(..., alpha=0.25)`) and gptqmodel (`GPTAQConfig.alpha = 0.25`) both
 default to 0.25, and that is an empirical setting rather than a solution of the
 objective. The normal equations give `E* = W C H⁻¹`, so 1.0 is the exact
-correction and the default here. Same arm, same settings, only `alpha` differs
+unconstrained correction (and was the earlier default here before adopting the
+reference `0.25` default for cross-model stability). Same arm, same settings, only `alpha` differs
 (pre-stage-H-fix: these numbers used the block-entry `H` and need re-measuring
 after the fix; `mode: sequential`, `per_block: 1`, 1 prompt, 8 steps, 1024 px,
 `amax`, `int8_tensorwise` 280 layers, damp 0.01, block 128, carry/trust on, eval
@@ -710,19 +711,25 @@ proxy says yes; the weights and the end-to-end number say no. α=0.5 is the
 measured mitigation: the correction is too strong exactly where the proxy is
 least reliable.
 
-### What the correction is not doing: absorbing upstream error
+### Historical note: pre-chain intra-block limitation (resolved 2026-12-24)
 
-Per-block mean layer sqnr, gptaq minus gptq, over the 280-layer selection: the
-first half of the blocks gains -1.05 dB, the second half -0.90 dB. If the
-correction were absorbing what earlier blocks got wrong, later blocks would gain
-more; they do not, because `Δ` is measured against the block-entry reference
-and therefore holds only the drift inside that block. A faithful full-precision reference needs
-a second unquantized copy fed the same latents -- 2.4 GB of weights plus one
-forward per block, roughly 15% more build time -- and until that exists gptaq
-should be read as "corrects the drift inside the block", which at α=0.5 it does
-well enough to tie GPTQ.
+Earlier sequential GPTAQ (`≤ b157ab0`) measured `Δ` only against each block's entry
+input (already perturbed by upstream quantized blocks), so later blocks did not absorb
+upstream FP error. With **auto-chained block-to-block propagation**
+(`BlockChainProbe` / `ChainEdge` in `ditquant/ptq/hooks.py` and `advance_block_calls`
+in `ditquant/sequential.py`), contiguous transformer block chains propagate two streams
+in-place (`fp_cap` through unquantized block weights via `override_linear_weights`, and
+`q_cap` through quantized weights) while sharing carried conditioning tensors by
+reference:
 
-Pre-optimization (`≤ 13063fc`) build cost on the same selection: rtn 4 s, ldlq 101 s,
-gptq 119 s, gptaq 394 s *(after Phases 1–3, Anima 280-layer RTN is 6 s, LDLQ 14 s,
-GPTQ 16 s — see `spec_docs/benchmarks.md` 2026-12-22)*. Staged calibration is 7
-forward passes per block instead of 1.
+- **GPTAQ**: absorbs genuine upstream FP-vs-quantized error across all blocks in a chain
+  (even on stage 0 of blocks `1..L-1`), cutting Anima Turbo NVFP4 build time **4.28×**
+  (`421.6 s → 98.6 s`, `per_block=4`) and beating `gptq` sequential on tail stability
+  and perceptual pixel metrics (see `spec_docs/benchmarks.md` 2026-12-24).
+- **GPTQ / LDLQ sequential**: uses single-stream `q_cap` propagation (with automatic
+  non-raising overflow fallback when `per_block` exceeds `max_ram_gb`), cutting build
+  time **~2.1×** on Anima 1.2B (`88.6 s → 41.8 s`) and Flux2-Klein 4B (`138.8 s → 65.4 s`).
+- Chain boundaries (such as Flux `double_blocks → torch.cat → single_blocks`, skipped
+  `keep` blocks, or `*_out` mutating kwargs) are detected automatically at runtime via
+  tensor identity probing without architecture hardcoding (`DITQUANT_DISABLE_BLOCK_CHAIN=1`
+  or `DITQUANT_DISABLE_BLOCK_REPLAY=1` disable chaining/replay for debugging).

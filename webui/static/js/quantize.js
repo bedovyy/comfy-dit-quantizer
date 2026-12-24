@@ -591,7 +591,7 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       }
       if (s.isGptaq) {
         const al = $("cfgAlpha").value.trim();
-        setSub("gptaq", "alpha", al ? parseFloat(al) : defs.alpha, defs.alpha ?? 1.0);
+        setSub("gptaq", "alpha", al ? parseFloat(al) : defs.alpha, defs.alpha ?? 0.25);
         setSub("gptaq", "trust", $("cfgTrust").checked, Boolean(defs.trust ?? true));
       } else {
         delete cal.gptaq;

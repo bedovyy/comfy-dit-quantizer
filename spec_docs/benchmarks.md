@@ -670,3 +670,37 @@ Systematic evaluation of MXFP8 (`float8_e4m3fn` + per-32 `float8_e8m0fnu` block 
   1. `act_quant` in sequential GPTAQ: uncorrelated activation quantization noise $\epsilon$ makes `dXXT ≈ -εᵀε` negative-definite, compounding Wiener weight shrinkage across blocks (`var_rat 0.955` on Anima, `0/16` wins on Klein 4B). In sequential LDLQ, `per_block=1` still trails 32-prompt `global` LDLQ by ~`0.9–1.0 dB` on both models regardless of `act_quant`. Follow-up A/B on **Anima NVFP4 (W4A4)** (`blocks.0..27`, `per_block=4`, 16 samples, 1024px) also confirmed `act_quant=on` hurts W4A4 LDLQ under both `actorder=false` (`7.84 → 7.56 dB`, LPIPS `0.2971 → 0.3093`, build `90.2s` / `92.3s`) and `actorder=true` (`8.34 → 7.70 dB`, LPIPS `0.2734 → 0.3005`, build `78.2s` / `82.1s`), because injecting isotropic 4-bit activation quantization noise $\Sigma_\epsilon$ into $H_q = X_q^\top X_q$ corrupts the clean activation subspace and diverges late-block calibration trajectories. By contrast, `actorder=true` (without `act_quant`) improved NVFP4 in both `global 32p` (`8.07 → 8.39 dB`, LPIPS `0.2868 → 0.2814`) and `seq pb=4` (`7.84 → 8.34 dB`, LPIPS `0.2971 → 0.2734`, MS-SSIM `0.7033 → 0.7207`, PatchLP `0.5601 → 0.5379`).
   2. Loosening `MXFP8.grid_step()` by 12×: allowed `per_block=1` GPTAQ shifts to overfit calibration prompts (`mean_sqnr -2 dB`, test SNR worse than RTN on both models). Reverted to `scale.mean()`.
   3. `damp=0.10` (helped Anima but hurt Klein 4B → kept default `0.01`), Coordinate Descent (overfit calibration `H`, worse LPIPS & tail at 7× build time), 2-way E8M0 (`+0.000000 dB`), and E8M0 `+1` headroom (`+0.000 dB`).
+
+---
+
+## 2026-12-24 — Auto-Chained Block-to-Block Sequential Propagation (Dual-Stream GPTAQ + Single-Stream GPTQ/LDLQ)
+
+Replaced per-stage/per-block full-model passes with runtime-probed `BlockChainProbe` / `ChainEdge` propagation (`ditquant/ptq/hooks.py`, `ditquant/sequential.py`):
+- **Single-block streaming dual-forward (`b157ab0`)**: captures only block-entry `(args, kwargs)` (no internal `NativeCapture` host RAM for `4D` MLP inputs), streams on-GPU `X_ref` via `comfy_force_forward` weight override (zero VBAR/pin thrash), merges Stage 0 into Pass 0, and enables CoD dedup + `state_cache` Cholesky sharing for GPTAQ.
+- **Auto-chained block propagation**: propagates `q_cap` (GPTQ/LDLQ) or `fp_cap + q_cap` (GPTAQ) in-place across contiguous transformer block chains while sharing read-only conditioning tensors (`rope`, `crossattn`, `mod`, `pe`, `mask`, step `sigmas`) by reference, breaking and re-syncing automatically at non-chained boundaries (e.g. Flux `double_blocks → torch.cat → single_blocks`).
+
+### Anima Turbo v1.2b — NVFP4 (280 layers, `adaln_modulation` kept, `steps=4`, `cfg=1.0`, `actorder=false`, RTX 5090, 16-sample eval on `samples/anima-danbooru-64.json[:16]`)
+
+| Variant | Build | VRAM (res) | Peak RAM | Final SNR | SNR p10 / min | Traj SNR | PSNR | MS-SSIM | MS min | LPIPS | DISTS | Guard / Chain |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `gptq-nochain` (`pb=4`) | 88.6 s | 1.91 GiB | 6.08 GiB | 7.98 dB | 4.77 / 3.55 | 25.16 dB | 15.41 | 0.6857 | 0.4519 | 0.3083 | 0.1497 | 28 full passes |
+| `gptq-chain` (`pb=4`) | **41.8 s** | **1.47 GiB** | 6.63 GiB | 7.85 dB | 4.56 / 3.50 | 25.31 dB | 15.28 | 0.6841 | 0.4563 | 0.3120 | 0.1366 | 1×28 single-stream |
+| `gptq-chain` (`pb=16`) | 71.7 s | 1.47 GiB | 8.50 GiB | 7.85 dB | 3.61 / 3.22 | 25.14 dB | 15.36 | 0.6729 | 0.3588 | 0.3151 | 0.1330 | 1×28 single-stream |
+| `gptaq-fullmodel` (`pb=4`, α=0.5)* | 421.6 s | 2.00 GiB | 8.56 GiB | (7.44*) | — | — | (15.33*) | (0.6932*) | — | (0.3109*) | (0.1451*) | 140/140 (cap 42%), 168 full passes |
+| `gptaq-replay` (`pb=4`, α=0.5, `b157ab0`)* | 135.2 s | 1.91 GiB | 7.55 GiB | (7.81*) | — | — | (15.45*) | (0.7051*) | — | (0.3043*) | (0.1466*) | 139/140 (cap 21%), 28 full passes |
+| `gptaq-chain` (`pb=4`, α=0.25) | 99.1 s | 1.91 GiB | 7.45 GiB | 7.92 dB | 4.54 / 2.49 | 25.21 dB | 15.48 | 0.6835 | 0.4000 | 0.3063 | 0.1374 | 221/221 (cap 13%), 1×28 dual-stream |
+| **`gptaq-chain` (`pb=4`, α=0.50)** | **98.6 s** | **1.91 GiB** | **7.49 GiB** | **7.99 dB** | **5.88 / 5.03** | **25.46 dB** | **15.55** | **0.7092** | **0.5532** | **0.2892** | **0.1325** | 221/221 (cap 20%), 1×28 dual-stream |
+| `gptaq-chain` (`pb=4`, α=1.00) | 98.0 s | 1.91 GiB | 7.49 GiB | 7.60 dB | 4.72 / 2.84 | 24.91 dB | 14.97 | 0.6872 | 0.3519 | 0.3088 | 0.1310 | 221/221 (cap 30%), 1×28 dual-stream |
+| **`gptaq-chain` (`pb=16`, α=0.25)** | 246.7 s | 2.22 GiB | 10.09 GiB | **8.20 dB** | 4.97 / 3.60 | **25.77 dB** | **15.77** | **0.7034** | 0.4453 | **0.2894** | **0.1248** | 220/221 (cap 14%), 1×28 dual-stream |
+
+*\*8-sample A/B comparison on `samples/anima-danbooru-64.json[:8]` (where `gptq-seq` scored 8.23 dB / LPIPS 0.2929).*
+
+### Flux 2 Klein 4B — NVFP4 (80 layers = 5 `double_blocks` + 20 `single_blocks`, `per_block=4`, `steps=4`, `cfg=1.0`, `actorder=false`, 8-sample eval on `samples/dit-natural-64.json[:8]`)
+
+Auto-detected two contiguous chains with zero architecture YAML: `[1..5]` (`double_blocks`, two-stream `(img, txt)`) → clean break at `torch.cat` → `[6..25]` (`single_blocks`).
+
+| Variant | Build | VRAM (res) | Peak RAM | Final SNR | SNR min | Traj SNR | PSNR | MS-SSIM | MS min | LPIPS | PatchLP | DISTS | Guard / Chain |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `klein-gptq-nochain` | 138.8 s | 3.06 GiB | 10.87 GiB | 4.47 dB | 1.74 | 23.01 dB | 16.75 | 0.6999 | 0.5597 | 0.2393 | 0.4633 | 0.0777 | 25 full passes |
+| **`klein-gptq-chain`** | **65.4 s** | 3.19 GiB | 12.22 GiB | **4.75 dB** | 1.59 | **23.29 dB** | **17.34** | **0.7266** | 0.5430 | **0.2287** | 0.4369 | **0.0724** | 5 + 20 single-stream |
+| **`klein-gptaq-chain` (α=0.50)** | **120.2 s** | 3.88 GiB | 13.51 GiB | **4.65 dB** | **1.82** | 23.18 dB | 17.15 | **0.7177** | **0.5702** | 0.2388 | **0.4299** | 0.0755 | 77/77 (cap 4%), 5 + 20 dual-stream |

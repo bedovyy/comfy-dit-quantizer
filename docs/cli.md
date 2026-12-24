@@ -86,6 +86,8 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `DITQUANT_DISABLE_CUDA_MALLOC=1` | Skip pre-torch `PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync`. |
 | `DITQUANT_DISABLE_TRITON=1` | Force PyTorch fallback for Triton SYRK and PTQ block kernels. |
 | `DITQUANT_DISABLE_DYNAMIC_VRAM=1` | Disable `comfy-aimdo` DynamicVRAM inside `ComfyEnv`. |
+| `DITQUANT_DISABLE_BLOCK_CHAIN=1` | Disable auto-chained block-to-block propagation in sequential mode (re-capture per block). |
+| `DITQUANT_DISABLE_BLOCK_REPLAY=1` | Disable isolated single-block replay in sequential GPTAQ (use full-model stage passes). |
 
 ## Exit codes
 

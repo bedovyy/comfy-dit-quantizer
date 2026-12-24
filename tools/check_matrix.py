@@ -240,8 +240,8 @@ def main(argv=None) -> int:
     p.add_argument("--refit-channel", dest="refit_channel",
                    action=argparse.BooleanOptionalAction, default=False,
                    help="refit the per-channel scale after the loop (calibration.ptq.refit_channel; default off)")
-    p.add_argument("--alpha", type=float, default=1.0,
-                   help="GPTAQ correction strength (calibration.gptaq.alpha; default 1.0)")
+    p.add_argument("--alpha", type=float, default=0.25,
+                   help="GPTAQ correction strength (calibration.gptaq.alpha; default 0.25)")
     p.add_argument("--json", help="write the full result here")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)

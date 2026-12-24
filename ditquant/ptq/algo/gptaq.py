@@ -171,7 +171,7 @@ class GPTAQ(Algorithm):
         *,
         block: int = 128,
         damp: float = 0.01,
-        alpha: float = 1.0,
+        alpha: float = 0.25,
         trust: bool = True,
         carry: bool = True,
         actorder: bool = False,

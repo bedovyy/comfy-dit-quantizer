@@ -86,7 +86,7 @@ calibration:
 
   # (4) algorithm: gptaq only
   gptaq:
-    alpha: 1.0                  # float >= 0 — asymmetric correction strength
+    alpha: 0.25                 # float >= 0 — asymmetric correction strength
     trust: true                 # true (per-row L2 trust cap) | false
 
   # (5) NVFP4 AWQ-Lite tuning (only read when a rule sets options.awq: true)
@@ -132,7 +132,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `sequential.per_block` | all prompts | Prompts per block (`--per-block`). Sequential presets set `1` as a fast default. |
+| `sequential.per_block` | all prompts | Prompts per block (`--per-block`). Auto-chained block propagation runs one full-model pass per contiguous block chain (reusing single-stream `Q` for GPTQ/LDLQ and dual-stream `FP+Q` for GPTAQ). |
 
 ### `calibration.ptq`
 
@@ -149,7 +149,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `gptaq.alpha` | `1.0` | Asymmetric correction strength. |
+| `gptaq.alpha` | `0.25` | Asymmetric correction strength (matches reference GPTAQ / GPTQModel default; `0.25`–`0.5` is typically optimal under dual-stream `FP+Q` propagation). |
 | `gptaq.trust` | `true` | Per-row L2 trust-region cap on weight shift. |
 
 ### `calibration.awq`

@@ -107,15 +107,19 @@ def stage_hessian_block_replay(
     awq_shapes: dict[str, tuple[int, ...]] | None = None,
     awq_cfg: dict | None = None,
     awq_out: dict | None = None,
+    *,
+    fp_cap=None,
+    on_call=None,
 ):
     """Measure `(H, dXXT)` for one GPTAQ stage via isolated single-block streaming dual-forward.
 
     Replays only `block_mod` over the block-entry calls recorded in `block_cap`
-    instead of re-running the entire diffusion model. For stages > 0 (`orig_weights`
-    non-empty), each call runs once with original weights on prior stages to capture
-    on-GPU `X_ref` (~1 call transient VRAM, zero host RAM), then once with quantized
-    weights to accumulate `H` and `dXXT = (X_ref - X_q)^T X_q` immediately on GPU.
+    (quantized stream) and optionally `fp_cap` (true full-precision stream from
+    block-to-block dual-stream chaining). When `fp_cap` is distinct from
+    `block_cap`, even Stage 0 (`orig_weights` empty) measures true upstream
+    asymmetric error `dXXT = (X_fp - X_q)^T X_q`.
     """
+    from contextlib import nullcontext
     from .ptq.hooks import (
         AWQCollector,
         HessianCollector,
@@ -125,7 +129,8 @@ def stage_hessian_block_replay(
     )
 
     stage_shapes = {layer: shape for (layer, _, _, _, shape) in stage}
-    has_delta = bool(orig_weights)
+    distinct_fp = (fp_cap is not None) and (fp_cap is not block_cap)
+    has_delta = distinct_fp or bool(orig_weights)
     stage_modules = resolve_modules(model, stage_shapes) if has_delta else {}
     collector = HessianCollector(
         stage_shapes,
@@ -145,19 +150,28 @@ def stage_hessian_block_replay(
             max_calls=int(cfg_awq.get("max_calls", 16)),
         )
         awq_col.attach(model)
+    n_calls = len(block_cap.calls)
     try:
         with torch.inference_mode():
-            for idx in range(len(block_cap.calls)):
+            for idx in range(n_calls):
                 call_q = block_cap.materialize_call(idx)
                 if has_delta:
-                    call_r = block_cap.clone_call(call_q)
+                    call_r = (
+                        fp_cap.materialize_call(idx)
+                        if distinct_fp
+                        else block_cap.clone_call(call_q)
+                    )
                     collector.paused = True
                     if awq_col is not None:
                         awq_col.paused = True
                     try:
-                        with override_linear_weights(prior_modules, orig_weights):
-                            with SingleCallInputCapture(stage_modules, stage_shapes) as ref_cap:
-                                block_mod(*call_r[0], **call_r[1])
+                        ov_ctx = (
+                            override_linear_weights(prior_modules, orig_weights)
+                            if orig_weights
+                            else nullcontext()
+                        )
+                        with ov_ctx, SingleCallInputCapture(stage_modules, stage_shapes) as ref_cap:
+                            block_mod(*call_r[0], **call_r[1])
                     finally:
                         collector.paused = False
                         if awq_col is not None:
@@ -172,6 +186,8 @@ def stage_hessian_block_replay(
                 else:
                     block_mod(*call_q[0], **call_q[1])
                 del call_q
+                if on_call is not None:
+                    on_call(idx + 1, n_calls)
     except Exception:
         collector.clear_step_native()
         collector.detach()
@@ -187,6 +203,36 @@ def stage_hessian_block_replay(
     if input_amax_out is not None:
         input_amax_out.update(collector.input_amax)
     return H, dXXT
+
+
+def advance_block_calls(
+    block_mod,
+    block_cap,
+    edge,
+    *,
+    prior_modules: dict[str, object] | None = None,
+    orig_weights: dict[str, torch.Tensor] | None = None,
+) -> None:
+    """Propagate `block_cap.calls` in-place through `block_mod` along `edge`.
+
+    Overwrites each call slot in-place so host RAM stays flat at 1x stream size
+    (no 2x peak during transition), reusing all carried conditioning tensors by
+    reference. Pass `orig_weights` to propagate the unquantized FP stream.
+    """
+    from contextlib import nullcontext
+    from .ptq.hooks import override_linear_weights
+
+    ov_ctx = (
+        override_linear_weights(prior_modules, orig_weights)
+        if (orig_weights and prior_modules)
+        else nullcontext()
+    )
+    with torch.inference_mode(), ov_ctx:
+        for idx in range(len(block_cap.calls)):
+            call_c = block_cap.materialize_call(idx)
+            out = block_mod(*call_c[0], **call_c[1])
+            block_cap.calls[idx] = edge.apply(block_cap.calls[idx], out)
+            del call_c, out
 
 
 def _verify_block_replay(
@@ -504,6 +550,7 @@ def run_sequential(
     from .ptq.algo import gptaq as gptaq_mod
     from .ptq.hooks import (
         AWQCollector,
+        BlockChainProbe,
         BlockInputCapture,
         HessianCollector,
         InputAmaxCollector,
@@ -657,16 +704,67 @@ def run_sequential(
                         )
                         bars.end()
 
+                disable_replay = os.environ.get("DITQUANT_DISABLE_BLOCK_REPLAY", "").lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                disable_chain = disable_replay or (
+                    os.environ.get("DITQUANT_DISABLE_BLOCK_CHAIN", "").lower()
+                    in ("1", "true", "yes")
+                )
+                group_block_infos = [
+                    None
+                    if disable_replay
+                    else resolve_block_module(
+                        model, {layer: shape for (layer, _, _, _, shape) in groups[gname]}
+                    )
+                    for gname in order
+                ]
+
+                def _make_chain_probe(start_gi: int):
+                    if disable_chain:
+                        return None
+                    seq_blocks: list[tuple[int, object]] = []
+                    for j in range(start_gi, len(order)):
+                        bi = group_block_infos[j]
+                        if bi is None:
+                            break
+                        seq_blocks.append((j, bi[1]))
+                    return BlockChainProbe(seq_blocks) if len(seq_blocks) >= 2 else None
+
+                def _clear_chain(ch) -> None:
+                    if ch is None:
+                        return
+                    if ch.get("q_cap") is not None:
+                        ch["q_cap"].clear()
+                    if ch.get("fp_cap") is not None:
+                        ch["fp_cap"].clear()
+
+                def _tick_inner(done_i: int, total_i: int) -> None:
+                    if total_i > 0:
+                        bars._target(max(1, int(round(bars._inner_total * done_i / total_i))))
+
+                chain: dict | None = None
                 fp32_bf16_layers = 0
                 for gi, name in enumerate(order):
                     bars.set_desc(name)
                     group = groups[name]
                     shapes = {layer: shape for (layer, _, _, _, shape) in group}
+                    block_info = group_block_infos[gi]
                     needs_delta = any(
                         ctx.algorithm != "rtn" and "delta" in algos.get(ctx.algorithm).needs
                         for (_, _, _, ctx, _) in group
                     )
+                    if chain is not None and (gi > chain["end_gi"] or block_info is None):
+                        _clear_chain(chain)
+                        chain = None
+
                     if not needs_delta:
+                        if chain is not None and chain["dual"] and chain.get("fp_cap") is not None:
+                            chain["fp_cap"].clear()
+                            chain["fp_cap"] = None
+                            chain["dual"] = False
                         awq_shapes = {
                             layer: shape
                             for (layer, _, qtype, ctx, shape) in group
@@ -679,6 +777,7 @@ def run_sequential(
                             qtype.input_scale_multiplier(ctx) is not None
                             for (_, _, qtype, ctx, _) in group
                         )
+                        needs_any_cal = needs_hess or bool(awq_shapes) or needs_in
                         collector = (
                             HessianCollector(
                                 shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
@@ -700,14 +799,92 @@ def run_sequential(
                             if (not needs_hess and needs_in and len(awq_shapes) < len(shapes))
                             else None
                         )
-                        if collector is not None:
-                            collector.attach(model)
-                        if awq_col is not None:
-                            awq_col.attach(model)
-                        if in_col is not None:
-                            in_col.attach(model)
-                        if collector is not None or awq_col is not None or in_col is not None:
-                            sample_block(gi)
+                        used_chain = False
+                        if (
+                            chain is not None
+                            and block_info is not None
+                            and _verify_block_replay(block_info[1], chain["q_cap"], model, shapes)
+                        ):
+                            used_chain = True
+                            block_mod = block_info[1]
+                            if needs_any_cal:
+                                if collector is not None:
+                                    collector.attach(model)
+                                if awq_col is not None:
+                                    awq_col.attach(model)
+                                if in_col is not None:
+                                    in_col.attach(model)
+                                try:
+                                    n_calls = len(chain["q_cap"].calls)
+                                    with torch.inference_mode():
+                                        for idx in range(n_calls):
+                                            call_q = chain["q_cap"].materialize_call(idx)
+                                            block_mod(*call_q[0], **call_q[1])
+                                            del call_q
+                                            _tick_inner(idx + 1, n_calls)
+                                finally:
+                                    if collector is not None:
+                                        collector.detach()
+                                    if awq_col is not None:
+                                        awq_col.detach()
+                                    if in_col is not None:
+                                        in_col.detach()
+                        else:
+                            if chain is not None:
+                                _clear_chain(chain)
+                                chain = None
+                            q_cap = None
+                            cprobe = None
+                            if needs_any_cal and block_info is not None and not disable_chain:
+                                cprobe = _make_chain_probe(gi)
+                                if cprobe is not None:
+                                    q_cap = BlockInputCapture(
+                                        block_info[1],
+                                        max_bytes=max_bytes,
+                                        raise_on_overflow=False,
+                                    )
+                            if collector is not None:
+                                collector.attach(model)
+                            if awq_col is not None:
+                                awq_col.attach(model)
+                            if in_col is not None:
+                                in_col.attach(model)
+                            if q_cap is not None:
+                                q_cap.attach()
+                            if cprobe is not None:
+                                cprobe.attach()
+                            try:
+                                if needs_any_cal:
+                                    sample_block(gi)
+                            finally:
+                                if q_cap is not None:
+                                    q_cap.detach()
+                                if cprobe is not None:
+                                    cprobe.detach()
+                            if cprobe is not None and q_cap is not None:
+                                end_gi, edges = cprobe.finish()
+                                if (
+                                    end_gi > gi
+                                    and edges
+                                    and q_cap.replay_safe
+                                    and not q_cap.overflow
+                                    and q_cap.calls
+                                ):
+                                    chain = {
+                                        "start_gi": gi,
+                                        "end_gi": end_gi,
+                                        "edges": edges,
+                                        "q_cap": q_cap,
+                                        "fp_cap": None,
+                                        "dual": False,
+                                    }
+                                    log(
+                                        f"  chain: auto-detected {end_gi - gi + 1} sequential block(s) "
+                                        f"[{gi + 1}..{end_gi + 1}] (single-stream)",
+                                        quiet,
+                                    )
+                                else:
+                                    q_cap.clear()
                         H = (
                             collector.finish_packed("fp32", allow_unseen=True)
                             if collector is not None
@@ -741,10 +918,25 @@ def run_sequential(
                             awq_stats=stage_awq,
                         )
                         del H, collector, awq_col, in_col, stage_awq
+                        if chain is not None and block_info is not None:
+                            if gi < chain["end_gi"]:
+                                try:
+                                    advance_block_calls(
+                                        block_info[1],
+                                        chain["q_cap"],
+                                        chain["edges"][gi - chain["start_gi"]],
+                                    )
+                                except Exception:
+                                    _clear_chain(chain)
+                                    chain = None
+                            else:
+                                _clear_chain(chain)
+                                chain = None
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
+                        mode_s = " (chain)" if used_chain else ""
                         log(
-                            f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers, "
+                            f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers{mode_s}, "
                             f"{time.time() - started:.0f}s elapsed",
                             quiet,
                         )
@@ -753,22 +945,138 @@ def run_sequential(
                         end_block()
                         continue
 
-                    disable_replay = os.environ.get("DITQUANT_DISABLE_BLOCK_REPLAY", "").lower() in (
-                        "1",
-                        "true",
-                        "yes",
-                    )
+                    if chain is not None and not chain["dual"]:
+                        _clear_chain(chain)
+                        chain = None
+
                     stages_yaml, yaml_src = split_stages(group, arch=arch)
                     has_yaml = yaml_src == "yaml"
-                    block_info = None if disable_replay else resolve_block_module(model, shapes)
                     used_replay = False
+                    used_chain = False
                     stages_list: list[list] = []
                     stage_source = "list"
                     any_delta = False
 
-                    if block_info is not None:
+                    if (
+                        chain is not None
+                        and chain["dual"]
+                        and block_info is not None
+                        and _verify_block_replay(
+                            block_info[1],
+                            chain["q_cap"],
+                            model,
+                            {layer: shape for (layer, _, _, _, shape) in (stages_yaml[0] if has_yaml else group)},
+                        )
+                    ):
+                        # Dual-stream chained GPTAQ block (gi > start_gi):
+                        # zero full-model passes, true upstream FP vs quantized drift on EVERY stage!
+                        used_replay = True
+                        used_chain = True
                         _block_path, block_mod = block_info
-                        block_cap = BlockInputCapture(block_mod, max_bytes=max_bytes)
+                        if has_yaml:
+                            stages_list, stage_source = stages_yaml, yaml_src
+                        else:
+                            probe = StageProbe(shapes)
+                            probe.attach(model)
+                            try:
+                                call0 = chain["q_cap"].materialize_call(0)
+                                with torch.inference_mode():
+                                    block_mod(*call0[0], **call0[1])
+                                del call0
+                            finally:
+                                probe.detach()
+                            exec_order, inputs_seen = probe.finish()
+                            stages_list, stage_source = split_stages(
+                                group, arch=arch, order=exec_order, inputs=inputs_seen
+                            )
+                        block_modules = resolve_modules(model, shapes)
+                        orig_weights: dict[str, torch.Tensor] = {}
+                        need_advance = gi < chain["end_gi"]
+                        n_stages = max(1, len(stages_list))
+                        for si, stage in enumerate(stages_list):
+                            stage_amax = {}
+                            stage_awq = {}
+                            stage_awq_shapes = {
+                                layer: shape
+                                for (layer, _, qtype, ctx, shape) in stage
+                                if qtype.uses_awq(ctx)
+                            }
+                            H, dXXT = stage_hessian_block_replay(
+                                stage,
+                                model,
+                                block_mod,
+                                chain["q_cap"],
+                                block_modules,
+                                orig_weights if si > 0 else {},
+                                max_bytes,
+                                compute_dtype=compute_dtype,
+                                input_amax_out=stage_amax,
+                                awq_shapes=stage_awq_shapes or None,
+                                awq_cfg=cal["awq"],
+                                awq_out=stage_awq,
+                                fp_cap=chain["fp_cap"],
+                                on_call=lambda ci, cn, _si=si: _tick_inner(
+                                    _si * cn + ci, n_stages * cn
+                                ),
+                            )
+                            if dXXT and not any_delta and any(
+                                bool(v.abs().any()) for v in dXXT.values()
+                            ):
+                                any_delta = True
+                            fp32_bf16_layers += _quantize_stage(
+                                stage,
+                                s,
+                                H,
+                                {"dXXT": dXXT},
+                                cfg,
+                                device,
+                                quiet,
+                                writer,
+                                resolved,
+                                rows,
+                                metrics_mode,
+                                model,
+                                input_amax=stage_amax,
+                                awq_stats=stage_awq or None,
+                                capture_orig_out=(
+                                    orig_weights
+                                    if (need_advance or si < len(stages_list) - 1)
+                                    else None
+                                ),
+                            )
+                            del H, dXXT, stage_awq
+                            if device.type == "cuda":
+                                torch.cuda.empty_cache()
+                        if need_advance:
+                            edge = chain["edges"][gi - chain["start_gi"]]
+                            try:
+                                advance_block_calls(
+                                    block_mod,
+                                    chain["fp_cap"],
+                                    edge,
+                                    prior_modules=block_modules,
+                                    orig_weights=orig_weights,
+                                )
+                                orig_weights.clear()
+                                advance_block_calls(block_mod, chain["q_cap"], edge)
+                            except Exception:
+                                orig_weights.clear()
+                                _clear_chain(chain)
+                                chain = None
+                        else:
+                            orig_weights.clear()
+                            _clear_chain(chain)
+                            chain = None
+                        del orig_weights
+                    elif block_info is not None:
+                        if chain is not None:
+                            _clear_chain(chain)
+                            chain = None
+                        _block_path, block_mod = block_info
+                        block_cap = BlockInputCapture(
+                            block_mod, max_bytes=max_bytes, raise_on_overflow=False
+                        )
+                        cprobe = _make_chain_probe(gi)
                         probe = None if has_yaml else StageProbe(shapes)
                         stage0_col = None
                         stage0_awq_col = None
@@ -792,18 +1100,23 @@ def run_sequential(
                                 )
                                 stage0_awq_col.attach(model)
                         block_cap.attach()
+                        if cprobe is not None:
+                            cprobe.attach()
                         if probe is not None:
                             probe.attach(model)
                         try:
                             sample_block(gi)
                         finally:
                             block_cap.detach()
+                            if cprobe is not None:
+                                cprobe.detach()
                             if probe is not None:
                                 probe.detach()
                             if stage0_col is not None:
                                 stage0_col.detach()
                             if stage0_awq_col is not None:
                                 stage0_awq_col.detach()
+                        end_gi, edges = cprobe.finish() if cprobe is not None else (gi, [])
                         if has_yaml:
                             stages_list, stage_source = stages_yaml, yaml_src
                         else:
@@ -811,26 +1124,39 @@ def run_sequential(
                             stages_list, stage_source = split_stages(
                                 group, arch=arch, order=exec_order, inputs=inputs_seen
                             )
-                        need_replay_passes = (len(stages_list) >= 2) or (not has_yaml)
-                        replay_ok = (not need_replay_passes) or _verify_block_replay(
-                            block_mod,
-                            block_cap,
-                            model,
-                            {layer: shape for (layer, _, _, _, shape) in stages_list[0]},
+                        can_start_chain = (
+                            not disable_chain
+                            and end_gi > gi
+                            and bool(edges)
+                            and block_cap.replay_safe
+                            and not block_cap.overflow
+                            and bool(block_cap.calls)
+                            and (block_cap.bytes * 2 <= max_bytes)
+                        )
+                        need_replay_passes = can_start_chain or (len(stages_list) >= 2) or (not has_yaml)
+                        replay_ok = (not need_replay_passes) or (
+                            not block_cap.overflow
+                            and _verify_block_replay(
+                                block_mod,
+                                block_cap,
+                                model,
+                                {layer: shape for (layer, _, _, _, shape) in stages_list[0]},
+                            )
                         )
                         if replay_ok:
                             used_replay = True
-                            if len(stages_list) < 2:
+                            if len(stages_list) < 2 and not can_start_chain:
                                 log(
                                     f"  WARNING: {name}: gptaq sees one stage for {len(group)} layers "
                                     f"({stage_source}); the delta is zero and gptaq equals gptq here",
                                     quiet,
                                 )
                             block_modules = resolve_modules(model, shapes)
-                            orig_weights: dict[str, torch.Tensor] = {}
+                            orig_weights = {}
+                            fp_cap = block_cap.clone_snapshot() if can_start_chain else None
                             for si, stage in enumerate(stages_list):
-                                stage_amax: dict[str, float] = {}
-                                stage_awq: dict = {}
+                                stage_amax = {}
+                                stage_awq = {}
                                 stage_awq_shapes = {
                                     layer: shape
                                     for (layer, _, qtype, ctx, shape) in stage
@@ -879,22 +1205,62 @@ def run_sequential(
                                     input_amax=stage_amax,
                                     awq_stats=stage_awq or None,
                                     capture_orig_out=(
-                                        orig_weights if si < len(stages_list) - 1 else None
+                                        orig_weights
+                                        if (can_start_chain or si < len(stages_list) - 1)
+                                        else None
                                     ),
                                 )
                                 del H, dXXT, stage_awq
                                 if device.type == "cuda":
                                     torch.cuda.empty_cache()
-                            orig_weights.clear()
-                            block_cap.clear()
-                            del orig_weights, block_cap
+                            if can_start_chain and fp_cap is not None:
+                                try:
+                                    advance_block_calls(
+                                        block_mod,
+                                        fp_cap,
+                                        edges[0],
+                                        prior_modules=block_modules,
+                                        orig_weights=orig_weights,
+                                    )
+                                    orig_weights.clear()
+                                    advance_block_calls(block_mod, block_cap, edges[0])
+                                    chain = {
+                                        "start_gi": gi,
+                                        "end_gi": end_gi,
+                                        "edges": edges,
+                                        "q_cap": block_cap,
+                                        "fp_cap": fp_cap,
+                                        "dual": True,
+                                    }
+                                    log(
+                                        f"  chain: auto-detected {end_gi - gi + 1} sequential block(s) "
+                                        f"[{gi + 1}..{end_gi + 1}] (dual-stream FP+Q)",
+                                        quiet,
+                                    )
+                                except Exception:
+                                    orig_weights.clear()
+                                    fp_cap.clear()
+                                    block_cap.clear()
+                                    chain = None
+                            else:
+                                orig_weights.clear()
+                                block_cap.clear()
+                                if fp_cap is not None:
+                                    fp_cap.clear()
+                            del orig_weights
                         else:
+                            cap_overflow = block_cap.overflow
                             block_cap.clear()
                             del block_cap, stage0_col, stage0_awq_col
                             if device.type == "cuda":
                                 torch.cuda.empty_cache()
+                            reason = (
+                                f"block capture exceeded max_ram_gb ({max_bytes / 2**30:.1f} GiB)"
+                                if cap_overflow
+                                else "block-replay unsupported"
+                            )
                             log(
-                                f"  note: {name}: block-replay unsupported; using full-model GPTAQ passes",
+                                f"  note: {name}: {reason}; using full-model GPTAQ passes",
                                 quiet,
                             )
 
@@ -1030,7 +1396,11 @@ def run_sequential(
                             f"({stage_source}); the correction does nothing for this block",
                             quiet,
                         )
-                    mode_tag = "block-replay" if used_replay else "full-model"
+                    mode_tag = (
+                        "dual-chain"
+                        if used_chain
+                        else ("block-replay" if used_replay else "full-model")
+                    )
                     log(
                         f"  [{gi + 1}/{len(order)}] {name}: {len(group)} layers in "
                         f"{len(stages_list)} stage(s) via {stage_source} ({mode_tag}), "
@@ -1040,6 +1410,7 @@ def run_sequential(
                     if not bars.enabled and not bars.json_progress:
                         progress(gi + 1, len(order), name)
                     end_block()
+                _clear_chain(chain)
                 bars.close()
                 model = None
                 env.unload()

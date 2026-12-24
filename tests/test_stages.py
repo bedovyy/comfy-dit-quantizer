@@ -453,3 +453,216 @@ def test_gptaq_none_delta_matches_gptq_and_reuses_state_cache():
         {"dXXT": dxxt}, H_preloaded=H, state_cache=None,
     )
     assert torch.equal(q2_cached.dequantize(), q2_fresh.dequantize())
+
+
+def test_block_chain_probe_linear_and_flux_boundary_detection():
+    from ditquant.ptq.hooks import BlockChainProbe, BlockInputCapture
+
+    class _DoubleBlock(torch.nn.Module):
+        def __init__(self, d=8):
+            super().__init__()
+            self.img_lin = torch.nn.Linear(d, d, bias=False)
+            self.txt_lin = torch.nn.Linear(d, d, bias=False)
+
+        def forward(self, *, img, txt, vec, transformer_options=None):
+            return img + self.img_lin(img + vec), txt + self.txt_lin(txt)
+
+    class _SingleBlock(torch.nn.Module):
+        def __init__(self, d=8):
+            super().__init__()
+            self.lin = torch.nn.Linear(d, d, bias=False)
+
+        def forward(self, img, *, vec, transformer_options=None):
+            return img + self.lin(img + vec)
+
+    class _FluxLike(torch.nn.Module):
+        def __init__(self, d=8):
+            super().__init__()
+            self.double_blocks = torch.nn.ModuleList([_DoubleBlock(d), _DoubleBlock(d)])
+            self.single_blocks = torch.nn.ModuleList([_SingleBlock(d), _SingleBlock(d)])
+
+        def forward(self, img, txt, vec, sigma_t):
+            opts = {"sigmas": sigma_t, "cond_or_uncond": [0]}
+            for i, blk in enumerate(self.double_blocks):
+                opts["block_index"] = i
+                img, txt = blk(img=img, txt=txt, vec=vec, transformer_options=opts)
+            # Boundary op: concat changes tensor identity and arity!
+            x = torch.cat([txt, img], dim=1)
+            for i, blk in enumerate(self.single_blocks):
+                opts["block_index"] = i
+                x = blk(x, vec=vec, transformer_options=opts)
+            return x
+
+    torch.manual_seed(0)
+    net = _FluxLike(8)
+    all_blocks = [
+        (0, net.double_blocks[0]),
+        (1, net.double_blocks[1]),
+        (2, net.single_blocks[0]),
+        (3, net.single_blocks[1]),
+    ]
+    probe = BlockChainProbe(all_blocks)
+    cap0 = BlockInputCapture(net.double_blocks[0])
+    probe.attach()
+    cap0.attach()
+    vec = torch.randn(1, 1, 8)
+    imgs = [torch.randn(1, 4, 8), torch.randn(1, 4, 8)]
+    txts = [torch.randn(1, 2, 8), torch.randn(1, 2, 8)]
+    sigmas = [torch.tensor([1.0]), torch.tensor([0.5])]
+    for img, txt, sig in zip(imgs, txts, sigmas):
+        net(img, txt, vec, sig)
+    cap0.detach()
+    end_gi, edges = probe.finish()
+
+    # Must chain double_blocks[0] -> double_blocks[1] and break cleanly at torch.cat!
+    assert end_gi == 1 and len(edges) == 1
+
+    # Verify edge advances per-step sigmas & updates block_index 0 -> 1 while sharing vec by ref.
+    orig_vec_ref = cap0.calls[1][1]["vec"][1]
+    out1 = net.double_blocks[0](**cap0.materialize_call(1)[1])
+    next_call1 = edges[0].apply(cap0.calls[1], out1)
+    assert next_call1[1]["vec"][1] is orig_vec_ref
+    assert next_call1[1]["transformer_options"]["block_index"] == 1
+    assert torch.equal(next_call1[1]["transformer_options"]["sigmas"][1], sigmas[1])
+
+    # Re-probing from single_blocks[0] must chain single_blocks[0] -> single_blocks[1].
+    probe2 = BlockChainProbe(all_blocks[2:])
+    probe2.attach()
+    net(imgs[0], txts[0], vec, sigmas[0])
+    end_gi2, edges2 = probe2.finish()
+    assert end_gi2 == 3 and len(edges2) == 1
+
+
+def test_dual_stream_chain_matches_true_full_model_fp_vs_quant_dxxt():
+    """Stage 3 dual-stream propagation must produce exact upstream FP vs Q dXXT on block 1."""
+    from ditquant.ptq.hooks import BlockChainProbe, BlockInputCapture, resolve_modules
+    from ditquant.sequential import advance_block_calls, stage_hessian_block_replay
+
+    class _ThreeBlockNet(torch.nn.Module):
+        def __init__(self, d=8):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_Block(d), _Block(d)])
+
+        def forward(self, x):
+            for b in self.blocks:
+                x = b(x)
+            return x
+
+    torch.manual_seed(123)
+    net = _ThreeBlockNet(8)
+    model = _Model(net)
+    xs = [torch.randn(4, 8) for _ in range(3)]
+
+    # 1) Ground-truth FP activations of block 1 (before any quantization)
+    b1_fp_stage0 = []
+    b1_fp_out = []
+    with torch.no_grad():
+        for x in xs:
+            h0 = net.blocks[0](x)
+            b1_fp_stage0.append(h0.clone())
+            b1_fp_out.append((net.blocks[1].q(h0) + net.blocks[1].k(h0)).clone())
+
+    # 2) Pass 0 at block 0: capture block 0 entry + probe chain
+    probe = BlockChainProbe([(0, net.blocks[0]), (1, net.blocks[1])])
+    q_cap = BlockInputCapture(net.blocks[0])
+    probe.attach()
+    q_cap.attach()
+    with torch.no_grad():
+        for x in xs:
+            net(x)
+    q_cap.detach()
+    end_gi, edges = probe.finish()
+    assert end_gi == 1 and len(edges) == 1
+
+    fp_cap = q_cap.clone_snapshot()
+    b0_shapes = {f"blocks.0.{n}": (8, 8) for n in ("q", "k", "out", "w1", "w2")}
+    b0_mods = resolve_modules(model, b0_shapes)
+    b0_orig = {f"blocks.0.{n}": getattr(net.blocks[0], n).weight.detach().clone() for n in ("q", "k", "out", "w1", "w2")}
+
+    # Quantize (perturb) all weights of block 0!
+    with torch.no_grad():
+        for n in ("q", "k", "out", "w1", "w2"):
+            getattr(net.blocks[0], n).weight.mul_(0.85)
+
+    # Advance fp_cap (with original block 0 weights) and q_cap (with quantized block 0 weights)
+    advance_block_calls(net.blocks[0], fp_cap, edges[0], prior_modules=b0_mods, orig_weights=b0_orig)
+    advance_block_calls(net.blocks[0], q_cap, edges[0])
+
+    # Ground-truth quantized-prefix activations entering block 1
+    b1_q_stage0 = []
+    with torch.no_grad():
+        for x in xs:
+            b1_q_stage0.append(net.blocks[0](x).clone())
+
+    # Measure block 1 Stage 0 (q, k) with dual-stream fp_cap vs q_cap!
+    b1_shapes = {f"blocks.1.{n}": (8, 8) for n in ("q", "k", "out", "w1", "w2")}
+    b1_mods = resolve_modules(model, b1_shapes)
+    stage0_b1 = [
+        ("blocks.1.q", "blocks.1.q.weight", "int8_tensorwise", {}, (8, 8)),
+        ("blocks.1.k", "blocks.1.k.weight", "int8_tensorwise", {}, (8, 8)),
+    ]
+    H0, D0 = stage_hessian_block_replay(
+        stage0_b1, model, net.blocks[1], q_cap, b1_mods, {}, 1 << 30, device="cpu", fp_cap=fp_cap
+    )
+    want_H0 = sum(xq.T @ xq for xq in b1_q_stage0)
+    want_D0 = sum((xf - xq).T @ xq for xf, xq in zip(b1_fp_stage0, b1_q_stage0))
+    assert bool(want_D0.abs().any()), "upstream error must be non-zero on block 1 stage 0"
+    for lname in ("blocks.1.q", "blocks.1.k"):
+        assert torch.allclose(H0[lname].unpack(), want_H0, atol=1e-4)
+        assert torch.allclose(D0[lname], want_D0, atol=1e-4)
+
+    # Now perturb block 1 Stage 0 (q, k) and check Stage 1 (out): must reflect BOTH block 0 AND block 1 stage 0 drift!
+    b1_orig = {
+        "blocks.1.q": net.blocks[1].q.weight.detach().clone(),
+        "blocks.1.k": net.blocks[1].k.weight.detach().clone(),
+    }
+    with torch.no_grad():
+        net.blocks[1].q.weight.mul_(0.9)
+        net.blocks[1].k.weight.mul_(1.1)
+    b1_q_out = [
+        (net.blocks[1].q(xq) + net.blocks[1].k(xq)).detach() for xq in b1_q_stage0
+    ]
+    stage1_b1 = [("blocks.1.out", "blocks.1.out.weight", "int8_tensorwise", {}, (8, 8))]
+    H1, D1 = stage_hessian_block_replay(
+        stage1_b1, model, net.blocks[1], q_cap, b1_mods, b1_orig, 1 << 30, device="cpu", fp_cap=fp_cap
+    )
+    want_H1 = sum(xq.T @ xq for xq in b1_q_out)
+    want_D1 = sum((xf - xq).T @ xq for xf, xq in zip(b1_fp_out, b1_q_out))
+    assert torch.allclose(H1["blocks.1.out"].unpack(), want_H1, atol=1e-4)
+    assert torch.allclose(D1["blocks.1.out"], want_D1, atol=1e-4)
+
+
+def test_block_input_capture_non_raising_overflow_clears_safely():
+    from ditquant.ptq.hooks import BlockInputCapture
+
+    block = _Block(8)
+    cap = BlockInputCapture(block, max_bytes=64, raise_on_overflow=False)
+    cap.attach()
+    block(torch.randn(4, 8))  # 128 B > 64 B -> must NOT raise
+    cap.detach()
+    assert cap.overflow is True
+    assert cap.replay_safe is False
+    assert cap.calls == [] and cap.bytes == 0
+
+
+def test_gptaq_chain_start_uses_non_raising_overflow_and_respects_dual_stream_ram_cap():
+    """Verify GPTAQ's chain-start block capture guards both 1x overflow fallback and 2x dual-stream RAM cap."""
+    import inspect
+    from ditquant import sequential as seqmod
+    from ditquant.ptq.hooks import BlockInputCapture
+
+    src = inspect.getsource(seqmod.run_sequential)
+    assert "BlockInputCapture(\n                            block_mod, max_bytes=max_bytes, raise_on_overflow=False" in src
+    assert "block_cap.bytes * 2 <= max_bytes" in src
+    assert "not block_cap.overflow" in src
+
+    # Behavioral check: a capture that fits 1x (128 B <= 200 B) does not overflow,
+    # while 2x (256 B > 200 B) rightly disables dual-stream cloning.
+    block = _Block(8)
+    cap = BlockInputCapture(block, max_bytes=200, raise_on_overflow=False)
+    cap.attach()
+    block(torch.randn(4, 8))  # 128 B
+    cap.detach()
+    assert not cap.overflow and cap.bytes == 128
+    assert cap.bytes * 2 > 200
+

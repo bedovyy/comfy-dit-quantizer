@@ -76,7 +76,7 @@ def main() -> int:
     # algorithm knobs, which change both the cost and the code that runs.
     policy, algo, scale = "int8_tensorwise", "gptq", "amax"
     options: dict = {}
-    knobs = {"block": 128, "damp": 0.01, "alpha": 1.0,
+    knobs = {"block": 128, "damp": 0.01, "alpha": 0.25,
              "carry": True, "actorder": False, "trust": True}
     if args.layer and not args.config:
         ap.error("--layer names a layer of --config; give both or neither")

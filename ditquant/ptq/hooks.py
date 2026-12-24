@@ -339,12 +339,20 @@ class BlockInputCapture:
     diffusion model and hoarding multi-GB internal activations in host RAM.
     """
 
-    def __init__(self, block_module, max_bytes: int | None = None):
+    def __init__(
+        self,
+        block_module,
+        max_bytes: int | None = None,
+        *,
+        raise_on_overflow: bool = True,
+    ):
         self.block_module = block_module
         self.max_bytes = max_bytes
+        self.raise_on_overflow = bool(raise_on_overflow)
         self.bytes = 0
         self.calls: list[tuple[tuple, dict]] = []
         self.replay_safe = True
+        self.overflow = False
         self._handle = None
         # Live-tensor weakref dedup across calls for read-only conditioning
         # tensors (e.g. RoPE embeddings, cross-attention context, masks).
@@ -365,16 +373,22 @@ class BlockInputCapture:
             ):
                 return ("__dq_tensor__", cached[0], cached[1])
 
-        cpu_t = raw.to("cpu", copy=True)
-        self.bytes += cpu_t.numel() * cpu_t.element_size()
-        if self.max_bytes is not None and self.bytes > self.max_bytes:
-            from ..config import ConfigError
+        need = raw.numel() * raw.element_size()
+        if self.max_bytes is not None and (self.bytes + need) > self.max_bytes:
+            self.overflow = True
+            self.replay_safe = False
+            if self.raise_on_overflow:
+                from ..config import ConfigError
 
-            raise ConfigError(
-                f"gptaq's block-input capture passed its host-RAM cap "
-                f"({self.max_bytes / 2**30:.1f} GiB): lower "
-                f"calibration.sequential.per_block or raise calibration.max_ram_gb."
-            )
+                raise ConfigError(
+                    f"gptaq's block-input capture passed its host-RAM cap "
+                    f"({self.max_bytes / 2**30:.1f} GiB): lower "
+                    f"calibration.sequential.per_block or raise calibration.max_ram_gb."
+                )
+            raise _CaptureOverflow()
+
+        cpu_t = raw.to("cpu", copy=True)
+        self.bytes += need
         orig_dev = raw.device
         try:
             ref = weakref.ref(t)
@@ -405,15 +419,36 @@ class BlockInputCapture:
 
     def attach(self) -> None:
         def hook(_module, args, kwargs):
+            if self.overflow:
+                return
             with _pause_malloc_graph():
                 for k, v in (kwargs or {}).items():
                     if k.endswith("_out") and isinstance(v, torch.Tensor):
                         self.replay_safe = False
-                snap_args = self._snapshot_val(args)
-                snap_kwargs = self._snapshot_val(kwargs or {})
+                try:
+                    snap_args = self._snapshot_val(args)
+                    snap_kwargs = self._snapshot_val(kwargs or {})
+                except _CaptureOverflow:
+                    self.calls.clear()
+                    self._dedup.clear()
+                    self.bytes = 0
+                    return
                 self.calls.append((snap_args, snap_kwargs))
 
         self._handle = self.block_module.register_forward_pre_hook(hook, with_kwargs=True)
+
+    def clone_snapshot(self) -> "BlockInputCapture":
+        """Shallow-clone `calls` list (sharing read-only carry tensors) for dual-stream divergence."""
+        dup = BlockInputCapture(
+            self.block_module,
+            max_bytes=self.max_bytes,
+            raise_on_overflow=self.raise_on_overflow,
+        )
+        dup.calls = list(self.calls)
+        dup.bytes = self.bytes
+        dup.replay_safe = self.replay_safe
+        dup.overflow = self.overflow
+        return dup
 
     def detach(self) -> None:
         if self._handle is not None:
@@ -477,6 +512,298 @@ class BlockInputCapture:
         self.detach()
         self.calls.clear()
         self.bytes = 0
+
+
+class _CaptureOverflow(Exception):
+    """Internal signal when non-raising BlockInputCapture crosses its host-RAM budget."""
+
+
+_SCALAR_TYPES = (int, float, str, bool, type(None))
+
+
+def _lookup_path(call: tuple[tuple, dict], path: tuple):
+    """Resolve a `(root, key/idx, ...)` path inside a snapshotted `(args, kwargs)` call."""
+    cur = call[0] if path[0] == "arg" else call[1]
+    for step in path[1:]:
+        cur = cur[step]
+    return cur
+
+
+class ChainEdge:
+    """Compiled wiring from block `j`'s `(call, output)` to block `j+1`'s input call.
+
+    Reuses every carried conditioning tensor (`rope`, `crossattn`, `mod`, `pe`,
+    `mask`, step `sigmas`) by reference with zero CPU copy, and snapshots only
+    block `j`'s output tensor(s) to CPU.
+    """
+
+    def __init__(self, args_plan, kwargs_plan):
+        self.args_plan = args_plan
+        self.kwargs_plan = kwargs_plan
+
+    def apply(self, prev_call: tuple[tuple, dict], out) -> tuple[tuple, dict]:
+        if isinstance(out, torch.Tensor):
+            out_tensors = (out,)
+        elif isinstance(out, (tuple, list)):
+            out_tensors = tuple(out)
+        else:
+            raise TypeError(f"unsupported block output type for chain advance: {type(out)}")
+
+        out_snaps: dict[int, tuple[str, torch.Tensor, torch.device]] = {}
+
+        def _snap_out(k: int):
+            got = out_snaps.get(k)
+            if got is None:
+                raw = out_tensors[k].detach()
+                got = ("__dq_tensor__", raw.to("cpu", copy=True), raw.device)
+                out_snaps[k] = got
+            return got
+
+        def _eval(node):
+            kind = node[0]
+            if kind == "out":
+                return _snap_out(node[1])
+            if kind == "carry":
+                return _lookup_path(prev_call, node[1])
+            if kind == "const":
+                return node[1]
+            if kind == "tuple":
+                return tuple(_eval(c) for c in node[1])
+            if kind == "list":
+                return [_eval(c) for c in node[1]]
+            if kind == "dict":
+                return {k: _eval(v) for k, v in node[1].items()}
+            raise ValueError(f"unknown ChainEdge node: {kind!r}")
+
+        return _eval(self.args_plan), _eval(self.kwargs_plan)
+
+
+class BlockChainProbe:
+    """Runtime topology probe proving which consecutive transformer blocks form a pure chain.
+
+    Attached during Pass 0 at the start of a chain (zero extra forwards).
+    Inspects call 0's input/output tensor object identities and verifies call
+    counts across the pass so Flux `double_blocks -> cat -> single_blocks`,
+    skipped keep-blocks, or U-Net skips break chains automatically without
+    any architecture-specific hardcoding.
+    """
+
+    def __init__(self, indexed_blocks: list[tuple[int, object]]):
+        self.indexed_blocks = list(indexed_blocks)
+        self._records: dict[int, dict] = {}
+        self._keep: list = []
+        self._handles: list = []
+
+    def _record_value(self, val, path: tuple, tensor_paths: dict, obj_paths: dict, scalar_paths: dict):
+        if isinstance(val, torch.Tensor):
+            tid = id(val)
+            tensor_paths.setdefault(tid, path)
+            self._keep.append(val)
+            return ("tensor", tid)
+        if isinstance(val, _SCALAR_TYPES):
+            scalar_paths[path] = val
+            return ("scalar", path, val)
+        if isinstance(val, tuple):
+            return (
+                "tuple",
+                tuple(
+                    self._record_value(v, path + (i,), tensor_paths, obj_paths, scalar_paths)
+                    for i, v in enumerate(val)
+                ),
+            )
+        if isinstance(val, list):
+            lid = id(val)
+            obj_paths.setdefault(lid, path)
+            return (
+                "list",
+                path,
+                lid,
+                [
+                    self._record_value(v, path + (i,), tensor_paths, obj_paths, scalar_paths)
+                    for i, v in enumerate(val)
+                ],
+            )
+        if isinstance(val, dict):
+            did = id(val)
+            obj_paths.setdefault(did, path)
+            # Snapshot dict entries immediately (dicts like transformer_options
+            # are mutated in-place between consecutive blocks).
+            items = {
+                k: self._record_value(v, path + (k,), tensor_paths, obj_paths, scalar_paths)
+                for k, v in val.items()
+            }
+            return ("dict", path, did, items)
+        oid = id(val)
+        obj_paths.setdefault(oid, path)
+        self._keep.append(val)
+        return ("obj", oid)
+
+    def attach(self) -> None:
+        for gi, mod in self.indexed_blocks:
+            rec = {
+                "gi": gi,
+                "calls": 0,
+                "has_out_kwarg": False,
+                "captured_in": False,
+                "captured_out": False,
+                "args_struct": None,
+                "kwargs_struct": None,
+                "tensor_paths": {},
+                "obj_paths": {},
+                "scalar_paths": {},
+                "out_ids": None,
+            }
+            self._records[gi] = rec
+
+            def _make_pre(r):
+                def _pre(_m, args, kwargs):
+                    r["calls"] += 1
+                    for k, v in (kwargs or {}).items():
+                        if k.endswith("_out") and isinstance(v, torch.Tensor):
+                            r["has_out_kwarg"] = True
+                    if r["captured_in"]:
+                        return
+                    r["captured_in"] = True
+                    r["args_struct"] = self._record_value(
+                        args, ("arg",), r["tensor_paths"], r["obj_paths"], r["scalar_paths"]
+                    )
+                    r["kwargs_struct"] = self._record_value(
+                        kwargs or {}, ("kw",), r["tensor_paths"], r["obj_paths"], r["scalar_paths"]
+                    )
+
+                return _pre
+
+            def _make_post(r):
+                def _post(_m, _args, out):
+                    if r["captured_out"]:
+                        return
+                    r["captured_out"] = True
+                    if isinstance(out, torch.Tensor):
+                        r["out_ids"] = {id(out): 0}
+                        self._keep.append(out)
+                    elif (
+                        isinstance(out, (tuple, list))
+                        and len(out) > 0
+                        and all(isinstance(t, torch.Tensor) for t in out)
+                    ):
+                        r["out_ids"] = {id(t): k for k, t in enumerate(out)}
+                        self._keep.append(out)
+                    else:
+                        r["out_ids"] = None
+
+                return _post
+
+            self._handles.append(mod.register_forward_pre_hook(_make_pre(rec), with_kwargs=True))
+            self._handles.append(mod.register_forward_hook(_make_post(rec)))
+
+    def detach(self) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+
+    @staticmethod
+    def _compile_edge(rec_prev: dict, rec_next: dict) -> ChainEdge | None:
+        if (
+            not rec_prev["captured_in"]
+            or not rec_prev["captured_out"]
+            or not rec_next["captured_in"]
+            or rec_prev["out_ids"] is None
+            or rec_prev["calls"] <= 0
+            or rec_prev["calls"] != rec_next["calls"]
+            or rec_prev["has_out_kwarg"]
+            or rec_next["has_out_kwarg"]
+        ):
+            return None
+
+        out_ids = rec_prev["out_ids"]
+        prev_tensors = rec_prev["tensor_paths"]
+        prev_objs = rec_prev["obj_paths"]
+        prev_scalars = rec_prev["scalar_paths"]
+        uses_out = False
+
+        def _compile(node):
+            nonlocal uses_out
+            kind = node[0]
+            if kind == "tensor":
+                tid = node[1]
+                if tid in out_ids:
+                    uses_out = True
+                    return ("out", out_ids[tid])
+                if tid in prev_tensors:
+                    return ("carry", prev_tensors[tid])
+                return None
+            if kind == "scalar":
+                path, val = node[1], node[2]
+                if path in prev_scalars and prev_scalars[path] == val and type(prev_scalars[path]) is type(val):
+                    return ("carry", path)
+                return ("const", val)
+            if kind == "tuple":
+                children = []
+                for c in node[1]:
+                    compiled = _compile(c)
+                    if compiled is None:
+                        return None
+                    children.append(compiled)
+                return ("tuple", tuple(children))
+            if kind == "list":
+                path, lid, items = node[1], node[2], node[3]
+                if (
+                    lid in prev_objs
+                    and all(c[0] == "scalar" for c in items)
+                ):
+                    return ("carry", prev_objs[lid])
+                children = []
+                for c in items:
+                    compiled = _compile(c)
+                    if compiled is None:
+                        return None
+                    children.append(compiled)
+                return ("list", children)
+            if kind == "dict":
+                _path, _did, items = node[1], node[2], node[3]
+                compiled_items = {}
+                for k, v in items.items():
+                    cv = _compile(v)
+                    if cv is None:
+                        return None
+                    compiled_items[k] = cv
+                return ("dict", compiled_items)
+            if kind == "obj":
+                oid = node[1]
+                if oid in prev_objs:
+                    return ("carry", prev_objs[oid])
+                return None
+            return None
+
+        args_plan = _compile(rec_next["args_struct"])
+        kwargs_plan = _compile(rec_next["kwargs_struct"])
+        if args_plan is None or kwargs_plan is None or not uses_out:
+            return None
+        return ChainEdge(args_plan, kwargs_plan)
+
+    def finish(self) -> tuple[int, list[ChainEdge]]:
+        """Detach hooks, release temp refs, and return `(chain_end_gi, edges)`."""
+        self.detach()
+        try:
+            if not self.indexed_blocks:
+                return -1, []
+            start_gi = self.indexed_blocks[0][0]
+            end_gi = start_gi
+            edges: list[ChainEdge] = []
+            for idx in range(len(self.indexed_blocks) - 1):
+                gi_cur = self.indexed_blocks[idx][0]
+                gi_nxt = self.indexed_blocks[idx + 1][0]
+                if gi_nxt != gi_cur + 1:
+                    break
+                edge = self._compile_edge(self._records[gi_cur], self._records[gi_nxt])
+                if edge is None:
+                    break
+                edges.append(edge)
+                end_gi = gi_nxt
+            return end_gi, edges
+        finally:
+            self._keep.clear()
+            self._records.clear()
 
 
 class SingleCallInputCapture:

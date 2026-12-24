@@ -114,7 +114,7 @@ CALIBRATION_DEFAULTS = {
     "actorder": False,
     "block": 128,
     "carry": True,
-    "alpha": 1.0,
+    "alpha": 0.25,
     "refit_channel": False,
     "trust": True,
     "rtn_frozen": False,
