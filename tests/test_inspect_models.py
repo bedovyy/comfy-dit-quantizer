@@ -1,0 +1,378 @@
+"""Zero-torch checkpoint inspector: classification, diff, anomalies, CLI & JSON."""
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tools import inspect_models as insp
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+# ---------------------------------------------------------------------------
+# synthetic safetensors helpers (no torch: arbitrary dtypes by hand)
+# ---------------------------------------------------------------------------
+
+
+def _bf16(vals):
+    return struct.pack(f"<{len(vals)}H", *[struct.unpack("<I", struct.pack("<f", v))[0] >> 16 for v in vals])
+
+
+def _f32(vals):
+    return struct.pack(f"<{len(vals)}f", *vals)
+
+
+def _f16(vals):
+    return struct.pack(f"<{len(vals)}e", *vals)
+
+
+def _i8(vals):
+    return struct.pack(f"<{len(vals)}b", *vals)
+
+
+def _u8(vals):
+    return bytes(vals)
+
+
+def _e4m3(*codes):
+    return bytes(codes)
+
+
+def _write(path, tensors, metadata=None):
+    header = {}
+    data = bytearray()
+    for name, (dtype, shape, raw) in tensors.items():
+        header[name] = {
+            "dtype": dtype,
+            "shape": list(shape),
+            "data_offsets": [len(data), len(data) + len(raw)],
+        }
+        data.extend(raw)
+    if metadata:
+        header["__metadata__"] = metadata
+    hb = json.dumps(header).encode("utf-8")
+    Path(path).write_bytes(struct.pack("<Q", len(hb)) + hb + bytes(data))
+    return Path(path)
+
+
+def _cq(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    return ("U8", [len(raw)], bytes(raw))
+
+
+def _ref_model(tmp_path, name="ref.safetensors"):
+    tensors = {
+        "blocks.0.mlp.layer1.weight": ("BF16", [4, 8], _bf16([0.1] * 32)),
+        "blocks.0.mlp.layer2.weight": ("BF16", [4, 32], _bf16([0.1] * 128)),
+        "blocks.0.attn.q_proj.weight": ("BF16", [4, 8], _bf16([0.2] * 32)),
+        "blocks.0.norm.weight": ("BF16", [8], _bf16([1.0] * 8)),
+        "blocks.0.mlp.layer1.bias": ("BF16", [4], _bf16([0.0] * 4)),
+    }
+    return _write(tmp_path / name, tensors)
+
+
+def _quant_model(tmp_path, name="q.safetensors"):
+    tensors = {
+        # float8_e4m3fn, per-tensor scale, static input scale
+        "blocks.0.mlp.layer1.weight": ("F8_E4M3", [4, 8], _e4m3(*([0x38] * 32))),
+        "blocks.0.mlp.layer1.weight_scale": ("F32", [1], _f32([0.5])),
+        "blocks.0.mlp.layer1.input_scale": ("F32", [], _f32([0.25])),
+        "blocks.0.mlp.layer1.comfy_quant": _cq({"format": "float8_e4m3fn"}),
+        # nvfp4: packed U8 weight (4,16) -> logical (4,32); block scale (4,2) fp8
+        "blocks.0.mlp.layer2.weight": ("U8", [4, 16], _u8([0] * 64)),
+        "blocks.0.mlp.layer2.weight_scale": ("F8_E4M3", [4, 2], _e4m3(*([0x38] * 8))),
+        "blocks.0.mlp.layer2.weight_scale_2": ("F32", [], _f32([0.5])),
+        "blocks.0.mlp.layer2.comfy_quant": _cq({"format": "nvfp4"}),
+        # keep layer (plain bf16)
+        "blocks.0.attn.q_proj.weight": ("BF16", [4, 8], _bf16([0.2] * 32)),
+        # int8 rowwise + dynamic activation (no input_scale)
+        "blocks.0.attn.k_proj.weight": ("I8", [4, 8], _i8([3] * 32)),
+        "blocks.0.attn.k_proj.weight_scale": ("F32", [4, 1], _f32([0.5] * 4)),
+        "blocks.0.attn.k_proj.comfy_quant": _cq(
+            {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+        ),
+        # fp8 + awq-lite pre_quant_scale
+        "blocks.0.attn.v_proj.weight": ("F8_E4M3", [4, 8], _e4m3(*([0x38] * 32))),
+        "blocks.0.attn.v_proj.weight_scale": ("F32", [1], _f32([0.5])),
+        "blocks.0.attn.v_proj.pre_quant_scale": ("F32", [1, 8], _f32([1.0] * 8)),
+        "blocks.0.attn.v_proj.comfy_quant": _cq({"format": "float8_e4m3fn"}),
+    }
+    return _write(tmp_path / name, tensors)
+
+
+def _metadata_model(tmp_path):
+    qm = {"format_version": "1.0", "layers": {"blocks.0.mlp.layer1": {"format": "nvfp4"}}}
+    tensors = {
+        "blocks.0.mlp.layer1.weight": ("U8", [4, 16], _u8([0] * 64)),
+        "blocks.0.mlp.layer1.weight_scale": ("F8_E4M3", [4, 2], _e4m3(*([0x38] * 8))),
+        "blocks.0.mlp.layer1.weight_scale_2": ("F32", [], _f32([0.5])),
+    }
+    return _write(tmp_path / "meta.safetensors", tensors, metadata={"_quantization_metadata": json.dumps(qm)})
+
+
+def _legacy_model(tmp_path):
+    tensors = {
+        "blocks.0.mlp.layer1.weight": ("F8_E4M3", [4, 8], _e4m3(*([0x38] * 32))),
+        "blocks.0.mlp.layer1.scale_weight": ("F32", [1], _f32([0.5])),
+        "blocks.0.mlp.layer2.weight": ("I8", [4, 8], _i8([1] * 32)),
+        "blocks.0.mlp.layer2.scale_weight": ("F32", [4, 1], _f32([0.1, 0.2, 0.3, 0.4])),
+    }
+    return _write(tmp_path / "legacy.safetensors", tensors)
+
+
+def _anomaly_model(tmp_path):
+    tensors = {
+        "blocks.0.mlp.layer1.weight": ("F8_E4M3", [4, 8], _e4m3(*([0x38] * 32))),
+        "blocks.0.mlp.layer1.weight_scale": ("F32", [1], _f32([float("nan")])),
+        "blocks.0.mlp.layer1.comfy_quant": _cq({"format": "float8_e4m3fn"}),
+        "blocks.0.mlp.layer2.weight": ("F8_E4M3", [4, 8], _e4m3(*([0x38] * 32))),
+        "blocks.0.mlp.layer2.weight_scale": ("F32", [1], _f32([0.0])),
+        "blocks.0.mlp.layer2.comfy_quant": _cq({"format": "float8_e4m3fn"}),
+        # quantized norm layer without comfy_quant (N >= MIN_OUT so the denylist fires)
+        "blocks.0.norm.weight": ("F8_E4M3", [16, 8], _e4m3(*([0x38] * 128))),
+        "blocks.0.norm.weight_scale": ("F32", [1], _f32([0.5])),
+    }
+    return _write(tmp_path / "anom.safetensors", tensors)
+
+
+# ---------------------------------------------------------------------------
+# zero-torch contract
+# ---------------------------------------------------------------------------
+
+
+def test_importing_the_inspector_does_not_pull_in_torch():
+    code = (
+        f"import sys; sys.path.insert(0, {str(REPO)!r}); import tools.inspect_models; "
+        "assert 'torch' not in sys.modules, 'torch was imported'"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+
+
+def test_main_command_is_registered_zero_torch():
+    from ditquant import __main__ as m
+
+    mod_name, attr, pass_argv, needs_cuda, _ = m._COMMANDS["inspect-models"]
+    assert (mod_name, attr, pass_argv, needs_cuda) == ("tools.inspect_models", "main", True, False)
+
+
+# ---------------------------------------------------------------------------
+# classification
+# ---------------------------------------------------------------------------
+
+
+def test_classifies_a_mixed_comfy_quant_model(tmp_path):
+    q = _quant_model(tmp_path)
+    summary, entries = insp.inspect_model(q)
+
+    e1 = entries["blocks.0.mlp.layer1"]
+    assert e1["format"] == "float8_e4m3fn"
+    assert e1["format_source"] == "comfy_quant"
+    assert e1["granularity"] == "per-tensor"
+    assert e1["act_quant"] == "static"
+    assert e1["anomalies"] == []
+    assert e1["scales"]["weight_scale"]["stats"]["value"] == pytest.approx(0.5)
+    assert e1["scales"]["input_scale"]["stats"]["value"] == pytest.approx(0.25)
+
+    e2 = entries["blocks.0.mlp.layer2"]
+    assert e2["format"] == "nvfp4"
+    assert e2["granularity"] == "blockwise"
+    assert e2["group_size"] == 16
+    assert e2["shape"] == [4, 16]  # packed U8
+    assert e2["logical_shape"] == [4, 32]
+    assert e2["act_quant"] == "dynamic"
+    assert e2["scales"]["weight_scale"]["stats"]["numel"] == 8
+    assert e2["scales"]["weight_scale"]["stats"]["min"] == pytest.approx(1.0)
+    assert e2["scales"]["weight_scale_2"]["stats"]["value"] == pytest.approx(0.5)
+
+    keep = entries["blocks.0.attn.q_proj"]
+    assert keep["format"] == "keep"
+    assert keep["granularity"] is None
+    assert keep["act_quant"] == "none"
+    assert keep["flags"]["structural_reject"] == "small-N"  # 4 rows < MIN_OUT
+
+    k = entries["blocks.0.attn.k_proj"]
+    assert k["format"] == "int8_tensorwise"
+    assert k["granularity"] == "per-channel"
+    assert k["act_quant"] == "dynamic"
+    assert k["comfy_quant"]["convrot"] is True
+
+    v = entries["blocks.0.attn.v_proj"]
+    assert v["format"] == "float8_e4m3fn"
+    assert v["flags"].get("awq_lite") is True
+    assert v["act_quant"] == "dynamic"
+
+    assert summary["weight_count"] == 5
+    assert summary["kept_count"] == 1
+    assert summary["quantized_count"] == 4
+    assert summary["anomaly_count"] == 0
+    counts = summary["format_counts"]
+    assert counts["keep"]["layers"] == 1
+    assert counts["nvfp4"]["layers"] == 1
+    assert counts["float8_e4m3fn"]["layers"] == 2
+    assert sum(c["layers"] for c in counts.values()) == 5
+
+
+def test_metadata_container_and_inferred_legacy_formats(tmp_path):
+    meta = _metadata_model(tmp_path)
+    _, entries = insp.inspect_model(meta)
+    e = entries["blocks.0.mlp.layer1"]
+    assert e["format"] == "nvfp4"
+    assert e["format_source"] == "metadata"
+    assert e["granularity"] == "blockwise"
+    assert e["group_size"] == 16
+    assert e["scales"]["weight_scale_2"]["stats"]["value"] == pytest.approx(0.5)
+
+    legacy = _legacy_model(tmp_path)
+    _, entries = insp.inspect_model(legacy)
+    l1 = entries["blocks.0.mlp.layer1"]
+    assert l1["format"] == "fp8_legacy"
+    assert l1["format_source"] == "inferred"
+    assert l1["granularity"] == "per-tensor"
+    assert "missing_comfy_quant" in l1["anomalies"]
+    l2 = entries["blocks.0.mlp.layer2"]
+    assert l2["format"] == "int8_legacy"
+    assert l2["granularity"] == "per-channel"
+    assert l2["scales"]["scale_weight"]["stats"]["min"] == pytest.approx(0.1)
+    assert l2["scales"]["scale_weight"]["stats"]["max"] == pytest.approx(0.4)
+    assert "missing_comfy_quant" in l2["anomalies"]
+
+
+def test_anomalies_are_reported_per_layer(tmp_path):
+    anom = _anomaly_model(tmp_path)
+    summary, entries = insp.inspect_model(anom)
+
+    e1 = entries["blocks.0.mlp.layer1"]
+    assert "nan_or_inf_scale" in e1["anomalies"]
+    assert e1["scales"]["weight_scale"]["stats"]["nan_count"] == 1
+
+    e2 = entries["blocks.0.mlp.layer2"]
+    assert "zero_scale" in e2["anomalies"]
+    assert e2["scales"]["weight_scale"]["stats"]["value"] == 0.0
+
+    norm = entries["blocks.0.norm"]
+    assert norm["flags"]["structural_reject"] == "denylist"
+    assert "unexpected_quantized_non_linear" in norm["anomalies"]
+    assert "missing_comfy_quant" in norm["anomalies"]
+
+    assert summary["anomaly_count"] == 3
+
+
+def test_all_tensors_includes_non_weight_entries(tmp_path):
+    ref = _ref_model(tmp_path)
+    _, plain = insp.inspect_model(ref)
+    assert "blocks.0.mlp.layer1.bias" not in plain
+    _, full = insp.inspect_model(ref, all_tensors=True)
+    bias = full["blocks.0.mlp.layer1.bias"]
+    assert bias["format"] == "tensor"
+    assert bias["is_weight"] is False
+    assert full["blocks.0.mlp.layer1"]["is_weight"] is True
+
+
+# ---------------------------------------------------------------------------
+# compare / diff
+# ---------------------------------------------------------------------------
+
+
+def test_compare_detects_diffs_and_union(tmp_path):
+    ref = _ref_model(tmp_path)
+    q = _quant_model(tmp_path)
+    res = insp.compare_checkpoints(str(ref), [str(q)])
+    assert res["ok"] is True
+    models = res["models"]
+    assert [m["is_ref"] for m in models] == [True, False]
+    assert models[0]["name"] == "ref.safetensors"
+    assert models[1]["name"] == "q.safetensors"
+
+    by_name = {L["name"]: L for L in res["layers"]}
+    # same format/dtype/shape on both sides -> not a diff
+    assert by_name["blocks.0.attn.q_proj"]["diff"] is False
+    # keep (bf16) vs float8_e4m3fn -> diff
+    assert by_name["blocks.0.mlp.layer1"]["diff"] is True
+    assert by_name["blocks.0.mlp.layer1"]["per_model"][1]["format"] == "float8_e4m3fn"
+    assert by_name["blocks.0.mlp.layer1"]["per_model"][0]["format"] == "keep"
+    # only in candidate -> diff (absent on the ref side)
+    assert by_name["blocks.0.attn.k_proj"]["diff"] is True
+    assert by_name["blocks.0.attn.k_proj"]["per_model"][0] == {"present": False}
+    # only in ref -> diff
+    assert by_name["blocks.0.norm"]["diff"] is True
+    assert "blocks.0.mlp.layer1.bias" not in by_name  # non-weight tensors need --all-tensors
+    res_all = insp.compare_checkpoints(str(ref), [str(q)], all_tensors=True)
+    all_by_name = {L["name"]: L for L in res_all["layers"]}
+    assert all_by_name["blocks.0.mlp.layer1.bias"]["diff"] is True
+    assert all_by_name["blocks.0.mlp.layer1.bias"]["per_model"][0]["format"] == "tensor"
+    assert res["summary"]["layers"] == len(res["layers"])
+    assert res["summary"]["diff"] == sum(1 for L in res["layers"] if L["diff"])
+    assert res["summary"]["anomalies"] == 0
+    assert by_name["blocks.0.mlp.layer1"]["is_2d_linear"] is True
+    assert by_name["blocks.0.norm"]["is_2d_linear"] is False
+
+
+def test_shape_mismatch_against_reference_is_an_anomaly(tmp_path):
+    ref = _ref_model(tmp_path)
+    cand = _write(
+        tmp_path / "cand.safetensors",
+        {"blocks.0.mlp.layer1.weight": ("BF16", [4, 16], _bf16([0.1] * 64))},
+    )
+    res = insp.compare_checkpoints(str(ref), [str(cand)])
+    row = next(L for L in res["layers"] if L["name"] == "blocks.0.mlp.layer1")
+    assert row["has_anomaly"] is True
+    assert "shape_mismatch" in row["per_model"][1]["anomalies"]
+    assert "shape_mismatch" not in row["per_model"][0]["anomalies"]
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def test_cli_writes_json_and_applies_filters(tmp_path, capsys):
+    ref = _ref_model(tmp_path)
+    q = _quant_model(tmp_path)
+    out = tmp_path / "out" / "report.json"
+    rc = insp.main([str(ref), str(q), "--json", str(out), "--filter", "mlp"])
+    text = capsys.readouterr().out
+    assert rc == 0
+    assert "Models" in text and "Layers:" in text
+    assert "blocks.0.attn.k_proj" not in text  # filtered out of the table
+    assert "blocks.0.mlp.layer1" in text
+
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert len(payload["models"]) == 2
+    assert isinstance(payload["layers"], list) and payload["layers"]
+    first = payload["layers"][0]
+    for key in ("name", "shape", "is_2d_linear", "diff", "has_anomaly", "per_model"):
+        assert key in first
+    assert len(first["per_model"]) == 2
+
+
+def test_cli_diff_only_and_anomalies_only(tmp_path, capsys):
+    anom = _anomaly_model(tmp_path)
+    rc = insp.main([str(anom), "--anomalies-only"])
+    text = capsys.readouterr().out
+    assert rc == 0
+    assert "blocks.0.norm" in text
+    assert "blocks.0.mlp.layer1" in text
+    assert "Anomalies" in text and "nan_or_inf_scale" in text
+
+    q = _quant_model(tmp_path)
+    ref = _ref_model(tmp_path)
+    insp.main([str(ref), str(q), "--diff-only"])
+    text = capsys.readouterr().out
+    assert "blocks.0.attn.q_proj" not in text  # identical keep layer hidden
+
+
+def test_main_py_dispatches_inspect_models(tmp_path):
+    q = _quant_model(tmp_path)
+    out = subprocess.run(
+        [sys.executable, str(REPO / "main.py"), "inspect-models", str(q)],
+        cwd=REPO, capture_output=True, text=True,
+    )
+    assert out.returncode == 0, out.stderr
+    assert "Models" in out.stdout and "nvfp4" in out.stdout

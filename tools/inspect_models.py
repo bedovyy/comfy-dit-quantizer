@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+"""Zero-torch checkpoint layer inspector & multi-model quantization comparer.
+
+Reads only the safetensors JSON header and small sidecar tensors (comfy_quant
+JSON markers and scale tensors up to a byte cap) -- never a weight matrix, and
+never imports torch -- so a whole model, or several models side by side, can be
+classified and diffed in milliseconds.
+
+usage: python main.py inspect-models [--ref ORIG.safetensors] CKPT [CKPT...]
+       [--diff-only] [--anomalies-only] [--filter PATTERN] [--all-tensors] [--json OUT.json]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import struct
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ditquant import selection  # noqa: E402  (stdlib-only module: re)
+
+SCALE_READ_CAP = 2 * 1024 * 1024  # bytes read from any single sidecar tensor
+
+#: Auxiliary tensors that describe a quantized layer (longest suffix first).
+SIDECAR_SUFFIXES = (
+    "weight_scale_2",
+    "weight_scale",
+    "scale_weight",
+    "weight_s_rel",
+    "weight_s_channel",
+    "input_scale",
+    "scale_input",
+    "pre_quant_scale",
+    "weight_zeros",
+    "weight_correction",
+    "weight_codebook",
+)
+#: Which sidecar is the weight grid scale (granularity is read from its shape).
+_WEIGHT_SCALE_PRIORITY = ("weight_scale", "scale_weight", "weight_s_rel", "weight_s_channel")
+_QUANT_DTYPES = frozenset({"F8_E4M3", "F8_E5M2", "I8", "U8"})
+_FP_DTYPES = frozenset({"BF16", "F16", "F32"})
+#: Group size a blockwise scale tensor implies when its shape cannot tell.
+_FORMAT_GROUP_SIZE = {
+    "nvfp4": 16,
+    "mxfp8": 32,
+    "w3a8_int8": 16,
+    "asym_w4a8_int8": 16,
+    "w5a8_int8": 16,
+    "w6a8_int8": 16,
+}
+#: Bit width of packed integer weight tensors (row width in bytes -> logical K).
+_PACKED_BITS = {
+    "nvfp4": 4,
+    "w3a8_int8": 3,
+    "asym_w4a8_int8": 4,
+    "w5a8_int8": 5,
+    "w6a8_int8": 6,
+    "convrot_w4a4": 4,
+    "mxfp4": 4,
+    "svdquant_w4a4": 4,
+    "awq_w4a16": 4,
+}
+
+
+def _e4m3_lut() -> tuple[float, ...]:
+    """float8_e4m3fn decode table (bias 7, NaN at exponent all-ones + mantissa all-ones)."""
+    out = []
+    for code in range(256):
+        sign = -1.0 if code & 0x80 else 1.0
+        exp = (code >> 3) & 0xF
+        mant = code & 0x7
+        if exp == 0xF and mant == 0x7:
+            out.append(math.nan)
+        elif exp == 0:
+            out.append(sign * (mant / 8.0) * 2.0 ** (-6))
+        else:
+            out.append(sign * (1.0 + mant / 8.0) * 2.0 ** (exp - 7))
+    return tuple(out)
+
+
+def _e5m2_lut() -> tuple[float, ...]:
+    """float8_e5m2 decode table (bias 15, inf/NaN at exponent all-ones)."""
+    out = []
+    for code in range(256):
+        sign = -1.0 if code & 0x80 else 1.0
+        exp = (code >> 2) & 0x1F
+        mant = code & 0x3
+        if exp == 0x1F:
+            out.append(math.nan if mant else sign * math.inf)
+        elif exp == 0:
+            out.append(sign * (mant / 4.0) * 2.0 ** (-14))
+        else:
+            out.append(sign * (1.0 + mant / 4.0) * 2.0 ** (exp - 15))
+    return tuple(out)
+
+
+_E4M3_LUT = _e4m3_lut()
+_E5M2_LUT = _e5m2_lut()
+
+
+# ---------------------------------------------------------------------------
+# safetensors header + targeted sidecar reads (stdlib only)
+# ---------------------------------------------------------------------------
+
+
+def read_header(path: str | Path) -> tuple[dict, int]:
+    """Parse the safetensors JSON header; returns (header, data_start_offset)."""
+    with Path(path).open("rb") as f:
+        raw = f.read(8)
+        if len(raw) != 8:
+            raise ValueError(f"{path}: not a safetensors file (short header)")
+        (length,) = struct.unpack("<Q", raw)
+        if length <= 0 or length > 256 * 1024 * 1024:
+            raise ValueError(f"{path}: invalid safetensors header length {length}")
+        header = json.loads(f.read(length).decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError(f"{path}: invalid safetensors header")
+    return header, 8 + length
+
+
+def _read_tensor_bytes(path: str | Path, data_start: int, info: dict, cap: int) -> tuple[bytes, int]:
+    """Read at most *cap* bytes of one tensor; returns (bytes, total_tensor_bytes)."""
+    begin, end = info.get("data_offsets") or (0, 0)
+    nbytes = max(0, int(end) - int(begin))
+    read_len = min(nbytes, cap)
+    with Path(path).open("rb") as f:
+        f.seek(data_start + int(begin))
+        raw = f.read(read_len)
+    return raw, nbytes
+
+
+def _decode_values(raw: bytes, dtype: str) -> list[float] | None:
+    """Decode raw little-endian tensor bytes to Python floats (numpy if present)."""
+    try:
+        import numpy as np
+    except Exception:  # numpy is optional; the pure-Python path is the contract
+        np = None
+    if dtype == "F32":
+        n = len(raw) // 4
+        if np is not None:
+            return np.frombuffer(raw, dtype="<f4", count=n).astype("float64").tolist()
+        return list(struct.unpack(f"<{n}f", raw[: n * 4]))
+    if dtype == "F16":
+        n = len(raw) // 2
+        if np is not None:
+            return np.frombuffer(raw, dtype="<f2", count=n).astype("float64").tolist()
+        return list(struct.unpack(f"<{n}e", raw[: n * 2]))
+    if dtype == "BF16":
+        n = len(raw) // 2
+        if np is not None:
+            u = np.frombuffer(raw, dtype="<u2", count=n).astype("uint32") << 16
+            return u.view("float32").astype("float64").tolist()
+        u = struct.unpack(f"<{n}H", raw[: n * 2])
+        return list(struct.unpack(f"<{n}f", struct.pack(f"<{n}I", *[x << 16 for x in u])))
+    if dtype == "F8_E4M3":
+        if np is not None:
+            idx = np.frombuffer(raw, dtype="uint8")
+            return np.asarray(_E4M3_LUT, dtype="float64")[idx].tolist()
+        return [_E4M3_LUT[b] for b in raw]
+    if dtype == "F8_E5M2":
+        if np is not None:
+            idx = np.frombuffer(raw, dtype="uint8")
+            return np.asarray(_E5M2_LUT, dtype="float64")[idx].tolist()
+        return [_E5M2_LUT[b] for b in raw]
+    if dtype == "I8":
+        return [float(v) for v in struct.unpack(f"<{len(raw)}b", raw)]
+    if dtype == "U8":
+        return [float(b) for b in raw]
+    return None
+
+
+def _tensor_stats(path: str | Path, data_start: int, info: dict, cap: int = SCALE_READ_CAP) -> dict | None:
+    """Compact summary stats for a small sidecar tensor (no torch)."""
+    dtype = str(info.get("dtype") or "")
+    shape = [int(v) for v in (info.get("shape") or ())]
+    numel = 1
+    for d in shape:
+        numel *= d
+    try:
+        raw, nbytes = _read_tensor_bytes(path, data_start, info, cap)
+    except OSError:
+        return None
+    vals = _decode_values(raw, dtype)
+    if vals is None:
+        return None
+    nan = sum(1 for v in vals if math.isnan(v))
+    inf = sum(1 for v in vals if math.isinf(v))
+    finite = sorted(v for v in vals if math.isfinite(v))
+    zero = sum(1 for v in finite if v == 0.0)
+    out: dict = {"numel": numel, "nan_count": nan, "inf_count": inf, "zero_count": zero}
+    if finite:
+        out["min"] = finite[0]
+        out["max"] = finite[-1]
+        m = len(finite)
+        out["median"] = finite[m // 2] if m % 2 else 0.5 * (finite[m // 2 - 1] + finite[m // 2])
+    if numel == 1 and len(vals) == 1 and math.isfinite(vals[0]):
+        out["value"] = vals[0]
+    if len(raw) < nbytes:
+        out["partial"] = True
+        out["sampled"] = len(vals)
+    return out
+
+
+def _decode_conf_bytes(raw: bytes) -> dict | None:
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# Per-layer classification
+# ---------------------------------------------------------------------------
+
+
+def _infer_format(dtype: str, has: set[str]) -> str:
+    if "weight_scale_2" in has:
+        return "nvfp4"
+    if ("weight_scale" in has or "scale_weight" in has) and dtype in ("F8_E4M3", "F8_E5M2"):
+        return "fp8_legacy"
+    if ("weight_scale" in has or "scale_weight" in has) and dtype in ("I8", "U8"):
+        return "int8_legacy"
+    if not has and dtype in _FP_DTYPES:
+        return "keep"
+    return "unknown"
+
+
+def _logical_k(shape: list[int], fmt: str, dtype: str) -> int:
+    """In-features K of a weight tensor; packed int weights store 8/bits per byte."""
+    if not shape:
+        return 0
+    k = shape[-1]
+    bits = _PACKED_BITS.get(fmt)
+    if bits and dtype in ("U8", "I8") and (k * 8) % bits == 0:
+        return k * 8 // bits
+    return k
+
+
+def _logical_shape(shape: list[int], fmt: str, dtype: str) -> list[int]:
+    """Layer shape with packed int weights expanded back to (out, K)."""
+    if len(shape) == 2:
+        k = _logical_k(shape, fmt, dtype)
+        if k != shape[-1]:
+            return [shape[0], k]
+    return list(shape)
+
+
+def _granularity(
+    shape: list[int], sshape: list[int], fmt: str, conf: dict | None, dtype: str = ""
+) -> tuple[str | None, int | None]:
+    """(granularity, group_size) from the weight-scale shape vs the weight shape."""
+    if not sshape:
+        return "per-tensor", None
+    if sshape == [1]:
+        return "per-tensor", None
+    out = shape[0] if shape else 0
+    if len(sshape) == 1:
+        return ("per-channel", None) if sshape[0] == out else ("blockwise", None)
+    if len(sshape) == 2 and sshape[1] == 1 and sshape[0] == out:
+        return "per-channel", None
+    group = None
+    if conf:
+        cand = conf.get("group_size")
+        if cand is None and isinstance(conf.get("params"), dict):
+            cand = conf["params"].get("group_size")
+        if isinstance(cand, (int, float)) and int(cand) > 0:
+            group = int(cand)
+    k = _logical_k(shape, fmt, dtype)
+    cols = sshape[-1]
+    if group is None and cols > 0 and k and k % cols == 0 and 1 < cols <= k:
+        group = k // cols
+    if group is None:
+        group = _FORMAT_GROUP_SIZE.get(fmt)
+    return "blockwise", group
+
+
+def _classify_layer(
+    layer: str,
+    wkey: str,
+    tensors: dict,
+    suffixes: list[str],
+    cq_key: str | None,
+    conf_layers: dict,
+    path: str | Path,
+    data_start: int,
+) -> dict:
+    winfo = tensors[wkey]
+    dtype = str(winfo.get("dtype") or "")
+    shape = [int(v) for v in (winfo.get("shape") or ())]
+    shape_t = tuple(shape)
+
+    conf = None
+    format_source = "inferred"
+    if cq_key is not None:
+        try:
+            raw, _ = _read_tensor_bytes(path, data_start, tensors[cq_key], SCALE_READ_CAP)
+            conf = _decode_conf_bytes(raw)
+        except OSError:
+            conf = None
+        if conf is not None:
+            format_source = "comfy_quant"
+    if conf is None and isinstance(conf_layers.get(layer), dict):
+        conf = dict(conf_layers[layer])
+        format_source = "metadata"
+
+    scales: dict[str, dict] = {}
+    for suf in suffixes:
+        info = tensors.get(f"{layer}.{suf}")
+        if info is None:
+            continue
+        item: dict = {
+            "shape": [int(v) for v in (info.get("shape") or ())],
+            "dtype": str(info.get("dtype") or ""),
+        }
+        stats = _tensor_stats(path, data_start, info)
+        if stats is not None:
+            item["stats"] = stats
+        scales[suf] = item
+    has = set(scales)
+
+    fmt = str(conf.get("format") or "").strip() if conf is not None else ""
+    if not fmt:
+        fmt = _infer_format(dtype, has) if conf is None else "unknown"
+
+    granularity = None
+    group_size = None
+    wscale = next((n for n in _WEIGHT_SCALE_PRIORITY if n in has), None)
+    if wscale is not None:
+        granularity, group_size = _granularity(shape, scales[wscale]["shape"], fmt, conf, dtype)
+
+    if "input_scale" in has or "scale_input" in has:
+        act_quant = "static"
+    elif fmt == "keep":
+        act_quant = "none"
+    else:
+        act_quant = "dynamic"
+
+    rej = selection.rejected(layer, shape_t)
+    flags: dict = {"structural_reject": rej}
+    if "pre_quant_scale" in has:
+        flags["awq_lite"] = True
+    if "weight_zeros" in has:
+        flags["has_zeros"] = True
+    if "weight_correction" in has:
+        flags["has_correction"] = True
+
+    anomalies: list[str] = []
+    if any(
+        (s.get("stats") or {}).get("nan_count", 0) + (s.get("stats") or {}).get("inf_count", 0) > 0
+        for s in scales.values()
+    ):
+        anomalies.append("nan_or_inf_scale")
+    zero_scale = False
+    for s in scales.values():
+        st = s.get("stats") or {}
+        shp = s.get("shape") or []
+        # A zero block scale in a 2-D blockwise tensor can be a legitimate zero /
+        # padding block; the scalar and per-channel scales have no such excuse.
+        is_vector = len(shp) <= 1 or (len(shp) == 2 and shp[1] == 1)
+        if not is_vector:
+            continue
+        if st.get("numel") == 1 and st.get("value") == 0.0:
+            zero_scale = True
+        elif st.get("zero_count", 0) > 0:
+            zero_scale = True
+    if zero_scale:
+        anomalies.append("zero_scale")
+    has_scales = bool(has & {"weight_scale", "scale_weight", "weight_scale_2"})
+    if format_source == "inferred" and dtype in _QUANT_DTYPES and has_scales:
+        anomalies.append("missing_comfy_quant")
+    if fmt not in ("keep", "unknown") and rej in ("denylist", "not-2d"):
+        anomalies.append("unexpected_quantized_non_linear")
+
+    return {
+        "present": True,
+        "is_weight": True,
+        "dtype": dtype,
+        "shape": shape,
+        "logical_shape": _logical_shape(shape, fmt, dtype),
+        "format": fmt,
+        "format_source": format_source,
+        "granularity": granularity,
+        "group_size": group_size,
+        "act_quant": act_quant,
+        "comfy_quant": conf,
+        "flags": flags,
+        "scales": scales,
+        "anomalies": anomalies,
+    }
+
+
+def inspect_model(
+    path: str | Path, *, all_tensors: bool = False, model_id: int = 0, is_ref: bool = False
+) -> tuple[dict, dict[str, dict]]:
+    """Classify every layer of one checkpoint from its header; returns (summary, entries)."""
+    p = Path(path)
+    header, data_start = read_header(p)
+    meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
+
+    conf_layers: dict = {}
+    raw_qm = meta.get("_quantization_metadata")
+    if isinstance(raw_qm, str):
+        try:
+            qm = json.loads(raw_qm)
+        except ValueError:
+            qm = None
+        if isinstance(qm, dict) and isinstance(qm.get("layers"), dict):
+            conf_layers = qm["layers"]
+
+    ditquant_meta = None
+    raw_dq = meta.get("ditquant")
+    if isinstance(raw_dq, str):
+        try:
+            parsed = json.loads(raw_dq)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            ditquant_meta = parsed
+
+    tensors = {k: v for k, v in header.items() if k != "__metadata__" and isinstance(v, dict)}
+    weights: dict[str, str] = {}
+    sidecars: dict[str, list[str]] = {}
+    cq_tensors: dict[str, str] = {}
+    for key in tensors:
+        if key.endswith(".weight"):
+            weights[key[: -len(".weight")]] = key
+            continue
+        if key.endswith(".comfy_quant"):
+            cq_tensors[key[: -len(".comfy_quant")]] = key
+            continue
+        for suf in SIDECAR_SUFFIXES:
+            if key.endswith("." + suf):
+                sidecars.setdefault(key[: -(len(suf) + 1)], []).append(suf)
+                break
+
+    entries: dict[str, dict] = {}
+    for layer, wkey in weights.items():
+        entries[layer] = _classify_layer(
+            layer, wkey, tensors, sidecars.get(layer, []), cq_tensors.get(layer),
+            conf_layers, p, data_start,
+        )
+
+    if all_tensors:
+        for key in tensors:
+            if key.endswith(".weight") or key in entries:
+                continue
+            info = tensors[key]
+            entries[key] = {
+                "present": True,
+                "is_weight": False,
+                "dtype": str(info.get("dtype") or ""),
+                "shape": [int(v) for v in (info.get("shape") or ())],
+                "logical_shape": [int(v) for v in (info.get("shape") or ())],
+                "format": "tensor",
+                "format_source": "inferred",
+                "granularity": None,
+                "group_size": None,
+                "act_quant": "none",
+                "comfy_quant": None,
+                "flags": {"structural_reject": None},
+                "scales": {},
+                "anomalies": [],
+            }
+
+    format_counts: dict[str, dict] = {}
+    total_params = 0
+    weight_entries = [e for e in entries.values() if e.get("is_weight", True)]
+    for e in weight_entries:
+        n = 1
+        for d in e["shape"]:
+            n *= d
+        total_params += n
+        c = format_counts.setdefault(e["format"], {"layers": 0, "params": 0})
+        c["layers"] += 1
+        c["params"] += n
+    for c in format_counts.values():
+        c["pct"] = round(100.0 * c["params"] / total_params, 2) if total_params else 0.0
+    kept = sum(1 for e in weight_entries if e["format"] == "keep")
+    summary = {
+        "id": model_id,
+        "name": p.name,
+        "path": str(p),
+        "size_bytes": int(p.stat().st_size) if p.is_file() else 0,
+        "is_ref": bool(is_ref),
+        "total_tensors": len(tensors),
+        "weight_count": len(weights),
+        "ditquant_meta": ditquant_meta,
+        "format_counts": dict(sorted(format_counts.items(), key=lambda kv: -kv[1]["params"])),
+        "kept_count": kept,
+        "quantized_count": len(weight_entries) - kept,
+        "anomaly_count": sum(1 for e in entries.values() if e["anomalies"]),
+    }
+    return summary, entries
+
+
+def compare_checkpoints(
+    ref_path: str | None, ckpt_paths: list[str], *, all_tensors: bool = False
+) -> dict:
+    """Inspect + diff one reference (optional) and one or more candidate checkpoints."""
+    specs: list[tuple[str, bool]] = []
+    if ref_path:
+        specs.append((str(ref_path), True))
+    specs.extend((str(p), False) for p in ckpt_paths)
+
+    models: list[dict] = []
+    per_model: list[dict[str, dict]] = []
+    for i, (path, is_ref) in enumerate(specs):
+        summary, entries = inspect_model(path, all_tensors=all_tensors, model_id=i, is_ref=is_ref)
+        models.append(summary)
+        per_model.append(entries)
+
+    names = sorted({n for e in per_model for n in e})
+    layers: list[dict] = []
+    diff_count = 0
+    anomaly_count = 0
+    has_ref = bool(specs) and specs[0][1]
+
+    def _sig(e: dict) -> tuple:
+        f = e.get("flags") or {}
+        return (
+            e["dtype"], tuple(e.get("logical_shape") or e["shape"]), e["format"], e.get("granularity"),
+            e.get("group_size"), e.get("act_quant"),
+            bool(f.get("awq_lite")), bool(f.get("has_zeros")),
+            bool(f.get("has_correction")), f.get("structural_reject"),
+        )
+
+    for name in names:
+        row = [e.get(name) for e in per_model]
+        present = [e for e in row if e is not None]
+        first = present[0]
+        shape = list(first.get("logical_shape") or first["shape"])
+        ref_shape = (
+            (row[0].get("logical_shape") or row[0]["shape"]) if (has_ref and row[0] is not None) else None
+        )
+        fixed: list[dict | None] = []
+        for e in row:
+            if e is None:
+                fixed.append(None)
+            elif (
+                ref_shape is not None
+                and (e.get("logical_shape") or e["shape"]) != ref_shape
+                and "shape_mismatch" not in e["anomalies"]
+            ):
+                fixed.append({**e, "anomalies": [*e["anomalies"], "shape_mismatch"]})
+            else:
+                fixed.append(e)
+        if any(e is None for e in fixed):
+            diff = True
+        else:
+            base = _sig(fixed[0])
+            diff = any(_sig(e) != base for e in fixed[1:])
+        has_anom = any(e is not None and e["anomalies"] for e in fixed)
+        if diff:
+            diff_count += 1
+        if has_anom:
+            anomaly_count += 1
+        layers.append({
+            "name": name,
+            "shape": shape,
+            "is_2d_linear": bool(first.get("is_weight", True)) and len(shape) == 2,
+            "structural_reject": (first.get("flags") or {}).get("structural_reject"),
+            "diff": diff,
+            "has_anomaly": has_anom,
+            "per_model": [e if e is not None else {"present": False} for e in fixed],
+        })
+
+    for i, m in enumerate(models):
+        m["anomaly_count"] = sum(1 for row in layers if row["per_model"][i].get("anomalies"))
+
+    return {
+        "ok": True,
+        "models": models,
+        "layers": layers,
+        "summary": {"layers": len(layers), "diff": diff_count, "anomalies": anomaly_count},
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _fmt_bytes(n: float) -> str:
+    n = float(n or 0)
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GiB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.1f} MiB"
+    return f"{n / 1024:.1f} KiB"
+
+
+def _entry_label(e: dict) -> str:
+    if not e.get("present", True):
+        return "—"
+    fmt = str(e.get("format") or "?")
+    parts = [fmt]
+    g = e.get("granularity")
+    if g:
+        if g == "blockwise" and e.get("group_size"):
+            parts.append(f"blk{e['group_size']}")
+        else:
+            parts.append({"per-tensor": "tensor", "per-channel": "chan", "blockwise": "blk"}.get(g, g))
+    act = e.get("act_quant")
+    if act == "static":
+        parts.append("static")
+    elif act == "dynamic":
+        parts.append("dyn")
+    if fmt == "keep" and e.get("dtype"):
+        parts.append(str(e["dtype"]).lower())
+    flags = e.get("flags") or {}
+    if flags.get("awq_lite"):
+        parts.append("awq")
+    if flags.get("has_zeros"):
+        parts.append("zeros")
+    if flags.get("has_correction"):
+        parts.append("corr")
+    label = "·".join(parts)
+    if e.get("anomalies"):
+        label += " !"
+    return label
+
+
+def _matches(layer: dict, pattern: str | None) -> bool:
+    if not pattern:
+        return True
+    q = pattern.strip().lower()
+    if not q:
+        return True
+    if q in layer["name"].lower():
+        return True
+    for e in layer["per_model"]:
+        if e.get("present", True) and q in str(e.get("format") or "").lower():
+            return True
+    return False
+
+
+def _print_report(result: dict, *, diff_only: bool, anomalies_only: bool, pattern: str | None) -> None:
+    models = result["models"]
+    layers = result["layers"]
+    n_models = len(models)
+    print("Models")
+    header = f"  {'#':>2}  {'name':<32} {'size':>9} {'tensors':>7} {'weights':>7} {'quant':>6} {'kept':>5} {'anom':>4}  formats"
+    print(header)
+    for m in models:
+        fmt_str = " ".join(f"{k} {v['pct']:.1f}%" for k, v in m["format_counts"].items())
+        ref_mark = " (ref)" if m["is_ref"] else ""
+        print(
+            f"  {m['id']:>2}  {m['name'][:32]:<32} {_fmt_bytes(m['size_bytes']):>9} "
+            f"{m['total_tensors']:>7} {m['weight_count']:>7} {m['quantized_count']:>6} "
+            f"{m['kept_count']:>5} {m['anomaly_count']:>4}  {fmt_str}{ref_mark}"
+        )
+
+    diff_layers = [L for L in layers if L["diff"]]
+    print(
+        f"\nLayers: {len(layers)} total, {len(diff_layers)} differ, "
+        f"{result['summary']['anomalies']} with anomalies"
+    )
+    shown_diff = [L for L in diff_layers if _matches(L, pattern)]
+    if shown_diff and n_models > 1:
+        groups: dict[str, list[str]] = {}
+        for L in shown_diff:
+            sig = " -> ".join(
+                (str(e.get("format")) if e.get("present", True) else "absent") for e in L["per_model"]
+            )
+            groups.setdefault(sig, []).append(L["name"])
+        for sig, names in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+            print(f"  {sig}: {len(names)}  (e.g. {names[0]})")
+
+    shown = []
+    for L in layers:
+        if diff_only and not L["diff"]:
+            continue
+        if anomalies_only and not L["has_anomaly"]:
+            continue
+        if not _matches(L, pattern):
+            continue
+        shown.append(L)
+    if not shown:
+        print("\nNo layers match the filters.")
+        return
+
+    labels = [[_entry_label(e) for e in L["per_model"]] for L in shown]
+    name_w = max(len(L["name"]) for L in shown)
+    shape_w = max(len("x".join(str(d) for d in L["shape"])) for L in shown)
+    col_w = [max(len(m["name"][:24]), max((len(lbl[i]) for lbl in labels), default=0)) for i, m in enumerate(models)]
+    print(f"\n{'layer':<{name_w}}  {'shape':<{shape_w}}  " + "  ".join(f"{m['name'][:24]:<{col_w[i]}}" for i, m in enumerate(models)))
+    for L, lbls in zip(shown, labels):
+        shape_s = "x".join(str(d) for d in L["shape"])
+        cells = "  ".join(f"{lbl:<{col_w[i]}}" for i, lbl in enumerate(lbls))
+        print(f"{L['name']:<{name_w}}  {shape_s:<{shape_w}}  {cells}")
+
+    anom_rows = [(L, i, e) for L in shown for i, e in enumerate(L["per_model"]) if e.get("anomalies")]
+    if anom_rows:
+        print("\nAnomalies")
+        for L, i, e in anom_rows:
+            print(f"  {L['name']} [{models[i]['name']}]: {', '.join(e['anomalies'])}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--ref", metavar="ORIG.safetensors", help="reference (original precision) checkpoint")
+    ap.add_argument("ckpts", nargs="+", help="checkpoint(s) to inspect")
+    ap.add_argument("--diff-only", action="store_true", help="show only layers that differ across models")
+    ap.add_argument("--anomalies-only", action="store_true", help="show only layers with anomalies")
+    ap.add_argument("--filter", metavar="PATTERN", help="substring filter on layer name or format")
+    ap.add_argument("--all-tensors", action="store_true", help="also list non-weight tensors")
+    ap.add_argument("--json", metavar="OUT.json", help="write the structured comparison JSON here")
+    args = ap.parse_args(argv)
+
+    try:
+        result = compare_checkpoints(args.ref, args.ckpts, all_tensors=args.all_tensors)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    _print_report(result, diff_only=args.diff_only, anomalies_only=args.anomalies_only, pattern=args.filter)
+    if args.json:
+        out = Path(args.json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        print(f"\nwrote {args.json}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

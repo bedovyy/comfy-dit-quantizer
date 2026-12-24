@@ -17,6 +17,7 @@ _COMMANDS: dict[str, tuple[str, str, bool, bool, str]] = {
     "webui": ("webui.server", "main", False, False, "Launch the local Studio WebUI server"),
     "compare": ("tools.compare_latents", "main", True, True, "Compare latent & pixel quality across checkpoints"),
     "compare-weights": ("tools.compare_weights", "main", True, True, "Compare weight-space SQNR / Hessian error"),
+    "inspect-models": ("tools.inspect_models", "main", True, False, "Inspect & compare checkpoint quantization metadata (zero-torch)"),
     "compare-images": ("tools.compare_images", "main", True, True, "Compare already-rendered PNG directories"),
     "contact-sheet": ("tools.contact_sheet", "main", True, False, "Build side-by-side contact sheets from a compare run"),
     "inspect-bundle": ("tools.inspect_bundle", "main", True, False, "Inspect a saved Hessian calibration bundle"),
