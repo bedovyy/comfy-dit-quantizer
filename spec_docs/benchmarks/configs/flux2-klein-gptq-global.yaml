@@ -16,4 +16,4 @@ calibration:
     path: flux2-vae.safetensors
   steps: 4
   resolution: 1024
-  max_gb: 24
+  max_ram_gb: 24

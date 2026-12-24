@@ -67,13 +67,13 @@ the file it came from.
 
 > **Pre-optimization historical sections (2026-12-15 ~ 2026-12-20, commits `76dde57` / `eab2705` / `b7a1290` / `≤ 13063fc`).**
 > All build, calibration and eval timings as well as VRAM/RAM costs in the three
-> sections below were measured **before** Phases 1–3 optimizations (`499d7fd` →
+> sections below were measured **before** optimization passes `499d7fd` →
 > `c2942f2` → `40eef68` + `malloc_graph`/VBAR fixes: `cudaMallocAsync`, packed
 > Triton SYRK + shared-input dedup, flip-Cholesky + fused Triton PTQ block
 > kernels, DynamicVRAM, cold streaming I/O, and GPU single-decode `compare_latents`).
 > For current post-optimization speed, memory, FP32 safety and multi-metric
 > RTN-vs-calibrated comparisons, see
-> [Phases 1–3 Optimization A/B & Real-Model Validation (2026-12-22)](#phases-13-optimization-ab--real-model-rtn-vs-calibrated-validation-2026-12-22).
+> [Optimization Passes `499d7fd`–`40eef68` A/B & Real-Model Validation (2026-12-22)](#optimization-passes-499d7fd40eef68-ab--real-model-rtn-vs-calibrated-validation-2026-12-22).
 
 ### z_image_turbo, int8_tensorwise, GPTAQ sequential, α sweep (2026-12-15)
 
@@ -301,20 +301,20 @@ with a (8192, 8192) bool mask occasionally produced garbage indices. The mask
 was replaced with a flat int64 `tril_indices` index (256 MB cached per k,
 `maxsize=4`); note that torch 2.15 later hit the same intermittent CPU index
 corruption on `tril_indices(8192)` during the `13063fc` A/B run below, which
-Phase 2's GPU `tiles_to_tril_1d` / `unpack_tril_1d_gpu` path eliminates on CUDA.
+commit `c2942f2`'s GPU `tiles_to_tril_1d` / `unpack_tril_1d_gpu` path eliminates on CUDA.
 
-### Phases 1–3 Optimization A/B & Real-Model RTN vs Calibrated Validation (2026-12-22)
+### Optimization Passes `499d7fd`–`40eef68` A/B & Real-Model RTN vs Calibrated Validation (2026-12-22)
 
 Measured on RTX 5090 (32 GB VRAM, 62 GiB host RAM, NVMe `/ai/ditquant/verify_opt/`,
 torch 2.15.0+cu132, triton 3.9.0) with cold Linux page cache (`POSIX_FADV_DONTNEED`
-before each run) comparing pre-optimization baseline `13063fc` against Phase 1–3
+before each run) comparing pre-optimization baseline `13063fc` against optimization passes `499d7fd`–`40eef68`
 (`40eef68` + `malloc_graph` hook pause & DynamicVRAM multi-pass VBAR fix). Every
 quantized model below (except `nanosaur`, which is FP32-test only and not a built-in
 ComfyUI architecture) passed `tools/check_comfy_load.py`.
 
 #### 1. Speed, VRAM, Host RAM, and Page Cache (Before `13063fc` vs After)
 
-| benchmark | before (`13063fc`) | after (Phases 1–3) | improvement |
+| benchmark | before (`13063fc`) | after (`499d7fd`–`40eef68`) | improvement |
 |---|---|---|---|
 | **anima-turbo** (3.90 GiB, 280 L, `max_K=8192`) global cal 16p×4s (`fp32`) | CRASH (`IndexError` in CPU `_lower_index(8192)` at 38.4s, RAM 13.49 GiB) | **29.15 s** (cal 21.7s), VRAM **4.9 / 6.2 GiB**, RAM **6.86 GiB**, 111/280 deduped | crash eliminated (GPU `tiles_to_tril_1d`), **-49% RAM** |
 | **anima-turbo** global cal 16p×4s (`fp16`) | — | **27.89 s** (cal 20.9s), VRAM **4.9 / 6.2 GiB**, RAM **4.63 GiB**, 111/280 deduped | **-66% RAM** vs before |
@@ -347,8 +347,8 @@ in addition to mean SNR/PSNR/SSIM/MS-SSIM/LPIPS/DISTS.
 |---|---|---:|---:|---:|---:|---|---|---|---|
 | `anima_rtn` | 15.01 / 9.71 / 8.19 | 0.9750 | 0.9958 | 20.92 | 0.8733 | 0.8935 / 0.7495 | 0.1028 / 0.2308 | 0.0429 / 0.0773 | baseline |
 | `anima_ldlq_before` (`13063fc`) | **15.94** / 10.34 / 8.86 | 0.9792 | 0.9981 | 21.90 | 0.8862 | 0.9076 / 0.7511 | **0.0891** / 0.2415 | 0.0376 / 0.0763 | 10/16 (+0.93 dB) / 11/16 / 11/16 / 11/16 |
-| `anima_ldlq_after` (Phases 1–3) | 15.00 / **11.70** / **9.30** | **0.9802** | **0.9994** | 21.33 | **0.8879** | **0.9086** / 0.7366 | 0.0907 / 0.2281 | 0.0407 / 0.0792 | 10/16 (-0.02 dB) / 10/16 / 8/16 / 10/16 |
-| `anima_gptq` (Phases 1–3) | 15.82 / 9.81 / **9.30** | 0.9784 | 0.9978 | **21.96** | 0.8858 | 0.9047 / **0.7521** | 0.0929 / **0.2178** | **0.0370** / **0.0699** | **12/16** (+0.80 dB) / 11/16 / **12/16** / **12/16** |
+| `anima_ldlq_after` (`499d7fd`–`40eef68`) | 15.00 / **11.70** / **9.30** | **0.9802** | **0.9994** | 21.33 | **0.8879** | **0.9086** / 0.7366 | 0.0907 / 0.2281 | 0.0407 / 0.0792 | 10/16 (-0.02 dB) / 10/16 / 8/16 / 10/16 |
+| `anima_gptq` (`499d7fd`–`40eef68`) | 15.82 / 9.81 / **9.30** | 0.9784 | 0.9978 | **21.96** | 0.8858 | 0.9047 / **0.7521** | 0.0929 / **0.2178** | **0.0370** / **0.0699** | **12/16** (+0.80 dB) / 11/16 / **12/16** / **12/16** |
 
 `anima_ldlq_before` and `anima_ldlq_after` tie 8/16 head-to-head on per-prompt SNR and
 match to 0.0001 dB weight SQNR (38.5592 vs 38.5591 dB) and 0.0001% `mean_w_err` (0.2352%
@@ -394,7 +394,7 @@ without a barrier before the next column load (non-deterministic race).
 
 Fixing both (FP32 rotation & return preserving `orig_dtype`; in-register `w_tile` in
 `ptq_block.py`) alongside `comfy_force_forward=True` hooks, on-disk `aliases` bundle dedup,
-1-entry Phase 1 shared-input Cholesky caching, and IEEE FP32 Freivalds $O(K^2)$ Cholesky
+1-entry quantization-pass shared-input Cholesky caching, and IEEE FP32 Freivalds $O(K^2)$ Cholesky
 residual verification simultaneously **improved quality and reduced time, VRAM, RAM, and disk**:
 
 #### Speed, VRAM, Host RAM, and Bundle Size (Anima-Turbo, `int8_tensorwise` ConvRot 256)
@@ -406,9 +406,9 @@ residual verification simultaneously **improved quality and reduced time, VRAM, 
 | `ditquant` default before (32p×4s, FP32 H) | 51.0 s (36.0 / ~12.7) | cal ~11.0 / q 3.18 GiB | 4.9 / 6.2 GiB | 6.90 GiB | 5.2 GB |
 | **`ditquant` default after** (32p×4s, FP32 H) | **47.1 s** (34.7 / **10.0**) | cal 10.93 / q **2.46 GiB** | 4.9 / 6.3 GiB | 6.85 GiB | **4.6 GB** |
 | **`ditquant` default after** (32p×4s, **default FP16 H**) | 50.6 s (33.6 / 14.6) | cal 10.93 / q **2.46 GiB** | 4.9 / 6.3 GiB | **4.58 GiB** | **2.3 GB** |
-| `ditquant` matched-16 LDLQ before (Phase 1) | 45.7 s (30.7 / 14.9) | q 3.18 GiB | q 2.3 / 2.3 GiB | q 2.04 GiB | 5.2 GB |
-| **`ditquant` matched-16 LDLQ after** (Phase 1) | **51.9 s** (39.4 / **12.45**) | q **2.46 GiB** (-22.6%) | q **1.5 / 1.6 GiB** | q **1.95 GiB** | **4.6 GB** |
-| **`ditquant` matched-16 GPTQ after** (Phase 1) | **52.9 s** (39.4 / **13.44**) | q **2.46 GiB** (-24.1%) | q **1.5 / 1.6 GiB** | q **2.02 GiB** | **4.6 GB** |
+| `ditquant` matched-16 LDLQ before (`499d7fd`) | 45.7 s (30.7 / 14.9) | q 3.18 GiB | q 2.3 / 2.3 GiB | q 2.04 GiB | 5.2 GB |
+| **`ditquant` matched-16 LDLQ after** (`499d7fd`) | **51.9 s** (39.4 / **12.45**) | q **2.46 GiB** (-22.6%) | q **1.5 / 1.6 GiB** | q **1.95 GiB** | **4.6 GB** |
+| **`ditquant` matched-16 GPTQ after** (`499d7fd`) | **52.9 s** (39.4 / **13.44**) | q **2.46 GiB** (-24.1%) | q **1.5 / 1.6 GiB** | q **2.02 GiB** | **4.6 GB** |
 
 #### Quality: T1 Weight NMSE (280 layers) & T2 32-Sample Eval (`anima-eval32.json`, `--pixels final`)
 
@@ -426,7 +426,7 @@ residual verification simultaneously **improved quality and reduced time, VRAM, 
 
 Post-fix `ditquant_ldlq_m16_p0p1` beats `fitq_matched16` across all T1 NMSE stats (mean/median/max)
 and ties statistically on 32-sample T2 quality (SNR 17/32 +0.15 dB, PSNR 16/32 +0.05 dB, MS-SSIM
-17/32) while running **4.1× faster in Phase 1** (12.45 s vs 50.7 s) and **6.4× faster end-to-end**.
+17/32) while running **4.1× faster during quantization** (12.45 s vs 50.7 s) and **6.4× faster end-to-end**.
 Default FP16 bundles (`2.3 GB`, `4.58 GiB` host RAM) match FP32 bundles within 0.02 dB final SNR.
 
 ### P2-a (W4A8 On-the-Fly FP8 `s_rel`) & P2-b-1 (Target-Shifted GPTAQ) Validation (2026-12-22)

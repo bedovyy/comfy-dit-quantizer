@@ -187,8 +187,11 @@ function resolveLayer(layer, plan) {
     return { policy: chosen, reason: null, ruleIdx };
   }
   // Structural defaults (`selection.quantizable`)
-  if (rej === "not-in-indexed-block" && !named.length) {
-    return { policy: "excluded", reason: rej, ruleIdx };
+  if (rej === "not-in-indexed-block") {
+    if (!named.length) return { policy: "excluded", reason: rej, ruleIdx };
+    if (layer.t && layer.t.length && !overridesDeny(layer.t, named)) {
+      return { policy: "excluded", reason: "denylist", ruleIdx };
+    }
   }
   if (rej === "denylist" && (!named.length || !overridesDeny(layer.t, named))) {
     return { policy: "excluded", reason: rej, ruleIdx };

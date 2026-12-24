@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tile images of a T2 comparison run into a compact visual review sheet.
+"""Tile images of a comparison run into a compact visual review sheet.
 
 Rows are samples, columns are models, so single-prompt failures jump out instead
 of being averaged away.
@@ -44,7 +44,7 @@ def safe(name: str) -> str:
 def resolve_run(args) -> tuple[Path, Path]:
     """Find the results JSON and the images, in either layout this repo writes.
 
-    A manual run leaves `<dir>/results.json` and `<dir>/images/`; the WebUI's T2
+    A manual run leaves `<dir>/results.json` and `<dir>/images/`; the WebUI
     leaves `<prefix>.json` and `<prefix>.images/` beside each other. --json and
     --images win over both.
     """

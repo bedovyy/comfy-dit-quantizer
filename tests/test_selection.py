@@ -99,6 +99,24 @@ def test_the_denylist_needs_the_rule_to_name_the_word(patterns, allowed):
 def test_deny_tokens_reports_every_word_that_fired():
     assert deny_tokens(DENIED) == {"adaln", "modulation"}
     assert deny_tokens("blocks.0.attn.q_norm") == {"norm"}
+    # `text_embedder` must match `embedder`, not `t_emb` inside `tex[t_emb]edder`.
+    assert deny_tokens("text_embedder.proj") == {"embedder"}
+    assert deny_tokens("video_embedder.proj") == {"embedder"}
+    assert deny_tokens("video_head_modulation.1") == {"head", "modulation"}
+
+
+@pytest.mark.parametrize(
+    "layer, patterns, expected",
+    [
+        ("text_embedder.proj", ("o",), "denylist"),
+        ("video_embedder.proj", ("o",), "denylist"),
+        ("video_head_modulation.1", ("o",), "denylist"),
+        ("text_embedder.proj", ("embedder",), None),
+        ("video_head_modulation.1", ("modulation",), None),
+    ],
+)
+def test_top_level_denied_layers_require_naming_the_deny_token(layer, patterns, expected):
+    assert quantizable(_K16(), None, layer, (1024, 1024), patterns) == expected
 
 
 def test_a_named_denied_layer_is_warned_about(capsys):

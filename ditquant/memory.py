@@ -479,10 +479,10 @@ def estimate_memory(
                 # NativeCapture keeps native dtype (2 B for BF16/FP16, 4 B for FP32).
                 elem_bytes = 4 if has_fp32_cal else 2
                 cap_est = int(per_block) * steps * tokens * elem_bytes * max(group_k.values(), default=0)
-                cap = int(float(cal.get("max_gb", 8)) * GIB)
+                cap = int(float(cal.get("max_ram_gb", 8)) * GIB)
                 ram += min(cap, cap_est)
                 notes.append(
-                    f"gptaq native capture ~{cap_est / GIB:.1f} GiB, capped at max_gb "
+                    f"gptaq native capture ~{cap_est / GIB:.1f} GiB, capped at max_ram_gb "
                     f"{cap / GIB:.1f} GiB"
                 )
         notes.append(f"{len(group_sum)} block group(s), largest sum k^2 = {max_group}")
@@ -595,7 +595,7 @@ def check_memory(est: MemoryEstimate, hw: HardwareMem, threshold: float = 0.90) 
         out.append(
             f"estimated RAM ~{est.ram_est / GIB:.1f} GiB > {pct}% of available RAM "
             f"({hw.ram_avail / GIB:.1f} GiB): use --hessian-dtype fp16, lower "
-            "calibration.sequential.per_block, or adjust calibration.max_gb"
+            "calibration.sequential.per_block, or adjust calibration.max_ram_gb"
         )
     return out
 

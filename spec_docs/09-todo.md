@@ -70,7 +70,7 @@ rather than at the repo root so the decisions and the work left are read togethe
       GPU; upgraded `compare_latents.py` with tail stability (`snr_p10`, `snr_min`, `var_ratio`,
       `px_lpips_max`, `px_dists_max`, `px_ms_ssim_min`) and paired head-to-head prompt win-rates
       (`compute_pairwise`), plus `mean_w_err`/`max_w_err` in `ditquant/metrics.py` summary.
-- [x] Phase 3 streaming I/O, cold page eviction, and sequential-mode memory optimizations
+- [x] Streaming I/O, cold page eviction, and sequential-mode memory optimizations (`40eef68`)
       (`streaming.py`, `checkpoint.py`, `source.py`, `hessian.py`, `hooks.py`, `sequential.py`, `comfy_env.py`, `pipeline.py`):
       `StreamingSafetensorsWriter` (pre-reserved padded header, bounded background writer thread,
       atomic rename, overflow rewrite fallback) eliminates output-checkpoint RAM buffering;
@@ -83,7 +83,7 @@ rather than at the repo root so the decisions and the work left are read togethe
       bit-exact `dXXT`); sequential mode extracted to `sequential.py`, uses `finish_packed("fp32")`
       + GPU unpack, and enables DynamicVRAM safely via `comfy_env.install_quantized_weight`
       (with automatic capability fallback and `DITQUANT_DISABLE_DYNAMIC_VRAM=1` escape hatch).
-- [x] Phase 2 Triton & calibration-memory optimizations (`kernels/`, `dedup.py`):
+- [x] Triton packed SYRK, shared-input dedup, & fused PTQ block kernels (`c2942f2`, `kernels/`, `dedup.py`):
       packed lower-triangle SYRK (`~2×K²` VRAM, zero BF16->FP32 activation cast,
       IEEE FP32 preserved for FP32 layers under `compute_dtype=auto/fp32`);
       Copy-on-Divergence shared-input Hessian deduplication (Q/K/V, gate/up);
@@ -92,7 +92,7 @@ rather than at the repo root so the decisions and the work left are read togethe
       host RAM spikes and CPU int64 `_lower_index` cache on GPU); fused Triton
       block kernels for GPTQ, LDLQ, and GPTAQ across all built-in formats
       (including `actorder`) with automatic PyTorch fallback.
-- [x] Phase 1 speed/memory optimizations (targeting ≥16 GB VRAM / 32 GB RAM):
+- [x] Speed/memory optimization pass (`499d7fd`, targeting ≥16 GB VRAM / 32 GB RAM):
       pre-torch `backend:cudaMallocAsync` (`ditquant/cuda_env.py`), full
       ComfyUI/aimdo cleanup in `ComfyEnv.unload()`/`__exit__()` and
       `torch.inference_mode()`; `compare_latents` GPU pixel metrics fix,

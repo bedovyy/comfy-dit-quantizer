@@ -1,6 +1,6 @@
 # Third-party checkpoints, measured
 
-> **Historical study (pre-optimization `≤ 13063fc`).** Measured prior to Phases 1–3 build/eval optimizations and the 2026-12-22 multi-metric `compare_latents.py` upgrade (`benchmarks.md`).
+> **Historical study (pre-optimization `≤ 13063fc`).** Measured prior to optimization passes `499d7fd`–`40eef68` and the 2026-12-22 multi-metric `compare_latents.py` upgrade (`benchmarks.md`).
 
 Three int8 checkpoints in `/ai/ditquant/others`, built by someone else, compared
 against our pipeline on the same bases. The point was to find out whether our

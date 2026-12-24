@@ -279,7 +279,7 @@ calibration:
     type: qwen_image
   vae:
     path: qwen_image_vae.safetensors
-  prompts: prompts/anima-base-64.txt
+  prompts: prompts/danbooru-64.txt
   cfg: 5.0
   steps: 30
   resolution: 1024

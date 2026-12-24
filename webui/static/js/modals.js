@@ -52,15 +52,37 @@ export function confirmOverwrite(dstInfo) {
     const mb = dstInfo.size_bytes ? (dstInfo.size_bytes / (1024 * 1024)) : 0;
     const szStr = mb >= 1024 ? `${(mb / 1024).toFixed(2)} GiB` : `${mb.toFixed(1)} MiB`;
     const meta = [dstInfo.size_bytes ? `Size: ${szStr}` : "", dstInfo.mtime ? `Modified: ${dstInfo.mtime}` : ""].filter(Boolean).join(" · ");
-    $("owMessage").innerHTML = `<strong>Warning:</strong> The destination checkpoint already exists on disk. Continuing will overwrite it permanently.${meta ? `<div class="modal-note mono">${esc(meta)}</div>` : ""}`;
+    $("owMessage").innerHTML = `<strong>Warning:</strong> The destination checkpoint already exists on disk. Overwriting will replace it permanently.${meta ? `<div class="modal-note mono">${esc(meta)}</div>` : ""}`;
     $("owPath").textContent = dstInfo.path || dstInfo.normalized || "";
+
+    const renBtn = $("owRename");
+    const renInfo = $("owRenameInfo");
+    const renNorm = dstInfo.rename_normalized || "";
+    const renSuf = dstInfo.rename_suffix || "";
+    if (renNorm) {
+      renBtn.classList.remove("hidden");
+      renBtn.textContent = renSuf ? `Rename to …${renSuf} & Run` : "Rename & Run";
+      renBtn.title = dstInfo.rename_path || renNorm;
+      const shortName = renNorm.split("/").pop() || renNorm;
+      renInfo.classList.remove("hidden");
+      renInfo.innerHTML = `<strong>Rename &amp; Run</strong> saves as <span class="mono" title="${esc(dstInfo.rename_path || renNorm)}">${esc(shortName)}</span>`;
+    } else {
+      renBtn.classList.add("hidden");
+      renInfo.classList.add("hidden");
+      renInfo.innerHTML = "";
+    }
     $("overwriteModal").classList.add("open");
   });
 }
 
-export function closeOverwriteModal(result) {
+export function closeOverwriteModal(choice) {
   $("overwriteModal").classList.remove("open");
-  if (_owResolve) { const fn = _owResolve; _owResolve = null; fn(Boolean(result)); }
+  if (_owResolve) {
+    const fn = _owResolve;
+    _owResolve = null;
+    const normalized = choice === true ? "overwrite" : (choice === false || !choice ? "cancel" : String(choice));
+    fn(normalized);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +264,7 @@ export async function refreshHessianModal() {
     $("hessSummaryPill").textContent = `${data.count || 0} file${data.count === 1 ? "" : "s"} · ${fmtBytes(data.total_bytes)}`;
     renderHessianList();
     await hooks.refreshHessiansBadge(data);
-    hooks.checkHessianCache();
+    await hooks.checkHessianCache({ immediate: true });
   } catch (err) {
     showErrorModal({ title: "Failed to read Hessian cache", errors: [err.message] });
   }
@@ -403,10 +425,11 @@ export function initModals() {
   }
 
   // Overwrite modal
-  $("owCancel").addEventListener("click", () => closeOverwriteModal(false));
-  $("owCloseX").addEventListener("click", () => closeOverwriteModal(false));
-  $("owConfirm").addEventListener("click", () => closeOverwriteModal(true));
-  $("overwriteModal").addEventListener("click", (e) => { if (e.target === $("overwriteModal")) closeOverwriteModal(false); });
+  $("owCancel").addEventListener("click", () => closeOverwriteModal("cancel"));
+  $("owCloseX").addEventListener("click", () => closeOverwriteModal("cancel"));
+  $("owRename").addEventListener("click", () => closeOverwriteModal("rename"));
+  $("owConfirm").addEventListener("click", () => closeOverwriteModal("overwrite"));
+  $("overwriteModal").addEventListener("click", (e) => { if (e.target === $("overwriteModal")) closeOverwriteModal("cancel"); });
 
   // Delete runs modal
   $("delRunCancel").addEventListener("click", () => closeDeleteRunModal(false));
@@ -441,6 +464,8 @@ export function initModals() {
     const names = [..._hessChecked];
     if (!names.length) return;
     if (!window.confirm(`Permanently delete ${names.length} Hessian bundle(s)?`)) return;
+    $("hessDeleteSel").disabled = true;
+    $("hessClearAll").disabled = true;
     try {
       const res = await api.deleteHessians({ names });
       if (res.errors && res.errors.length) {
@@ -449,11 +474,14 @@ export function initModals() {
       await refreshHessianModal();
     } catch (err) {
       showErrorModal({ title: "Delete Hessian bundles failed", errors: [err.message] });
+      updateHessianActionButtons();
     }
   });
   $("hessClearAll").addEventListener("click", async () => {
     if (!_hessFiles.length) return;
     if (!window.confirm(`Clear ALL ${_hessFiles.length} Hessian bundle(s) from cache?`)) return;
+    $("hessDeleteSel").disabled = true;
+    $("hessClearAll").disabled = true;
     try {
       const res = await api.deleteHessians({ all: true });
       if (res.errors && res.errors.length) {
@@ -462,6 +490,7 @@ export function initModals() {
       await refreshHessianModal();
     } catch (err) {
       showErrorModal({ title: "Clear Hessian cache failed", errors: [err.message] });
+      updateHessianActionButtons();
     }
   });
 
@@ -518,7 +547,7 @@ export function initModals() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       closeErrorModal();
-      closeOverwriteModal(false);
+      closeOverwriteModal("cancel");
       closeDeleteRunModal(false);
       closeUnsavedModal("cancel");
       closeHessianModal();

@@ -1,25 +1,48 @@
-# spec_docs index
+# spec_docs Index
 
-Design notes and measurements. The status column says what to trust as current.
+Internal design decisions, low-level architecture specs, benchmark archives, and historical studies. For user-facing guides, see [../docs/README.md](../docs/README.md).
 
-| file | status | what it is |
-|---|---|---|
-| `01-decisions.md` | active | settled decisions; takes precedence over the code |
-| `02-architecture.md` | active | module map, QuantType contract, format matrix |
-| `03-config.md` | active | why the config looks the way it does |
-| `04-ptq.md` | active + studies | Hessian calibration and the algorithm measurements |
-| `05-paper-deltas.md` | active | where we differ from the papers, and why |
-| `05-testing.md` | active | verification procedure and pitfalls |
-| `06-mixed-plan.md` | study | mixed-precision analysis and plan |
-| `07-w4a8-why-ptq-loses.md` | study | why GPTQ lost at 4-bit; the Hessian-factor bug |
-| `08-format-algorithm-matrix.md` | active | format x algorithm coverage, options, matrix results |
-| `09-todo.md` | active | done / dropped / open |
-| `10-calibration-sensitivity.md` | study | prompts, steps, cfg |
-| `11-gptq-hessian-factor.md` | study | the factor bug and the carry measurement |
-| `12-third-party-comparison.md` | study | three third-party int8 checkpoints |
-| `13-mixed-speed-gate.md` | study | 4-bit activations speed gate |
-| `14-keep-list.md` | study | automated keep list |
-| `15-stage-inference.md` | active | gptaq dependency-stage inference |
-| `benchmarks.md`, `benchmarks/configs/` | active + studies | configs and results behind the quoted numbers (incl. 2026-12-22 Phase 1–3 A/B) |
+## 1. Architecture & Decisions (active)
 
-"study" files (`06`, `07`, `10`–`14`, plus pre-2026-12-22 sections of `04-ptq.md` and `benchmarks.md`) are historical records measured on pre-optimization commits (`≤ 13063fc`) before Phases 1–3 (`499d7fd` → `c2942f2` → `40eef68` + `malloc_graph`/VBAR fixes); their build timings, memory footprints and single-metric SNR tables are kept intact as provenance and are not retroactively rewritten. "active" files describe the current tree and are kept in sync with it. `05-paper-deltas.md` and `05-testing.md` both use the number 05; the numbers stay as they are so existing links keep working.
+| File | Description |
+|---|---|
+| `01-decisions.md` | Settled design decisions (takes precedence over code) |
+| `02-architecture.md` | Module map, `QuantType` contract, format matrix, error policy |
+| `03-config.md` | Design rationale behind the config schema |
+| `09-todo.md` | Completed, dropped, and open engineering items |
+
+## 2. PTQ, Formats & Testing Specs (active)
+
+| File | Description |
+|---|---|
+| `04-ptq.md` | Hessian calibration flow and algorithm details (pre-2026-12-22 measurement tables are historical) |
+| `05-paper-deltas.md` | Where implementations differ from the source papers, and why |
+| `05-testing.md` | Verification procedure and known pitfalls |
+| `08-format-algorithm-matrix.md` | Format × algorithm coverage, options, and matrix verification |
+| `15-stage-inference.md` | `gptaq` dependency-stage inference rules |
+
+## 3. Benchmarks
+
+| Path | Description |
+|---|---|
+| `benchmarks.md` | Reproducible speed, memory, and multi-metric quality tables (tagged by commit) |
+| `benchmarks/configs/` | Archived configs used to produce the benchmark tables |
+| `benchmarks/data/` | Archived calibration/eval data manifest |
+| `benchmarks/results/` | Raw JSON evaluation outputs |
+| `benchmarks/tools/` | Archived benchmark runner scripts |
+
+## 4. Historical Studies (archived provenance)
+
+Measured prior to the optimization passes (`499d7fd` → `c2942f2` → `40eef68`, plus `malloc_graph`/VBAR fixes); retained for design provenance and not retroactively rewritten.
+
+| File | Description |
+|---|---|
+| `06-mixed-plan.md` | Early mixed-precision analysis (superseded by `13-mixed-speed-gate.md`) |
+| `07-w4a8-why-ptq-loses.md` | Root-cause analysis of early 4-bit GPTQ regression |
+| `10-calibration-sensitivity.md` | Prompt set, step count, and CFG sensitivity sweep |
+| `11-gptq-hessian-factor.md` | Hessian factor derivation and carry measurement |
+| `12-third-party-comparison.md` | Early comparison against third-party INT8 checkpoints |
+| `13-mixed-speed-gate.md` | 4-bit activation speed gate (why automatic mixed precision was dropped) |
+| `14-keep-list.md` | Automated keep-list vs hand-curated `adaln_modulation` exemption |
+
+*Note: `05-paper-deltas.md` and `05-testing.md` intentionally share prefix `05` to preserve existing links.*

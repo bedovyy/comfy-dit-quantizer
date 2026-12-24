@@ -1,0 +1,12 @@
+scale: amax
+rules:
+- match:
+  - ''
+  policy: int8_tensorwise
+algorithm: ldlq
+calibration:
+  clip:
+    path: qwen3.5_9b_bf16.safetensors
+    type: moss_image
+  vae:
+    path: flux2-vae.safetensors

@@ -5,11 +5,8 @@ rules:
 calibration:
   mode: global
   cfg: 1.0
-  clip:
-    path: qwen_3_06b_base.safetensors
-    type: qwen_image
   steps: 4
   resolution: 1024
-  max_gb: 16
+  max_ram_gb: 16
   ptq:
     actorder: true

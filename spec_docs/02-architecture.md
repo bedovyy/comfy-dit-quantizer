@@ -3,8 +3,9 @@
 ## Modules
 
 ```
-quantize.py            entry point (repo root, backward compatible)
+main.py                 unified CLI entry point (repo root)
 ditquant/
+  __main__.py          subcommand dispatcher (`main.py <command>`)
   cli.py               argparse → config → pipeline (--help works without torch)
   cuda_env.py          pre-torch `backend:cudaMallocAsync` configuration (torch-free)
   catalog.py           policy/algorithm/scale/dtype names only (torch-free)
@@ -21,7 +22,9 @@ ditquant/
   sample_input.py      load_prompts(); reference images for editing models go here too
   selection.py         structural rules: block membership, denylist, shape gate
   memory.py            VRAM/RAM estimate, warnings, peak tracker (torch-free import)
-  data/prompts.txt     64 default calibration prompts
+prompts/default-64.txt 64 default calibration prompts (plus danbooru/illustration/photo/sdxl-short)
+samples/               model-agnostic evaluation sample presets (`*.json`)
+ditquant/
   architectures/       anima.yaml: per-block dependency stage order (gptaq)
   scale/__init__.py    amax | percentile | mse (scalar/rowwise; 25-point 0.40..1.00 grid, optional 1-D D_jj or 2-D H weighting)
   quant_type/
@@ -44,13 +47,16 @@ ditquant/
     stages.py          gptaq dependency-stage inference (arch yaml or probe)
     progress.py        progress lines / tqdm bars
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
-webui/bridge.py        single CLI adapter boundary (dynamic schema, config inspect, argv builders, PROGRESS normalizer, T2 runs/images)
-webui/server.py        thin stdlib HTTP + SSE transport delegating to bridge.py
-webui/index.html       minimal UI shell (links static assets)
-webui/static/          api.js (HTTP/SSE client), style.css (dark/light theme tokens), app.js (contextual forms, telemetry, A/B split/diff viewer)
+webui/bridge.py        thin facade re-exporting `webui/services/*` (single CLI boundary)
+webui/services/        env.py, config_cli.py, runs.py, inspect.py
+webui/jobs.py          reconnectable background JobManager + SSE event ring buffer
+webui/server.py        thin stdlib HTTP + SSE transport delegating to bridge.py & jobs.py
+webui/index.html       UI shell (links static assets)
+webui/static/          api.js, style.css, js/{main,state,modals,jobs,quantize,layers,compare,results,ab_viewer}.js
 tools/_pixel_metrics.py    shared persistent GPU pixel metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS + ref feature cache) & AsyncPngWriter
-tools/compare_weights.py   T1: GPU weight/Hessian-space NMSE (cold I/O, canonical H reuse, AWQ pre_quant_scale aware)
-tools/compare_latents.py   T2: latent + GPU pixel fidelity (SNR/p10/min, var_ratio, LPIPS/patch_lp/DISTS/MS-SSIM tails, paired win-rates)
+tools/compare_cache.py     shared content-addressed compare latent/PNG cache + refcount cleanup
+tools/compare_weights.py   GPU weight/Hessian-space NMSE (cold I/O, canonical H reuse, AWQ pre_quant_scale aware)
+tools/compare_latents.py   latent + GPU pixel fidelity (SNR/p10/min, var_ratio, LPIPS/patch_lp/DISTS/MS-SSIM tails, paired win-rates)
 tools/compare_images.py    offline GPU image scoring on `--images` PNGs (threaded prefetch + ref feature cache)
 tools/contact_sheet.py     visual triage grid (`--worst N`, metric overlays, `--diff` 5x residual heatmap)
 tools/time_inference.py    median-of-N inference time
@@ -149,4 +155,4 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 
 1. Write `ditquant/quant_type/mxfp4.py`: `@register class MXFP4(QuantType)` + `name`, `comfy_format`, `scales`, `algorithms`, `option_types`, `quantize`, `comfy_conf`, `load` (and `freeze`/`quantize_block`/`grid_step` if it joins the algorithm axis)
 2. Add the name to `ditquant/catalog.py` (`POLICIES`; the CLI help is torch-free and reads only that list). A rule in `configs/` is optional.
-3. Verify with synthetic tensors via `python quantize.py <cfg> --test` → `tools/check_matrix.py --type <name>` → loading via `tools/check_comfy_load.py`
+3. Verify with synthetic tensors via `python main.py quantize <cfg> --test` → `python main.py profile` / `tools/check_matrix.py --type <name>` → loading via `python main.py check-load`

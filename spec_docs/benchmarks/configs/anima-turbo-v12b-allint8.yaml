@@ -15,7 +15,7 @@ calibration:
   prompts: /ai/ditquant/prompts/anima-calib.txt
   steps: 8
   resolution: 1024
-  max_gb: 16
+  max_ram_gb: 16
   ptq:
     actorder: false
   global:

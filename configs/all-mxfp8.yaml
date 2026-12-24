@@ -1,3 +1,2 @@
-scope: [""]
 rules:
   - {match: [""], policy: "mxfp8"}

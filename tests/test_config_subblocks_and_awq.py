@@ -331,3 +331,31 @@ def test_awq_search_and_quantize_with_pre_quant_scale_improves_outlier_layer(tmp
             deq_restored.dtype
         )
         assert torch.allclose(deq_restored.float(), deq_expected.float(), rtol=1e-3, atol=1e-3)
+
+
+def test_cli_clip_and_clip_type_overrides(capsys):
+    import json
+    from ditquant import cli
+
+    rc = cli.main([
+        "configs/all-mxfp8-ldlq.yaml",
+        "--clip", "qwen_3_4b.safetensors",
+        "--clip-type", "flux2",
+        "--validate-only",
+    ])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["ok"] is True
+    assert out["config"]["calibration"]["clip"] == {
+        "path": "qwen_3_4b.safetensors",
+        "type": "flux2",
+    }
+
+    # Passing --clip-type without --clip on a config that omits clip.path must fail cleanly
+    rc2 = cli.main([
+        "configs/all-mxfp8-ldlq.yaml",
+        "--clip-type", "flux2",
+        "--validate-only",
+    ])
+    out2 = json.loads(capsys.readouterr().out)
+    assert rc2 == 2 and out2["ok"] is False
+    assert any("clip" in e.lower() for e in out2["errors"])

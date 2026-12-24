@@ -564,6 +564,191 @@ def validate_plan(
             raise ConfigError(str(exc)) from None
 
 
+def _prepare_global_calibration(
+    cfg: Config,
+    src: str,
+    *,
+    hessian_dir: str | None,
+    hessian_dtype: str | None,
+    groups: int | None,
+    calibrate_only: bool,
+    quiet: bool,
+) -> tuple[Any, set[str], set[str], bool]:
+    """Load, verify, or collect global Hessian bundle (+ overlay) for *src*."""
+    from .ptq.calibration import (
+        bundle_identity,
+        bundle_path,
+        calibrate,
+        calibrate_extras,
+        overlay_identity,
+        prepare_bundle,
+        split_targets,
+        verify_bundle,
+    )
+    from .ptq.hessian import Overlay, load_bundle
+
+    nonlinear: set[str] = set()
+    unseen: set[str] = set()
+    base_shapes, extras = split_targets(cfg, src)
+    if not base_shapes and not extras:
+        if calibrate_only:
+            raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")
+        return {}, nonlinear, unseen, False
+    if calibrate_only and not hessian_dir:
+        raise ConfigError(
+            "--calibrate-only writes a bundle: set calibration.global.hessian_dir "
+            "or pass --hessian-dir DIR"
+        )
+    identity = bundle_identity(cfg, src) if base_shapes else None
+    extra = overlay_identity(cfg, src, identity=identity) if extras else None
+
+    import shutil
+    import tempfile
+
+    tmp = None
+    if hessian_dir:
+        base_path = bundle_path(hessian_dir, identity) if identity else None
+        extra_path = bundle_path(hessian_dir, extra) if extra is not None else None
+    else:
+        tmp = tempfile.mkdtemp(prefix="ditquant-h-")
+        base_path = Path(tmp) / "bundle.safetensors" if identity else None
+        extra_path = Path(tmp) / "extras.safetensors" if extra is not None else None
+
+    try:
+        base = None
+        if base_path is not None and identity is not None:
+            if hessian_dir:
+                base_path = prepare_bundle(
+                    cfg, src, identity, hessian_dir, quiet=quiet,
+                    dtype=hessian_dtype, groups=groups,
+                )
+            elif not base_path.is_file():
+                log(f"calibrating -> {base_path}", quiet)
+                calibrate(cfg, src, base_path, quiet=quiet, dtype=hessian_dtype,
+                          groups=groups, identity=identity)
+            base = load_bundle(base_path)
+            verify_bundle(base.meta, identity, quiet=quiet)
+        overlay = None
+        if extra_path is not None and extra is not None:
+            if hessian_dir:
+                extra_path = prepare_bundle(
+                    cfg, src, extra, hessian_dir, quiet=quiet,
+                    dtype=hessian_dtype, groups=groups, extra=True,
+                )
+            elif not extra_path.is_file():
+                log(f"calibrating extras -> {extra_path}", quiet)
+                calibrate_extras(cfg, src, extra_path, quiet=quiet,
+                                 dtype=hessian_dtype, groups=groups, identity=extra)
+            overlay = load_bundle(extra_path)
+            verify_bundle(overlay.meta, extra, quiet=quiet)
+        if calibrate_only:
+            return None, nonlinear, unseen, True
+        if base is not None:
+            hess: Any = Overlay(base, overlay)
+        elif overlay is not None:
+            hess = overlay
+        else:
+            raise ConfigError(
+                "a calibrated algorithm (gptq, ldlq, gptaq) is in use but no "
+                "Hessian was produced: check the calibration block"
+            )
+        if base is not None:
+            nonlinear.update(base.meta.get("nonlinear") or [])
+            unseen.update(base.meta.get("unseen") or [])
+        if overlay is not None:
+            nonlinear.update(overlay.meta.get("nonlinear") or [])
+            unseen.update(overlay.meta.get("unseen") or [])
+        loaded = [
+            p.name
+            for p, bundle in ((base_path, base), (extra_path, overlay))
+            if p is not None and bundle is not None
+        ]
+        log(f"hessians: {len(hess)} layers from {' + '.join(loaded)}", quiet)
+        return hess, nonlinear, unseen, False
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _calibrate_activation_options(
+    cfg: Config,
+    src: str,
+    plan: Plan,
+    cal: dict[str, Any],
+    hess: Any,
+    nonlinear: set[str],
+    unseen: set[str],
+    quiet: bool,
+) -> tuple[dict[str, Any], dict[str, float]]:
+    """Collect optional AWQ-Lite stats and static `input_scale` activation amax."""
+    awq_targets: dict[str, tuple[int, ...]] = {}
+    in_targets: dict[str, tuple[int, ...]] = {}
+    with Source(src) as s_scan:
+        for key in s_scan.weights():
+            if not key.endswith(".weight"):
+                continue
+            layer = key[: -len(".weight")]
+            if layer in nonlinear or layer in unseen:
+                continue
+            qtype, ctx, named = plan.resolve(layer)
+            if qtype is None or ctx is None:
+                continue
+            want_awq = qtype.uses_awq(ctx)
+            want_in = qtype.input_scale_multiplier(ctx) is not None
+            if not want_awq and not want_in:
+                continue
+            shape = tuple(s_scan.shape(key))
+            if quantizable(qtype, ctx, layer, shape, named) is None:
+                if want_awq:
+                    awq_targets[layer] = shape
+                if want_in:
+                    in_targets[layer] = shape
+
+    awq_stats: dict[str, Any] = {}
+    input_amax_map: dict[str, float] = {}
+    if awq_targets:
+        from .ptq.calibration import calibrate_awq
+
+        log(
+            f"awq: calibrating activation stats for {len(awq_targets)} layer(s) "
+            f"(alpha_step={cal['awq']['alpha_step']:g})",
+            quiet,
+        )
+        awq_stats, _ = calibrate_awq(cfg, src, awq_targets, quiet=quiet)
+        for layer, st in awq_stats.items():
+            if layer in in_targets and st.act_amax_ch.numel():
+                input_amax_map[layer] = float(st.act_amax_ch.max().item())
+
+    if in_targets:
+        missing_in: dict[str, tuple[int, ...]] = {}
+        reused_bundle = 0
+        for layer, shape in in_targets.items():
+            if layer in input_amax_map:
+                continue
+            val = hess.input_amax(layer) if (hess and hasattr(hess, "input_amax")) else None
+            if val is not None:
+                input_amax_map[layer] = val
+                reused_bundle += 1
+            else:
+                missing_in[layer] = shape
+        if missing_in:
+            from .ptq.calibration import calibrate_input_amax
+
+            log(
+                f"input_scale: calibrating activation amax for {len(missing_in)} layer(s)",
+                quiet,
+            )
+            extra_amax, _ = calibrate_input_amax(cfg, src, missing_in, quiet=quiet)
+            input_amax_map.update(extra_amax)
+        elif reused_bundle:
+            log(
+                f"input_scale: reusing calibrated activation amax for {reused_bundle} "
+                "layer(s) from bundle",
+                quiet,
+            )
+    return awq_stats, input_amax_map
+
+
 def run(
     cfg: Config,
     srcs: list[str],
@@ -631,173 +816,27 @@ def run(
     nonlinear: set[str] = set()
     unseen: set[str] = set()
     if needs_hessian(cfg):
-        from .ptq.calibration import (
-            bundle_identity,
-            bundle_path,
-            calibrate,
-            calibrate_extras,
-            overlay_identity,
-            prepare_bundle,
-            split_targets,
-            verify_bundle,
+        hess, nonlinear, unseen, finished = _prepare_global_calibration(
+            cfg,
+            srcs[0],
+            hessian_dir=hessian_dir,
+            hessian_dtype=hessian_dtype,
+            groups=groups,
+            calibrate_only=calibrate_only,
+            quiet=quiet,
         )
-        from .ptq.hessian import Overlay, load_bundle
-
-        base_shapes, extras = split_targets(cfg, srcs[0])
-        if not base_shapes and not extras:
-            # Every rule that would calibrate is overridden to rtn or kept:
-            # nothing to measure, whatever the root algorithm says.
-            if calibrate_only:
-                raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")
-        else:
-            if calibrate_only and not hessian_dir:
-                raise ConfigError(
-                    "--calibrate-only writes a bundle: set calibration.global.hessian_dir "
-                    "or pass --hessian-dir DIR"
-                )
-            identity = bundle_identity(cfg, srcs[0]) if base_shapes else None
-            extra = overlay_identity(cfg, srcs[0], identity=identity) if extras else None
-
-            import shutil
-            import tempfile
-
-            tmp = None
-            if hessian_dir:
-                base_path = bundle_path(hessian_dir, identity) if identity else None
-                extra_path = bundle_path(hessian_dir, extra) if extra is not None else None
-            else:
-                tmp = tempfile.mkdtemp(prefix="ditquant-h-")
-                base_path = Path(tmp) / "bundle.safetensors" if identity else None
-                extra_path = Path(tmp) / "extras.safetensors" if extra is not None else None
-
-            try:
-                base = None
-                if base_path is not None and identity is not None:
-                    if hessian_dir:
-                        # Reuse what the directory holds: the exact bundle,
-                        # or the cumulative one extended with the missing
-                        # prompts (calibration.prepare_bundle).
-                        base_path = prepare_bundle(
-                            cfg, srcs[0], identity, hessian_dir, quiet=quiet,
-                            dtype=hessian_dtype, groups=groups,
-                        )
-                    elif not base_path.is_file():
-                        log(f"calibrating -> {base_path}", quiet)
-                        calibrate(cfg, srcs[0], base_path, quiet=quiet, dtype=hessian_dtype,
-                                  groups=groups, identity=identity)
-                    base = load_bundle(base_path)
-                    verify_bundle(base.meta, identity, quiet=quiet)
-                overlay = None
-                if extra_path is not None and extra is not None:
-                    if hessian_dir:
-                        extra_path = prepare_bundle(
-                            cfg, srcs[0], extra, hessian_dir, quiet=quiet,
-                            dtype=hessian_dtype, groups=groups, extra=True,
-                        )
-                    elif not extra_path.is_file():
-                        log(f"calibrating extras -> {extra_path}", quiet)
-                        calibrate_extras(cfg, srcs[0], extra_path, quiet=quiet,
-                                         dtype=hessian_dtype, groups=groups, identity=extra)
-                    overlay = load_bundle(extra_path)
-                    verify_bundle(overlay.meta, extra, quiet=quiet)
-                if calibrate_only:
-                    log(format_peak(_peak_dict(est, tracker.vram(), tracker.ram())), quiet)
-                    return 0
-                if base is not None:
-                    hess = Overlay(base, overlay)
-                elif overlay is not None:
-                    hess = overlay
-                else:
-                    raise ConfigError(
-                        "a calibrated algorithm (gptq, ldlq, gptaq) is in use but no "
-                        "Hessian was produced: check the calibration block"
-                    )
-                if base is not None:
-                    nonlinear.update(base.meta.get("nonlinear") or [])
-                    unseen.update(base.meta.get("unseen") or [])
-                if overlay is not None:
-                    nonlinear.update(overlay.meta.get("nonlinear") or [])
-                    unseen.update(overlay.meta.get("unseen") or [])
-                loaded = [
-                    p.name
-                    for p, bundle in ((base_path, base), (extra_path, overlay))
-                    if p is not None and bundle is not None
-                ]
-                log(f"hessians: {len(hess)} layers from {' + '.join(loaded)}", quiet)
-            finally:
-                if tmp:
-                    shutil.rmtree(tmp, ignore_errors=True)
+        if finished:
+            log(format_peak(_peak_dict(est, tracker.vram(), tracker.ram())), quiet)
+            return 0
     elif calibrate_only:
         raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")
 
     cal_peak = tracker.vram() if needs_hessian(cfg) else None
     tracker.reset()
 
-    awq_targets: dict[str, tuple[int, ...]] = {}
-    in_targets: dict[str, tuple[int, ...]] = {}
-    with Source(srcs[0]) as s_scan:
-        for key in s_scan.weights():
-            if not key.endswith(".weight"):
-                continue
-            layer = key[: -len(".weight")]
-            if layer in nonlinear or layer in unseen:
-                continue
-            qtype, ctx, named = plan.resolve(layer)
-            if qtype is None or ctx is None:
-                continue
-            want_awq = qtype.uses_awq(ctx)
-            want_in = qtype.input_scale_multiplier(ctx) is not None
-            if not want_awq and not want_in:
-                continue
-            shape = tuple(s_scan.shape(key))
-            if quantizable(qtype, ctx, layer, shape, named) is None:
-                if want_awq:
-                    awq_targets[layer] = shape
-                if want_in:
-                    in_targets[layer] = shape
-
-    awq_stats: dict[str, Any] = {}
-    input_amax_map: dict[str, float] = {}
-    if awq_targets:
-        from .ptq.calibration import calibrate_awq
-
-        log(
-            f"awq: calibrating activation stats for {len(awq_targets)} layer(s) "
-            f"(alpha_step={cal['awq']['alpha_step']:g})",
-            quiet,
-        )
-        awq_stats, _ = calibrate_awq(cfg, srcs[0], awq_targets, quiet=quiet)
-        for layer, st in awq_stats.items():
-            if layer in in_targets and st.act_amax_ch.numel():
-                input_amax_map[layer] = float(st.act_amax_ch.max().item())
-
-    if in_targets:
-        missing_in: dict[str, tuple[int, ...]] = {}
-        reused_bundle = 0
-        for layer, shape in in_targets.items():
-            if layer in input_amax_map:
-                continue
-            val = hess.input_amax(layer) if (hess and hasattr(hess, "input_amax")) else None
-            if val is not None:
-                input_amax_map[layer] = val
-                reused_bundle += 1
-            else:
-                missing_in[layer] = shape
-        if missing_in:
-            from .ptq.calibration import calibrate_input_amax
-
-            log(
-                f"input_scale: calibrating activation amax for {len(missing_in)} layer(s)",
-                quiet,
-            )
-            extra_amax, _ = calibrate_input_amax(cfg, srcs[0], missing_in, quiet=quiet)
-            input_amax_map.update(extra_amax)
-        elif reused_bundle:
-            log(
-                f"input_scale: reusing calibrated activation amax for {reused_bundle} "
-                "layer(s) from bundle",
-                quiet,
-            )
+    awq_stats, input_amax_map = _calibrate_activation_options(
+        cfg, srcs[0], plan, cal, hess, nonlinear, unseen, quiet
+    )
 
     total = _count_weights(srcs, requantize)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

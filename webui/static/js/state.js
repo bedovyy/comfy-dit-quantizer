@@ -86,7 +86,7 @@ export const hooks = {
   openHessianModal: async () => {},
   refreshCompareCacheBadge: async () => {},
   openCompareCacheModal: async () => {},
-  checkHessianCache: () => {},
+  checkHessianCache: async () => {},
 };
 
 // ---------------------------------------------------------------------------

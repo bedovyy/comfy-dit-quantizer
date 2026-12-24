@@ -264,7 +264,7 @@ def bundle_identity(cfg: Config, src: str, comfyui=None) -> dict:
     moves when the default rules in `selection` change), the text encoder
     (file and type), the sampling settings (`steps`, `resolution`, `cfg`,
     `seed`, `sampler`, `scheduler` and the `negative` prompt), and the
-    prompts. `damp`, `max_gb`
+    prompts. `damp`, `max_ram_gb`
     and `groups` are not in it -- they change how the numbers are used or how
     memory is spent, not the numbers -- so tuning them reuses the bundle
     instead of re-measuring.  The rules, the policy and the algorithm are not
@@ -634,7 +634,7 @@ def _collect(
     log = (lambda m: None) if quiet else _write
 
     sampling = inputs.sampling(cal)
-    max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
+    max_bytes = int(float(cal.get("max_ram_gb", 8)) * 2**30)
     if prompts is None:
         prompts = inputs.calibration_prompts(cal)
     log(

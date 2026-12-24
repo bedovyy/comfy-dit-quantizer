@@ -367,7 +367,7 @@ class NativeCapture:
                         f"({self.max_bytes / 2**30:.1f} GiB): it holds per_block x steps "
                         f"inputs for every unique activation in the block. Lower "
                         f"calibration.sequential.per_block (1 is the measured setting) "
-                        f"or raise calibration.max_gb."
+                        f"or raise calibration.max_ram_gb."
                     )
                 self.out[name].append(t)
                 try:
@@ -449,8 +449,8 @@ class HessianCollector:
         if self.device.type == "cpu" and host_total * factor > max_bytes:
             raise RuntimeError(
                 f"hessians need {host_total * factor / 2**30:.1f} GiB > limit "
-                f"{max_bytes / 2**30:.1f} GiB; raise calibration.max_gb or set "
-                "calibration.groups to split the passes"
+                f"{max_bytes / 2**30:.1f} GiB; raise calibration.max_ram_gb or set "
+                "calibration.global.groups to split the passes"
             )
 
         self._use_packed = (

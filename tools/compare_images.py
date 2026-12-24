@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Image-space metrics from a compare_latents --images directory, on GPU.
+"""Image-space metrics from a `main.py compare --images` directory, on GPU.
 
-Reads PNGs already written by `compare_latents.py --images` and scores every
+Reads PNGs already written by `main.py compare --images` and scores every
 model against the reference using the shared persistent GPU metric engine
 (`tools/_pixel_metrics.py`: PSNR, MS-SSIM, LPIPS, localized patch_lpips, DISTS)
 with reference-feature caching and threaded PNG prefetch.
@@ -70,7 +70,7 @@ def _parse_steps(at: str, available: list[int]) -> list[int]:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("images", help="directory written by compare_latents.py --images")
+    ap.add_argument("images", help="directory written by `main.py compare --images`")
     ap.add_argument("--ref", default="orig", help="reference model prefix (default: orig)")
     ap.add_argument(
         "--at",

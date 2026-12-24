@@ -1,0 +1,731 @@
+"""Config inspection, single-source CLI argv builders, and progress normalization."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+from .env import (
+    BridgeConfig,
+    CONFIG_EXTS,
+    _read_config_literals,
+    catalog_names,
+    count_prompts,
+    effective_hessians_dir,
+    effective_save_dir,
+    effective_compare_cache_dir,
+    get_schema,
+    resolve_config,
+    resolve_model_path,
+    resolve_prompt_file,
+    resolve_sample_spec,
+    resolve_under,
+    slug,
+)
+
+# ---------------------------------------------------------------------------
+# Lightweight config inspection (read-only UI hints; CLI stays authoritative)
+# ---------------------------------------------------------------------------
+def _parse_yaml_or_json(text: str, suffix: str = ".yaml") -> tuple[dict | None, str | None]:
+    if suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+            return (data if isinstance(data, dict) else {}), None
+        except json.JSONDecodeError as exc:
+            return None, f"JSON parse error: {exc}"
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text)
+        if data is None:
+            return {}, None
+        if not isinstance(data, dict):
+            return None, "Config root must be a YAML mapping"
+        return data, None
+    except ImportError:
+        try:
+            data = json.loads(text)
+            return (data if isinstance(data, dict) else {}), None
+        except json.JSONDecodeError:
+            return None, "PyYAML unavailable for live inspection (CLI Validate still works)"
+    except Exception as exc:
+        return None, f"YAML parse error: {exc}"
+
+
+def dump_config_text(raw: dict, fmt: str = "yaml") -> str:
+    """Serialize a structured config dict back to clean YAML or JSON."""
+    if str(fmt).lower() == "json":
+        return json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
+    try:
+        import yaml  # type: ignore
+
+        return yaml.safe_dump(raw, sort_keys=False, allow_unicode=True, default_flow_style=False)
+    except ImportError:
+        return json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
+
+
+def inspect_config_text(
+    repo_root: Path, text: str, suffix: str = ".yaml", *, config_path: Path | None = None
+) -> dict[str, Any]:
+    """Extract effective config metadata, defaults & fast schema warnings for UI."""
+    schema = get_schema(repo_root)
+    lits = _read_config_literals(repo_root)
+    defaults = schema["calibration_defaults"]
+    raw, err = _parse_yaml_or_json(text, suffix)
+    if err is not None or raw is None:
+        return {"ok": False, "parse_error": err or "unable to parse config", "schema_errors": []}
+
+    schema_errors: list[str] = []
+    top_allowed = set(lits.get("TOP_KEYS") or ())
+    if top_allowed:
+        extra_top = sorted(set(raw.keys()) - top_allowed)
+        if extra_top:
+            schema_errors.append(f"config: unknown key(s) {extra_top}")
+
+    cal_allowed = set(lits.get("CALIBRATION_KEYS") or ())
+    subblocks = lits.get("SUBBLOCK_KEYS") or {}
+    awq_allowed = set(lits.get("AWQ_KEYS") or ())
+    rule_allowed = set(lits.get("RULE_KEYS") or ())
+    known_policies = set(schema["catalog"].get("policies") or ()) | set(lits.get("DEFAULT") or ("keep", "error"))
+
+    algo = str(raw.get("algorithm") or "rtn")
+    scale = str(raw.get("scale") or "amax")
+    rules = raw.get("rules") if isinstance(raw.get("rules"), list) else []
+
+    policies: list[str] = []
+    rule_algos: set[str] = {algo}
+    rule_only_algos: set[str] = set()
+    uses_awq = False
+    uses_input_scale = False
+    for idx, r in enumerate(rules):
+        if not isinstance(r, dict):
+            schema_errors.append(f"rules[{idx}]: expected a mapping")
+            continue
+        if rule_allowed:
+            extra_r = sorted(set(r.keys()) - rule_allowed)
+            if extra_r:
+                schema_errors.append(f"rules[{idx}]: unknown key(s) {extra_r}")
+        r_regex = bool(r.get("regex", raw.get("regex", False)))
+        raw_match = r.get("match")
+        if isinstance(raw_match, list):
+            for pat in raw_match:
+                if not isinstance(pat, str):
+                    continue
+                is_slash = len(pat) >= 3 and pat.startswith("/") and pat.endswith("/")
+                if r_regex or is_slash:
+                    body = pat if r_regex else pat[1:-1]
+                    try:
+                        re.compile(body)
+                    except re.error as exc:
+                        schema_errors.append(f"rules[{idx}].match: bad regex {pat!r}: {exc}")
+        pol = r.get("policy")
+        if isinstance(pol, str):
+            if known_policies and pol not in known_policies:
+                schema_errors.append(f"rules[{idx}]: unknown policy {pol!r}")
+            if pol not in ("keep", "error") and pol not in policies:
+                policies.append(pol)
+        if isinstance(r.get("algorithm"), str) and r["algorithm"]:
+            rule_algos.add(r["algorithm"])
+            rule_only_algos.add(r["algorithm"])
+        opts = r.get("options")
+        if isinstance(opts, dict):
+            if opts.get("awq"):
+                uses_awq = True
+            if opts.get("input_scale") not in (None, False):
+                uses_input_scale = True
+
+    cal_raw = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else {}
+    if cal_allowed:
+        extra_cal = sorted(set(cal_raw.keys()) - cal_allowed)
+        if extra_cal:
+            schema_errors.append(f"calibration: unknown key(s) {extra_cal} (move mode/ptq keys under sub-blocks)")
+    for sb_name, sb_keys in subblocks.items():
+        sb_val = cal_raw.get(sb_name)
+        if isinstance(sb_val, dict):
+            extra_sb = sorted(set(sb_val.keys()) - set(sb_keys))
+            if extra_sb:
+                schema_errors.append(f"calibration.{sb_name}: unknown key(s) {extra_sb}")
+    if isinstance(cal_raw.get("awq"), dict) and awq_allowed:
+        extra_awq = sorted(set(cal_raw["awq"].keys()) - awq_allowed)
+        if extra_awq:
+            schema_errors.append(f"calibration.awq: unknown key(s) {extra_awq}")
+
+    glob = cal_raw.get("global") if isinstance(cal_raw.get("global"), dict) else {}
+    seq = cal_raw.get("sequential") if isinstance(cal_raw.get("sequential"), dict) else {}
+    ptq = cal_raw.get("ptq") if isinstance(cal_raw.get("ptq"), dict) else {}
+    gptaq = cal_raw.get("gptaq") if isinstance(cal_raw.get("gptaq"), dict) else {}
+    awq = cal_raw.get("awq") if isinstance(cal_raw.get("awq"), dict) else {}
+
+    eff = dict(defaults)
+    for k, v in cal_raw.items():
+        if k not in ("global", "sequential", "ptq", "gptaq", "awq"):
+            eff[k] = v
+    for block in (glob, seq, ptq, gptaq):
+        for k, v in block.items():
+            eff[k] = v
+    eff["awq"] = {**(defaults.get("awq") or {}), **awq}
+    eff.setdefault("hessian_dir", None)
+    eff.setdefault("groups", None)
+    eff.setdefault("prompts", None)
+
+    clip_block = cal_raw.get("clip") if isinstance(cal_raw.get("clip"), dict) else None
+    needs_hessian = any(a != "rtn" for a in rule_algos)
+    max_p = eff.get("max_prompts") if isinstance(eff.get("max_prompts"), int) else None
+    p_count = count_prompts(repo_root, eff.get("prompts"), config_path=config_path, max_prompts=max_p)
+    return {
+        "ok": True,
+        "parse_error": None,
+        "schema_errors": schema_errors,
+        "format": "json" if suffix.lower() == ".json" else "yaml",
+        "raw": raw,
+        "algorithm": algo,
+        "scale": scale,
+        "default": str(raw.get("default") or "keep"),
+        "downcast_fp32": raw.get("downcast_fp32"),
+        "rules_count": len(rules),
+        "policies": policies,
+        "rule_algorithms": sorted(rule_algos),
+        "needs_hessian": needs_hessian,
+        "rule_only_needs_hessian": any(a != "rtn" for a in rule_only_algos),
+        "uses_awq": uses_awq,
+        "uses_input_scale": uses_input_scale,
+        "needs_comfyui": bool(needs_hessian or uses_awq or uses_input_scale),
+        "has_clip": bool(clip_block and clip_block.get("path")),
+        "clip": clip_block,
+        "prompt_count": p_count,
+        "calibration_effective": eff,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Single-source CLI argv builders (shared by preview, validate, and run)
+# ---------------------------------------------------------------------------
+def build_flag_args(flags: dict | None) -> list[str]:
+    """Map UI flag dict onto `main.py quantize` CLI flags.
+
+    Never emits `--policy` (the WebUI always passes a CONFIG file).
+    Scoped mode flags are only emitted when consistent with the chosen mode.
+    """
+    argv: list[str] = []
+    f = flags or {}
+
+    mode = str(f.get("mode") or "")
+    simple = (
+        ("scale", "--scale"),
+        ("algorithm", "--algorithm"),
+        ("mode", "--mode"),
+        ("compute_dtype", "--compute-dtype"),
+        ("prompts", "--prompts"),
+        ("calib_steps", "--calib-steps"),
+        ("calib_resolution", "--calib-resolution"),
+        ("metrics", "--metrics"),
+    )
+    for key, opt in simple:
+        val = f.get(key)
+        if val not in (None, "", False):
+            argv += [opt, str(val)]
+
+    # Mode-scoped flags
+    if mode != "sequential":
+        for key, opt in (
+            ("hessian_dir", "--hessian-dir"),
+            ("hessian_dtype", "--hessian-dtype"),
+            ("calibration_groups", "--calibration-groups"),
+        ):
+            val = f.get(key)
+            if val not in (None, "", False):
+                argv += [opt, str(val)]
+    if mode != "global":
+        pb = f.get("per_block")
+        if pb not in (None, "", False):
+            argv += ["--per-block", str(pb)]
+
+    # Tri-state boolean override for --actorder / --no-actorder
+    ao = f.get("actorder")
+    if ao is True or ao == "true":
+        argv.append("--actorder")
+    elif ao is False or ao == "false":
+        argv.append("--no-actorder")
+
+    fu = f.get("fail_under")
+    if fu not in (None, "", False):
+        fu_s = str(fu).strip()
+        if fu_s:
+            if "=" not in fu_s:
+                fu_s = "sqnr=" + fu_s
+            argv += ["--fail-under", fu_s]
+
+    d = f.get("downcast")
+    if d in ("bf16", "fp16"):
+        argv += ["-d", d]
+
+    if f.get("calibrate_only"):
+        argv.append("--calibrate-only")
+    if f.get("requantize"):
+        argv.append("--requantize")
+    if f.get("verify"):
+        argv.append("--verify")
+    if f.get("quiet"):
+        argv.append("-q")
+    if f.get("test"):
+        argv.append("-t")
+    if f.get("verbose"):
+        argv.append("-v")
+    return argv
+
+
+def normalize_dst(dst_raw: str) -> str:
+    """Ensure a non-empty destination path ends with `.safetensors`."""
+    s = str(dst_raw or "").strip()
+    if not s:
+        return ""
+    if not s.lower().endswith(".safetensors"):
+        s += ".safetensors"
+    return s
+
+
+def _next_available_dst(norm: str, p: Path) -> tuple[str, Path, str]:
+    """Return `(rename_normalized, rename_path, suffix)` avoiding existing `_<n>` collisions."""
+    m = re.match(r"^(.*)_(\d+)$", p.stem)
+    if m:
+        base_stem = m.group(1)
+        n = int(m.group(2)) + 1
+    else:
+        base_stem = p.stem
+        n = 1
+    suffix = p.suffix or ".safetensors"
+    for _ in range(10000):
+        cand_name = f"{base_stem}_{n}{suffix}"
+        cand_path = p.parent / cand_name
+        if not cand_path.exists():
+            norm_path = Path(norm)
+            cand_norm = str(norm_path.with_name(cand_name))
+            return cand_norm, cand_path, f"_{n}"
+        n += 1
+    cand_name = f"{base_stem}_{n}{suffix}"
+    return str(Path(norm).with_name(cand_name)), p.parent / cand_name, f"_{n}"
+
+
+def check_dst_status(cfg: BridgeConfig, dst_raw: str) -> dict[str, Any]:
+    """Check whether a quantization output path is valid and whether it already exists."""
+    norm = normalize_dst(dst_raw)
+    if not norm:
+        return {"valid": False, "normalized": "", "exists": False, "error": "output path is empty"}
+    base = effective_save_dir(cfg)
+    p = resolve_under(base, norm)
+    if p is None and base != cfg.models_dir.resolve():
+        p = resolve_under(cfg.models_dir, norm)
+    if p is None:
+        return {
+            "valid": False,
+            "normalized": norm,
+            "exists": False,
+            "error": f"output path must stay under save_dir ({base})",
+        }
+    if p.exists():
+        ren_norm, ren_path, ren_suffix = _next_available_dst(norm, p)
+        info: dict[str, Any] = {
+            "valid": True,
+            "normalized": norm,
+            "path": str(p),
+            "exists": True,
+            "rename_normalized": ren_norm,
+            "rename_path": str(ren_path),
+            "rename_suffix": ren_suffix,
+        }
+        try:
+            st = p.stat()
+            info["size_bytes"] = int(st.st_size)
+            info["mtime"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))
+        except OSError:
+            pass
+        return info
+    return {"valid": True, "normalized": norm, "path": str(p), "exists": False}
+
+
+def _config_calibration_hint(
+    cfg: BridgeConfig,
+    config_name: str,
+    *,
+    config_path: Path | None = None,
+    config_text: str | None = None,
+) -> tuple[bool, str, str | None]:
+    """Return `(needs_hessian, eff_mode, cfg_hessian_dir)` for lightweight default wiring."""
+    text = config_text
+    suffix = Path(config_name or "config.yaml").suffix or ".yaml"
+    if text is None:
+        p = config_path if config_path is not None else resolve_config(cfg, config_name)
+        if p is not None and p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8")
+                suffix = p.suffix or suffix
+            except OSError:
+                text = None
+    if not text:
+        return False, "global", None
+    raw, err = _parse_yaml_or_json(text, suffix)
+    if err is not None or not isinstance(raw, dict):
+        return False, "global", None
+    algo = str(raw.get("algorithm") or "rtn")
+    algos = {algo}
+    for r in raw.get("rules") or []:
+        if isinstance(r, dict) and isinstance(r.get("algorithm"), str) and r["algorithm"]:
+            algos.add(r["algorithm"])
+    needs_hessian = any(a != "rtn" for a in algos)
+    cal = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else {}
+    mode = str(cal.get("mode") or "global")
+    glob = cal.get("global") if isinstance(cal.get("global"), dict) else {}
+    hdir = glob.get("hessian_dir")
+    return needs_hessian, mode, (str(hdir).strip() if hdir else None)
+
+
+def _effective_quantize_flags(
+    cfg: BridgeConfig,
+    payload: dict,
+    *,
+    config_path: Path | None = None,
+    prompt_override_path: Path | None = None,
+) -> dict[str, Any]:
+    """Merge UI flags with WebUI's default `--hessian-dir` and optional unsaved prompt path."""
+    f = dict(payload.get("flags") or payload.get("overrides") or {})
+    if prompt_override_path is not None:
+        f["prompts"] = str(prompt_override_path)
+
+    if cfg.hessians_dir is not None and not f.get("hessian_dir"):
+        cfg_name = str(payload.get("config") or "")
+        cfg_text = payload.get("config_text") if isinstance(payload.get("config_text"), str) else None
+        needs_h, cfg_mode, cfg_hdir = _config_calibration_hint(
+            cfg, cfg_name, config_path=config_path, config_text=cfg_text
+        )
+        eff_algo = str(f.get("algorithm") or "")
+        if eff_algo and eff_algo != "rtn":
+            needs_h = True
+        eff_mode = str(f.get("mode") or cfg_mode or "global")
+        if (needs_h or f.get("calibrate_only")) and eff_mode != "sequential" and not cfg_hdir:
+            f["hessian_dir"] = str(effective_hessians_dir(cfg))
+    return f
+
+
+def _assemble_quantize_argv(
+    cfg: BridgeConfig,
+    config_arg: str,
+    src_args: list[str],
+    dst_arg: str | None,
+    flags: dict[str, Any],
+    *,
+    validate_only: bool = False,
+) -> list[str]:
+    """Single shared CLI assembler for quantize preview, validate, and execution."""
+    argv = [sys.executable, str(cfg.repo_root / "main.py"), "quantize"]
+    if cfg.comfyui:
+        argv += ["--comfyui", str(cfg.comfyui)]
+    argv.append(config_arg)
+    if validate_only:
+        argv += src_args
+        return argv + ["--validate-only"] + build_flag_args(flags)
+    if flags.get("test"):
+        return argv + build_flag_args(flags)
+    argv += src_args
+    if not flags.get("calibrate_only") and dst_arg is not None:
+        argv.append(dst_arg)
+    return argv + build_flag_args(flags)
+
+
+def preview_quantize_argv(cfg: BridgeConfig, payload: dict) -> list[str]:
+    """Build preview argv using the exact same assembler as `build_quantize_argv`."""
+    f = _effective_quantize_flags(cfg, payload)
+    srcs = payload.get("src") or []
+    if isinstance(srcs, str):
+        srcs = [srcs]
+    src_args = [str(s) for s in srcs] or ["<src>"]
+    dst = normalize_dst(str(payload.get("dst") or "")) or "<dst.safetensors>"
+    return _assemble_quantize_argv(
+        cfg,
+        str(payload.get("config") or "<config>"),
+        src_args,
+        dst,
+        f,
+    )
+
+
+def build_quantize_argv(
+    cfg: BridgeConfig,
+    payload: dict,
+    *,
+    config_override_path: Path | None = None,
+    prompt_override_path: Path | None = None,
+) -> tuple[list[str] | None, dict | None]:
+    config_name = str(payload.get("config") or "")
+    config = config_override_path if config_override_path is not None else resolve_config(cfg, config_name)
+    if config is None:
+        return None, {"error": "config not found or outside configs dir"}
+    f = _effective_quantize_flags(
+        cfg, payload, config_path=config, prompt_override_path=prompt_override_path
+    )
+
+    if f.get("test"):
+        return _assemble_quantize_argv(cfg, str(config), [], None, f), None
+
+    srcs_raw = payload.get("src") or []
+    if isinstance(srcs_raw, str):
+        srcs_raw = [srcs_raw]
+    srcs: list[str] = []
+    for s in srcs_raw:
+        p = resolve_model_path(cfg, str(s), config_name)
+        if p is None or not p.is_file():
+            return None, {"error": f"invalid src path: {s}"}
+        srcs.append(str(p))
+    if not srcs:
+        return None, {"error": "select at least one source model"}
+
+    if f.get("calibrate_only"):
+        if len(srcs) != 1:
+            return None, {"error": "--calibrate-only accepts exactly one source model"}
+        return _assemble_quantize_argv(cfg, str(config), srcs, None, f), None
+
+    dst_raw = normalize_dst(str(payload.get("dst") or ""))
+    base = effective_save_dir(cfg)
+    dst = resolve_under(base, dst_raw)
+    if dst is None and base != cfg.models_dir.resolve():
+        dst = resolve_under(cfg.models_dir, dst_raw)
+    if dst is None:
+        return None, {"error": f"invalid output path (must stay under {base})"}
+    return _assemble_quantize_argv(cfg, str(config), srcs, str(dst), f), None
+
+
+def build_validate_argv(
+    cfg: BridgeConfig,
+    payload: dict,
+    *,
+    config_override_path: Path | None = None,
+    prompt_override_path: Path | None = None,
+) -> tuple[list[str] | None, dict | None]:
+    config_name = str(payload.get("config") or "")
+    config = config_override_path if config_override_path is not None else resolve_config(cfg, config_name)
+    if config is None:
+        return None, {"ok": False, "errors": ["config not found"], "exit_code": 2}
+    srcs_raw = payload.get("src") or []
+    if isinstance(srcs_raw, str):
+        srcs_raw = [srcs_raw]
+    srcs: list[str] = []
+    for s in srcs_raw:
+        p = resolve_model_path(cfg, str(s), config_name)
+        if p is not None and p.is_file():
+            srcs.append(str(p))
+    f = _effective_quantize_flags(
+        cfg, payload, config_path=config, prompt_override_path=prompt_override_path
+    )
+    return _assemble_quantize_argv(cfg, str(config), srcs, None, f, validate_only=True), None
+
+
+def extract_validate_json(proc: subprocess.CompletedProcess) -> dict:
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                obj = json.loads(line)
+                obj.setdefault("ok", False)
+                obj["exit_code"] = proc.returncode
+                return obj
+            except json.JSONDecodeError:
+                continue
+    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+    return {
+        "ok": False,
+        "errors": ["CLI did not emit validate JSON"] + detail[-10:],
+        "exit_code": proc.returncode,
+    }
+
+
+def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) -> list[str]:
+    argv: list[str] = []
+    cache_dir = effective_compare_cache_dir(cfg)
+    argv += ["--cache-dir", str(cache_dir)]
+    if payload.get("no_cache"):
+        argv.append("--no-cache")
+    pixels = str(payload.get("pixels") or "final")
+    if pixels in ("none", "final", "all"):
+        argv += ["--pixels", pixels]
+    if payload.get("images", True):
+        argv += ["--images", "cache"]
+        img_steps = str(payload.get("images_steps") or "auto")
+        if img_steps in ("final", "all"):
+            argv += ["--images-steps", img_steps]
+    selected_samples = payload.get("samples_selected")
+    if isinstance(selected_samples, list) and selected_samples:
+        clean_sel = [str(s).strip() for s in selected_samples if str(s).strip()]
+        if clean_sel:
+            argv += ["--samples", ",".join(clean_sel)]
+    for key, opt in (
+        ("clip", "--clip"),
+        ("clip_type", "--clip-type"),
+        ("vae", "--vae"),
+        ("max_samples", "--max-samples"),
+        ("sample_order", "--sample-order"),
+        ("steps", "--steps"),
+        ("width", "--width"),
+        ("height", "--height"),
+        ("cfg", "--cfg"),
+        ("seed", "--seed"),
+    ):
+        if isinstance(selected_samples, list) and selected_samples and key in ("max_samples", "sample_order"):
+            continue
+        val = payload.get(key)
+        if val not in (None, "", False):
+            if key == "sample_order" and str(val) in ("sequential", "custom"):
+                continue
+            argv += [opt, str(val)]
+    if payload.get("force"):
+        argv.append("--force")
+    return argv
+
+
+def _assemble_compare_argv(
+    cfg: BridgeConfig,
+    model_args: list[str],
+    spec_arg: str,
+    dest: Path,
+    payload: dict,
+) -> list[str]:
+    """Single shared CLI assembler for compare preview and execution."""
+    argv = [
+        sys.executable,
+        str(cfg.repo_root / "main.py"),
+        "compare",
+        *model_args,
+        "--input",
+        spec_arg,
+        "--comfyui",
+        str(cfg.comfyui or "<COMFYUI_PATH>"),
+        "--json",
+        str(dest),
+    ]
+    return argv + _compare_option_args(cfg, payload, dest)
+
+
+def preview_compare_argv(cfg: BridgeConfig, payload: dict) -> list[str]:
+    models = payload.get("models") or []
+    if not isinstance(models, list):
+        models = []
+    pos = [str(m) for m in models if m]
+    if not pos:
+        pos = ["<ref.safetensors>", "<cand.safetensors>"]
+    elif len(pos) == 1:
+        pos.append("<cand.safetensors>")
+    spec = str(payload.get("input") or "<sample_spec.json>")
+    run_name = str(payload.get("run") or "<auto-run>")
+    dest = cfg.results_dir / f"{run_name}.json"
+    return _assemble_compare_argv(cfg, pos, spec, dest, payload)
+
+
+def build_compare_argv(
+    cfg: BridgeConfig,
+    payload: dict,
+    *,
+    spec_override_path: Path | None = None,
+) -> tuple[list[str] | None, str | None, dict | None]:
+    if not cfg.comfyui:
+        return None, None, {"error": "start the server with --comfyui to run model comparison"}
+    models = payload.get("models") or []
+    if not isinstance(models, list) or len(models) < 2:
+        return None, None, {"error": "select a reference model and at least one candidate model"}
+    paths: list[str] = []
+    for m in models:
+        p = resolve_model_path(cfg, str(m))
+        if p is None or not p.is_file():
+            return None, None, {"error": f"invalid model path: {m}"}
+        paths.append(str(p))
+    spec = spec_override_path if spec_override_path is not None else resolve_sample_spec(cfg, str(payload.get("input") or ""))
+    if spec is None:
+        return None, None, {"error": "invalid sample spec path"}
+    if payload.get("run"):
+        run = str(payload["run"]).strip()
+        if len(run) > 180:
+            return None, None, {"error": "run name is too long (max 180 characters)"}
+    else:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        ref_part = slug(Path(paths[0]).stem)[:36].strip("-_.") or "ref"
+        sig = hashlib.sha256("|".join(paths).encode("utf-8")).hexdigest()[:4]
+        run = f"{stamp}-{ref_part}-{len(paths)}m-{sig}"
+    dest = resolve_under(cfg.results_dir, f"{run}.json")
+    if dest is None:
+        return None, None, {"error": "invalid run name"}
+    return _assemble_compare_argv(cfg, paths, str(spec), dest, payload), run, None
+
+
+# ---------------------------------------------------------------------------
+# Progress normalization
+# ---------------------------------------------------------------------------
+def normalize_progress(raw: dict) -> dict[str, Any]:
+    """Normalize any CLI `PROGRESS` JSON payload into one consistent UI schema."""
+    if "phase" in raw:
+        i = int(raw.get("i", 0))
+        n = int(raw.get("n", 0))
+        step = raw.get("step")
+        steps = raw.get("steps")
+        if n > 0:
+            in_frac = (min(1.0, float(step) / max(1, int(steps))) if (step is not None and steps and i < n) else 0.0)
+            pct = round(min(100.0, 100.0 * (i + in_frac) / n), 1)
+        else:
+            pct = 0.0
+        return {
+            "phase": str(raw.get("phase") or "running"),
+            "i": i,
+            "n": n,
+            "pct": pct,
+            "step": int(step) if step is not None else None,
+            "steps": int(steps) if steps is not None else None,
+            "label": str(raw.get("label") or ""),
+            "elapsed_s": raw.get("elapsed_s"),
+            "eta_s": raw.get("eta_s"),
+        }
+    # Legacy compare_latents format: {done, total, model, sample, seconds}
+    if "done" in raw and "total" in raw:
+        done = int(raw.get("done", 0))
+        total = int(raw.get("total", 0))
+        pct = round(min(100.0, 100.0 * done / total), 1) if total > 0 else 0.0
+        label = f"{raw.get('model', '')}/{raw.get('sample', '')}".strip("/")
+        return {
+            "phase": "samples",
+            "i": done,
+            "n": total,
+            "pct": pct,
+            "step": None,
+            "steps": None,
+            "label": label,
+            "seconds": raw.get("seconds"),
+            "elapsed_s": None,
+            "eta_s": None,
+        }
+    # Legacy quantize format: {i, n, layer}
+    i = int(raw.get("i", 0))
+    n = int(raw.get("n", 0))
+    pct = round(min(100.0, 100.0 * i / n), 1) if n > 0 else 0.0
+    return {
+        "phase": "quantize",
+        "i": i,
+        "n": n,
+        "pct": pct,
+        "step": None,
+        "steps": None,
+        "label": str(raw.get("layer") or ""),
+        "elapsed_s": None,
+        "eta_s": None,
+    }
+
+
+def subprocess_env() -> dict[str, str]:
+    """Environment for CLI subprocesses: unbuffered output + structured JSON progress."""
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["DITQUANT_PROGRESS_JSON"] = "1"
+    return env
+
+

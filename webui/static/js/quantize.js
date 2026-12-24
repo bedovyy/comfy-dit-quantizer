@@ -466,7 +466,7 @@ export function renderConfigGui() {
     $("cfgScheduler").value = s.effCal.scheduler || "";
     $("cfgSeed").value = s.effCal.seed ?? "";
     $("cfgMaxPrompts").value = s.effCal.max_prompts ?? "";
-    $("cfgMaxGb").value = s.effCal.max_gb ?? "";
+    $("cfgMaxRamGb").value = s.effCal.max_ram_gb ?? "";
     $("cfgNegative").value = s.effCal.negative ?? "";
     const ro = $("cfgPromptsReadout");
     if (ro) ro.textContent = resolveSelectedPromptName();
@@ -477,7 +477,7 @@ export function renderConfigGui() {
       "cfgPerBlock", "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",
       "cfgAlpha", "cfgTrust", "cfgAwqStep", "cfgAwqTokens", "cfgAwqCalls",
       "cfgSteps", "cfgRes", "cfgCfg", "cfgSampler", "cfgScheduler", "cfgSeed",
-      "cfgMaxPrompts", "cfgMaxGb", "cfgNegative",
+      "cfgMaxPrompts", "cfgMaxRamGb", "cfgNegative",
     ]) {
       $(id).disabled = auto;
     }
@@ -617,7 +617,7 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       setCal("scheduler", $("cfgScheduler").value.trim() || defs.scheduler, defs.scheduler || "simple");
       setCal("seed", optInt("cfgSeed"), defs.seed ?? 39);
       setCal("max_prompts", optInt("cfgMaxPrompts"), null);
-      setCal("max_gb", optFloat("cfgMaxGb"), defs.max_gb ?? 8);
+      setCal("max_ram_gb", optFloat("cfgMaxRamGb"), defs.max_ram_gb ?? 8);
       setCal("negative", $("cfgNegative").value, defs.negative ?? "");
       const sNext = effectiveQuantizeState();
       const pCount = (sNext.info && sNext.info.prompt_count) || (state.env && state.env.default_prompt_count);
@@ -752,24 +752,28 @@ function scheduleQuantizePreview() {
 
 let qHessSeq = 0;
 let qHessTimer = null;
-export function scheduleHessianHitCheck() {
+export function scheduleHessianHitCheck({ immediate = false } = {}) {
   const box = $("qHessHitBox");
-  if (!box) return;
+  if (!box) return Promise.resolve();
   const s = effectiveQuantizeState();
   const show = s.needsCal && s.isPtq && s.effMode !== "sequential";
   if (!show) {
+    clearTimeout(qHessTimer);
+    ++qHessSeq;
     box.classList.add("hidden");
-    return;
+    return Promise.resolve();
   }
   if (!state.qSelectedModel) {
+    clearTimeout(qHessTimer);
+    ++qHessSeq;
     box.className = "hess-hit-box miss";
     box.innerHTML = `<div class="hess-hit-head"><span>Hessian cache</span><span class="hint">select model</span></div>`;
-    return;
+    return Promise.resolve();
   }
   clearTimeout(qHessTimer);
-  qHessTimer = setTimeout(async () => {
+  const run = async () => {
     const seq = ++qHessSeq;
-    if (box.classList.contains("hidden") || !box.textContent.trim()) {
+    if (immediate || box.classList.contains("hidden") || !box.textContent.trim()) {
       box.className = "hess-hit-box miss";
       box.innerHTML = `<div class="hess-hit-head"><span>Checking Hessian cache…</span></div>`;
     } else {
@@ -785,7 +789,11 @@ export function scheduleHessianHitCheck() {
     } catch (_) {
       if (seq === qHessSeq) box.classList.add("hidden");
     }
-  }, 220);
+  };
+  if (immediate) return run();
+  return new Promise((resolve) => {
+    qHessTimer = setTimeout(() => { run().then(resolve); }, 220);
+  });
 }
 
 function renderHessianHitBox(res) {
@@ -982,8 +990,17 @@ async function handleRunQuantize() {
         return;
       }
       if (checkedDst.exists) {
-        const proceed = await confirmOverwrite(checkedDst);
-        if (!proceed) return;
+        const choice = await confirmOverwrite(checkedDst);
+        if (choice === "cancel") return;
+        if (choice === "rename" && checkedDst.rename_normalized) {
+          payload.dst = checkedDst.rename_normalized;
+          checkedDst = {
+            ...checkedDst,
+            normalized: checkedDst.rename_normalized,
+            path: checkedDst.rename_path || checkedDst.path,
+            exists: false,
+          };
+        }
       }
     } catch (err) {
       showErrorModal({ title: "Destination check failed", errors: [err.message] });
@@ -1094,7 +1111,7 @@ export function initQuantize({ onHandoffToCompare }) {
     "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",
     "cfgAlpha", "cfgTrust", "cfgAwqStep", "cfgAwqTokens", "cfgAwqCalls",
     "cfgSteps", "cfgRes", "cfgCfg", "cfgSampler", "cfgScheduler", "cfgSeed",
-    "cfgMaxPrompts", "cfgMaxGb", "cfgNegative",
+    "cfgMaxPrompts", "cfgMaxRamGb", "cfgNegative",
   ]) {
     $(id).addEventListener("change", () => applyCfgGuiToObj({ rerenderGui: false }));
   }

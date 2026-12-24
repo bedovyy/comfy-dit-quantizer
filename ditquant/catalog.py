@@ -1,6 +1,6 @@
 """Names the command line needs before any tensor library is loaded.
 
-`quantize.py --help` used to import torch through `config`, so on a machine
+`main.py quantize --help` used to import torch through `config`, so on a machine
 without it the help text was an ImportError traceback. The parser only needs the
 *names* of the formats, algorithms, scales and dtypes, so they live here in a
 module that imports nothing.

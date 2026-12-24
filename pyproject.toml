@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "comfy-dit-quantizer"
-version = "0.2.0"
+version = "1.0.0"
 description = "Quantize ComfyUI diffusion models into checkpoints ComfyUI can load"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 # comfy_kitchen is deliberately absent: it ships inside ComfyUI's own venv and is
 # not installable from an index. Everything runs against that interpreter.
 dependencies = [
@@ -23,7 +23,7 @@ dev = ["pytest>=8", "ruff>=0.6", "import-linter>=2"]
 ditquant = "ditquant.__main__:main"
 
 [tool.setuptools]
-packages = ["ditquant", "ditquant.ptq", "ditquant.ptq.algo", "ditquant.quant_type", "ditquant.scale"]
+packages = ["ditquant", "ditquant.ptq", "ditquant.ptq.algo", "ditquant.ptq.kernels", "ditquant.quant_type", "ditquant.scale"]
 
 [tool.setuptools.package-data]
 # The stage-order tables ship with the package so `stages.load_arch()` can find
@@ -40,7 +40,7 @@ markers = ["gpu: needs CUDA and comfy_kitchen (deselect with -m 'not gpu')"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-exclude = [".git", "out", "hessians"]
+exclude = [".git", "out", "output", "hessians"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]

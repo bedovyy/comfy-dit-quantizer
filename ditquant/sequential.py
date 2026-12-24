@@ -352,7 +352,7 @@ def run_sequential(
         raise ConfigError(str(exc)) from exc
     prompts = inputs.calibration_prompts(cal)
     sampling = inputs.sampling(cal)
-    max_bytes = int(float(cal.get("max_gb", 8)) * 2**30)
+    max_bytes = int(float(cal.get("max_ram_gb", 8)) * 2**30)
     auto = per_block is None
     per_block = resolve_per_block(per_block, prompts)
     if auto:

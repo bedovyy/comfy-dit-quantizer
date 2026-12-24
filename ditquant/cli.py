@@ -110,6 +110,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--prompts", metavar="FILE",
                    help="calibration prompts, one per line (overrides calibration.prompts)")
+    p.add_argument("--clip", metavar="FILE",
+                   help="text encoder checkpoint for calibration (overrides calibration.clip.path)")
+    p.add_argument("--clip-type", metavar="TYPE",
+                   help="ComfyUI CLIP type for calibration, e.g. qwen_image, flux2 (overrides calibration.clip.type)")
     p.add_argument("--calib-steps", type=int, metavar="N",
                    help="calibration sampling steps")
     p.add_argument("--calib-resolution", type=int, metavar="N",
@@ -164,6 +168,13 @@ def _calibration_overrides(cfg, args):
         cal["resolution"] = args.calib_resolution
     if args.prompts:
         cal["prompts"] = args.prompts
+    if args.clip or args.clip_type:
+        clip = dict(cal.get("clip") or {})
+        if args.clip:
+            clip["path"] = args.clip
+        if args.clip_type:
+            clip["type"] = args.clip_type
+        cal["clip"] = clip
     if args.mode:
         cal["mode"] = args.mode
     if args.per_block is not None:

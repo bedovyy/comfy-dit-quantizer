@@ -1,6 +1,6 @@
 # 14. Choosing which layers stay bf16: measured, and the hand list was right for the wrong reason
 
-> **Historical study (pre-optimization `≤ 13063fc`).** Keep-list findings (`adaln_modulation` exemption) remain active; build/eval timings predate Phases 1–3 (`benchmarks.md`, 2026-12-22).
+> **Historical study (pre-optimization `≤ 13063fc`).** Keep-list findings (`adaln_modulation` exemption) remain active; build/eval timings predate optimization passes `499d7fd`–`40eef68` (`benchmarks.md`, 2026-12-22).
 
 The keep-list exempts some layers from quantization so the model keeps its
 fidelity where it matters. It was written by hand and never tested, so the

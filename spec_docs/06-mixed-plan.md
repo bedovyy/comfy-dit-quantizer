@@ -1,6 +1,6 @@
 # Mixed precision: analysis and plan
 
-> **Historical study (pre-optimization `≤ 13063fc`, 2026-12-13).** Superseded as a plan by `13-mixed-speed-gate.md` (mixed precision dropped); timings/tooling predate Phases 1–3 (`benchmarks.md`, 2026-12-22).
+> **Historical study (pre-optimization `≤ 13063fc`, 2026-12-13).** Superseded as a plan by `13-mixed-speed-gate.md` (mixed precision dropped); timings/tooling predate optimization passes `499d7fd`–`40eef68` (`benchmarks.md`, 2026-12-22).
 
 ## 1. `convrot_w4a4` already has the algorithm axis
 

@@ -6,7 +6,7 @@ PyTorch's native caching allocator holds freed VRAM in large slabs invisible to
 allocation.
 
 Torch-free by construction: reads `torch/version.py` directly via importlib so
-`quantize.py --help` and `--version` still work without importing torch.
+`main.py quantize --help` and `--version` still work without importing torch.
 """
 from __future__ import annotations
 

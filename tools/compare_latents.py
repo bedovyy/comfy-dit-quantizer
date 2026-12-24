@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""T2 — compare the sampling trajectory of the original and quantized models.
+"""Compare the sampling trajectory of original and quantized models.
 
 The first model on the command line is the reference. Every later model runs
 the same prompt, seed, step count and resolution; the latents are compared
@@ -592,9 +592,9 @@ def print_pairwise(pairwise: list[dict]) -> None:
             print(f"  {item['model']:<22} " + " | ".join(parts))
 
 
-def main(argv=None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="T2: compare latent and pixel fidelity of original vs quantized models "
+        description="Compare latent and pixel fidelity of original vs quantized models "
                     "(SNR/p10/min, var_ratio, LPIPS/DISTS/MS-SSIM tails, paired win-rates)"
     )
     ap.add_argument("orig", help="reference model")
@@ -664,14 +664,18 @@ def main(argv=None) -> int:
         help="legacy single-file latent cache; reuse sampled tensors when the file exists",
     )
     ap.add_argument("-q", "--quiet", action="store_true")
-    args = ap.parse_args(argv)
+    return ap
 
-    # Checked before the first forward pass: a comparison takes minutes to an
-    # hour, and discovering an unwritable target at the end wastes all of it.
-    dest = result_path(args)
-    if dest is not None:
-        ensure_writable(dest, args.force)
 
+def _file_size(p: str) -> int | None:
+    try:
+        return Path(p).stat().st_size if Path(p).is_file() else None
+    except OSError:
+        return None
+
+
+def _resolve_run_inputs(args):
+    """Resolve sample list, models, CLIP/VAE specs, and cache flags from CLI args."""
     spec, all_samples = load_spec(args.input)
     seed_val = getattr(args, "seed", None)
     only_names = [s.strip() for s in args.samples.split(",") if s.strip()] if args.samples else None
@@ -712,20 +716,122 @@ def main(argv=None) -> int:
     images_in_cache = bool(args.images and str(args.images).strip().lower() == "cache")
     if images_in_cache and cache_dir is None:
         raise SystemExit("--images cache requires --cache-dir")
-
-    log = (lambda *a: None) if args.quiet else progress.write
     images_steps = (
         ("all" if args.pixels == "all" else "final")
         if args.images_steps == "auto"
         else args.images_steps
     )
     need_all_steps = args.pixels == "all" or (bool(args.images) and images_steps == "all")
+    return samples, models, names, clip_spec, vae_spec, cache_dir, use_cache_read, images_in_cache, images_steps, need_all_steps
 
-    def _file_size(p: str) -> int | None:
-        try:
-            return Path(p).stat().st_size if Path(p).is_file() else None
-        except OSError:
-            return None
+
+def _write_and_print_results(
+    args,
+    dest: Path | None,
+    ref: str,
+    names: list[str],
+    models: list[tuple[str, str]],
+    model_ids: dict[str, str],
+    samples: list[dict],
+    clip_spec: dict,
+    vae_spec: dict,
+    vae_id: str,
+    rows: list[dict],
+    final_rows: list[dict],
+    identical: int,
+    summary: list[dict],
+    trajectory: list[dict],
+    last: int | None,
+    sampling_sec: dict[str, float],
+    timing: dict[str, dict],
+    pixel_keys: list[str],
+    pixel_rows: list[dict],
+    pixel_summary: list[dict],
+    images: dict[str, dict[str, list[str]]],
+    images_in_cache: bool,
+    cache_dir: Path | None,
+    cache_refs: set[str],
+    log,
+) -> None:
+    result = {
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "comfyui": str(args.comfyui),
+        "reference": ref,
+        "models": [
+            {
+                "name": n,
+                "path": str(p),
+                "size_bytes": _file_size(p),
+                **({"sha16": model_ids[n]} if n in model_ids else {}),
+            }
+            for n, p in models
+        ],
+        "samples": samples,
+        "metrics": list(METRICS),
+        "rows": rows,
+        "final_rows": final_rows,
+        "identical_steps": identical,
+        "summary": summary,
+        "trajectory_summary": trajectory,
+    }
+    if clip_spec.get("path"):
+        cname, ctype = cc.clip_cache_identity(clip_spec)
+        result["clip"] = {"path": cname, "type": ctype}
+    if vae_spec.get("path"):
+        result["vae"] = {"path": Path(str(vae_spec["path"])).name, "id": vae_id}
+    if sampling_sec:
+        result["sampling_sec_per_img"] = sampling_sec
+    if timing:
+        result["timing"] = timing
+    if pixel_summary:
+        result["pixels"] = args.pixels
+        result["pixel_metrics"] = pixel_keys
+        result["pixel_rows"] = pixel_rows
+        result["pixel_summary"] = pixel_summary
+    pairwise = compute_pairwise(final_rows, pixel_rows, names)
+    if pairwise:
+        result["pairwise"] = pairwise
+    if images:
+        result["images"] = images
+        result["images_dir"] = str(cache_dir) if images_in_cache else str(args.images)
+        if images_in_cache:
+            result["images_storage"] = "cache"
+    if cache_dir is not None and cache_refs:
+        result["cache_refs"] = sorted(cache_refs)
+    if dest is not None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        log(f"results: {dest}")
+
+    print_table(summary, f"{ref} (final step {last})")
+    print_table(trajectory, f"{ref} (trajectory mean over every step)")
+    if pixel_summary:
+        label = "final step" if args.pixels == "final" else "mean over every step"
+        print_pixel_table(pixel_summary, pixel_keys, f"{ref} (pixels, {label})")
+    print_pairwise(pairwise)
+    if len(samples) < 32:
+        print(
+            f"\nwarning: {len(samples)} samples. The per-prompt spread of paired SNR is "
+            f"about 3 dB, so {len(samples)} samples resolves roughly "
+            f"{3.0 * 2.8 / math.sqrt(len(samples)):.1f} dB and anything smaller is noise.",
+            file=sys.stderr,
+        )
+
+
+def main(argv=None) -> int:
+    args = _build_parser().parse_args(argv)
+
+    # Checked before the first forward pass: a comparison takes minutes to an
+    # hour, and discovering an unwritable target at the end wastes all of it.
+    dest = result_path(args)
+    if dest is not None:
+        ensure_writable(dest, args.force)
+
+    (
+        samples, models, names, clip_spec, vae_spec, cache_dir,
+        use_cache_read, images_in_cache, images_steps, need_all_steps,
+    ) = _resolve_run_inputs(args)
+    log = (lambda *a: None) if args.quiet else progress.write
 
     model_ids: dict[str, str] = {}
     sample_keys: dict[str, str] = {}
@@ -1173,69 +1279,12 @@ def main(argv=None) -> int:
                     size_bytes=_file_size(path),
                 )
 
-    result = {
-        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "comfyui": str(args.comfyui),
-        "reference": ref,
-        "models": [
-            {
-                "name": n,
-                "path": str(p),
-                "size_bytes": _file_size(p),
-                **({"sha16": model_ids[n]} if n in model_ids else {}),
-            }
-            for n, p in models
-        ],
-        "samples": samples,
-        "metrics": list(METRICS),
-        "rows": rows,
-        "final_rows": final_rows,
-        "identical_steps": identical,
-        "summary": summary,
-        "trajectory_summary": trajectory,
-    }
-    if clip_spec.get("path"):
-        cname, ctype = cc.clip_cache_identity(clip_spec)
-        result["clip"] = {"path": cname, "type": ctype}
-    if vae_spec.get("path"):
-        result["vae"] = {"path": Path(str(vae_spec["path"])).name, "id": vae_id}
-    if sampling_sec:
-        result["sampling_sec_per_img"] = sampling_sec
-    if timing:
-        result["timing"] = timing
-    if pixel_summary:
-        result["pixels"] = args.pixels
-        result["pixel_metrics"] = pixel_keys
-        result["pixel_rows"] = pixel_rows
-        result["pixel_summary"] = pixel_summary
-    pairwise = compute_pairwise(final_rows, pixel_rows, names)
-    if pairwise:
-        result["pairwise"] = pairwise
-    if images:
-        result["images"] = images
-        result["images_dir"] = str(cache_dir) if images_in_cache else str(args.images)
-        if images_in_cache:
-            result["images_storage"] = "cache"
-    if cache_dir is not None and cache_refs:
-        result["cache_refs"] = sorted(cache_refs)
-    if dest is not None:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps(result, indent=2), encoding="utf-8")
-        log(f"results: {dest}")
-
-    print_table(summary, f"{ref} (final step {last})")
-    print_table(trajectory, f"{ref} (trajectory mean over every step)")
-    if pixel_summary:
-        label = "final step" if args.pixels == "final" else "mean over every step"
-        print_pixel_table(pixel_summary, pixel_keys, f"{ref} (pixels, {label})")
-    print_pairwise(pairwise)
-    if len(samples) < 32:
-        print(
-            f"\nwarning: {len(samples)} samples. The per-prompt spread of paired SNR is "
-            f"about 3 dB, so {len(samples)} samples resolves roughly "
-            f"{3.0 * 2.8 / math.sqrt(len(samples)):.1f} dB and anything smaller is noise.",
-            file=sys.stderr,
-        )
+    _write_and_print_results(
+        args, dest, ref, names, models, model_ids, samples, clip_spec, vae_spec, vae_id,
+        rows, final_rows, identical, summary, trajectory, last, sampling_sec, timing,
+        pixel_keys, pixel_rows, pixel_summary, images, images_in_cache, cache_dir,
+        cache_refs, log,
+    )
     return 0
 
 

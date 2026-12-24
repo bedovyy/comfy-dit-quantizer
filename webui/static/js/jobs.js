@@ -35,12 +35,25 @@ export function setGlobalRunning(on, kind = null) {
   hooks.updateCompareUI();
 }
 
+function startElapsedTimer(elId, initialSec = 0) {
+  const start = performance.now() - Math.max(0, Number(initialSec) || 0) * 1000;
+  const render = () => {
+    const el = $(elId);
+    if (el) el.textContent = fmtDur((performance.now() - start) / 1000);
+  };
+  render();
+  const id = setInterval(render, 500);
+  return () => {
+    clearInterval(id);
+    render();
+  };
+}
+
 export function updateProgressUI(prefix, p) {
   const pillEl = $(prefix + "PhasePill");
   const lblEl = $(prefix + "ProgLabel");
   const pctEl = $(prefix + "Pct");
   const cntEl = $(prefix + "Count");
-  const elapEl = $(prefix + "Elapsed");
   const etaEl = $(prefix + "Eta");
   const fillEl = prefix === "q" ? $("progfill") : $("cmpProgFill");
   const subWrap = $(prefix + "SubWrap");
@@ -57,8 +70,12 @@ export function updateProgressUI(prefix, p) {
   fillEl.style.width = `${pct}%`;
   fillEl.className = "progfill" + (pillCls === "violet" ? " cal" : "");
 
-  if (p.elapsed_s !== null && p.elapsed_s !== undefined) elapEl.textContent = fmtDur(p.elapsed_s);
+  // Elapsed is owned exclusively by the monotonic job timer (startElapsedTimer);
+  // p.elapsed_s is phase-local and only shown as context on ETA's tooltip.
   etaEl.textContent = p.eta_s !== null && p.eta_s !== undefined ? fmtDur(p.eta_s) : "–";
+  etaEl.title = (p.elapsed_s !== null && p.elapsed_s !== undefined)
+    ? `Estimated remaining for current phase (phase elapsed: ${fmtDur(p.elapsed_s)})`
+    : "";
 
   if (p.steps && p.steps > 1 && p.step !== null && p.step !== undefined) {
     subWrap.classList.remove("hidden");
@@ -100,6 +117,7 @@ export function resetQuantizeOutput(phaseText = "idle", label = "Waiting for run
   $("qCount").textContent = "0/0";
   $("qElapsed").textContent = "0.0s";
   $("qEta").textContent = "–";
+  $("qEta").title = "";
   $("progfill").style.width = "0%";
   $("progfill").className = "progfill";
   $("qSubWrap").classList.add("hidden");
@@ -116,6 +134,7 @@ export function resetCompareOutput() {
   $("cmpCount").textContent = "0/0";
   $("cmpElapsed").textContent = "0.0s";
   $("cmpEta").textContent = "–";
+  $("cmpEta").title = "";
   $("cmpProgFill").style.width = "0%";
   $("cmpProgFill").className = "progfill";
   $("cmpSubWrap").classList.add("hidden");
@@ -142,13 +161,15 @@ function makeQuantizeHandlers(kpis, { srcPath = "", dstInfo = null, dstNorm = ""
       $("qPhasePill").className = "pill " + (ok ? "ok" : "err");
       $("progfill").style.width = ok ? "100%" : $("progfill").style.width;
       $("progfill").className = "progfill " + (ok ? "ok" : "err");
-      $("qEta").textContent = "0.0s";
+      $("qEta").textContent = ok ? "0.0s" : "–";
+      $("qEta").title = "";
       $("qSubWrap").classList.add("hidden");
       appendLog("quantize", `── exited with code ${exit_code}`, ok ? "ok" : "err");
       if (ok) {
         await Promise.all([
           hooks.loadModels({ refresh: true }),
           hooks.refreshHessiansBadge(),
+          hooks.checkHessianCache({ immediate: true }),
         ]);
         const shownDst = (dstInfo && dstInfo.normalized) || dstNorm || dst || "";
         if (!flags.test && !flags.calibrate_only && shownDst) {
@@ -194,7 +215,8 @@ function makeCompareHandlers() {
       $("cmpPhasePill").className = "pill " + (ok ? "ok" : "err");
       $("cmpProgFill").style.width = ok ? "100%" : $("cmpProgFill").style.width;
       $("cmpProgFill").className = "progfill " + (ok ? "ok" : "err");
-      $("cmpEta").textContent = "0.0s";
+      $("cmpEta").textContent = ok ? "0.0s" : "–";
+      $("cmpEta").title = "";
       $("cmpSubWrap").classList.add("hidden");
       appendLog("compare", `── exited with code ${exit_code}`, ok ? "ok" : "err");
       if (ok) {
@@ -229,10 +251,7 @@ export async function runQuantizeJob(payload, { checkedDst = null } = {}) {
   const kpis = {};
   state.lastLogTail = [];
   state.lastRunCmd = "";
-  const t0 = performance.now();
-  const tick = setInterval(() => {
-    $("qElapsed").textContent = fmtDur((performance.now() - t0) / 1000);
-  }, 500);
+  const stopTimer = startElapsedTimer("qElapsed");
 
   updateProgressUI("q", { phase: "starting", i: 0, n: 0, pct: 0, label: "Launching CLI…" });
   appendLog("quantize", "── starting main.py quantize", "sys");
@@ -251,7 +270,7 @@ export async function runQuantizeJob(payload, { checkedDst = null } = {}) {
     appendLog("quantize", `error: ${err.message}`, "err");
     showErrorModal({ title: "Quantization request failed", errors: [err.message], cmd: state.lastRunCmd });
   } finally {
-    clearInterval(tick);
+    stopTimer();
     setGlobalRunning(false);
   }
 }
@@ -264,10 +283,7 @@ export async function runCompareJob(payload) {
   state.lastRunCmd = "";
   state.cmpLastFinishedRun = null;
 
-  const t0 = performance.now();
-  const tick = setInterval(() => {
-    $("cmpElapsed").textContent = fmtDur((performance.now() - t0) / 1000);
-  }, 500);
+  const stopTimer = startElapsedTimer("cmpElapsed");
 
   updateProgressUI("cmp", { phase: "samples", i: 0, n: 0, pct: 0, label: "Loading ComfyUI & models…" });
   appendLog("compare", "── starting main.py compare", "sys");
@@ -278,7 +294,7 @@ export async function runCompareJob(payload) {
     appendLog("compare", `error: ${err.message}`, "err");
     showErrorModal({ title: "Comparison request failed", errors: [err.message], cmd: state.lastRunCmd });
   } finally {
-    clearInterval(tick);
+    stopTimer();
     setGlobalRunning(false);
   }
 }
@@ -312,11 +328,11 @@ export async function reconnectActiveJob() {
   appendLog(kind, `── reconnected to active ${kind} job #${st.id}`, "sys");
   if (st.progress) updateProgressUI(prefix, st.progress);
 
-  const startedMs = st.started_at ? st.started_at * 1000 : Date.now();
+  const initElapsed = st.elapsed_s != null && Number.isFinite(Number(st.elapsed_s))
+    ? Math.max(0, Number(st.elapsed_s))
+    : Math.max(0, (Date.now() - (st.started_at ? st.started_at * 1000 : Date.now())) / 1000);
   const elapId = kind === "compare" ? "cmpElapsed" : "qElapsed";
-  const tick = setInterval(() => {
-    $(elapId).textContent = fmtDur(Math.max(0, (Date.now() - startedMs) / 1000));
-  }, 500);
+  const stopTimer = startElapsedTimer(elapId, initElapsed);
 
   const kpis = {};
   const handlers = kind === "compare"
@@ -328,7 +344,7 @@ export async function reconnectActiveJob() {
   } catch (err) {
     appendLog(kind, `reconnect stream error: ${err.message}`, "warn");
   } finally {
-    clearInterval(tick);
+    stopTimer();
     setGlobalRunning(false);
   }
 }

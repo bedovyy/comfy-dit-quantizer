@@ -348,7 +348,7 @@
                   <div class="grid3 mt-sm">
                     <div><label class="field-lbl"><span>Seed</span></label><input id="cfgSeed" type="number" min="0" placeholder="39"></div>
                     <div><label class="field-lbl"><span>Max prompts</span></label><input id="cfgMaxPrompts" type="number" min="1" placeholder="all"></div>
-                    <div><label class="field-lbl"><span>Max GB</span></label><input id="cfgMaxGb" type="number" min="1" step="1" placeholder="8"></div>
+                    <div><label class="field-lbl" title="Host CPU RAM cap (GiB) for CPU Hessian accumulators and GPTAQ reference captures"><span>Max RAM (GiB)</span></label><input id="cfgMaxRamGb" type="number" min="1" step="1" placeholder="8"></div>
                   </div>
                   <div class="muted-sm mt-sm">
                     Prompt file: <strong id="cfgPromptsReadout">default-64.txt</strong> <span class="hint">(selected in 3 · Calibration Set)</span>
@@ -831,9 +831,11 @@
     <div class="modal-body">
       <div class="modal-warn-box" id="owMessage"></div>
       <pre class="modal-pre" id="owPath"></pre>
+      <div class="modal-note hidden" id="owRenameInfo"></div>
     </div>
     <div class="modal-foot">
       <button class="sm" id="owCancel">Cancel</button>
+      <button class="sm primary" id="owRename">Rename &amp; Run</button>
       <button class="sm warn-btn" id="owConfirm">Overwrite &amp; Run</button>
     </div>
   </div>

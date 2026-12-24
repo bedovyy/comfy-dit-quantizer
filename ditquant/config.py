@@ -55,7 +55,7 @@ CALIBRATION_KEYS = {
     "clip",
     "vae",
     "folders",
-    "max_gb",
+    "max_ram_gb",
     "compute_dtype",
 }
 CALIBRATION_MODES = ("sequential", "global")
@@ -109,7 +109,7 @@ CALIBRATION_DEFAULTS = {
     # from another bundle gets the same H as one run over the whole list.
     "seed": 39,
     "max_prompts": None,
-    "max_gb": 8,
+    "max_ram_gb": 8,
     "damp": 0.01,
     "actorder": False,
     "block": 128,

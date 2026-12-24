@@ -13,7 +13,7 @@ calibration:
   cfg: 1.0
   steps: 4
   resolution: 1024
-  max_gb: 16
+  max_ram_gb: 16
   sequential:
     per_block: 1
   ptq:

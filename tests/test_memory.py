@@ -219,7 +219,7 @@ def test_check_memory_warns_with_the_mitigations():
     assert len(warns) == 2
     assert "--mode global" in warns[0] and "per_block" in warns[0]
     assert "--hessian-dtype fp16" in warns[1] and "per_block" in warns[1]
-    assert "max_gb" in warns[1]
+    assert "max_ram_gb" in warns[1]
 
 
 def test_vram_warning_in_global_mode_names_the_pass_count():

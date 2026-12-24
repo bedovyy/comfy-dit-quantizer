@@ -1,6 +1,6 @@
 # Calibration sensitivity: which prompt set, and how many
 
-> **Historical study (pre-optimization `≤ 13063fc`).** Build/eval timings and single-metric SNR tables predate Phases 1–3 (`benchmarks.md`, 2026-12-22).
+> **Historical study (pre-optimization `≤ 13063fc`).** Build/eval timings and single-metric SNR tables predate optimization passes `499d7fd`–`40eef68` (`benchmarks.md`, 2026-12-22).
 
 Two questions, one experiment: does it matter *which* prompts calibrate, and does
 more data help? Both are answered on w4a4 at 32 prompts, because that is where the

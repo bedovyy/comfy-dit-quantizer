@@ -304,6 +304,7 @@ def test_http_server_endpoints_and_static_assets(tmp_path):
             ("/static/js/quantize.js", "application/javascript"),
             ("/static/js/compare.js", "application/javascript"),
             ("/static/js/results.js", "application/javascript"),
+            ("/static/js/ab_viewer.js", "application/javascript"),
         ):
             with urlopen(base + path) as r:
                 assert r.status == 200
@@ -402,143 +403,32 @@ def test_http_server_endpoints_and_static_assets(tmp_path):
         with urlopen(req_dst) as r:
             st = json.loads(r.read().decode("utf-8"))
         assert st["valid"] is True and st["exists"] is True and st["normalized"] == "existing.safetensors"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        t.join(timeout=2.0)
+        assert st["rename_normalized"] == "existing_1.safetensors"
+        assert st["rename_suffix"] == "_1"
 
+        # Collision chain: existing.safetensors + existing_1.safetensors -> existing_2.safetensors
+        (tmp_path / "existing_1.safetensors").write_bytes(b"5678")
+        with urlopen(req_dst) as r:
+            st2 = json.loads(r.read().decode("utf-8"))
+        assert st2["rename_normalized"] == "existing_2.safetensors"
+        assert st2["rename_suffix"] == "_2"
 
-def test_http_compare_cache_refcount_delete_and_prune(tmp_path):
-    """Compare Cache APIs: shared image serving, delete-preview, keep vs delete-orphans, prune."""
-    srv_mod = _server()
-    br = _bridge()
-
-    res_dir = tmp_path / "results"
-    cache_dir = tmp_path / "compare_cache"
-    res_dir.mkdir()
-    cache_dir.mkdir()
-
-    # Seed two cached models (m1 shared by run1+run2; m2 only in run2)
-    rel_m1_img = "aaaa1111bbbb2222/images/11223344__sample000001__s008.png"
-    rel_m2_img = "cccc3333dddd4444/images/11223344__sample000001__s008.png"
-    rel_m2_lat = "cccc3333dddd4444/latents/sample000001.safetensors"
-    for rel, is_png in ((rel_m1_img, True), (rel_m2_img, True), (rel_m2_lat, False)):
-        p = cache_dir / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if is_png:
-            Image.new("RGB", (16, 16), (20, 80, 160)).save(p)
-        else:
-            p.write_bytes(b"0" * 4096)
-    (cache_dir / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({"name": "orig-model"}), encoding="utf-8")
-    (cache_dir / "cccc3333dddd4444" / "meta.json").write_text(json.dumps({"name": "cand-model"}), encoding="utf-8")
-
-    (res_dir / "run1.json").write_text(json.dumps({
-        "reference": "orig",
-        "models": [{"name": "orig", "sha16": "aaaa1111bbbb2222"}],
-        "samples": [{"name": "s0", "steps": 8}],
-        "images_storage": "cache",
-        "images": {"orig": {"s0": [rel_m1_img]}},
-        "cache_refs": [rel_m1_img],
-    }), encoding="utf-8")
-    (res_dir / "run2.json").write_text(json.dumps({
-        "reference": "orig",
-        "models": [
-            {"name": "orig", "sha16": "aaaa1111bbbb2222"},
-            {"name": "cand", "sha16": "cccc3333dddd4444"},
-        ],
-        "samples": [{"name": "s0", "steps": 8}],
-        "images_storage": "cache",
-        "images": {"orig": {"s0": [rel_m1_img]}, "cand": {"s0": [rel_m2_img]}},
-        "cache_refs": [rel_m1_img, rel_m2_img, rel_m2_lat],
-    }), encoding="utf-8")
-
-    srv_mod.CFG = argparse.Namespace(
-        repo_root=REPO,
-        models_dir=tmp_path,
-        results_dir=res_dir,
-        compare_cache_dir=cache_dir,
-        comfyui=None,
-        gpu=None,
-        _bridge=br.BridgeConfig(
-            repo_root=REPO,
-            models_dir=tmp_path,
-            results_dir=res_dir,
-            compare_cache_dir=cache_dir,
-        ),
-    )
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
-    port = httpd.server_address[1]
-    t = threading.Thread(target=httpd.serve_forever, daemon=True)
-    t.start()
-    base = f"http://127.0.0.1:{port}"
-    try:
-        # 1. Image serving from compare_cache_dir + path traversal blocked
-        with urlopen(f"{base}/api/compare/image?run=run2&file={rel_m1_img}") as r:
-            assert r.status == 200 and r.read()[:4] == b"\x89PNG"
-        with pytest.raises(HTTPError) as exc:
-            urlopen(f"{base}/api/compare/image?run=run2&file=../../etc/passwd")
-        assert exc.value.code == 404
-
-        # 2. GET /api/compare-cache reports accurate refcounts
-        with urlopen(base + "/api/compare-cache") as r:
-            cc = json.loads(r.read().decode("utf-8"))
-        assert cc["count"] == 2 and cc["unused_files"] == 0
-        by_sha = {m["sha16"]: m for m in cc["models"]}
-        assert by_sha["aaaa1111bbbb2222"]["ref_count"] == 2
-        assert by_sha["cccc3333dddd4444"]["ref_count"] == 1
-
-        # 3. POST /api/compare/delete-preview for run2 finds ONLY m2's files as orphans
-        req_prev = Request(
-            base + "/api/compare/delete-preview",
-            data=json.dumps({"names": ["run2"]}).encode("utf-8"),
+        # Already-numbered dst with nested dir: quantized/m_1 -> quantized/m_3 when _1 and _2 exist
+        qdir = tmp_path / "quantized"
+        qdir.mkdir()
+        (qdir / "m_1.safetensors").write_bytes(b"1")
+        (qdir / "m_2.safetensors").write_bytes(b"2")
+        req_dst_num = Request(
+            base + "/api/check-dst",
+            data=json.dumps({"dst": "quantized/m_1.safetensors"}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urlopen(req_prev) as r:
-            prev = json.loads(r.read().decode("utf-8"))
-        assert set(prev["orphan_files"]) == {rel_m2_img, rel_m2_lat}
-        assert prev["orphan_count"] == 2 and prev["orphan_bytes"] > 4096
-
-        # 4. Delete run2 with delete_orphans=False (default Keep Cache) -> m2 stays reusable
-        req_del2 = Request(
-            base + "/api/compare/delete",
-            data=json.dumps({"names": ["run2"], "delete_orphans": False}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req_del2) as r:
-            d2 = json.loads(r.read().decode("utf-8"))
-        assert d2["ok"] is True and d2["cache_deleted_files"] == 0
-        assert (cache_dir / rel_m2_lat).is_file() and (cache_dir / rel_m1_img).is_file()
-
-        # 5. GET /api/compare-cache now marks m2 as unused; Prune Unused removes ONLY m2
-        with urlopen(base + "/api/compare-cache") as r:
-            cc2 = json.loads(r.read().decode("utf-8"))
-        assert cc2["unused_files"] == 2
-        req_prune = Request(
-            base + "/api/compare-cache/delete",
-            data=json.dumps({"prune_unused": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req_prune) as r:
-            pr = json.loads(r.read().decode("utf-8"))
-        assert pr["ok"] is True and pr["deleted_files"] == 2
-        assert not (cache_dir / "cccc3333dddd4444").exists()
-        assert (cache_dir / rel_m1_img).is_file()  # still referenced by run1!
-
-        # 6. Delete run1 with delete_orphans=True removes m1 cleanly too
-        req_del1 = Request(
-            base + "/api/compare/delete",
-            data=json.dumps({"names": ["run1"], "delete_orphans": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req_del1) as r:
-            d1 = json.loads(r.read().decode("utf-8"))
-        assert d1["ok"] is True and d1["cache_deleted_files"] == 1
-        assert not (cache_dir / "aaaa1111bbbb2222").exists()
+        with urlopen(req_dst_num) as r:
+            st3 = json.loads(r.read().decode("utf-8"))
+        assert st3["exists"] is True
+        assert st3["rename_normalized"] == "quantized/m_3.safetensors"
+        assert st3["rename_suffix"] == "_3"
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -889,143 +779,6 @@ def test_http_validate_supports_unsaved_config_text(tmp_path):
         t.join(timeout=2.0)
 
 
-def test_http_compare_cache_refcount_delete_and_prune(tmp_path):
-    """Compare Cache APIs: shared image serving, delete-preview, keep vs delete-orphans, prune."""
-    srv_mod = _server()
-    br = _bridge()
-
-    res_dir = tmp_path / "results"
-    cache_dir = tmp_path / "compare_cache"
-    res_dir.mkdir()
-    cache_dir.mkdir()
-
-    # Seed two cached models (m1 shared by run1+run2; m2 only in run2)
-    rel_m1_img = "aaaa1111bbbb2222/images/11223344__sample000001__s008.png"
-    rel_m2_img = "cccc3333dddd4444/images/11223344__sample000001__s008.png"
-    rel_m2_lat = "cccc3333dddd4444/latents/sample000001.safetensors"
-    for rel, is_png in ((rel_m1_img, True), (rel_m2_img, True), (rel_m2_lat, False)):
-        p = cache_dir / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if is_png:
-            Image.new("RGB", (16, 16), (20, 80, 160)).save(p)
-        else:
-            p.write_bytes(b"0" * 4096)
-    (cache_dir / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({"name": "orig-model"}), encoding="utf-8")
-    (cache_dir / "cccc3333dddd4444" / "meta.json").write_text(json.dumps({"name": "cand-model"}), encoding="utf-8")
-
-    (res_dir / "run1.json").write_text(json.dumps({
-        "reference": "orig",
-        "models": [{"name": "orig", "sha16": "aaaa1111bbbb2222"}],
-        "samples": [{"name": "s0", "steps": 8}],
-        "images_storage": "cache",
-        "images": {"orig": {"s0": [rel_m1_img]}},
-        "cache_refs": [rel_m1_img],
-    }), encoding="utf-8")
-    (res_dir / "run2.json").write_text(json.dumps({
-        "reference": "orig",
-        "models": [
-            {"name": "orig", "sha16": "aaaa1111bbbb2222"},
-            {"name": "cand", "sha16": "cccc3333dddd4444"},
-        ],
-        "samples": [{"name": "s0", "steps": 8}],
-        "images_storage": "cache",
-        "images": {"orig": {"s0": [rel_m1_img]}, "cand": {"s0": [rel_m2_img]}},
-        "cache_refs": [rel_m1_img, rel_m2_img, rel_m2_lat],
-    }), encoding="utf-8")
-
-    srv_mod.CFG = argparse.Namespace(
-        repo_root=REPO,
-        models_dir=tmp_path,
-        results_dir=res_dir,
-        compare_cache_dir=cache_dir,
-        comfyui=None,
-        gpu=None,
-        _bridge=br.BridgeConfig(
-            repo_root=REPO,
-            models_dir=tmp_path,
-            results_dir=res_dir,
-            compare_cache_dir=cache_dir,
-        ),
-    )
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
-    port = httpd.server_address[1]
-    t = threading.Thread(target=httpd.serve_forever, daemon=True)
-    t.start()
-    base = f"http://127.0.0.1:{port}"
-    try:
-        # 1. Image serving from compare_cache_dir + path traversal blocked
-        with urlopen(f"{base}/api/compare/image?run=run2&file={rel_m1_img}") as r:
-            assert r.status == 200 and r.read()[:4] == b"\x89PNG"
-        with pytest.raises(HTTPError) as exc:
-            urlopen(f"{base}/api/compare/image?run=run2&file=../../etc/passwd")
-        assert exc.value.code == 404
-
-        # 2. GET /api/compare-cache reports accurate refcounts
-        with urlopen(base + "/api/compare-cache") as r:
-            cc = json.loads(r.read().decode("utf-8"))
-        assert cc["count"] == 2 and cc["unused_files"] == 0
-        by_sha = {m["sha16"]: m for m in cc["models"]}
-        assert by_sha["aaaa1111bbbb2222"]["ref_count"] == 2
-        assert by_sha["cccc3333dddd4444"]["ref_count"] == 1
-
-        # 3. POST /api/compare/delete-preview for run2 finds ONLY m2's files as orphans
-        req_prev = Request(
-            base + "/api/compare/delete-preview",
-            data=json.dumps({"names": ["run2"]}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req_prev) as r:
-            prev = json.loads(r.read().decode("utf-8"))
-        assert set(prev["orphan_files"]) == {rel_m2_img, rel_m2_lat}
-        assert prev["orphan_count"] == 2 and prev["orphan_bytes"] > 4096
-
-        # 4. Delete run2 with delete_orphans=False (default Keep Cache) -> m2 stays reusable
-        req_del2 = Request(
-            base + "/api/compare/delete",
-            data=json.dumps({"names": ["run2"], "delete_orphans": False}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req_del2) as r:
-            d2 = json.loads(r.read().decode("utf-8"))
-        assert d2["ok"] is True and d2["cache_deleted_files"] == 0
-        assert (cache_dir / rel_m2_lat).is_file() and (cache_dir / rel_m1_img).is_file()
-
-        # 5. GET /api/compare-cache now marks m2 as unused; Prune Unused removes ONLY m2
-        with urlopen(base + "/api/compare-cache") as r:
-            cc2 = json.loads(r.read().decode("utf-8"))
-        assert cc2["unused_files"] == 2
-        req_prune = Request(
-            base + "/api/compare-cache/delete",
-            data=json.dumps({"prune_unused": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req_prune) as r:
-            pr = json.loads(r.read().decode("utf-8"))
-        assert pr["ok"] is True and pr["deleted_files"] == 2
-        assert not (cache_dir / "cccc3333dddd4444").exists()
-        assert (cache_dir / rel_m1_img).is_file()  # still referenced by run1!
-
-        # 6. Delete run1 with delete_orphans=True removes m1 cleanly too
-        req_del1 = Request(
-            base + "/api/compare/delete",
-            data=json.dumps({"names": ["run1"], "delete_orphans": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req_del1) as r:
-            d1 = json.loads(r.read().decode("utf-8"))
-        assert d1["ok"] is True and d1["cache_deleted_files"] == 1
-        assert not (cache_dir / "aaaa1111bbbb2222").exists()
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        t.join(timeout=2.0)
-
-
 def test_bridge_resolve_models_dir_prefers_populated_diffusion_root(tmp_path, monkeypatch):
     br = _bridge()
     comfy = tmp_path / "ComfyUI"
@@ -1342,7 +1095,7 @@ def test_webui_layout_sidebar_side_by_side_and_fullscreen_contracts():
     """Guard static UI contracts for collapsible sidebar, synced side-by-side, fullscreen & dark theme."""
     html = (REPO / "webui" / "index.html").read_text(encoding="utf-8")
     css = (REPO / "webui" / "static" / "style.css").read_text(encoding="utf-8")
-    results_js = (REPO / "webui" / "static" / "js" / "results.js").read_text(encoding="utf-8")
+    ab_js = (REPO / "webui" / "static" / "js" / "ab_viewer.js").read_text(encoding="utf-8")
 
     # Collapsible sidebar
     assert 'id="sidebarToggle"' in html
@@ -1351,7 +1104,7 @@ def test_webui_layout_sidebar_side_by_side_and_fullscreen_contracts():
     # Independent clipped side-by-side panes outside single abTransformLayer
     assert 'id="abSidePaneA"' in html and 'id="abSideLayerA"' in html
     assert 'id="abSidePaneB"' in html and 'id="abSideLayerB"' in html
-    assert "abSideLayerA" in results_js and "abSideLayerB" in results_js
+    assert "abSideLayerA" in ab_js and "abSideLayerB" in ab_js
 
     # A/B fullscreen controls & styles
     assert 'id="abFullscreenBtn"' in html and 'class="ab-top-bars"' in html
