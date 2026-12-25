@@ -472,6 +472,10 @@ function _summaryCard(m, idx, res) {
     if (met.mean_nmse !== undefined && met.mean_nmse !== null) metBits.push(`<span class="pill">mean H-NMSE ${esc(Number(met.mean_nmse).toPrecision(3))}</span>`);
   }
 
+  const prefPill = m.stripped_prefix
+    ? `<span class="pill cyan" title="Wrapper prefix stripped to align layers across checkpoints">prefix: ${esc(m.stripped_prefix)}</span>`
+    : "";
+
   return `<div class="ins-model-card${m.is_ref ? " ref" : ""}">
     <div class="ins-model-head">
       <span class="ins-model-name" title="${esc(m.path)}">${esc(m.name)}</span>
@@ -486,7 +490,7 @@ function _summaryCard(m, idx, res) {
       <span class="pill">${m.kept_count} kept</span>
       ${actBits.join("")}
       ${m.anomaly_count ? `<span class="pill err" title="layers with anomalies">⚠ ${m.anomaly_count}</span>` : `<span class="pill ok">✓ no anomalies</span>`}
-      ${provPill}${metBits.join("")}
+      ${prefPill}${provPill}${metBits.join("")}
     </div>
   </div>`;
 }
@@ -739,6 +743,9 @@ function _detailModel(m, i, L) {
     return `<div class="ins-det-col">${head}<div class="muted-sm">not present in this checkpoint</div></div>`;
   }
   const rows = [];
+  if (e.raw_name && e.raw_name !== L.name) {
+    rows.push(`<div class="ins-kv"><span>raw key</span><span class="muted-sm">${esc(e.raw_name)}</span></div>`);
+  }
   rows.push(`<div class="ins-kv"><span>format</span><span style="color:${formatColor(e.format)}">${esc(e.format)} <span class="muted-sm">(${esc(e.format_source || "?")})</span></span></div>`);
   const shapeTxt = (e.shape || []).join("×");
   const logicalTxt = (e.logical_shape || []).join("×");

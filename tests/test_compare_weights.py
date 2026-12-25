@@ -215,3 +215,23 @@ def test_compare_weights_shape_mismatch_records_error_without_crashing(tmp_path)
     assert by_layer["blocks.0.b"]["exact"] is True
     assert res["scored"] == 1
     assert res["kept"] == 1
+
+
+def test_compare_weights_aligns_mismatched_wrapper_prefixes(tmp_path):
+    torch.manual_seed(7)
+    w = _bf16(torch.randn(8, 16) * 0.1)
+    orig = _save(tmp_path / "bare.safetensors", {f"blocks.{i}.attn.weight": w.clone() for i in range(4)})
+    q = torch.clamp(torch.round(w.float() / 0.05), -127, 127).to(torch.int8)
+    scale = torch.tensor([0.05], dtype=torch.float32)
+    cand_tensors = {}
+    for i in range(4):
+        cand_tensors[f"model.diffusion_model.blocks.{i}.attn.weight"] = q.clone()
+        cand_tensors[f"model.diffusion_model.blocks.{i}.attn.scale_weight"] = scale.clone()
+    ckpt = _save(tmp_path / "wrapped.safetensors", cand_tensors)
+
+    out = tmp_path / "aligned.json"
+    assert cw.main(["--orig", str(orig), "--ckpts", str(ckpt), "--json", str(out), "--worst", "0"]) == 0
+    res = json.loads(out.read_text(encoding="utf-8"))[str(ckpt)]
+    assert res["layers"] == 4 and res["scored"] == 4 and res["kept"] == 0
+    assert {r["layer"] for r in res["per_layer"]} == {f"blocks.{i}.attn" for i in range(4)}
+    assert res["mean_sqnr_db"] is not None and res["mean_sqnr_db"] > 10.0

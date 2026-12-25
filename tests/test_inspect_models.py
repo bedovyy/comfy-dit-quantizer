@@ -608,3 +608,42 @@ def test_inspect_model_cache_isolates_mutations_and_invalidates_on_change(tmp_pa
     _write(p, {"blocks.0.only.weight": ("BF16", [2, 2], _bf16([1.0] * 4))})
     s3, e3 = insp.inspect_model(p)
     assert s3["weight_count"] == 1 and list(e3.keys()) == ["blocks.0.only"]
+
+
+def test_compare_aligns_mismatched_wrapper_prefixes_and_preserves_matching(tmp_path):
+    # 1. Bare `blocks.*` vs `model.diffusion_model.blocks.*` (like krea2 variants)
+    bare = _write(tmp_path / "krea2_bare.safetensors", {
+        f"blocks.{i}.attn.wq.weight": ("BF16", [4, 8], _bf16([0.1] * 32)) for i in range(4)
+    })
+    wrapped = _write(tmp_path / "krea2_wrapped.safetensors", {
+        **{f"model.diffusion_model.blocks.{i}.attn.wq.weight": ("F8_E4M3", [4, 8], _e4m3(*([0x38] * 32))) for i in range(4)},
+        **{f"model.diffusion_model.blocks.{i}.attn.wq.weight_scale": ("F32", [1], _f32([0.5])) for i in range(4)},
+        **{f"model.diffusion_model.blocks.{i}.attn.wq.comfy_quant": _cq({"format": "float8_e4m3fn"}) for i in range(4)},
+    })
+    res = insp.compare_checkpoints(str(bare), [str(wrapped)])
+    assert len(res["layers"]) == 4
+    assert res["models"][0].get("stripped_prefix") is None
+    assert res["models"][1]["stripped_prefix"] == "model.diffusion_model."
+    row0 = next(L for L in res["layers"] if L["name"] == "blocks.0.attn.wq")
+    assert row0["per_model"][0]["format"] == "keep"
+    assert row0["per_model"][1]["format"] == "float8_e4m3fn"
+    assert row0["per_model"][1]["raw_name"] == "model.diffusion_model.blocks.0.attn.wq"
+
+    # 2. `net.blocks.*` vs `model.diffusion_model.blocks.*` (like anima-base vs anima-turbo)
+    net_m = _write(tmp_path / "anima_net.safetensors", {
+        f"net.blocks.{i}.attn.wq.weight": ("BF16", [4, 8], _bf16([0.1] * 32)) for i in range(4)
+    })
+    res2 = insp.compare_checkpoints(str(net_m), [str(wrapped)])
+    assert len(res2["layers"]) == 4
+    assert res2["models"][0]["stripped_prefix"] == "net."
+    assert res2["models"][1]["stripped_prefix"] == "model.diffusion_model."
+    assert {L["name"] for L in res2["layers"]} == {f"blocks.{i}.attn.wq" for i in range(4)}
+
+    # 3. Same prefix on both sides -> original names preserved untouched!
+    wrapped2 = _write(tmp_path / "krea2_wrapped2.safetensors", {
+        f"model.diffusion_model.blocks.{i}.attn.wq.weight": ("BF16", [4, 8], _bf16([0.2] * 32)) for i in range(4)
+    })
+    res3 = insp.compare_checkpoints(str(wrapped2), [str(wrapped)])
+    assert res3["models"][0].get("stripped_prefix") is None
+    assert res3["models"][1].get("stripped_prefix") is None
+    assert all(L["name"].startswith("model.diffusion_model.") for L in res3["layers"])

@@ -872,6 +872,73 @@ def _inspect_safetensors_model(
     return summary, entries
 
 
+_WRAPPER_PREFIXES = (
+    "model.diffusion_model.",
+    "diffusion_model.",
+    "transformer.",
+    "model.",
+    "net.",
+)
+
+
+def _strip_prefix_set(keys: set[str], prefix: str) -> set[str]:
+    if not prefix:
+        return keys
+    n = len(prefix)
+    return {k[n:] if k.startswith(prefix) else k for k in keys}
+
+
+def align_wrapper_prefixes(key_sets: list[set[str]]) -> list[str]:
+    """Choose a wrapper prefix per model to strip so cross-model layers align.
+
+    Only strips prefixes when doing so strictly improves cross-model key overlap
+    (e.g. `blocks.0...` vs `model.diffusion_model.blocks.0...`, or `net.blocks.0...`
+    vs `model.diffusion_model.blocks.0...`). When all models already share the
+    same prefix, returns `[""] * N` so original layer names stay untouched.
+    """
+    n = len(key_sets)
+    if n < 2:
+        return [""] * n
+
+    raw_sets = [set(ks) for ks in key_sets]
+    cands = [
+        [""] + [p for p in _WRAPPER_PREFIXES if any(k.startswith(p) for k in ks)]
+        for ks in raw_sets
+    ]
+
+    raw_total = sum(len(raw_sets[0] & raw_sets[i]) for i in range(1, n))
+    best_total = raw_total
+    best_prefixes = [""] * n
+
+    for p0 in cands[0]:
+        s0 = _strip_prefix_set(raw_sets[0], p0)
+        chosen = [p0]
+        total = 0
+        for i in range(1, n):
+            best_pi = ""
+            best_ov = len(s0 & raw_sets[i])
+            for pi in cands[i]:
+                if not pi:
+                    continue
+                ov = len(s0 & _strip_prefix_set(raw_sets[i], pi))
+                if ov > best_ov:
+                    best_ov = ov
+                    best_pi = pi
+            chosen.append(best_pi)
+            total += best_ov
+        if total > best_total:
+            best_total = total
+            best_prefixes = chosen
+
+    min_sz = min((len(s) for s in raw_sets if s), default=0)
+    min_req = min(4, max(1, (min_sz + 1) // 2))
+    if best_total <= raw_total or best_total < min_req:
+        return [""] * n
+    if len(set(best_prefixes)) == 1:
+        return [""] * n
+    return best_prefixes
+
+
 def compare_checkpoints(
     ref_path: str | None, ckpt_paths: list[str], *, all_tensors: bool = False
 ) -> dict:
@@ -887,6 +954,32 @@ def compare_checkpoints(
         summary, entries = inspect_model(path, all_tensors=all_tensors, model_id=i, is_ref=is_ref)
         models.append(summary)
         per_model.append(entries)
+
+    # Align mismatched container wrapper prefixes (e.g. `blocks.*` vs
+    # `model.diffusion_model.blocks.*` or `net.blocks.*`) when overlap improves.
+    weight_key_sets = [
+        {k for k, v in e.items() if v.get("is_weight", True)} for e in per_model
+    ]
+    prefixes = align_wrapper_prefixes(weight_key_sets)
+    if any(prefixes):
+        aligned_models: list[dict[str, dict]] = []
+        for i, (entries, pref) in enumerate(zip(per_model, prefixes)):
+            if not pref:
+                aligned_models.append(entries)
+                continue
+            models[i]["stripped_prefix"] = pref
+            plen = len(pref)
+            remapped: dict[str, dict] = {}
+            for k, v in entries.items():
+                nk = k[plen:] if k.startswith(pref) else k
+                if nk in remapped:
+                    remapped[k] = v
+                elif nk != k:
+                    remapped[nk] = {**v, "raw_name": k}
+                else:
+                    remapped[k] = v
+            aligned_models.append(remapped)
+        per_model = aligned_models
 
     names = sorted({n for e in per_model for n in e})
     layers: list[dict] = []
@@ -1028,6 +1121,12 @@ def _print_report(result: dict, *, diff_only: bool, anomalies_only: bool, patter
             f"{m['total_tensors']:>7} {m['weight_count']:>7} {m['quantized_count']:>6} "
             f"{m['kept_count']:>5} {m['anomaly_count']:>4}  {fmt_str}{ref_mark}"
         )
+    aligned_notes = [
+        f"{'ref' if m['is_ref'] else '#' + str(m['id'])} stripped '{m['stripped_prefix']}'"
+        for m in models if m.get("stripped_prefix")
+    ]
+    if aligned_notes:
+        print("Prefix alignment: " + ", ".join(aligned_notes))
 
     diff_layers = [L for L in layers if L["diff"]]
     print(

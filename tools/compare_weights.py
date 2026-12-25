@@ -189,28 +189,72 @@ def main(argv: list[str] | None = None) -> int:
     srcs = [(ckpt, Source(ckpt)) for ckpt in ckpts]
 
     try:
-        orig_weight_keys = {k for k in orig.weights() if k.endswith(".weight")}
+        from tools.inspect_models import align_wrapper_prefixes
+
+        orig_2d_layers: dict[str, str] = {}
+        for key in orig.weights():
+            if key.endswith(".weight") and len(orig.shape(key)) == 2:
+                orig_2d_layers[key[: -len(".weight")]] = key
+
         ckpt_keys: dict[str, set[str]] = {ckpt: set(src.keys) for ckpt, src in srcs}
-        ckpt_layers: dict[str, set[str]] = {}
+        ckpt_raw_layers: list[set[str]] = [
+            {k[: -len(".weight")] for k in src.weights() if k.endswith(".weight")}
+            for _, src in srcs
+        ]
+        prefixes = align_wrapper_prefixes([set(orig_2d_layers), *ckpt_raw_layers])
+        orig_pref = prefixes[0]
+
+        def _strip(layer_name: str, pref: str) -> str:
+            return layer_name[len(pref):] if (pref and layer_name.startswith(pref)) else layer_name
+
+        canon_to_orig: dict[str, str] = {}
+        for raw_lyr in orig_2d_layers:
+            c = _strip(raw_lyr, orig_pref)
+            canon_to_orig.setdefault(c, raw_lyr)
+
+        ckpt_layers: dict[str, dict[str, str]] = {}
         all_target_layers: list[str] = []
         seen_layers: set[str] = set()
 
-        for ckpt, src in srcs:
-            mine: set[str] = set()
-            for key in src.weights():
-                if not key.endswith(".weight") or key not in orig_weight_keys:
+        for (ckpt, _src), raw_set, pref in zip(srcs, ckpt_raw_layers, prefixes[1:]):
+            mine: dict[str, str] = {}
+            for raw_lyr in sorted(raw_set):
+                canon = _strip(raw_lyr, pref)
+                if canon not in canon_to_orig:
                     continue
-                if len(orig.shape(key)) == 2:
-                    layer = key[: -len(".weight")]
-                    mine.add(layer)
-                    if layer not in seen_layers:
-                        seen_layers.add(layer)
-                        all_target_layers.append(layer)
+                mine.setdefault(canon, raw_lyr)
+                if canon not in seen_layers:
+                    seen_layers.add(canon)
+                    all_target_layers.append(canon)
             ckpt_layers[ckpt] = mine
 
+        def _resolve_h_key(canon: str) -> str | None:
+            if H is None:
+                return None
+            orig_l = canon_to_orig.get(canon)
+            if orig_l and orig_l in H:
+                return orig_l
+            if canon in H:
+                return canon
+            for ckpt, _ in srcs:
+                cand_l = ckpt_layers[ckpt].get(canon)
+                if cand_l and cand_l in H:
+                    return cand_l
+            return None
+
         if H is not None:
-            groups = _group_layers_by_canonical(all_target_layers, H)
+            h_key_by_canon = {c: _resolve_h_key(c) for c in all_target_layers}
+            h_targets = [h_key_by_canon[c] or c for c in all_target_layers]
+            canon_by_h: dict[str, list[str]] = {}
+            for c, hk in zip(all_target_layers, h_targets):
+                canon_by_h.setdefault(hk, []).append(c)
+            raw_groups = _group_layers_by_canonical(list(dict.fromkeys(h_targets)), H)
+            groups = [
+                (gcanon, [c for hk in g_hkeys for c in canon_by_h[hk]])
+                for gcanon, g_hkeys in raw_groups
+            ]
         else:
+            h_key_by_canon = {}
             groups = [(layer, [layer]) for layer in all_target_layers]
 
         per_ckpt: dict[str, list[dict]] = {ckpt: [] for ckpt, _ in srcs}
@@ -222,23 +266,25 @@ def main(argv: list[str] | None = None) -> int:
                     # Unpack canonical H ONCE directly on GPU for all siblings & checkpoints.
                     h_gpu = None
                     if H is not None:
-                        in_h = next((lyr for lyr in group_layers if lyr in H), None)
+                        in_h = next((h_key_by_canon.get(lyr) for lyr in group_layers if h_key_by_canon.get(lyr)), None)
                         if in_h is not None:
                             h_gpu = H.get_on_device(in_h, device)
                             if h_gpu is not None:
                                 h_gpu = h_gpu.float()
                     for layer in group_layers:
-                        key = f"{layer}.weight"
+                        orig_layer = canon_to_orig[layer]
+                        key = f"{orig_layer}.weight"
                         w_orig = orig.get_on_device(key, device).float()
                         k_dim = int(w_orig.shape[1])
-                        has_h = h_gpu is not None and H is not None and layer in H
+                        has_h = h_gpu is not None and H is not None and h_key_by_canon.get(layer) is not None
                         base = float((w_orig @ h_gpu * w_orig).sum()) if has_h else None
 
                         for ckpt, src in srcs:
-                            if layer not in ckpt_layers[ckpt]:
+                            ckpt_layer = ckpt_layers[ckpt].get(layer)
+                            if ckpt_layer is None:
                                 continue
                             bar.set_desc(f"{Path(ckpt).stem}/{layer}")
-                            wq, deq_err, kept_flag = _load_candidate(src, ckpt_keys[ckpt], layer, device)
+                            wq, deq_err, kept_flag = _load_candidate(src, ckpt_keys[ckpt], ckpt_layer, device)
                             if wq is not None and tuple(wq.shape) != tuple(w_orig.shape):
                                 deq_err = f"shape mismatch: ckpt {tuple(wq.shape)} vs orig {tuple(w_orig.shape)}"
                                 del wq
