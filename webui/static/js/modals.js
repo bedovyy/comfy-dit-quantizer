@@ -474,6 +474,7 @@ export function initModals() {
       await refreshHessianModal();
     } catch (err) {
       showErrorModal({ title: "Delete Hessian bundles failed", errors: [err.message] });
+    } finally {
       updateHessianActionButtons();
     }
   });
@@ -490,6 +491,7 @@ export function initModals() {
       await refreshHessianModal();
     } catch (err) {
       showErrorModal({ title: "Clear Hessian cache failed", errors: [err.message] });
+    } finally {
       updateHessianActionButtons();
     }
   });
@@ -509,6 +511,8 @@ export function initModals() {
   $("cmpCachePruneUnused").addEventListener("click", async () => {
     if (_ccUnusedFiles === 0) return;
     if (!window.confirm(`Delete ${_ccUnusedFiles} unreferenced cache file(s) (${fmtBytes(_ccUnusedBytes)})? Files used by saved runs are kept.`)) return;
+    $("cmpCacheDeleteSel").disabled = true;
+    $("cmpCachePruneUnused").disabled = true;
     try {
       const res = await api.deleteCompareCache({ pruneUnused: true });
       if (res.errors && res.errors.length) {
@@ -517,6 +521,8 @@ export function initModals() {
       await refreshCompareCacheModal();
     } catch (err) {
       showErrorModal({ title: "Prune compare cache failed", errors: [err.message] });
+    } finally {
+      updateCompareCacheActionButtons();
     }
   });
   $("cmpCacheDeleteSel").addEventListener("click", async () => {
@@ -527,6 +533,8 @@ export function initModals() {
       ? `\n\nWARNING: ${inUse.length} selected model(s) are still referenced by saved runs — deleting them will remove their thumbnails/images from Results & Visual!`
       : "";
     if (!window.confirm(`Permanently delete cached data for ${shas.length} model(s)?${warn}`)) return;
+    $("cmpCacheDeleteSel").disabled = true;
+    $("cmpCachePruneUnused").disabled = true;
     try {
       const res = await api.deleteCompareCache({ shas });
       if (res.errors && res.errors.length) {
@@ -535,6 +543,8 @@ export function initModals() {
       await refreshCompareCacheModal();
     } catch (err) {
       showErrorModal({ title: "Delete compare cache failed", errors: [err.message] });
+    } finally {
+      updateCompareCacheActionButtons();
     }
   });
 

@@ -17,8 +17,31 @@ import {
 } from "./layers.js";
 
 // ---------------------------------------------------------------------------
-// Quantize Model Picker
+// Quantize Config Picker & Model Picker
 // ---------------------------------------------------------------------------
+export function renderConfigSelect({ preserveValue = true, selectName = null } = {}) {
+  const sel = $("config");
+  if (!sel) return;
+  const want = selectName !== null ? selectName : (preserveValue ? sel.value : "");
+  const filterEl = $("cfgFilter");
+  const q = (filterEl ? filterEl.value : "").trim().toLowerCase();
+  const all = state.configs || [];
+  const filtered = q
+    ? all.filter((name) => String(name).toLowerCase().includes(q))
+    : all;
+  fillGroupedAssetSelect(sel, filtered, { preserveValue: false });
+  if (want && [...sel.options].some((o) => o.value === want)) {
+    sel.value = want;
+  } else if (want) {
+    const o = document.createElement("option");
+    o.value = want;
+    o.textContent = stripUserPrefix(want);
+    o.title = want;
+    sel.insertBefore(o, sel.firstChild);
+    sel.value = want;
+  }
+}
+
 export function renderQuantizeModelList() {
   const q = ($("modelFilter").value || "").trim().toLowerCase();
   const quantizable = state.models.filter((m) => m.quantizable !== false);
@@ -308,6 +331,7 @@ export function renderConfigBadges() {
   }
   if (info.uses_awq) pills.push(`<span class="pill ok">AWQ-Lite</span>`);
   if (info.uses_input_scale) pills.push(`<span class="pill ok">input_scale</span>`);
+  if (info.has_drop) pills.push(`<span class="pill warn">drop</span>`);
   if (info.has_clip) pills.push(`<span class="pill">clip: ${esc(info.clip.path)}</span>`);
   else if (info.needs_comfyui) pills.push(`<span class="pill warn">no calibration.clip</span>`);
   box.innerHTML = pills.join("");
@@ -353,7 +377,8 @@ export function renderConfigGui() {
   const s = effectiveQuantizeState();
   const schema = state.schema || {};
   const cat = schema.catalog || {};
-  const policies = ["keep", "error", ...(cat.policies || [])];
+  const specialPolicies = schema.special_policies || ["keep", "drop", "error"];
+  const policies = [...specialPolicies, ...(cat.policies || [])];
   const scales = cat.scales || ["amax", "mse", "percentile", "none"];
   const algos = cat.algorithms || ["rtn", "gptq", "ldlq", "gptaq"];
   const fmtOpts = schema.format_options || {};
@@ -409,13 +434,13 @@ export function renderConfigGui() {
         }).join("") + `</div>`;
       }
 
-      const isKeepErr = pol === "keep" || pol === "error";
+      const isSpecial = specialPolicies.includes(pol);
       return `<div class="rule-card" data-ridx="${idx}">
         <div class="rule-row">
           <input data-rf="match" value="${esc(matchStr)}" placeholder='e.g. "", blocks.0, /.*mlp.*[0-9]/' spellcheck="false" title='Comma-separated substrings or inline /regex/ patterns; use "" for catch-all'>
           <select data-rf="policy" class="${unknownPol ? "invalid" : ""}">${polOpts}</select>
-          <select data-rf="scale"${isKeepErr ? " disabled" : ""}>${scOpts}</select>
-          <select data-rf="algorithm"${isKeepErr ? " disabled" : ""}>${alOpts}</select>
+          <select data-rf="scale"${isSpecial ? " disabled" : ""}>${scOpts}</select>
+          <select data-rf="algorithm"${isSpecial ? " disabled" : ""}>${alOpts}</select>
           <div class="flex-row row-tight">
             <button class="xs" data-rmove="-1" type="button" title="Move up"${idx === 0 ? " disabled" : ""}>↑</button>
             <button class="xs" data-rmove="1" type="button" title="Move down"${idx === rules.length - 1 ? " disabled" : ""}>↓</button>
@@ -437,7 +462,7 @@ export function renderConfigGui() {
         const r = getRule();
         r.policy = e.target.value;
         delete r.options;
-        if (r.policy === "keep" || r.policy === "error") {
+        if (specialPolicies.includes(r.policy)) {
           delete r.scale;
           delete r.algorithm;
         }
@@ -793,7 +818,9 @@ export function runQuantizePreflight(s, selectedSrcs) {
   }
 
   renderPreflight($("qPreflight"), errs, warns, "Ready — all required fields satisfied");
-  $("run").disabled = state.running || errs.length > 0;
+  const qBusy = Boolean(state.running || state.qSaving || state.refreshingModels);
+  $("run").disabled = qBusy || errs.length > 0;
+  $("validate").disabled = qBusy || Boolean(state.qValidating) || !$("config").value;
   return errs;
 }
 
@@ -962,9 +989,8 @@ async function resolveUnsavedQuantizeInputs() {
         const res = await api.saveConfig($("config").value, $("configText").value);
         state.cfgDirty = false;
         $("cfgDirtyHint").textContent = "saved";
-        const configs = await api.listFiles("config");
-        fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
-        $("config").value = res.name;
+        state.configs = await api.listFiles("config");
+        renderConfigSelect({ selectName: res.name });
         appendLog("quantize", `saved ${res.path}`, "ok");
         await inspectConfigText(res.name, $("configText").value, { syncGui: false });
       }
@@ -982,9 +1008,11 @@ async function resolveUnsavedQuantizeInputs() {
 }
 
 async function handleValidate() {
+  if (state.running || state.qValidating || state.qSaving || state.refreshingModels) return;
   const unsaved = await resolveUnsavedQuantizeInputs();
   if (!unsaved.proceed) return;
-  $("validate").disabled = true;
+  state.qValidating = true;
+  updateQuantizeUI();
   hooks.showQuantizeRightTab("output");
   resetQuantizeOutput("validating", "Running CLI --validate-only…");
   const box = $("summary");
@@ -1043,8 +1071,10 @@ async function handleValidate() {
     box.className = "card summary-box show err";
     box.innerHTML = `<span class="text-err">${esc(err.message)}</span>`;
     showErrorModal({ title: "Validate request failed", errors: [err.message] });
+  } finally {
+    state.qValidating = false;
+    updateQuantizeUI();
   }
-  $("validate").disabled = false;
 }
 
 async function handleRunQuantize() {
@@ -1104,6 +1134,7 @@ export function initQuantize({ onHandoffToCompare }) {
     },
   });
 
+  $("cfgFilter")?.addEventListener("input", () => renderConfigSelect({ preserveValue: true }));
   $("config").addEventListener("change", async () => {
     await loadConfig($("config").value);
     if (state.cfgObj?.calibration?.folders) await hooks.loadModels();
@@ -1116,26 +1147,24 @@ export function initQuantize({ onHandoffToCompare }) {
   $("reloadCfg").addEventListener("click", () => loadConfig($("config").value));
   $("saveCfg").addEventListener("click", async () => {
     const saveBtn = $("saveCfg");
-    const runBtn = $("run");
-    const valBtn = $("validate");
+    state.qSaving = true;
     saveBtn.disabled = true;
     saveBtn.textContent = "Saving…";
-    runBtn.disabled = true;
-    valBtn.disabled = true;
+    updateQuantizeUI();
     try {
       await flushConfigDump();
       const res = await api.saveConfig($("config").value, $("configText").value);
       state.cfgDirty = false;
       $("cfgDirtyHint").textContent = "saved";
-      const configs = await api.listFiles("config");
-      fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
-      $("config").value = res.name;
+      state.configs = await api.listFiles("config");
+      renderConfigSelect({ selectName: res.name });
       appendLog("quantize", `saved ${res.path}`, "ok");
       if (res.folders_changed) await hooks.loadModels();
       await inspectConfigText(res.name, $("configText").value, { syncGui: true });
     } catch (err) {
       showErrorModal({ title: "Save config failed", errors: [err.message] });
     } finally {
+      state.qSaving = false;
       saveBtn.disabled = false;
       updateQuantizeUI();
     }
@@ -1146,21 +1175,23 @@ export function initQuantize({ onHandoffToCompare }) {
     const name = window.prompt("Save config under user/configs/ as (.yaml / .json):", suggested);
     if (!name) return;
     const btn = $("saveAsCfg");
+    state.qSaving = true;
     btn.disabled = true;
     btn.textContent = "Saving…";
+    updateQuantizeUI();
     try {
       const res = await api.saveConfig(name.trim(), $("configText").value);
       state.cfgDirty = false;
       $("cfgDirtyHint").textContent = "saved";
-      const configs = await api.listFiles("config");
-      fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
-      $("config").value = res.name;
+      state.configs = await api.listFiles("config");
+      renderConfigSelect({ selectName: res.name });
       appendLog("quantize", `saved ${res.path}`, "ok");
       if (res.folders_changed) await hooks.loadModels();
       await inspectConfigText(res.name, $("configText").value, { syncGui: true });
     } catch (err) {
       showErrorModal({ title: "Save As failed", errors: [err.message] });
     } finally {
+      state.qSaving = false;
       btn.disabled = false;
       btn.textContent = "Save As";
       updateQuantizeUI();
@@ -1171,31 +1202,44 @@ export function initQuantize({ onHandoffToCompare }) {
     if (!isUserAsset(cur)) return;
     const next = window.prompt("Rename user config to (.yaml / .json):", stripUserPrefix(cur));
     if (!next || next.trim() === stripUserPrefix(cur)) return;
+    const btn = $("renameCfg");
+    state.qSaving = true;
+    btn.disabled = true;
+    updateQuantizeUI();
     try {
       const res = await api.renameUserFile("config", cur, next.trim());
-      const configs = await api.listFiles("config");
-      fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
-      $("config").value = res.name;
+      state.configs = await api.listFiles("config");
+      renderConfigSelect({ selectName: res.name });
       appendLog("quantize", `renamed ${res.old_name} -> ${res.name}`, "ok");
       await loadConfig(res.name);
     } catch (err) {
       showErrorModal({ title: "Rename config failed", errors: [err.message] });
+    } finally {
+      state.qSaving = false;
+      updateQuantizeUI();
     }
   });
   $("deleteCfg").addEventListener("click", async () => {
     const cur = $("config").value;
     if (!isUserAsset(cur)) return;
     if (!window.confirm(`Delete user config '${cur}'?`)) return;
+    const btn = $("deleteCfg");
+    state.qSaving = true;
+    btn.disabled = true;
+    updateQuantizeUI();
     try {
       await api.deleteUserFile("config", cur);
-      const configs = await api.listFiles("config");
-      fillGroupedAssetSelect($("config"), configs, { preserveValue: false });
+      state.configs = await api.listFiles("config");
       const fallback = stripUserPrefix(cur);
-      $("config").value = configs.includes(fallback) ? fallback : (configs[0] || "");
+      const nextCfg = state.configs.includes(fallback) ? fallback : (state.configs[0] || "");
+      renderConfigSelect({ selectName: nextCfg });
       appendLog("quantize", `deleted ${cur}`, "ok");
       await loadConfig($("config").value);
     } catch (err) {
       showErrorModal({ title: "Delete config failed", errors: [err.message] });
+    } finally {
+      state.qSaving = false;
+      updateQuantizeUI();
     }
   });
 
@@ -1258,6 +1302,9 @@ export function initQuantize({ onHandoffToCompare }) {
   });
   $("savePrompt").addEventListener("click", async () => {
     const target = state.activePromptFile || "default-64.txt";
+    const btn = $("savePrompt");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
     try {
       const res = await api.savePrompt(target, $("promptText").value);
       state.promptDirty = false;
@@ -1275,12 +1322,18 @@ export function initQuantize({ onHandoffToCompare }) {
       await inspectConfigText($("config").value, $("configText").value, { syncGui: false });
     } catch (err) {
       showErrorModal({ title: "Save prompt preset failed", errors: [err.message] });
+    } finally {
+      btn.disabled = false;
+      updateQuantizeUI();
     }
   });
   $("saveAsPrompt").addEventListener("click", async () => {
     const suggested = stripUserPrefix(state.activePromptFile || "custom-64.txt");
     const name = window.prompt("Save calibration prompt preset under user/prompts/ as (.txt):", suggested);
     if (!name) return;
+    const btn = $("saveAsPrompt");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
     try {
       const res = await api.savePrompt(name.trim(), $("promptText").value);
       state.promptDirty = false;
@@ -1297,6 +1350,10 @@ export function initQuantize({ onHandoffToCompare }) {
       appendLog("quantize", `saved ${res.path} (${res.count} prompts)`, "ok");
     } catch (err) {
       showErrorModal({ title: "Save As prompt preset failed", errors: [err.message] });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Save As";
+      updateQuantizeUI();
     }
   });
   $("renamePrompt").addEventListener("click", async () => {
@@ -1304,6 +1361,8 @@ export function initQuantize({ onHandoffToCompare }) {
     if (!isUserAsset(cur)) return;
     const next = window.prompt("Rename user prompt file to (.txt):", stripUserPrefix(cur));
     if (!next || next.trim() === stripUserPrefix(cur)) return;
+    const btn = $("renamePrompt");
+    btn.disabled = true;
     try {
       const res = await api.renameUserFile("prompts", cur, next.trim());
       state.prompts = await api.listFiles("prompts");
@@ -1317,12 +1376,16 @@ export function initQuantize({ onHandoffToCompare }) {
       appendLog("quantize", `renamed ${res.old_name} -> ${res.name}`, "ok");
     } catch (err) {
       showErrorModal({ title: "Rename prompt failed", errors: [err.message] });
+    } finally {
+      updateQuantizeUI();
     }
   });
   $("deletePrompt").addEventListener("click", async () => {
     const cur = state.activePromptFile || "";
     if (!isUserAsset(cur)) return;
     if (!window.confirm(`Delete user prompt file '${cur}'?`)) return;
+    const btn = $("deletePrompt");
+    btn.disabled = true;
     try {
       await api.deleteUserFile("prompts", cur);
       state.prompts = await api.listFiles("prompts");
@@ -1341,9 +1404,10 @@ export function initQuantize({ onHandoffToCompare }) {
       renderPromptPresetSelect();
       await loadPromptPreset(nextName);
       appendLog("quantize", `deleted ${cur}`, "ok");
-      updateQuantizeUI();
     } catch (err) {
       showErrorModal({ title: "Delete prompt failed", errors: [err.message] });
+    } finally {
+      updateQuantizeUI();
     }
   });
 

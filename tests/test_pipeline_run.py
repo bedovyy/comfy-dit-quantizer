@@ -92,3 +92,37 @@ def test_metrics_json_carries_the_memory_block(tmp_path, write_checkpoint):
     assert mem["estimate"]["vram_est_bytes"] > 0
     assert mem["peak"]["ram_peak"] is not None and mem["peak"]["ram_peak"] > 0
     assert "phases" in mem
+
+
+def test_drop_policy_omits_tensors_and_records_resolved(tmp_path, write_checkpoint):
+    g = torch.Generator().manual_seed(7)
+    tensors = {
+        "blocks.0.mlp.layer1.weight": (torch.randn(N, K, generator=g) * 0.05).bfloat16(),
+        "last.down.weight": (torch.randn(N, K, generator=g) * 0.05).float(),
+        "last.down.bias": torch.zeros(N, dtype=torch.float32),
+        "last.up.weight": (torch.randn(N, K, generator=g) * 0.05).float(),
+        "last.linear.weight": (torch.randn(N, K, generator=g) * 0.05).bfloat16(),
+    }
+    src = write_checkpoint(tensors)
+    dst = tmp_path / "dropped.safetensors"
+    dump = tmp_path / "resolved.json"
+    cfg = parse({
+        "scope": ["blocks."],
+        "rules": [
+            {"match": ["last.down", "last.up"], "policy": "drop"},
+            {"match": [""], "policy": "int8_tensorwise"},
+        ],
+    }, "t")
+    rc = run(cfg, [str(src)], str(dst), dump=str(dump), verify=True, quiet=True)
+    assert rc == 0
+    with Source(dst) as s:
+        assert "last.down.weight" not in s.keys
+        assert "last.down.bias" not in s.keys
+        assert "last.up.weight" not in s.keys
+        assert "last.linear.weight" in s.keys
+        assert "blocks.0.mlp.layer1" in s.conf
+    dumped = json.loads(dump.read_text(encoding="utf-8"))
+    assert dumped["layers"]["last.down"] == {"policy": "drop"}
+    assert dumped["layers"]["last.up"] == {"policy": "drop"}
+    assert dumped["layers"]["blocks.0.mlp.layer1"]["policy"] == "int8_tensorwise"
+

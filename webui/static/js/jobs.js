@@ -39,6 +39,8 @@ export function setGlobalRunning(on, kind = null) {
   const insCancel = $("insCancel");
   if (insCancel) insCancel.disabled = !on;
   $("config").disabled = on;
+  const cfgFilter = $("cfgFilter");
+  if (cfgFilter) cfgFilter.disabled = on;
   hooks.updateQuantizeUI();
   hooks.updateCompareUI();
   hooks.updateInspectorUI();

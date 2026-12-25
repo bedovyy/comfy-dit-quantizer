@@ -22,6 +22,7 @@ const POLICY_COLORS = {
   w6a8_int8: "var(--lt-w6a8)",
   mxfp8: "var(--lt-mxfp8)",
   keep: "var(--lt-keep)",
+  drop: "var(--lt-drop)",
   error: "var(--lt-error)",
   excluded: "var(--lt-excluded)",
 };
@@ -162,18 +163,36 @@ function overridesDeny(denyTokens, patterns) {
 
 function resolveLayer(layer, plan) {
   const name = layer.n;
+  const wkey = `${name}.weight`;
   const rej = layer.r || null;
+  const inScope = !plan.scope.length || plan.scope.some((s) => name.includes(s) || wkey.includes(s));
+
+  // Mirror Plan.is_dropped: named `drop` rules apply even outside scope or on non-2D/small-N weights.
+  for (const r of plan.rules) {
+    const hit = r.matchers.some((fn) => fn(name) || (r.policy === "drop" && fn(wkey)));
+    if (!hit) continue;
+    if (r.policy === "drop") {
+      if (r.named.length || inScope) {
+        return { policy: "drop", reason: null, ruleIdx: r.idx };
+      }
+      continue;
+    }
+    if (inScope || (r.policy === "keep" && r.named.length)) {
+      break;
+    }
+  }
+
   if (rej === "not-2d" || rej === "small-N") {
     return { policy: "excluded", reason: rej, ruleIdx: -1 };
   }
-  if (plan.scope.length && !plan.scope.some((s) => name.includes(s))) {
+  if (!inScope) {
     return { policy: "keep", reason: "out-of-scope", ruleIdx: -1 };
   }
   let chosen = null;
   let named = [];
   let ruleIdx = -1;
   for (const r of plan.rules) {
-    if (r.matchers.some((fn) => fn(name))) {
+    if (r.matchers.some((fn) => fn(name) || (r.policy === "drop" && fn(wkey)))) {
       chosen = r.policy;
       named = r.named;
       ruleIdx = r.idx;
@@ -183,7 +202,7 @@ function resolveLayer(layer, plan) {
   if (chosen === null) {
     chosen = plan.defPol;
   }
-  if (chosen === "keep" || chosen === "error") {
+  if (chosen === "keep" || chosen === "drop" || chosen === "error") {
     return { policy: chosen, reason: null, ruleIdx };
   }
   // Structural defaults (`selection.quantizable`)
@@ -405,10 +424,13 @@ export function renderLayerTree() {
   }
 
   const totalShown = Object.values(tree.counts).reduce((s, c) => s + c, 0);
+  const dropCount = tree.counts.drop || 0;
   const quantCount = Object.entries(tree.counts)
-    .filter(([p]) => p !== "keep" && p !== "excluded" && p !== "error")
+    .filter(([p]) => p !== "keep" && p !== "drop" && p !== "excluded" && p !== "error")
     .reduce((s, [, c]) => s + c, 0);
-  $("ltSummaryPill").textContent = `${quantCount}/${totalShown} quant`;
+  $("ltSummaryPill").textContent = dropCount
+    ? `${quantCount}/${totalShown} quant · ${dropCount} drop`
+    : `${quantCount}/${totalShown} quant`;
   $("ltSummaryPill").title = `${data.name} (${fmtBytes(data.size_bytes)}) · ${data.weight_count} weight tensors`;
 
   const legendEntries = Object.entries(tree.counts)
@@ -463,8 +485,9 @@ export function renderLayerTree() {
       const polLbl = res.policy === "excluded" ? (res.reason || "skip") : shortPolicyLabel(res.policy);
       const col = policyColor(res.policy);
       const tip = `${layer.n} [${shapeStr} ${layer.d}] → ${res.policy}${res.reason ? ` (${res.reason})` : ""}`;
+      const leafCls = res.policy === "excluded" ? " excl" : (res.policy === "drop" ? " dropped" : "");
       html.push(
-        `<div class="lt-row leaf${res.policy === "excluded" ? " excl" : ""}" title="${esc(tip)}" ` +
+        `<div class="lt-row leaf${leafCls}" title="${esc(tip)}" ` +
         `style="padding-left:${pad + 10}px;background:${tint.bg}">` +
         `<span class="lt-stripe" style="background:${col}"></span>` +
         `<span class="lt-name">${esc(node.key)}</span>` +

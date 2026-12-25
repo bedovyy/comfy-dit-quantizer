@@ -847,7 +847,7 @@ export function updateCompareUI() {
     warns,
     `Ready — 1 ref vs ${cands.length} candidate(s) × ${sliced ? `${used}/${total}` : used} sample(s)`
   );
-  $("cmpRun").disabled = state.running || errs.length > 0;
+  $("cmpRun").disabled = Boolean(state.running || state.refreshingModels) || errs.length > 0;
   scheduleComparePreview();
   return errs;
 }
@@ -959,6 +959,9 @@ export function initCompare() {
     const suggested = stripUserPrefix($("cmpSamples").value || "eval-64.json");
     const name = window.prompt("Save sample spec under user/samples/ as (.json):", suggested);
     if (!name) return;
+    const btn = $("saveAsSample");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
     try {
       const res = await api.saveSample(name.trim(), $("cmpSampleText").value);
       state.sampleDirty = false;
@@ -970,6 +973,10 @@ export function initCompare() {
       updateCompareUI();
     } catch (err) {
       showErrorModal({ title: "Save As sample spec failed", errors: [err.message] });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Save As";
+      updateSampleActionButtons();
     }
   });
   $("renameSample").addEventListener("click", async () => {
@@ -977,6 +984,8 @@ export function initCompare() {
     if (!isUserAsset(cur)) return;
     const next = window.prompt("Rename user sample spec to (.json):", stripUserPrefix(cur));
     if (!next || next.trim() === stripUserPrefix(cur)) return;
+    const btn = $("renameSample");
+    btn.disabled = true;
     try {
       const res = await api.renameUserFile("samples", cur, next.trim());
       const specs = await api.listFiles("samples");
@@ -986,12 +995,16 @@ export function initCompare() {
       await loadSampleSpec(res.name);
     } catch (err) {
       showErrorModal({ title: "Rename sample spec failed", errors: [err.message] });
+    } finally {
+      updateSampleActionButtons();
     }
   });
   $("deleteSample").addEventListener("click", async () => {
     const cur = $("cmpSamples").value;
     if (!isUserAsset(cur)) return;
     if (!window.confirm(`Delete user sample spec '${cur}'?`)) return;
+    const btn = $("deleteSample");
+    btn.disabled = true;
     try {
       await api.deleteUserFile("samples", cur);
       const specs = await api.listFiles("samples");
@@ -1004,6 +1017,8 @@ export function initCompare() {
       await loadSampleSpec($("cmpSamples").value);
     } catch (err) {
       showErrorModal({ title: "Delete sample spec failed", errors: [err.message] });
+    } finally {
+      updateSampleActionButtons();
     }
   });
   $("cmpApplySamplingHints").addEventListener("click", () => {

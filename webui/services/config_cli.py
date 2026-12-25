@@ -99,7 +99,8 @@ def inspect_config_text(
     subblocks = lits.get("SUBBLOCK_KEYS") or {}
     awq_allowed = set(lits.get("AWQ_KEYS") or ())
     rule_allowed = set(lits.get("RULE_KEYS") or ())
-    known_policies = set(schema["catalog"].get("policies") or ()) | set(lits.get("DEFAULT") or ("keep", "error"))
+    special_policies = set(lits.get("SPECIAL_POLICIES") or ("keep", "drop", "error"))
+    known_policies = set(schema["catalog"].get("policies") or ()) | special_policies
 
     algo = str(raw.get("algorithm") or "rtn")
     scale = str(raw.get("scale") or "amax")
@@ -110,6 +111,7 @@ def inspect_config_text(
     rule_only_algos: set[str] = set()
     uses_awq = False
     uses_input_scale = False
+    has_drop = False
     for idx, r in enumerate(rules):
         if not isinstance(r, dict):
             schema_errors.append(f"rules[{idx}]: expected a mapping")
@@ -135,7 +137,11 @@ def inspect_config_text(
         if isinstance(pol, str):
             if known_policies and pol not in known_policies:
                 schema_errors.append(f"rules[{idx}]: unknown policy {pol!r}")
-            if pol not in ("keep", "error") and pol not in policies:
+            if pol == "drop":
+                has_drop = True
+            if pol in special_policies and (r.get("scale") or r.get("algorithm") or r.get("options")):
+                schema_errors.append(f"rules[{idx}]: policy {pol!r} takes no scale/algorithm/options")
+            if pol not in special_policies and pol not in policies:
                 policies.append(pol)
         if isinstance(r.get("algorithm"), str) and r["algorithm"]:
             rule_algos.add(r["algorithm"])
@@ -208,6 +214,7 @@ def inspect_config_text(
         "rule_only_needs_hessian": any(a != "rtn" for a in rule_only_algos),
         "uses_awq": uses_awq,
         "uses_input_scale": uses_input_scale,
+        "has_drop": has_drop,
         "needs_comfyui": bool(needs_hessian or uses_awq or uses_input_scale),
         "has_clip": bool(clip_block and clip_block.get("path")),
         "clip": clip_block,

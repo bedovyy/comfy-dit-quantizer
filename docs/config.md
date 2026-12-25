@@ -54,7 +54,7 @@ replace_names: {}               # {old_prefix: new_prefix} applied to output ten
 
 rules:                          # ordered list; first match wins
   - match: ["adaln_modulation"] # required: non-empty list[str]
-    policy: keep                # required: keep | error | <policy name>
+    policy: keep                # required: keep | drop | error | <policy name>
     # regex: false              # optional: overrides root regex
     # scale: amax               # optional: overrides root scale
     # algorithm: ldlq           # optional: overrides root algorithm
@@ -98,14 +98,16 @@ calibration: {}                 # see calibration.md (only read when PTQ / awq /
 
 | key | required | meaning |
 |---|---|---|
-| `policy` | yes | A policy name (see [formats.md](formats.md)), `keep`, or `error`. |
+| `policy` | yes | A policy name (see [formats.md](formats.md)), `keep`, `drop` (omit matching tensors from output), or `error`. |
 | `match` | yes | Substrings of layer names, or inline `/regex/` patterns (case-sensitive, searched; e.g. `["blocks.0", "/.*mlp.*[0-9]/"]`). Empty is rejected: a rule that can never apply is a bug. |
 | `regex` | no | Overrides the root `regex` for this rule (treats all `match` entries as regexes without needing `/.../`). Compiled at load time. |
 | `scale` | no | Overrides the root `scale`. |
 | `algorithm` | no | Overrides the root `algorithm`. |
 | `options` | no | Format-specific mapping validated strictly against the chosen policy's schema. |
 
-`keep` and `error` take no `scale`, `algorithm` or `options`.
+`keep`, `drop`, and `error` take no `scale`, `algorithm` or `options`.
+
+`policy: drop` omits every matched tensor (including `.weight`, `.bias`, and non-weight tensors, plus any existing quantization sidecars under `--requantize`) from the output checkpoint and excludes those layers from calibration. Named `drop` rules match both layer names and full tensor keys (e.g. `["last.down", "last.up"]` or `["last.down.weight", "last.up.weight"]`) and apply even outside `scope` so unused non-block weights can be stripped without widening `scope`.
 
 ### Per-format `options`
 

@@ -18,6 +18,7 @@ from .quant_type.base import normalize_input_scale  # noqa: F401 (re-exported)
 
 CONTAINERS = ("comfy_quant", "metadata")
 DEFAULT = ("keep", "error")
+SPECIAL_POLICIES = ("keep", "drop", "error")
 TOP_KEYS = {
     "container",
     "downcast_fp32",
@@ -213,8 +214,9 @@ def _str_list(value, where: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _check_policy(name: str, where: str) -> None:
-    if name in DEFAULT:
+def _check_policy(name: str, where: str, *, allow_drop: bool = False) -> None:
+    allowed_special = SPECIAL_POLICIES if allow_drop else DEFAULT
+    if name in allowed_special:
         return
     if name not in type_names():
         raise ConfigError(f"{where}: unknown policy {name!r} (known: {type_names()})")
@@ -432,7 +434,7 @@ def _parse_rule(raw: dict, idx: int, base: Config) -> Rule:
     if not match:
         raise ConfigError(f"{where}.match: empty rule would never apply")
     policy = raw["policy"]
-    _check_policy(policy, where)
+    _check_policy(policy, where, allow_drop=True)
     regex = bool(raw.get("regex", base.regex))
     import re
 
@@ -449,7 +451,7 @@ def _parse_rule(raw: dict, idx: int, base: Config) -> Rule:
     if not isinstance(options, dict):
         raise ConfigError(f"{where}.options: expected a mapping")
     rule = Rule(match, policy, regex, scale, algorithm, options)
-    if policy in DEFAULT:
+    if policy in SPECIAL_POLICIES:
         if scale or algorithm or options:
             raise ConfigError(f"{where}: policy {policy!r} takes no scale/algorithm/options")
         return rule
@@ -548,7 +550,7 @@ def load(path: str | Path) -> Config:
 def single_policy(policy: str, scale: str = "amax", algorithm: str = "rtn") -> Config:
     """Config-free path: quantize everything with one policy."""
     _check_policy(policy, "--policy")
-    if policy in DEFAULT:
+    if policy in SPECIAL_POLICIES:
         raise ConfigError(f"--policy {policy!r} is not a quantization format")
     cfg = Config(scale=scale, algorithm=algorithm, source="<cli>")
     rule = Rule(("",), policy, False, None, None, {})

@@ -226,7 +226,7 @@ def _overrides(cfg, args):
         return cfg
     cfg = dataclasses.replace(cfg, **changes)
     for rule in cfg.rules:
-        if rule.policy not in cfgmod.DEFAULT:
+        if rule.policy not in cfgmod.SPECIAL_POLICIES:
             get_type(rule.policy).check(cfg.context(rule))
     return cfg
 

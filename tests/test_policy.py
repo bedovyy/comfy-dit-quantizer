@@ -79,3 +79,59 @@ def test_rule_overrides_global():
     )
     _, ctx, _ = p.resolve("blocks.1.mlp")
     assert (ctx.scale, ctx.algorithm) == ("mse", "gptq")
+
+
+def test_drop_policy_named_scope_and_ordering():
+    # Named drop rule strips out-of-scope dead layers (e.g. krea2 last.down / last.up)
+    p = plan(
+        scope=["blocks."],
+        rules=[
+            {"match": ["last.linear"], "policy": "keep"},
+            {"match": ["last.down", "last.up"], "policy": "drop"},
+            {"match": [""], "policy": "nvfp4"},
+        ],
+    )
+    assert p.is_dropped("last.down.weight") is True
+    assert p.is_dropped("last.down.bias") is True
+    assert p.is_dropped("last.up.weight") is True
+    assert p.is_dropped("last.linear.weight") is False
+    assert p.is_dropped("blocks.0.mlp.weight") is False
+    assert name(p, "blocks.0.mlp") == "nvfp4"
+
+    # Full tensor key with `.weight` drops only the weight and also skips calibration/quantization
+    p_key = plan(
+        rules=[
+            {"match": ["blocks.0.dead.weight", "last.up.weight"], "policy": "drop"},
+            {"match": [""], "policy": "nvfp4"},
+        ],
+    )
+    assert p_key.is_dropped("blocks.0.dead.weight") is True
+    assert p_key.is_dropped("blocks.0.dead.bias") is False
+    assert p_key.resolve("blocks.0.dead")[0] is None
+    assert p_key.is_dropped("last.up.weight") is True
+    assert name(p_key, "blocks.0.alive") == "nvfp4"
+
+    # First-match-wins: earlier named `keep` shadows later `drop`
+    p_order = plan(
+        rules=[
+            {"match": ["last.linear"], "policy": "keep"},
+            {"match": ["last."], "policy": "drop"},
+        ],
+    )
+    assert p_order.is_dropped("last.linear.weight") is False
+    assert p_order.is_dropped("last.linear.bias") is False
+    assert p_order.is_dropped("last.down.weight") is True
+    assert p_order.is_dropped("last.norm.scale") is True
+
+    # Catch-all `""` drop respects `scope`
+    p_scoped_catchall = plan(
+        scope=["blocks."],
+        rules=[
+            {"match": ["blocks.0"], "policy": "keep"},
+            {"match": [""], "policy": "drop"},
+        ],
+    )
+    assert p_scoped_catchall.is_dropped("blocks.0.mlp.weight") is False
+    assert p_scoped_catchall.is_dropped("blocks.1.mlp.weight") is True
+    assert p_scoped_catchall.is_dropped("first.weight") is False
+

@@ -10,7 +10,7 @@ import {
 import { initModals, openCompareCacheModal, openHessianModal, showErrorModal } from "./modals.js";
 import { reconnectActiveJob } from "./jobs.js";
 import {
-  initQuantize, loadConfig, loadPromptPreset, renderPromptPresetSelect,
+  initQuantize, loadConfig, loadPromptPreset, renderConfigSelect, renderPromptPresetSelect,
   renderQuantizeModelList, resolveSelectedPromptName, showConfigEditorMode,
   updateQuantizeUI,
 } from "./quantize.js";
@@ -303,10 +303,12 @@ function renderEnvStrip(env) {
 async function loadModels({ refresh = false } = {}) {
   const cfg = $("config").value;
   const btns = [$("refreshModels"), $("cmpRefreshModels"), $("insRefreshModels")].filter(Boolean);
-  const runBtns = [$("run"), $("validate"), $("cmpRun")].filter(Boolean);
   if (refresh) {
+    state.refreshingModels = true;
     btns.forEach((b) => { b.disabled = true; b.textContent = "Refreshing…"; });
-    runBtns.forEach((b) => { b.disabled = true; });
+    updateQuantizeUI();
+    updateCompareUI();
+    hooks.updateInspectorUI();
     $("qModelList")?.classList.add("loading-soft");
     $("cmpCandList")?.classList.add("loading-soft");
     $("insCandList")?.classList.add("loading-soft");
@@ -341,16 +343,19 @@ async function loadModels({ refresh = false } = {}) {
     refreshInspector();
     updateQuantizeUI();
     updateCompareUI();
+    hooks.updateInspectorUI();
   } catch (err) {
     appendLog("quantize", `Failed to list models: ${err.message}`, "err");
   } finally {
     if (refresh) {
+      state.refreshingModels = false;
       btns.forEach((b) => { b.disabled = false; b.textContent = "Refresh"; });
       $("qModelList")?.classList.remove("loading-soft");
       $("cmpCandList")?.classList.remove("loading-soft");
       $("insCandList")?.classList.remove("loading-soft");
       updateQuantizeUI();
       updateCompareUI();
+      hooks.updateInspectorUI();
     }
   }
 }
@@ -360,10 +365,11 @@ async function loadEnv() {
     const env = await api.getEnv();
     state.env = env;
     state.schema = env.schema;
+    state.configs = env.configs || [];
     state.prompts = env.prompts || [];
     populateFromSchema(env.schema);
     renderEnvStrip(env);
-    fillGroupedAssetSelect($("config"), env.configs || [], { preserveValue: true });
+    renderConfigSelect({ preserveValue: true });
     const samplesList = env.samples || [];
     fillGroupedAssetSelect($("cmpSamples"), samplesList, { preserveValue: true });
     if (!$("cmpSamples").value && samplesList.includes("dit-natural-64.json")) {

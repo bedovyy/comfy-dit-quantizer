@@ -1729,4 +1729,37 @@ def test_http_compare_detect_loaders_endpoint(tmp_path):
         httpd.server_close()
 
 
+def test_bridge_schema_and_inspect_support_drop_policy():
+    br = _bridge()
+    schema = br.get_schema(REPO)
+    assert "drop" in schema["special_policies"]
+    assert "drop" not in schema["defaults"]
+
+    ok_yaml = """
+scope: ["blocks."]
+rules:
+  - {match: ["last.down", "last.up"], policy: drop}
+  - {match: [""], policy: int8_tensorwise}
+"""
+    info = br.inspect_config_text(REPO, ok_yaml, ".yaml")
+    assert info["ok"] is True
+    assert info["schema_errors"] == []
+    assert info["has_drop"] is True
+    assert info["policies"] == ["int8_tensorwise"]
+
+    bad_yaml = """
+rules:
+  - {match: ["last.down"], policy: drop, scale: mse}
+"""
+    bad_info = br.inspect_config_text(REPO, bad_yaml, ".yaml")
+    assert bad_info["ok"] is True
+    assert any("takes no scale/algorithm/options" in e for e in bad_info["schema_errors"])
+
+    html = (REPO / "webui" / "index.html").read_text(encoding="utf-8")
+    assert 'id="cfgFilter"' in html
+    assert 'id="cmpModelFilter"' in html and 'id="cmpRefFilter"' not in html
+    assert 'id="insModelFilter"' in html and 'id="insRefFilter"' not in html
+
+
+
 

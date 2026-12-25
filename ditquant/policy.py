@@ -42,6 +42,34 @@ class Plan:
     def in_scope(self, layer: str) -> bool:
         return not self.cfg.scope or any(s in layer for s in self.cfg.scope)
 
+    def is_dropped(self, key: str) -> bool:
+        """Return True if tensor *key* is excluded from the output by a `policy: drop` rule.
+
+        Rules are evaluated top to bottom (first match wins), matching against
+        the layer name (stripping `.weight` / `.bias`) as well as the full
+        tensor key so both `last.down` and `last.down.weight` work. A named
+        `policy: drop` rule applies even outside `scope` because `scope` limits
+        which blocks get quantized, whereas dead/unused tensors often live
+        outside the block prefix (e.g. `last.down.weight` with `scope: ["blocks."]`).
+        """
+        if key.endswith(".weight"):
+            layer = key[: -len(".weight")]
+        elif key.endswith(".bias"):
+            layer = key[: -len(".bias")]
+        else:
+            layer = key
+        in_sc = self.in_scope(layer) or (key != layer and self.in_scope(key))
+        for match, rule in self._rules:
+            if not (match(layer) or (key != layer and match(key))):
+                continue
+            if rule.policy == "drop":
+                if self._named(rule) or in_sc:
+                    return True
+                continue
+            if in_sc or (rule.policy == "keep" and self._named(rule)):
+                return False
+        return False
+
     def resolve(self, layer: str) -> tuple[QuantType | None, QuantContext | None, tuple[str, ...]]:
         """Layer -> (format, context, patterns of the rule that named it).
 
@@ -52,10 +80,11 @@ class Plan:
         """
         if not self.in_scope(layer):
             return None, None, ()
+        wkey = f"{layer}.weight"
         for match, rule in self._rules:
-            if not match(layer):
+            if not (match(layer) or (rule.policy == "drop" and match(wkey))):
                 continue
-            if rule.policy == "keep":
+            if rule.policy in ("keep", "drop"):
                 return None, None, self._named(rule)
             if rule.policy == "error":
                 raise ConfigError(f"layer {layer!r} matched a policy: error rule")

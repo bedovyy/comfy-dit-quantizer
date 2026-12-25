@@ -162,7 +162,7 @@ function updateWeightHint() {
   else if (!ins.candidates.length) msg = "Select at least one candidate checkpoint in Card 1.";
   else if (_hasGgufSelection()) msg = "Deep weight analysis requires .safetensors checkpoints (.gguf is supported in Phase 1 inspection only).";
   hint.textContent = msg || "Compares each candidate's dequantized weights against the reference: SQNR, Rel L2, Max Abs, Cosine (+ Hessian NMSE with a bundle).";
-  btn.disabled = !_canRunWeights() || Boolean(state.running);
+  btn.disabled = !_canRunWeights() || Boolean(state.running || state.refreshingModels);
 }
 
 export async function loadWeightMetrics() {

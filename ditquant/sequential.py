@@ -584,6 +584,7 @@ def run_sequential(
     resolved: dict[str, dict] = {}
     groups: dict[str, list] = {}
     kept: dict[str, int] = {}
+    dropped: list[str] = []
 
     with Writer(
         cfg.container,
@@ -593,6 +594,11 @@ def run_sequential(
     ) as writer:
         with Source(src) as s:
             for key in s.weights():
+                if plan.is_dropped(key):
+                    if key.endswith(".weight"):
+                        resolved[key[: -len(".weight")]] = {"policy": "drop"}
+                    dropped.append(key)
+                    continue
                 if not key.endswith(".weight"):
                     writer.add_plain(key, _downcast(s.get(key), cfg))
                     continue
@@ -627,6 +633,8 @@ def run_sequential(
             if kept:
                 detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))
                 log(f"  keep bf16: {detail}", quiet)
+            if dropped:
+                log(f"  dropped: {len(dropped)} tensor(s)", quiet)
             order = sorted(groups)
             total = sum(len(g) for g in groups.values())
             log(

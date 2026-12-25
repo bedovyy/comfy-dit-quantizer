@@ -109,7 +109,7 @@ def main() -> int:
                     "name --layer so the profile matches the layer you mean"
                 )
             formats = {r.policy for r in loaded.rules if r.policy} | {loaded.default}
-            formats.discard("keep")
+            formats -= {"keep", "drop", "error"}
             if len(formats) == 1:
                 policy = formats.pop()
             elif formats:

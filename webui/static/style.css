@@ -44,6 +44,7 @@
   --lt-w6a8: #6ee7b7;
   --lt-mxfp8: #f472b6;
   --lt-keep: #94a3b8;
+  --lt-drop: #fb923c;
   --lt-error: #f87171;
   --lt-excluded: #cbd5e1;
   --lt-fallback: #c084fc;
@@ -110,6 +111,7 @@
   --lt-w6a8: #10b981;
   --lt-mxfp8: #db2777;
   --lt-keep: #475569;
+  --lt-drop: #ea580c;
   --lt-error: #dc2626;
   --lt-excluded: #64748b;
   --lt-fallback: #9333ea;
@@ -876,6 +878,7 @@ button.active-toggle { background: var(--accent-soft); border-color: var(--accen
 .lt-row.group { cursor: pointer; font-weight: 600; }
 .lt-row.group:hover, .lt-row.leaf:hover { filter: brightness(1.06); }
 .lt-row.leaf.excl { color: var(--muted); opacity: 0.8; }
+.lt-row.leaf.dropped .lt-name { text-decoration: line-through; opacity: 0.72; }
 .lt-stripe { position: absolute; left: 0; top: 0; bottom: 0; width: 3.5px; }
 .lt-caret { width: 10px; text-align: center; color: var(--muted); flex: 0 0 auto; font-size: 10px; }
 .lt-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

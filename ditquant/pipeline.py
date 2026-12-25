@@ -16,6 +16,7 @@ from .config import (
     Config,
     ConfigError,
     Rule,
+    SPECIAL_POLICIES,
     calibration_settings,
     normalize_refit_channel,
 )
@@ -100,11 +101,11 @@ def _limited_formats(cfg: Config) -> list[str]:
     from .quant_type import get as get_type
 
     rules = list(cfg.rules)
-    if cfg.default not in ("keep", "error"):
+    if cfg.default not in SPECIAL_POLICIES:
         rules.append(Rule(("",), cfg.default))
     out = set()
     for rule in rules:
-        if rule.policy in ("keep", "error"):
+        if rule.policy in SPECIAL_POLICIES:
             continue
         ctx = cfg.context(rule)
         if ctx.algorithm not in ("gptq", "gptaq"):
@@ -494,9 +495,9 @@ def _delta_algorithms(cfg: Config) -> set[str]:
     """Algorithms a quantizing rule can reach that need a per-stage delta."""
     from .ptq import algo as algos
 
-    names = {cfg.algorithm} if cfg.default not in ("keep", "error") else set()
+    names = {cfg.algorithm} if cfg.default not in SPECIAL_POLICIES else set()
     for rule in cfg.rules:
-        if rule.policy and rule.policy not in ("keep", "error"):
+        if rule.policy and rule.policy not in SPECIAL_POLICIES:
             names.add(rule.algorithm or cfg.algorithm)
     out = set()
     for name in names:
@@ -856,6 +857,7 @@ def run(
     resolved: dict[str, dict] = {}
     done = 0
     kept: dict[str, int] = {}
+    dropped: list[str] = []
 
     from .ptq.progress import Bar
 
@@ -889,6 +891,23 @@ def run(
                                 state_cache.clear()
 
                         for key in ordered_keys:
+                            if plan.is_dropped(key):
+                                if key.endswith(".weight"):
+                                    done += 1
+                                    bar.step()
+                                    layer = key[: -len(".weight")]
+                                    canon = (
+                                        hess.canonical(layer)
+                                        if (hess and hasattr(hess, "canonical") and layer in hess)
+                                        else None
+                                    )
+                                    if canon is not None:
+                                        canon_seen[canon] = canon_seen.get(canon, 0) + 1
+                                        if canon_seen[canon] >= canon_counts.get(canon, 1):
+                                            _drop_canon(canon)
+                                    resolved[layer] = {"policy": "drop"}
+                                dropped.append(key)
+                                continue
                             if not key.endswith(".weight"):
                                 writer.add_plain(key, _downcast(s.get(key), cfg))
                                 continue
@@ -1062,6 +1081,8 @@ def run(
             if kept:
                 detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))
                 log(f"  keep bf16: {detail}", quiet)
+            if dropped:
+                log(f"  dropped: {len(dropped)} tensor(s)", quiet)
 
             quant_peak = tracker.vram()
             peak = _peak_dict(est, quant_peak, tracker.ram())
@@ -1090,7 +1111,7 @@ def self_test(cfg: Config, quiet: bool = False) -> int:
     w = (torch.randn(256, 512) * 0.02).bfloat16()
     seen = set()
     for rule in cfg.rules:
-        if rule.policy in ("keep", "error") or rule.policy in seen:
+        if rule.policy in SPECIAL_POLICIES or rule.policy in seen:
             continue
         seen.add(rule.policy)
         qtype = get_type(rule.policy)

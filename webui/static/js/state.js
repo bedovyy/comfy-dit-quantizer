@@ -11,6 +11,10 @@ export const state = {
   view: "quantize",
   running: false,
   runningKind: null, // "quantize" | "compare"
+  qSaving: false,
+  qValidating: false,
+  refreshingModels: false,
+  configs: [],
   models: [],
   clips: [],
   vaes: [],

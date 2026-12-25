@@ -328,3 +328,61 @@ def test_user_dir_asset_resolution_priority(tmp_path, monkeypatch):
     assert resolve_sample_path("eval.json", repo_root=repo) == (udir / "samples" / "eval.json").resolve()
 
 
+def test_drop_policy_validation():
+    from ditquant import cli
+    from ditquant.config import single_policy
+
+    cfg = parse({
+        "scope": ["blocks."],
+        "rules": [
+            {"match": ["last.down", "last.up"], "policy": "drop"},
+            {"match": [""], "policy": "int8_tensorwise"},
+        ],
+    }, "t")
+    assert cfg.rules[0].policy == "drop"
+
+    with pytest.raises(ConfigError, match="default"):
+        parse({"default": "drop"}, "t")
+    with pytest.raises(ConfigError):
+        single_policy("drop")
+    for bad in ({"scale": "mse"}, {"algorithm": "ldlq"}, {"options": {"convrot": False}}):
+        with pytest.raises(ConfigError, match="takes no scale/algorithm/options"):
+            parse({"rules": [{"match": ["last.down"], "policy": "drop", **bad}]}, "t")
+
+    # CLI overrides must skip special policies like `drop` without calling get_type("drop")
+    ns = cli.build_parser().parse_args(["--scale", "mse", "c.yaml", "s.safetensors", "d.safetensors"])
+    overridden = cli._overrides(cfg, ns)
+    assert overridden.scale == "mse"
+
+
+def test_drop_policy_pipeline_cpu_end_to_end(tmp_path, write_checkpoint):
+    import json
+    import torch
+    from ditquant.pipeline import run
+    from ditquant.source import Source
+
+    src = write_checkpoint({
+        "blocks.0.mlp.weight": torch.randn(16, 16, dtype=torch.bfloat16),
+        "last.down.weight": torch.randn(16, 16, dtype=torch.float32),
+        "last.down.bias": torch.zeros(16, dtype=torch.float32),
+        "last.up.weight": torch.randn(16, 16, dtype=torch.float32),
+        "last.linear.weight": torch.randn(16, 16, dtype=torch.bfloat16),
+    })
+    dst = tmp_path / "out.safetensors"
+    dump = tmp_path / "resolved.json"
+    cfg = parse({
+        "scope": ["blocks."],
+        "rules": [
+            {"match": ["last.down", "last.up"], "policy": "drop"},
+            {"match": [""], "policy": "keep"},
+        ],
+    }, "t")
+    assert run(cfg, [str(src)], str(dst), dump=str(dump), verify=True, quiet=True) == 0
+    with Source(dst) as s:
+        assert sorted(s.keys) == ["blocks.0.mlp.weight", "last.linear.weight"]
+    dumped = json.loads(dump.read_text(encoding="utf-8"))
+    assert dumped["layers"]["last.down"] == {"policy": "drop"}
+    assert dumped["layers"]["last.up"] == {"policy": "drop"}
+
+
+
