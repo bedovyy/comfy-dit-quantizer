@@ -78,13 +78,11 @@ export function restoreSavedCompareRuntime() {
 // Model Controls (Ref + Click-to-toggle Candidate Chips)
 // ---------------------------------------------------------------------------
 export function renderCompareModelControls() {
-  const refFilter = ($("cmpRefFilter").value || "").trim().toLowerCase();
-  const refItems = refFilter
-    ? state.models.filter((m) => m.name.toLowerCase().includes(refFilter))
-    : state.models;
+  const q = ($("cmpModelFilter").value || "").trim().toLowerCase();
+  const list = q ? state.models.filter((m) => m.name.toLowerCase().includes(q)) : state.models;
   const prevRef = $("cmpRef").value;
-  fillSelectOptions($("cmpRef"), refItems, { preserveValue: true });
-  if (prevRef && !refItems.some((m) => m.path === prevRef)) {
+  fillSelectOptions($("cmpRef"), list, { preserveValue: true });
+  if (prevRef && !list.some((m) => m.path === prevRef)) {
     const orig = state.models.find((m) => m.path === prevRef);
     if (orig) {
       const o = document.createElement("option");
@@ -103,13 +101,29 @@ export function renderCompareModelControls() {
     chipsBox.innerHTML = state.cmpCandidates.map((path, idx) => {
       const m = state.models.find((it) => it.path === path);
       const label = m ? m.name : path.split("/").pop();
-      return `<span class="chip${idx === 0 ? " base" : ""}" title="${esc(path)}">` +
-        `${idx === 0 ? "<strong>base</strong> " : ""}` +
+      const isBase = idx === 0;
+      const tip = isBase
+        ? `Baseline candidate (paired head-to-head vs this model)\n${path}`
+        : `Click to set as baseline candidate\n${path}`;
+      return `<span class="chip${isBase ? " base" : " promotable"}" data-promote-cand="${esc(path)}" title="${esc(tip)}">` +
+        `${isBase ? "<strong>base</strong> " : ""}` +
         `<span class="chip-name">${esc(label)}</span>` +
-        `<span class="chip-x" data-remove-cand="${esc(path)}">×</span></span>`;
-    }).join("");
+        `<span class="chip-x" data-remove-cand="${esc(path)}" title="Remove">×</span></span>`;
+    }).join("") + (state.cmpCandidates.length >= 2 ? `<span class="muted-sm chip-hint">click chip = set base</span>` : "");
+    chipsBox.querySelectorAll("[data-promote-cand]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const p = chip.dataset.promoteCand;
+        const idx = state.cmpCandidates.indexOf(p);
+        if (idx <= 0) return;
+        state.cmpCandidates = [p, ...state.cmpCandidates.filter((x) => x !== p)];
+        renderCompareModelControls();
+        refreshCompareModelHints();
+        updateCompareUI();
+      });
+    });
     chipsBox.querySelectorAll("[data-remove-cand]").forEach((x) => {
-      x.addEventListener("click", () => {
+      x.addEventListener("click", (e) => {
+        e.stopPropagation();
         state.cmpCandidates = state.cmpCandidates.filter((p) => p !== x.dataset.removeCand);
         renderCompareModelControls();
         refreshCompareModelHints();
@@ -118,8 +132,6 @@ export function renderCompareModelControls() {
     });
   }
 
-  const q = ($("cmpModelFilter").value || "").trim().toLowerCase();
-  const list = q ? state.models.filter((m) => m.name.toLowerCase().includes(q)) : state.models;
   const box = $("cmpCandList");
   if (!list.length) {
     box.innerHTML = `<div class="empty-note">${state.models.length ? "No models match filter." : "No models found."}</div>`;
@@ -895,7 +907,6 @@ export function initCompare() {
     }
   });
 
-  $("cmpRefFilter").addEventListener("input", renderCompareModelControls);
   $("cmpModelFilter").addEventListener("input", renderCompareModelControls);
   $("cmpRef").addEventListener("change", () => {
     state.cmpCandidates = state.cmpCandidates.filter((p) => p !== $("cmpRef").value);

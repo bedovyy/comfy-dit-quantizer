@@ -232,10 +232,10 @@ export function renderInspectorModels() {
   const sel = $("insRef");
   if (!sel) return;
   const models = state.models || [];
-  const refFilter = ($("insRefFilter").value || "").trim().toLowerCase();
-  const refItems = refFilter ? models.filter((m) => m.name.toLowerCase().includes(refFilter)) : models;
+  const q = ($("insModelFilter").value || "").trim().toLowerCase();
+  const list = q ? models.filter((m) => m.name.toLowerCase().includes(q)) : models;
   const want = ins.ref || sel.value || "";
-  fillSelectOptions(sel, refItems, { preserveValue: false });
+  fillSelectOptions(sel, list, { preserveValue: false });
   const none = document.createElement("option");
   none.value = "";
   none.textContent = "(None — compare models directly)";
@@ -280,8 +280,6 @@ export function renderInspectorModels() {
   const cnt = $("insCandCount");
   if (cnt) cnt.textContent = `${ins.candidates.length} selected`;
 
-  const q = ($("insModelFilter").value || "").trim().toLowerCase();
-  const list = q ? models.filter((m) => m.name.toLowerCase().includes(q)) : models;
   const box = $("insCandList");
   if (box) {
     if (!list.length) {
@@ -803,7 +801,6 @@ export function initInspector() {
     const el = $(id);
     if (el) el.addEventListener(ev, fn);
   };
-  on("insRefFilter", "input", renderInspectorModels);
   on("insModelFilter", "input", renderInspectorModels);
   on("insRef", "change", () => {
     state.inspector.ref = $("insRef").value || "";

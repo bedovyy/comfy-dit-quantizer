@@ -274,8 +274,53 @@ function buildRunMarkdown(name, res) {
 }
 
 // ---------------------------------------------------------------------------
-// Results Dashboard Tables
+// Results Dashboard Tables (with click-header sorting)
 // ---------------------------------------------------------------------------
+function bindSortableTables(root) {
+  root.querySelectorAll("table.tbl").forEach((tbl) => {
+    const ths = [...tbl.querySelectorAll("thead th.sortable")];
+    const tbody = tbl.querySelector("tbody");
+    if (!ths.length || !tbody) return;
+    ths.forEach((th, colIdx) => {
+      th.addEventListener("click", () => {
+        const curDir = th.dataset.sortDir || "";
+        const nextDir = curDir ? (curDir === "asc" ? "desc" : "asc") : (th.dataset.sortDef || "asc");
+        ths.forEach((o) => {
+          delete o.dataset.sortDir;
+          o.classList.remove("sort-asc", "sort-desc");
+        });
+        th.dataset.sortDir = nextDir;
+        th.classList.add(nextDir === "asc" ? "sort-asc" : "sort-desc");
+
+        const isNum = th.dataset.sortType === "num";
+        const mul = nextDir === "asc" ? 1 : -1;
+        const rows = [...tbody.querySelectorAll("tr")];
+        rows.sort((ra, rb) => {
+          const ca = ra.children[colIdx];
+          const cb = rb.children[colIdx];
+          const va = ca ? ca.dataset.sort : undefined;
+          const vb = cb ? cb.dataset.sort : undefined;
+          const ma = va === undefined || va === "";
+          const mb = vb === undefined || vb === "";
+          if (ma && mb) return 0;
+          if (ma) return 1; // keep missing values at the bottom
+          if (mb) return -1;
+          if (isNum) {
+            const na = Number(va);
+            const nb = Number(vb);
+            if (!Number.isFinite(na) && !Number.isFinite(nb)) return 0;
+            if (!Number.isFinite(na)) return 1;
+            if (!Number.isFinite(nb)) return -1;
+            return (na - nb) * mul;
+          }
+          return va.localeCompare(vb, undefined, { numeric: true, sensitivity: "base" }) * mul;
+        });
+        for (const r of rows) tbody.appendChild(r);
+      });
+    });
+  });
+}
+
 function renderResultsDashboard(name, res) {
   const secMap = res.sampling_sec_per_img || {};
   const timingMap = res.timing || {};
@@ -312,13 +357,13 @@ function renderResultsDashboard(name, res) {
       ? `steady ${fix(t.steady_mean_sec, 2)}s (median ${fix(t.steady_median_sec, 2)}s, ${fix(t.steady_it_per_sec, 2)} it/s; warmup ${fix(t.warmup_sec, 2)}s; includes latent capture)`
       : "mean s/img (includes latent capture)";
     const cls = spd !== null && spd >= 1.15 ? " best" : (spd !== null && spd < 0.9 ? " bad" : "");
-    return `<td class="num${cls}" title="${esc(tip)}">${fix(sec, 2)}s${spdStr}</td>`;
+    return `<td class="num${cls}" data-sort="${Number(sec)}" title="${esc(tip)}">${fix(sec, 2)}s${spdStr}</td>`;
   };
   const sizeCell = (modelName) => {
     const b = sizeMap[modelName];
     if (!b) return `<td class="num muted">–</td>`;
     const pct = refBytes ? ` (${Math.round((100 * b) / refBytes)}%)` : "";
-    return `<td class="num">${fmtGiB(b)}${pct}</td>`;
+    return `<td class="num" data-sort="${Number(b)}">${fmtGiB(b)}${pct}</td>`;
   };
 
   let h = "";
@@ -342,20 +387,21 @@ function renderResultsDashboard(name, res) {
       if (vals.length > 1) best[c.k] = c.hi ? Math.max(...vals) : Math.min(...vals);
     }
 
-    h += `<div class="section-title"><span>1 · Pixel Perceptual Quality (final step)</span><span class="hint">green = best · speed = steady excl. 1st</span></div>`;
-    h += `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>model</th>` +
-      pxCols.map((c) => `<th>${c.lbl}</th>`).join("") +
-      (hasSpeed ? `<th title="Steady-state s/img (excl. 1st warmup sample, includes latent capture)">speed</th>` : "") +
-      (hasSize ? `<th>size</th>` : "") +
+    h += `<div class="section-title"><span>1 · Pixel Perceptual Quality (final step)</span><span class="hint">green = best · click header to sort · speed = steady excl. 1st</span></div>`;
+    h += `<div class="tbl-wrap"><table class="tbl"><thead><tr><th class="sortable" data-sort-type="str" data-sort-def="asc">model</th>` +
+      pxCols.map((c) => `<th class="sortable" data-sort-type="num" data-sort-def="${c.hi ? "desc" : "asc"}">${c.lbl}</th>`).join("") +
+      (hasSpeed ? `<th class="sortable" data-sort-type="num" data-sort-def="asc" title="Steady-state s/img (excl. 1st warmup sample, includes latent capture)">speed</th>` : "") +
+      (hasSize ? `<th class="sortable" data-sort-type="num" data-sort-def="asc">size</th>` : "") +
       `</tr></thead><tbody>`;
     for (const row of pxSum) {
-      h += `<tr class="click" data-pick-b="${esc(row.model)}"><td class="model-col" title="${esc(row.model)}"><strong>${esc(row.model)}</strong></td>`;
+      h += `<tr class="click" data-pick-b="${esc(row.model)}"><td class="model-col" data-sort="${esc(row.model)}" title="${esc(row.model)}"><strong>${esc(row.model)}</strong></td>`;
       for (const c of pxCols) {
         const v = row[c.k];
         let cls = "num";
         if (!isNil(v) && best[c.k] !== undefined && Math.abs(v - best[c.k]) < 1e-9) cls += " best";
         else if (c.k === "px_lpips_patch" && !isNil(v) && v >= 0.45) cls += " bad";
-        h += `<td class="${cls}">${fix(v, c.d)}</td>`;
+        const ds = isNil(v) ? "" : ` data-sort="${Number(v)}"`;
+        h += `<td class="${cls}"${ds}>${fix(v, c.d)}</td>`;
       }
       if (hasSpeed) h += speedCell(row.model);
       if (hasSize) h += sizeCell(row.model);
@@ -368,18 +414,25 @@ function renderResultsDashboard(name, res) {
   if (pw.length) {
     const base = pw[0].baseline || "baseline";
     h += `<div class="section-title"><span>2 · Paired Head-to-Head vs ${esc(base)}</span><span class="hint">wins/n (mean delta)</span></div>`;
-    h += `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>model</th><th>snr</th><th>lpips</th><th>patch_lp</th><th>dists</th><th>ms_ssim</th></tr></thead><tbody>`;
+    h += `<div class="tbl-wrap"><table class="tbl"><thead><tr>` +
+      `<th class="sortable" data-sort-type="str" data-sort-def="asc">model</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="desc">snr</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="desc">lpips</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="desc">patch_lp</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="desc">dists</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="desc">ms_ssim</th>` +
+      `</tr></thead><tbody>`;
     const fmtPair = (m, key, d, unit = "") => {
       const s = m && m[key];
       if (!s) return `<td class="num muted">–</td>`;
       const winRatio = s.n ? s.wins / s.n : 0;
       const cls = winRatio >= 0.65 ? "best" : (winRatio <= 0.35 ? "bad" : "");
       const sign = s.mean_delta >= 0 ? "+" : "";
-      return `<td class="num ${cls}">${s.wins}/${s.n} (${sign}${fix(s.mean_delta, d)}${unit})</td>`;
+      return `<td class="num ${cls}" data-sort="${winRatio}">${s.wins}/${s.n} (${sign}${fix(s.mean_delta, d)}${unit})</td>`;
     };
     for (const item of pw) {
       const m = item.metrics || {};
-      h += `<tr><td class="model-col" title="${esc(item.model)}"><strong>${esc(item.model)}</strong></td>` +
+      h += `<tr><td class="model-col" data-sort="${esc(item.model)}" title="${esc(item.model)}"><strong>${esc(item.model)}</strong></td>` +
         fmtPair(m, "snr_db", 2, " dB") +
         fmtPair(m, "px_lpips", 4) +
         fmtPair(m, "px_lpips_patch", 4) +
@@ -401,17 +454,19 @@ function renderResultsDashboard(name, res) {
     ].filter((c) => sum.some((r) => !isNil(r[c.k])));
 
     h += `<div class="section-title"><span>3 · Latent Fidelity (final step)</span></div>`;
-    h += `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>model</th>` +
-      latCols.map((c) => `<th>${c.lbl}</th>`).join("") +
-      (hasSpeed ? `<th>speed</th>` : "") +
-      (hasSize ? `<th>size</th>` : "") + `</tr></thead><tbody>`;
+    h += `<div class="tbl-wrap"><table class="tbl"><thead><tr><th class="sortable" data-sort-type="str" data-sort-def="asc">model</th>` +
+      latCols.map((c) => `<th class="sortable" data-sort-type="num" data-sort-def="${c.hi === true ? "desc" : "asc"}">${c.lbl}</th>`).join("") +
+      (hasSpeed ? `<th class="sortable" data-sort-type="num" data-sort-def="asc">speed</th>` : "") +
+      (hasSize ? `<th class="sortable" data-sort-type="num" data-sort-def="asc">size</th>` : "") + `</tr></thead><tbody>`;
     for (const row of sum) {
-      h += `<tr class="click" data-pick-b="${esc(row.model)}"><td class="model-col" title="${esc(row.model)}"><strong>${esc(row.model)}</strong></td>`;
+      h += `<tr class="click" data-pick-b="${esc(row.model)}"><td class="model-col" data-sort="${esc(row.model)}" title="${esc(row.model)}"><strong>${esc(row.model)}</strong></td>`;
       for (const c of latCols) {
         const v = row[c.k];
         let cls = "num";
         if (c.k === "var_ratio" && !isNil(v) && Math.abs(v - 1.0) > 0.03) cls += " bad";
-        h += `<td class="${cls}">${c.fmt(v)}</td>`;
+        const sortVal = isNil(v) ? "" : (c.k === "var_ratio" ? Math.abs(Number(v) - 1.0) : Number(v));
+        const ds = sortVal === "" ? "" : ` data-sort="${sortVal}"`;
+        h += `<td class="${cls}"${ds}>${c.fmt(v)}</td>`;
       }
       if (hasSpeed) h += speedCell(row.model);
       if (hasSize) h += sizeCell(row.model);
@@ -437,25 +492,34 @@ function renderResultsDashboard(name, res) {
       (Number(b.px_lpips_patch ?? b.px_lpips ?? -1) - Number(a.px_lpips_patch ?? a.px_lpips ?? -1)) ||
       (Number(a.snr_db ?? 99) - Number(b.snr_db ?? 99))
     );
+    const numAttr = (v) => (isNil(v) ? "" : ` data-sort="${Number(v)}"`);
     h += `<details class="drawer mt-md"><summary>Per-sample metrics (${merged.length} rows — click a row to inspect in A/B viewer)</summary><div class="drawer-body tbl-wrap">`;
-    h += `<table class="tbl"><thead><tr><th>model</th><th>sample</th><th>snr</th><th>lpips</th><th>patch_lp</th><th>dists</th><th>ms_ssim</th><th>psnr</th>` +
-      (hasPerSampleSec ? `<th>sec</th>` : "") + `</tr></thead><tbody>`;
+    h += `<table class="tbl"><thead><tr>` +
+      `<th class="sortable" data-sort-type="str" data-sort-def="asc">model</th>` +
+      `<th class="sortable" data-sort-type="str" data-sort-def="asc">sample</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="desc">snr</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="asc">lpips</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="asc">patch_lp</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="asc">dists</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="desc">ms_ssim</th>` +
+      `<th class="sortable" data-sort-type="num" data-sort-def="desc">psnr</th>` +
+      (hasPerSampleSec ? `<th class="sortable" data-sort-type="num" data-sort-def="asc">sec</th>` : "") + `</tr></thead><tbody>`;
     for (const r of merged) {
       let secTd = "";
       if (hasPerSampleSec) {
         const mt = timingMap[r.model];
         const sv = mt && mt.per_sample ? mt.per_sample[r.sample] : null;
         const isWu = mt && mt.warmup_sample === r.sample && (mt.n_samples || 0) >= 2;
-        secTd = `<td class="num${isWu ? " muted" : ""}"${isWu ? ' title="1st sample (includes warmup)"' : ""}>${isNil(sv) ? "–" : fix(sv, 2) + "s" + (isWu ? " *" : "")}</td>`;
+        secTd = `<td class="num${isWu ? " muted" : ""}"${numAttr(sv)}${isWu ? ' title="1st sample (includes warmup)"' : ""}>${isNil(sv) ? "–" : fix(sv, 2) + "s" + (isWu ? " *" : "")}</td>`;
       }
       h += `<tr class="click" data-jump-model="${esc(r.model)}" data-jump-sample="${esc(r.sample)}">
-        <td>${esc(r.model)}</td><td>${esc(r.sample)}</td>
-        <td class="num">${fix(r.snr_db, 2)}</td>
-        <td class="num">${fix(r.px_lpips, 4)}</td>
-        <td class="num${!isNil(r.px_lpips_patch) && r.px_lpips_patch >= 0.45 ? " bad" : ""}">${fix(r.px_lpips_patch, 4)}</td>
-        <td class="num">${fix(r.px_dists, 4)}</td>
-        <td class="num">${fix(r.px_ms_ssim, 4)}</td>
-        <td class="num">${fix(r.px_psnr, 2)}</td>
+        <td data-sort="${esc(r.model)}">${esc(r.model)}</td><td data-sort="${esc(r.sample)}">${esc(r.sample)}</td>
+        <td class="num"${numAttr(r.snr_db)}>${fix(r.snr_db, 2)}</td>
+        <td class="num"${numAttr(r.px_lpips)}>${fix(r.px_lpips, 4)}</td>
+        <td class="num${!isNil(r.px_lpips_patch) && r.px_lpips_patch >= 0.45 ? " bad" : ""}"${numAttr(r.px_lpips_patch)}>${fix(r.px_lpips_patch, 4)}</td>
+        <td class="num"${numAttr(r.px_dists)}>${fix(r.px_dists, 4)}</td>
+        <td class="num"${numAttr(r.px_ms_ssim)}>${fix(r.px_ms_ssim, 4)}</td>
+        <td class="num"${numAttr(r.px_psnr)}>${fix(r.px_psnr, 2)}</td>
         ${secTd}
       </tr>`;
     }
@@ -463,6 +527,7 @@ function renderResultsDashboard(name, res) {
   }
 
   $("resTablesCard").innerHTML = h || `<div class="muted">No metric tables found in result JSON.</div>`;
+  bindSortableTables($("resTablesCard"));
 
   $("resTablesCard").querySelectorAll("tr[data-pick-b]").forEach((tr) => {
     tr.addEventListener("click", () => {

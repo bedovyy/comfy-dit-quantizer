@@ -429,8 +429,8 @@
             <h2>1 · Models to Compare</h2>
             <button class="xs" id="cmpRefreshModels">Refresh</button>
           </div>
+          <input id="cmpModelFilter" class="filter-input" placeholder="filter models (reference &amp; candidates)…" spellcheck="false">
           <label class="field-lbl"><span>Reference model (BF16 / original) <span class="req-star">*</span></span></label>
-          <input id="cmpRefFilter" class="filter-input" placeholder="filter reference…" spellcheck="false">
           <select id="cmpRef"></select>
 
           <label class="field-lbl">
@@ -438,7 +438,6 @@
             <span class="hint" id="cmpCandCount">0 selected</span>
           </label>
           <div class="chip-bar" id="cmpCandChips"></div>
-          <input id="cmpModelFilter" class="filter-input" placeholder="filter candidate models…" spellcheck="false">
           <div class="pick-list" id="cmpCandList" role="listbox" aria-label="Candidate models"><div class="pick-empty">Loading models…</div></div>
         </section>
 
@@ -688,8 +687,8 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
               <h2>1 · Models to Inspect</h2>
               <button class="xs" id="insRefreshModels" type="button">Refresh</button>
             </div>
+            <input id="insModelFilter" class="filter-input" placeholder="filter models (reference &amp; checkpoints)…" spellcheck="false">
             <label class="field-lbl"><span>Reference model (BF16 / FP16 / FP32, optional)</span></label>
-            <input id="insRefFilter" class="filter-input" placeholder="filter reference…" spellcheck="false">
             <select id="insRef"></select>
 
             <label class="field-lbl">
@@ -697,7 +696,6 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
               <span class="hint" id="insCandCount">0 selected</span>
             </label>
             <div class="chip-bar" id="insCandChips"></div>
-            <input id="insModelFilter" class="filter-input" placeholder="filter checkpoints…" spellcheck="false">
             <div class="pick-list" id="insCandList" role="listbox" aria-label="Candidate checkpoints"><div class="pick-empty">Loading models…</div></div>
 
             <div class="checks">
