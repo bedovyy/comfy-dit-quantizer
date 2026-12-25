@@ -23,6 +23,7 @@ Design goals:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -35,25 +36,166 @@ from typing import Any, Iterable
 
 _STEP_KEY_RE = re.compile(r"^s(\d+)$")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
+_SHA16_RE = re.compile(r"^[0-9a-f]{16}$")
+_SHA_INDEX_NAME = "_sha_index.json"
 
 
 # ---------------------------------------------------------------------------
-# Content-addressed cache keys (stdlib only)
+# Content-addressed cache keys & persistent stat-keyed SHA index (stdlib only)
 # ---------------------------------------------------------------------------
-def model_cache_id(path: str | Path, *, loader: str | None = None) -> str:
+def _mix_loader_id(base_sha16: str, loader: str | None) -> str:
+    if not loader:
+        return base_sha16
+    return hashlib.sha256(f"{base_sha16}|loader={loader}".encode("utf-8")).hexdigest()[:16]
+
+
+def _file_stat_sig(path: str | Path) -> tuple[str, int, int] | None:
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+        return real, int(st.st_size), int(st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _read_sha_index(cache_dir: Path) -> dict[str, dict[str, Any]]:
+    p = Path(cache_dir) / _SHA_INDEX_NAME
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_sha_index(cache_dir: Path, index: dict[str, dict[str, Any]]) -> None:
+    base = Path(cache_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    # Trim deleted paths only if the index grows large.
+    if len(index) > 512:
+        index = {k: v for k, v in index.items() if os.path.isfile(k)}
+    p = base / _SHA_INDEX_NAME
+    tmp = base / f".{_SHA_INDEX_NAME}.tmp.{os.getpid()}"
+    try:
+        tmp.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _lookup_sha_index(index: dict[str, dict[str, Any]], sig: tuple[str, int, int]) -> str | None:
+    real, size, mtime_ns = sig
+    rec = index.get(real)
+    if not isinstance(rec, dict):
+        return None
+    if rec.get("size") == size and rec.get("mtime_ns") == mtime_ns:
+        sha = str(rec.get("sha16") or "")
+        if _SHA16_RE.match(sha):
+            return sha
+    return None
+
+
+def model_cache_id(
+    path: str | Path,
+    *,
+    loader: str | None = None,
+    cache_dir: Path | None = None,
+) -> str:
     """Content identity of a checkpoint (16-hex SHA-256 via `ditquant.provenance`).
+
+    When *cache_dir* is provided, consults `<cache_dir>/_sha_index.json` keyed
+    by `(realpath, size, mtime_ns)` so repeat subprocess runs avoid re-hashing
+    multi-gigabyte checkpoints while returning the exact same SHA-16.
 
     When a custom *loader* is active, mixes its canonical ID into the digest so
     the same file loaded with different loaders or overrides never collides;
     when *loader* is None/empty, returns the plain file SHA-16 for 100%
     backward compatibility with existing cache entries.
     """
+    sig = _file_stat_sig(path) if cache_dir is not None else None
+    index: dict[str, dict[str, Any]] | None = None
+    if cache_dir is not None and sig is not None:
+        index = _read_sha_index(cache_dir)
+        hit = _lookup_sha_index(index, sig)
+        if hit is not None:
+            return _mix_loader_id(hit, loader)
+
     from ditquant.provenance import file_sha16
 
     base = file_sha16(path)
-    if not loader:
-        return base
-    return hashlib.sha256(f"{base}|loader={loader}".encode("utf-8")).hexdigest()[:16]
+    if cache_dir is not None and sig is not None and index is not None:
+        real, size, mtime_ns = sig
+        index[real] = {"size": size, "mtime_ns": mtime_ns, "sha16": base}
+        _write_sha_index(cache_dir, index)
+    return _mix_loader_id(base, loader)
+
+
+def resolve_model_cache_ids(
+    cache_dir: Path,
+    models: list[tuple[str, str]],
+    *,
+    loader_ids: dict[str, str] | None = None,
+    log=None,
+) -> dict[str, str]:
+    """Batch-resolve model cache IDs using `<cache_dir>/_sha_index.json` + parallel cold hashing."""
+    index = _read_sha_index(cache_dir)
+    base_by_real: dict[str, str] = {}
+    sigs_by_name: dict[str, tuple[str, int, int] | None] = {}
+    misses: dict[str, tuple[str, int, int]] = {}  # real -> (path, size, mtime_ns)
+
+    for name, path in models:
+        sig = _file_stat_sig(path)
+        sigs_by_name[name] = sig
+        if sig is None:
+            continue
+        real, size, mtime_ns = sig
+        if real in base_by_real or real in misses:
+            continue
+        hit = _lookup_sha_index(index, sig)
+        if hit is not None:
+            base_by_real[real] = hit
+        else:
+            misses[real] = (path, size, mtime_ns)
+
+    if misses:
+        from ditquant.provenance import file_sha16
+
+        total_gb = sum(sz for _, sz, _ in misses.values()) / (1024 ** 3)
+        sample_names = [Path(p).name for p, _, _ in list(misses.values())[:3]]
+        tail = " ..." if len(misses) > 3 else ""
+        if log is not None:
+            log(f"[cache] hashing {len(misses)} checkpoint(s) ({total_gb:.1f} GiB): {', '.join(sample_names)}{tail}")
+        t0 = time.perf_counter()
+        if len(misses) == 1:
+            real, (p, sz, mt) = next(iter(misses.items()))
+            sha = file_sha16(p)
+            base_by_real[real] = sha
+            index[real] = {"size": sz, "mtime_ns": mt, "sha16": sha}
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(misses))) as pool:
+                futs = {pool.submit(file_sha16, p): (real, sz, mt) for real, (p, sz, mt) in misses.items()}
+                for fut, (real, sz, mt) in futs.items():
+                    sha = fut.result()
+                    base_by_real[real] = sha
+                    index[real] = {"size": sz, "mtime_ns": mt, "sha16": sha}
+        _write_sha_index(cache_dir, index)
+        dt = time.perf_counter() - t0
+        if log is not None and dt >= 0.5:
+            log(f"[cache] hashed {len(misses)} checkpoint(s) in {dt:.1f}s")
+
+    out: dict[str, str] = {}
+    lmap = loader_ids or {}
+    for name, path in models:
+        sig = sigs_by_name.get(name)
+        if sig is not None and sig[0] in base_by_real:
+            base = base_by_real[sig[0]]
+        else:
+            from ditquant.provenance import file_sha16
+
+            base = file_sha16(path)
+        out[name] = _mix_loader_id(base, lmap.get(name))
+    return out
 
 
 def legacy_model_cache_id(name: str, path: str | None = None) -> str:

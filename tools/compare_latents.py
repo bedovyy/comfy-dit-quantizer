@@ -873,8 +873,9 @@ def main(argv=None) -> int:
     cache_refs: set[str] = set()
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        for name, path in models:
-            model_ids[name] = cc.model_cache_id(path, loader=loader_ids.get(name))
+        model_ids = cc.resolve_model_cache_ids(
+            cache_dir, models, loader_ids=loader_ids, log=log
+        )
         for s in samples:
             sample_keys[s["name"]] = cc.sample_cache_key(s, clip_spec)
 
@@ -922,6 +923,7 @@ def main(argv=None) -> int:
 
         def ensure_env() -> ComfyEnv:
             if _env_box[0] is None:
+                log(f"[comfy] initializing ComfyUI ({args.comfyui})...")
                 _env_box[0] = env_stack.enter_context(ComfyEnv(args.comfyui))
             return _env_box[0]
 
@@ -930,10 +932,10 @@ def main(argv=None) -> int:
         needed = {s["name"] for _, s in runs}
         if needed and clip_spec:
             env = ensure_env()
-            clip = env.load_clip(
-                clip_spec["path"], clip_spec.get("type", "stable_diffusion")
-            )
-            log(f"[clip] {clip_spec['path']} ({clip_spec.get('type')})")
+            clip_type = clip_spec.get("type", "stable_diffusion")
+            log(f"[clip] loading {clip_spec['path']} ({clip_type})...")
+            t_clip = time.perf_counter()
+            clip = env.load_clip(clip_spec["path"], clip_type)
             # Encode every unique prompt up front, then let the text encoder go:
             # it is several GiB of VRAM the diffusion models can use while
             # sampling. Caching by text avoids re-encoding identical negative
@@ -951,6 +953,7 @@ def main(argv=None) -> int:
                     negative[s["name"]] = _encode_cached(s["negative"])
             env.unload_clip(clip)
             clip = None
+            log(f"[clip] ready ({len(needed)} prompt(s) encoded in {time.perf_counter() - t_clip:.1f}s)")
 
         def _save_latents_cache() -> None:
             if not args.latents:

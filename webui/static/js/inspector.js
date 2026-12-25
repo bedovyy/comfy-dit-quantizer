@@ -17,6 +17,7 @@ let _seededKey = "";
 let _refreshTimer = null;
 let _seq = 0;
 let _inspectPromise = null;
+let _inspectAbort = null;
 
 const SHORT_FORMAT = {
   int8_tensorwise: "int8",
@@ -312,7 +313,7 @@ export function renderInspectorModels() {
 
 export function refreshInspector() {
   clearTimeout(_refreshTimer);
-  _refreshTimer = setTimeout(() => { _inspectPromise = _runInspect(); }, 140);
+  _refreshTimer = setTimeout(() => { _inspectPromise = _runInspect(); }, 220);
 }
 
 /**
@@ -333,6 +334,11 @@ async function _runInspect() {
   const ref = ins.ref || "";
   const models = [...ins.candidates];
   const box = $("insTree");
+  const bar = $("insInspectBar");
+  if (_inspectAbort) {
+    _inspectAbort.abort();
+    _inspectAbort = null;
+  }
   if (!ref && !models.length) {
     ins.result = null;
     ins.selected = null;
@@ -340,14 +346,27 @@ async function _runInspect() {
     $("insDetailCard").classList.add("hidden");
     $("insLayerPill").textContent = "0 layers";
     $("insLegend").innerHTML = "";
-    if (box) box.innerHTML = `<div class="empty-note">Select one or more checkpoints on the left to inspect.</div>`;
+    if (bar) bar.classList.add("hidden");
+    $("insSummary").classList.remove("loading-soft");
+    if (box) {
+      box.classList.remove("loading-soft");
+      box.innerHTML = `<div class="empty-note">Select one or more checkpoints on the left to inspect.</div>`;
+    }
     updateWeightHint();
     return;
   }
   const seq = ++_seq;
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  _inspectAbort = ac;
   $("insLayerPill").textContent = "inspecting…";
+  if (bar) bar.classList.remove("hidden");
+  $("insSummary").classList.add("loading-soft");
+  if (box) box.classList.add("loading-soft");
   try {
-    const res = await api.inspectModels({ ref: ref || null, models, all_tensors: Boolean(ins.allTensors) });
+    const res = await api.inspectModels(
+      { ref: ref || null, models, all_tensors: Boolean(ins.allTensors) },
+      ac ? { signal: ac.signal } : {},
+    );
     if (seq !== _seq) return;
     ins.result = res;
     if (ins._metricsKey !== _selectionKey()) {
@@ -365,6 +384,7 @@ async function _runInspect() {
     else $("insDetailCard").classList.add("hidden");
     updateWeightHint();
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     if (seq !== _seq) return;
     ins.result = null;
     $("insSummary").innerHTML = "";
@@ -372,6 +392,13 @@ async function _runInspect() {
     $("insLegend").innerHTML = "";
     if (box) box.innerHTML = `<div class="empty-note text-err">${esc(err.message)}</div>`;
     updateWeightHint();
+  } finally {
+    if (seq === _seq) {
+      if (_inspectAbort === ac) _inspectAbort = null;
+      if (bar) bar.classList.add("hidden");
+      $("insSummary").classList.remove("loading-soft");
+      if (box) box.classList.remove("loading-soft");
+    }
   }
 }
 

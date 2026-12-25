@@ -12,8 +12,11 @@ usage: python main.py inspect-models [--ref ORIG.safetensors] CKPT [CKPT...]
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from functools import lru_cache
 import json
 import math
+import os
 import struct
 import sys
 from pathlib import Path
@@ -142,6 +145,37 @@ def _e8m0_lut() -> tuple[float, ...]:
 _E4M3_LUT = _e4m3_lut()
 _E5M2_LUT = _e5m2_lut()
 _E8M0_LUT = _e8m0_lut()
+_I8_LUT = tuple(float(b - 256 if b >= 128 else b) for b in range(256))
+_U8_LUT = tuple(float(b) for b in range(256))
+
+
+def _build_u8_table(lut: tuple[float, ...]):
+    nan_codes = tuple(b for b, v in enumerate(lut) if math.isnan(v))
+    inf_codes = tuple(b for b, v in enumerate(lut) if math.isinf(v))
+    zero_codes = tuple(b for b, v in enumerate(lut) if math.isfinite(v) and v == 0.0)
+    finite_sorted = tuple(sorted(((b, v) for b, v in enumerate(lut) if math.isfinite(v)), key=lambda kv: kv[1]))
+    return lut, nan_codes, inf_codes, zero_codes, finite_sorted
+
+
+_U8_TABLES = {
+    "F8_E4M3": _build_u8_table(_E4M3_LUT),
+    "F8_E5M2": _build_u8_table(_E5M2_LUT),
+    "F8_E8M0": _build_u8_table(_E8M0_LUT),
+    "I8": _build_u8_table(_I8_LUT),
+    "U8": _build_u8_table(_U8_LUT),
+}
+
+_NP_CACHE: list = []
+
+
+def _get_np():
+    if not _NP_CACHE:
+        try:
+            import numpy as np
+        except Exception:
+            np = None
+        _NP_CACHE.append(np)
+    return _NP_CACHE[0]
 
 
 # ---------------------------------------------------------------------------
@@ -281,48 +315,106 @@ def _read_tensor_bytes(
     return raw, nbytes
 
 
-def _decode_values(raw: bytes, dtype: str) -> list[float] | None:
-    """Decode raw little-endian tensor bytes to Python floats (numpy if present)."""
-    try:
-        import numpy as np
-    except Exception:  # numpy is optional; the pure-Python path is the contract
-        np = None
+def _stats_from_u8(raw: bytes, dtype: str, numel: int, nbytes: int) -> dict:
+    """Exact O(N) 256-bin histogram stats for 8-bit sidecar tensors (no sorting)."""
+    lut, nan_codes, inf_codes, zero_codes, finite_sorted = _U8_TABLES[dtype]
+    np = _get_np()
+    if np is not None:
+        counts = np.bincount(np.frombuffer(raw, dtype="uint8"), minlength=256).tolist()
+    else:
+        c = Counter(raw)
+        counts = [c.get(i, 0) for i in range(256)]
+    n = len(raw)
+    nan = sum(counts[b] for b in nan_codes)
+    inf = sum(counts[b] for b in inf_codes)
+    zero = sum(counts[b] for b in zero_codes)
+    m = n - nan - inf
+    out: dict = {"numel": numel, "nan_count": nan, "inf_count": inf, "zero_count": zero}
+    if m > 0:
+        lo_val = None
+        hi_val = None
+        for b, v in finite_sorted:
+            if counts[b]:
+                lo_val = v
+                break
+        for b, v in reversed(finite_sorted):
+            if counts[b]:
+                hi_val = v
+                break
+        lo_idx = (m - 1) // 2
+        hi_idx = m // 2
+        acc = 0
+        med_lo = med_hi = 0.0
+        got_lo = False
+        for b, v in finite_sorted:
+            cnt = counts[b]
+            if not cnt:
+                continue
+            acc += cnt
+            if not got_lo and acc > lo_idx:
+                med_lo = v
+                got_lo = True
+            if acc > hi_idx:
+                med_hi = v
+                break
+        out["min"] = lo_val
+        out["max"] = hi_val
+        out["median"] = med_lo if lo_idx == hi_idx else 0.5 * (med_lo + med_hi)
+    if numel == 1 and n == 1:
+        v0 = lut[raw[0]]
+        if math.isfinite(v0):
+            out["value"] = v0
+    if n < nbytes:
+        out["partial"] = True
+        out["sampled"] = n
+    return out
+
+
+def _stats_from_float_np(raw: bytes, dtype: str, numel: int, nbytes: int, np) -> dict | None:
+    """Vectorized C-speed stats for F32/F16/BF16 sidecar tensors via NumPy."""
     if dtype == "F32":
         n = len(raw) // 4
-        if np is not None:
-            return np.frombuffer(raw, dtype="<f4", count=n).astype("float64").tolist()
+        arr = np.frombuffer(raw, dtype="<f4", count=n)
+    elif dtype == "F16":
+        n = len(raw) // 2
+        arr = np.frombuffer(raw, dtype="<f2", count=n).astype("float32")
+    elif dtype == "BF16":
+        n = len(raw) // 2
+        arr = (np.frombuffer(raw, dtype="<u2", count=n).astype("uint32") << 16).view("float32")
+    else:
+        return None
+    nan = int(np.isnan(arr).sum())
+    inf = int(np.isinf(arr).sum())
+    finite = arr if (nan == 0 and inf == 0) else arr[np.isfinite(arr)]
+    zero = int(np.count_nonzero(finite == 0.0))
+    out: dict = {"numel": numel, "nan_count": nan, "inf_count": inf, "zero_count": zero}
+    if finite.size > 0:
+        out["min"] = float(finite.min())
+        out["max"] = float(finite.max())
+        out["median"] = float(np.median(finite))
+    if numel == 1 and n == 1 and nan == 0 and inf == 0:
+        out["value"] = float(arr[0])
+    if len(raw) < nbytes:
+        out["partial"] = True
+        out["sampled"] = int(n)
+    return out
+
+
+def _decode_values(raw: bytes, dtype: str) -> list[float] | None:
+    """Pure-Python fallback decoder when NumPy is unavailable."""
+    if dtype == "F32":
+        n = len(raw) // 4
         return list(struct.unpack(f"<{n}f", raw[: n * 4]))
     if dtype == "F16":
         n = len(raw) // 2
-        if np is not None:
-            return np.frombuffer(raw, dtype="<f2", count=n).astype("float64").tolist()
         return list(struct.unpack(f"<{n}e", raw[: n * 2]))
     if dtype == "BF16":
         n = len(raw) // 2
-        if np is not None:
-            u = np.frombuffer(raw, dtype="<u2", count=n).astype("uint32") << 16
-            return u.view("float32").astype("float64").tolist()
         u = struct.unpack(f"<{n}H", raw[: n * 2])
         return list(struct.unpack(f"<{n}f", struct.pack(f"<{n}I", *[x << 16 for x in u])))
-    if dtype == "F8_E4M3":
-        if np is not None:
-            idx = np.frombuffer(raw, dtype="uint8")
-            return np.asarray(_E4M3_LUT, dtype="float64")[idx].tolist()
-        return [_E4M3_LUT[b] for b in raw]
-    if dtype == "F8_E5M2":
-        if np is not None:
-            idx = np.frombuffer(raw, dtype="uint8")
-            return np.asarray(_E5M2_LUT, dtype="float64")[idx].tolist()
-        return [_E5M2_LUT[b] for b in raw]
-    if dtype == "F8_E8M0":
-        if np is not None:
-            idx = np.frombuffer(raw, dtype="uint8")
-            return np.asarray(_E8M0_LUT, dtype="float64")[idx].tolist()
-        return [_E8M0_LUT[b] for b in raw]
-    if dtype == "I8":
-        return [float(v) for v in struct.unpack(f"<{len(raw)}b", raw)]
-    if dtype == "U8":
-        return [float(b) for b in raw]
+    if dtype in _U8_TABLES:
+        lut = _U8_TABLES[dtype][0]
+        return [lut[b] for b in raw]
     return None
 
 
@@ -339,6 +431,11 @@ def _tensor_stats(
         raw, nbytes = _read_tensor_bytes(path, data_start, info, cap, fh=fh)
     except OSError:
         return None
+    if dtype in _U8_TABLES:
+        return _stats_from_u8(raw, dtype, numel, nbytes)
+    np = _get_np()
+    if np is not None and dtype in ("F32", "F16", "BF16"):
+        return _stats_from_float_np(raw, dtype, numel, nbytes, np)
     vals = _decode_values(raw, dtype)
     if vals is None:
         return None
@@ -642,13 +739,39 @@ def _inspect_gguf_model(
     return summary, entries
 
 
+@lru_cache(maxsize=32)
+def _inspect_model_cached(
+    realpath: str, size: int, mtime_ns: int, all_tensors: bool
+) -> tuple[dict, dict[str, dict]]:
+    p = Path(realpath)
+    if p.suffix.lower() == ".gguf" or _is_gguf_file(p):
+        return _inspect_gguf_model(p, all_tensors=all_tensors, model_id=0, is_ref=False)
+    return _inspect_safetensors_model(p, all_tensors=all_tensors)
+
+
 def inspect_model(
     path: str | Path, *, all_tensors: bool = False, model_id: int = 0, is_ref: bool = False
 ) -> tuple[dict, dict[str, dict]]:
     """Classify every layer of one checkpoint from its header; returns (summary, entries)."""
     p = Path(path)
-    if p.suffix.lower() == ".gguf" or _is_gguf_file(p):
-        return _inspect_gguf_model(p, all_tensors=all_tensors, model_id=model_id, is_ref=is_ref)
+    try:
+        st = p.stat()
+        base_summary, base_entries = _inspect_model_cached(
+            os.path.realpath(p), st.st_size, st.st_mtime_ns, bool(all_tensors)
+        )
+    except OSError:
+        if p.suffix.lower() == ".gguf" or _is_gguf_file(p):
+            return _inspect_gguf_model(p, all_tensors=all_tensors, model_id=model_id, is_ref=is_ref)
+        base_summary, base_entries = _inspect_safetensors_model(p, all_tensors=all_tensors)
+    summary = {**base_summary, "id": model_id, "name": p.name, "path": str(p), "is_ref": bool(is_ref)}
+    entries = {k: {**v, "anomalies": list(v["anomalies"])} for k, v in base_entries.items()}
+    return summary, entries
+
+
+def _inspect_safetensors_model(
+    p: Path, *, all_tensors: bool = False
+) -> tuple[dict, dict[str, dict]]:
+    """Classify every layer of a safetensors checkpoint from its header."""
     header, data_start = read_header(p)
     meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
 
@@ -733,11 +856,11 @@ def inspect_model(
         c["pct"] = round(100.0 * c["params"] / total_params, 2) if total_params else 0.0
     kept = sum(1 for e in weight_entries if e["format"] == "keep")
     summary = {
-        "id": model_id,
+        "id": 0,
         "name": p.name,
         "path": str(p),
         "size_bytes": int(p.stat().st_size) if p.is_file() else 0,
-        "is_ref": bool(is_ref),
+        "is_ref": False,
         "total_tensors": len(tensors),
         "weight_count": len(weights),
         "ditquant_meta": ditquant_meta,

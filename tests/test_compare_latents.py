@@ -443,3 +443,45 @@ def test_compare_latents_full_cache_hit_skips_comfyenv_and_vae(tmp_path, monkeyp
     assert res["timing"]["orig"]["cached"] is True
     assert len(res["cache_refs"]) == 4  # 2 latents + 2 PNGs
     assert len(res["pixel_summary"]) == 1 and res["pixel_summary"][0]["px_psnr"] > 20.0
+
+
+def test_compare_cache_persistent_sha_index_hits_and_invalidates(tmp_path, monkeypatch):
+    from ditquant import provenance as prov
+    from tools import compare_cache as cc
+
+    cache_dir = tmp_path / "compare_cache"
+    m1 = tmp_path / "m1.safetensors"
+    m2 = tmp_path / "m2.safetensors"
+    m1.write_bytes(b"alpha-checkpoint-bytes")
+    m2.write_bytes(b"beta-checkpoint-bytes")
+
+    # 1. Cold pass populates _sha_index.json and matches direct file_sha16 exactly
+    ids1 = cc.resolve_model_cache_ids(cache_dir, [("orig", str(m1)), ("cand", str(m2))])
+    assert (cache_dir / "_sha_index.json").is_file()
+    assert ids1["orig"] == prov.file_sha16(m1)
+    assert ids1["cand"] == prov.file_sha16(m2)
+
+    # 2. Warm pass hits _sha_index.json WITHOUT calling file_sha16 at all (simulating fresh subprocess!)
+    def _forbid_hash(*a, **kw):
+        raise AssertionError("file_sha16 must not be called on persistent _sha_index.json hit")
+
+    monkeypatch.setattr(prov, "file_sha16", _forbid_hash)
+    ids2 = cc.resolve_model_cache_ids(
+        cache_dir,
+        [("orig", str(m1)), ("cand", str(m2))],
+        loader_ids={"cand": "node:ComfyUI-FITQ"},
+    )
+    assert ids2["orig"] == ids1["orig"]
+    assert ids2["cand"] == cc._mix_loader_id(ids1["cand"], "node:ComfyUI-FITQ")
+    assert cc.model_cache_id(m1, cache_dir=cache_dir) == ids1["orig"]
+
+    # _sha_index.json is invisible to list_compare_cache / GC
+    listing = cc.list_compare_cache(tmp_path / "results", cache_dir)
+    assert listing["models"] == []
+
+    # 3. Modifying a file (size/mtime change) invalidates its index entry and recomputes
+    monkeypatch.undo()
+    m1.write_bytes(b"alpha-checkpoint-bytes-modified!")
+    ids3 = cc.resolve_model_cache_ids(cache_dir, [("orig", str(m1))])
+    assert ids3["orig"] != ids1["orig"]
+    assert ids3["orig"] == prov.file_sha16(m1)

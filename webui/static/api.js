@@ -43,11 +43,12 @@ async function requestText(url) {
   return txt;
 }
 
-function postJSON(url, body) {
+function postJSON(url, body, extra = {}) {
   return requestJSON(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body || {}),
+    ...extra,
   });
 }
 
@@ -138,7 +139,7 @@ export const api = {
   checkDst: (dst) => postJSON("/api/check-dst", { dst }),
   getModelHints: (models) => postJSON("/api/model-hints", { models }),
   getModelLayers: (model, config = "") => postJSON("/api/model/layers", { model, config }),
-  inspectModels: (payload) => postJSON("/api/model-compare/inspect", payload),
+  inspectModels: (payload, opts = {}) => postJSON("/api/model-compare/inspect", payload, opts),
   runWeightCompare: (payload) => postJSON("/api/model-compare/weights", payload),
   weightCompareResult: (id) => requestJSON("/api/model-compare/weights/result?id=" + encodeURIComponent(id)),
   listHessians: () => requestJSON("/api/hessians"),

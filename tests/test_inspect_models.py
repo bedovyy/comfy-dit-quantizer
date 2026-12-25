@@ -537,3 +537,74 @@ def test_gguf_header_inspection_and_cross_format_compare(tmp_path):
     assert by_name["blocks.0.mlp.layer1"]["per_model"][1]["format"] == "gguf_q4_k"
     assert by_name["blocks.0.mlp.layer2"]["per_model"][1]["shape"] == [4, 32]
     assert "shape_mismatch" not in by_name["blocks.0.mlp.layer2"]["per_model"][1]["anomalies"]
+
+
+def test_fast_u8_histogram_and_float_stats_match_exact_python(tmp_path):
+    import math
+
+    def _ref_stats(vals, numel):
+        nan = sum(1 for v in vals if math.isnan(v))
+        inf = sum(1 for v in vals if math.isinf(v))
+        fin = sorted(v for v in vals if math.isfinite(v))
+        zero = sum(1 for v in fin if v == 0.0)
+        out = {"numel": numel, "nan_count": nan, "inf_count": inf, "zero_count": zero}
+        if fin:
+            m = len(fin)
+            out["min"] = fin[0]
+            out["max"] = fin[-1]
+            out["median"] = fin[m // 2] if m % 2 else 0.5 * (fin[m // 2 - 1] + fin[m // 2])
+        if numel == 1 and len(vals) == 1 and math.isfinite(vals[0]):
+            out["value"] = vals[0]
+        return out
+
+    # Test every 8-bit dtype on odd, even, NaN/Inf, +/-0, and scalar inputs
+    for dtype, raw in (
+        ("F8_E4M3", bytes([0x00, 0x80, 0x38, 0x40, 0x7F, 0xFF, 0x30])),
+        ("F8_E4M3", bytes([0x38, 0x40, 0x44, 0x48])),
+        ("F8_E5M2", bytes([0x00, 0x3C, 0x7C, 0xFC, 0x7E, 0x40])),
+        ("F8_E8M0", bytes([125, 126, 127, 128, 255])),
+        ("I8", bytes([0, 1, 127, 128, 255])),
+        ("U8", bytes([0, 5, 10, 200])),
+        ("F8_E4M3", bytes([0x38])),
+    ):
+        got = insp._stats_from_u8(raw, dtype, len(raw), len(raw))
+        exp = _ref_stats(insp._decode_values(raw, dtype), len(raw))
+        for k in ("numel", "nan_count", "inf_count", "zero_count"):
+            assert got[k] == exp[k], (dtype, k)
+        for k in ("min", "max", "median", "value"):
+            if k in exp:
+                assert got[k] == pytest.approx(exp[k], rel=1e-6), (dtype, k)
+
+    # Test vectorized float path (F32 / F16 / BF16) matches exact reference
+    np = insp._get_np()
+    if np is not None:
+        for dtype, raw in (
+            ("F32", _f32([-2.5, 0.0, 0.5, 1.5, float("nan"), float("inf")])),
+            ("F16", _f16([-1.0, 0.0, 0.25, 2.0, 4.0])),
+            ("BF16", _bf16([0.5, 1.0, 2.0, 4.0])),
+        ):
+            vals = insp._decode_values(raw, dtype)
+            got = insp._stats_from_float_np(raw, dtype, len(vals), len(raw), np)
+            exp = _ref_stats(vals, len(vals))
+            assert got["nan_count"] == exp["nan_count"] and got["inf_count"] == exp["inf_count"]
+            assert got["zero_count"] == exp["zero_count"]
+            assert got["min"] == pytest.approx(exp["min"], rel=1e-5)
+            assert got["max"] == pytest.approx(exp["max"], rel=1e-5)
+            assert got["median"] == pytest.approx(exp["median"], rel=1e-5)
+
+
+def test_inspect_model_cache_isolates_mutations_and_invalidates_on_change(tmp_path):
+    p = _quant_model(tmp_path)
+    s1, e1 = insp.inspect_model(p, model_id=0, is_ref=True)
+    e1["blocks.0.mlp.layer1"]["anomalies"].append("injected_test_anomaly")
+
+    # Second call hits cache but returns fresh summary metadata and clean anomalies list
+    s2, e2 = insp.inspect_model(p, model_id=3, is_ref=False)
+    assert s2["id"] == 3 and s2["is_ref"] is False
+    assert s1["id"] == 0 and s1["is_ref"] is True
+    assert "injected_test_anomaly" not in e2["blocks.0.mlp.layer1"]["anomalies"]
+
+    # Overwriting the checkpoint with different size invalidates the cache
+    _write(p, {"blocks.0.only.weight": ("BF16", [2, 2], _bf16([1.0] * 4))})
+    s3, e3 = insp.inspect_model(p)
+    assert s3["weight_count"] == 1 and list(e3.keys()) == ["blocks.0.only"]
