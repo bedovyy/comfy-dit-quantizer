@@ -27,10 +27,22 @@ Always prefer `--pixels final` over `--pixels none`: final-step decoded images a
 
 With `--cache-dir output/compare_cache` (enabled automatically in the WebUI), final-step `fp32` latents, decoded PNGs, and timings are cached under `<cache_dir>/<model_sha16>/`:
 
-- Content-addressed by checkpoint SHA-256, canonical prompt/sampling/CLIP hash, and VAE ID.
+- Content-addressed by checkpoint SHA-256 (plus normalized `--loader` ID when a custom loader is active, keeping native cache keys unchanged), canonical prompt/sampling/CLIP hash, and VAE ID.
 - Cached models skip diffusion sampling; when all PNGs are also cached, the VAE is never loaded.
 - Pass `--images cache` with `--cache-dir` to avoid duplicating `.images/` folders.
 - Pass `--no-cache` to bypass reads for a fresh timing run (fresh outputs still refresh the cache).
+
+## Comparing third-party custom-node formats
+
+To include checkpoints built by external ComfyUI custom nodes (FITQ, GGUF, custom ops, or a `user/loaders/<name>.py` script) in the same comparison run, pass `--loader auto` (zero-torch header detection) or explicit `--loader [PATTERN=]SPEC` flags (see [cli.md](cli.md#custom-loaders-compare-check-load-time-inference)):
+
+```bash
+python main.py compare orig.safetensors native-int8.safetensors anima-fitq.safetensors anima-Q4_K_M.gguf \
+    --comfyui "$COMFYUI_PATH" --input samples/dit-natural-64.json --max-samples 16 --pixels final \
+    --loader auto
+```
+
+When `--loader` and `DITQUANT_LOADERS` are not set, no `custom_nodes` are imported. Native checkpoints under `--loader auto` also import zero custom nodes and reuse existing `compare_cache` entries.
 
 ## Reading order
 

@@ -58,6 +58,7 @@ from tools._pixel_metrics import (  # noqa: E402
     tensor_to_uint8_hwc,
 )
 from tools import compare_cache as cc  # noqa: E402
+from tools import custom_loaders as cl  # noqa: E402
 from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 
 METRICS = ("mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outlier_pct")
@@ -668,6 +669,7 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="legacy single-file latent cache; reuse sampled tensors when the file exists",
     )
+    cl.add_loader_args(ap)
     ap.add_argument("-q", "--quiet", action="store_true")
     return ap
 
@@ -737,6 +739,7 @@ def _write_and_print_results(
     names: list[str],
     models: list[tuple[str, str]],
     model_ids: dict[str, str],
+    loader_ids: dict[str, str],
     samples: list[dict],
     clip_spec: dict,
     vae_spec: dict,
@@ -768,6 +771,7 @@ def _write_and_print_results(
                 "path": str(p),
                 "size_bytes": _file_size(p),
                 **({"sha16": model_ids[n]} if n in model_ids else {}),
+                **({"loader": loader_ids[n]} if n in loader_ids else {}),
             }
             for n, p in models
         ],
@@ -832,11 +836,36 @@ def main(argv=None) -> int:
     if dest is not None:
         ensure_writable(dest, args.force)
 
+    try:
+        loader_registry = cl.registry_from_args(args)
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from exc
+
     (
         samples, models, names, clip_spec, vae_spec, cache_dir,
         use_cache_read, images_in_cache, images_steps, need_all_steps,
     ) = _resolve_run_inputs(args)
     log = (lambda *a: None) if args.quiet else progress.write
+
+    loader_ids: dict[str, str] = {}
+    if loader_registry is not None:
+        from ditquant import paths as pathsmod
+
+        for i, (name, path) in enumerate(models):
+            probe_path = Path(path)
+            if not probe_path.is_file() and args.comfyui:
+                try:
+                    probe_path = pathsmod.resolve_model(path, args.comfyui, "diffusion")
+                except Exception:
+                    probe_path = Path(path)
+            try:
+                lid = loader_registry.cache_id_for(
+                    probe_path, is_ref=(i == 0), comfyui_path=args.comfyui
+                )
+            except RuntimeError as exc:
+                raise SystemExit(f"error: {exc}") from exc
+            if lid:
+                loader_ids[name] = lid
 
     model_ids: dict[str, str] = {}
     sample_keys: dict[str, str] = {}
@@ -845,7 +874,7 @@ def main(argv=None) -> int:
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         for name, path in models:
-            model_ids[name] = cc.model_cache_id(path)
+            model_ids[name] = cc.model_cache_id(path, loader=loader_ids.get(name))
         for s in samples:
             sample_keys[s["name"]] = cc.sample_cache_key(s, clip_spec)
 
@@ -939,7 +968,7 @@ def main(argv=None) -> int:
         bars = Bars(total, max((s["steps"] for _, s in runs), default=1), desc="samples")
         try:
             use_cuda_sync = torch.cuda.is_available()
-            for name, path in models:
+            for m_idx, (name, path) in enumerate(models):
                 missing = [s for s in samples if (name, s["name"]) not in captured]
                 cached_samples = [s for s in samples if (name, s["name"]) in captured]
                 cached_records = (
@@ -964,7 +993,7 @@ def main(argv=None) -> int:
                     continue
                 env = ensure_env()
                 log(f"[{name}] {path}")
-                model = env.load_diffusion_model(path)
+                model = cl.load_model(env, path, loader_registry, is_ref=(m_idx == 0), log=log)
                 new_records: list[tuple[str, float, int, bool]] = []
                 new_meta_timings: dict[str, dict] = {}
                 m_t0 = time.perf_counter()
@@ -1012,6 +1041,7 @@ def main(argv=None) -> int:
                         model_ids[name],
                         name=Path(path).stem,
                         size_bytes=_file_size(path),
+                        loader=loader_ids.get(name),
                         sample_timings=new_meta_timings,
                     )
                 t_sum, s_sec = cc.build_timing_summary(
@@ -1282,10 +1312,11 @@ def main(argv=None) -> int:
                     mid,
                     name=Path(path).stem,
                     size_bytes=_file_size(path),
+                    loader=loader_ids.get(name),
                 )
 
     _write_and_print_results(
-        args, dest, ref, names, models, model_ids, samples, clip_spec, vae_spec, vae_id,
+        args, dest, ref, names, models, model_ids, loader_ids, samples, clip_spec, vae_spec, vae_id,
         rows, final_rows, identical, summary, trajectory, last, sampling_sec, timing,
         pixel_keys, pixel_rows, pixel_summary, images, images_in_cache, cache_dir,
         cache_refs, log,

@@ -155,6 +155,53 @@ def compare_model_metadata(
         return {"ok": False, "error": str(exc)}
 
 
+def detect_compare_loaders(cfg: BridgeConfig, model_vals: list[str]) -> dict[str, Any]:
+    """Zero-torch header probe returning auto-detected third-party loaders per model."""
+    root_str = str(cfg.repo_root)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    from tools.custom_loaders import detect_loader
+
+    items: list[dict[str, Any]] = []
+    needs_auto = False
+    for raw in model_vals or []:
+        val = str(raw or "").strip()
+        if not val:
+            continue
+        p = resolve_model_path(cfg, val)
+        if p is None or not p.is_file():
+            continue
+        det = detect_loader(p, comfyui_path=cfg.comfyui, user_dir=effective_user_dir(cfg))
+        if det is None:
+            items.append({
+                "path": str(p),
+                "name": p.name,
+                "detected": False,
+                "format": "native",
+                "spec": None,
+                "scoped_spec": None,
+                "node_dir": None,
+                "reason": "native ComfyUI checkpoint",
+                "installed": True,
+                "error": None,
+            })
+        else:
+            needs_auto = True
+            items.append({
+                "path": str(p),
+                "name": p.name,
+                "detected": True,
+                "format": det.format_label,
+                "spec": det.spec,
+                "scoped_spec": det.scoped_spec_for(p),
+                "node_dir": det.node_dir,
+                "reason": det.reason,
+                "installed": det.installed,
+                "error": det.error,
+            })
+    return {"ok": True, "items": items, "needs_auto": needs_auto}
+
+
 def _read_hessian_manifest(path: Path) -> dict[str, Any]:
     """Read the `ditquant` JSON manifest inside a Hessian bundle (stdlib-only, zero torch)."""
     header = _read_safetensors_header(path)

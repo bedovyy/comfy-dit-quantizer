@@ -39,6 +39,13 @@ function _shortFmt(fmt) {
 function formatColor(fmt) {
   if (fmt === "fp8_legacy") return "var(--lt-fp8-e4m3)";
   if (fmt === "int8_legacy") return "var(--lt-int8)";
+  if (fmt === "fitq") return "var(--lt-w4a4)";
+  if (fmt && fmt.startsWith("gguf_")) {
+    if (fmt.startsWith("gguf_q8")) return "var(--lt-int8)";
+    if (fmt.startsWith("gguf_q5") || fmt.startsWith("gguf_q6")) return "var(--lt-w5a8)";
+    if (fmt.startsWith("gguf_q4") || fmt.startsWith("gguf_iq4")) return "var(--lt-w4a8)";
+    return "var(--lt-w3a8)";
+  }
   if (fmt === "tensor") return "var(--lt-excluded)";
   if (fmt === "unknown" || fmt === "absent") return "var(--lt-error)";
   return policyColor(fmt);
@@ -133,9 +140,15 @@ function _selectionKey() {
   return JSON.stringify([ins.ref, ins.candidates, Boolean(ins.allTensors)]);
 }
 
+function _hasGgufSelection() {
+  const ins = state.inspector;
+  const all = ins.ref ? [ins.ref, ...ins.candidates] : [...ins.candidates];
+  return all.some((p) => String(p || "").toLowerCase().endsWith(".gguf"));
+}
+
 function _canRunWeights() {
   const ins = state.inspector;
-  return Boolean(ins.ref && ins.candidates.length && ins.result);
+  return Boolean(ins.ref && ins.candidates.length && ins.result && !_hasGgufSelection());
 }
 
 function updateWeightHint() {
@@ -146,6 +159,7 @@ function updateWeightHint() {
   let msg = "";
   if (!ins.ref) msg = "Requires a reference model — pick one in Card 1 (optional for Phase 1 inspection, required here).";
   else if (!ins.candidates.length) msg = "Select at least one candidate checkpoint in Card 1.";
+  else if (_hasGgufSelection()) msg = "Deep weight analysis requires .safetensors checkpoints (.gguf is supported in Phase 1 inspection only).";
   hint.textContent = msg || "Compares each candidate's dequantized weights against the reference: SQNR, Rel L2, Max Abs, Cosine (+ Hessian NMSE with a bundle).";
   btn.disabled = !_canRunWeights() || Boolean(state.running);
 }

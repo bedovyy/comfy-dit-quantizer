@@ -86,7 +86,7 @@ python main.py inspect-models [--ref ORIG.safetensors] CKPT [CKPT...] \
     [--diff-only] [--anomalies-only] [--filter PATTERN] [--all-tensors] [--json OUT.json]
 ```
 
-Instant (zero-torch, header-only) checkpoint layer inspector and multi-model compare. Reads only the safetensors JSON header plus small sidecar tensors (`*.comfy_quant`, scale tensors capped at 2 MiB) — never a weight matrix, never imports torch — so inspecting a 20 GB checkpoint takes milliseconds and needs no GPU or ComfyUI.
+Instant (zero-torch, header-only) checkpoint layer inspector and multi-model compare. Reads safetensors JSON headers plus small sidecar tensors (`*.comfy_quant`, scale tensors capped at 2 MiB), as well as GGUF v2/v3 binary headers (`Q4_K`, `Q6_K`, `Q8_0`, `BF16`, …) — never a weight matrix, never imports torch — so inspecting a 20 GB checkpoint takes milliseconds and needs no GPU or ComfyUI.
 
 For every `.weight` tensor it reports the quantization format (from `.comfy_quant`, `_quantization_metadata`, or inferred: `nvfp4`, `fp8_legacy`, `int8_legacy`, `keep`), scale granularity (`per-tensor` / `per-channel` / `blockwise` + `group_size`), activation scaling (`static` / `dynamic` / `none`), flags (`awq_lite`, `has_zeros`, `has_correction`, `structural_reject`), sidecar scale stats (min / median / max / numel / nan / inf / zero counts, exact `value` for scalars), and anomaly codes (`nan_or_inf_scale`, `zero_scale`, `missing_comfy_quant`, `unexpected_quantized_non_linear`, `shape_mismatch`).
 
@@ -118,12 +118,45 @@ Third-party checkpoints without `comfy_quant` metadata but with a legacy `.weigh
 | `--worst N` | Print the worst N layers per checkpoint (default 5; 0 hides). |
 | `--json OUT.json` | Write `{orig, bundle, "<ckpt>": {layers, kept, scored, mean/median/min sqnr, mean_rel_l2, max_abs, mean_cos_sim, [nmse stats, by_k], per_layer[]}}`. |
 
+## Custom loaders (`compare`, `check-load`, `time-inference`)
+
+Third-party ComfyUI quantization custom nodes (e.g. FITQ, GGUF, custom ops) are **never imported by default**. Pass repeatable `--loader SPEC` flags (or set `DITQUANT_LOADERS`, `;`-separated) to opt in when evaluating or benchmarking external checkpoints:
+
+```text
+[PATTERN=]SPEC
+```
+
+- **Auto-detection (`--loader auto`)**: Inspects only each checkpoint header (zero torch, zero custom-node imports) and automatically selects `ComfyUI-GGUF:UnetLoaderGGUF` for GGUF files, `ComfyUI-FITQ` for FITQ checkpoints, or any matching user plugin under `<user_dir>/loaders/*.py` that defines `detect(path[, comfyui_path=...])`. Native BF16/`ditquant` models resolve to stock ComfyUI with zero custom nodes imported and unchanged cache keys. Combine explicit overrides before `--loader auto` (first match wins) to customize options on specific models.
+- **Scoping**: Unscoped `SPEC` applies to candidate checkpoints (not the reference model in `compare`). Use `ref=SPEC` to match the reference, or `PATTERN=SPEC` with a glob (`*.gguf`, `*fitq*`) or case-insensitive substring; first match wins.
+- **Type A — Import-only custom node** (`<node_dir>`, e.g. `ComfyUI-FITQ`): imports `<COMFYUI_PATH>/custom_nodes/<node_dir>` once per process and loads via standard `comfy.sd.load_diffusion_model()`.
+- **Type B — Generic loader node** (`<node_dir>:<NodeClass>[:k=v,...]`, e.g. `ComfyUI-GGUF:UnetLoaderGGUF` or `ComfyUI-GGUF:UnetLoaderGGUFAdvanced:dequant_dtype=float16`): imports `<node_dir>`, invokes `<NodeClass>` with `INPUT_TYPES()` defaults + overrides and automatic `folder_paths` bridging, and unwraps the returned `ModelPatcher`.
+- **Type C — User Python plugin** (`<name>.py` resolved as given or under `<user_dir>/loaders/<name>.py`, optional `:k=v,...`): calls `mod.load(env, path[, **kwargs]) -> ModelPatcher`. Optionally define `mod.detect(path, *, comfyui_path=None) -> dict | str | None` to participate in `--loader auto` and WebUI Auto mode.
+
+```bash
+# Auto-detect FITQ, GGUF, and user/loaders/*.py plugins alongside native BF16 / NVFP4
+python main.py compare orig.safetensors nvfp4.safetensors fitq.safetensors model-Q4_K_M.gguf \
+    --comfyui "$COMFYUI_PATH" --input samples/dit-natural-64.json --max-samples 16 \
+    --loader auto
+
+# Override one loader's options while auto-detecting the rest
+python main.py compare orig.safetensors fitq.safetensors model-Q4_K_M.gguf \
+    --comfyui "$COMFYUI_PATH" --input samples/dit-natural-64.json \
+    --loader "*.gguf=ComfyUI-GGUF:UnetLoaderGGUFAdvanced:dequant_dtype=float16" \
+    --loader auto
+
+# Verify load or time throughput for a GGUF checkpoint
+python main.py check-load model-Q4_K_M.gguf --comfyui "$COMFYUI_PATH" --loader auto
+python main.py time-inference orig.safetensors model-Q4_K_M.gguf \
+    --comfyui "$COMFYUI_PATH" --input samples/dit-natural-64.json --loader auto
+```
+
 ## Environment variables
 
 | Variable | Effect & purpose |
 |---|---|
 | `COMFYUI_PATH` | Default ComfyUI checkout path (overridden by `--comfyui`). |
-| `DITQUANT_USER_DIR` | Directory for user-owned `configs/`, `prompts/`, and `samples/` (default `<repo>/user`; bare preset names check `user/<kind>/` before built-in `<kind>/`). |
+| `DITQUANT_USER_DIR` | Directory for user-owned `configs/`, `prompts/`, `samples/`, and `loaders/` (default `<repo>/user`; bare preset names check `user/<kind>/` before built-in `<kind>/`). |
+| `DITQUANT_LOADERS` | Default `--loader` specs (`;`-separated) for `compare`, `check-load`, and `time-inference` (CLI `--loader` flags take precedence; unset = zero custom-node imports). |
 | `DITQUANT_DISABLE_CUDA_MALLOC=1` | Disable automatic `cudaMallocAsync` allocator (fallback to PyTorch's default caching allocator on driver/GPU issues; mirrors ComfyUI's `--disable-cuda-malloc`). |
 | `DITQUANT_DISABLE_TRITON=1` | Force PyTorch fallback for Triton SYRK and PTQ block kernels (troubleshooting or verifying numerical parity without Triton). |
 | `DITQUANT_DISABLE_DYNAMIC_VRAM=1` | Disable `comfy-aimdo` DynamicVRAM inside `ComfyEnv` (fallback to standard ComfyUI memory loading if DynamicVRAM causes issues). |

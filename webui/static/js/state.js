@@ -26,6 +26,7 @@ export const state = {
   cmpCandidates: [],
   cmpCustomSelected: null, // Set<string> when selection order === "custom", else null
   cmpModelHints: null,
+  cmpDetectedLoaders: null,
   cmpRightTab: "editor",
   cmpSpecMode: "gui",  // "gui" | "raw"
   inspector: {

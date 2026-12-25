@@ -95,6 +95,7 @@ from .services.inspect import (  # noqa: F401
     _read_safetensors_header,
     inspect_model_layers,
     compare_model_metadata,
+    detect_compare_loaders,
     _read_hessian_manifest,
     _prompt_hash16,
     _load_prompt_lines,

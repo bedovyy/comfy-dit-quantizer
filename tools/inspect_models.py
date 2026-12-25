@@ -52,7 +52,33 @@ _SCALE_ANOMALY_SUFFIXES = frozenset({
     "pre_quant_scale",
 })
 _QUANT_DTYPES = frozenset({"F8_E4M3", "F8_E5M2", "I8", "U8"})
-_FP_DTYPES = frozenset({"BF16", "F16", "F32"})
+_FP_DTYPES = frozenset({"BF16", "F16", "F32", "F64"})
+
+# GGML quantization type IDs from the GGUF v2/v3 spec (zero-dependency stdlib map).
+_GGML_TYPES: dict[int, str] = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1",
+    8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K",
+    14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS",
+    19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
+    24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M",
+    30: "BF16", 34: "TQ1_0", 35: "TQ2_0",
+}
+_GGML_BLOCK_SIZE: dict[str, int] = {
+    "Q4_0": 32, "Q4_1": 32, "Q5_0": 32, "Q5_1": 32, "Q8_0": 32, "Q8_1": 32,
+    "IQ4_NL": 32,
+    "Q2_K": 256, "Q3_K": 256, "Q4_K": 256, "Q5_K": 256, "Q6_K": 256, "Q8_K": 256,
+    "IQ2_XXS": 256, "IQ2_XS": 256, "IQ3_XXS": 256, "IQ1_S": 256, "IQ3_S": 256,
+    "IQ2_S": 256, "IQ4_XS": 256, "IQ1_M": 256, "TQ1_0": 256, "TQ2_0": 256,
+}
+# GGUF scalar value type -> (struct format, byte width); 8=STRING, 9=ARRAY.
+_GGUF_SCALAR: dict[int, tuple[str, int]] = {
+    0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2),
+    4: ("<I", 4), 5: ("<i", 4), 6: ("<f", 4), 7: ("<?", 1),
+    10: ("<Q", 8), 11: ("<q", 8), 12: ("<d", 8),
+}
+_GGUF_KEEP_META_KEYS = frozenset({
+    "general.architecture", "general.name", "general.file_type", "general.quantization_version",
+})
 #: Group size a blockwise scale tensor implies when its shape cannot tell.
 _FORMAT_GROUP_SIZE = {
     "nvfp4": 16,
@@ -136,6 +162,106 @@ def read_header(path: str | Path) -> tuple[dict, int]:
     if not isinstance(header, dict):
         raise ValueError(f"{path}: invalid safetensors header")
     return header, 8 + length
+
+
+def _is_gguf_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def _gguf_read_exact(f, n: int, path: Path) -> bytes:
+    buf = f.read(n)
+    if len(buf) != n:
+        raise ValueError(f"{path}: truncated GGUF header")
+    return buf
+
+
+def _gguf_read_str(f, path: Path) -> str:
+    (slen,) = struct.unpack("<Q", _gguf_read_exact(f, 8, path))
+    if slen > 64 * 1024 * 1024:
+        raise ValueError(f"{path}: unreasonable GGUF string length {slen}")
+    return _gguf_read_exact(f, slen, path).decode("utf-8", errors="replace")
+
+
+def _gguf_skip_or_read_value(f, vtype: int, keep: bool, path: Path):
+    if vtype == 8:  # STRING
+        (slen,) = struct.unpack("<Q", _gguf_read_exact(f, 8, path))
+        if slen > 64 * 1024 * 1024:
+            raise ValueError(f"{path}: unreasonable GGUF string length {slen}")
+        if keep:
+            return _gguf_read_exact(f, slen, path).decode("utf-8", errors="replace")
+        f.seek(slen, 1)
+        return None
+    if vtype == 9:  # ARRAY
+        elem_type, count = struct.unpack("<IQ", _gguf_read_exact(f, 12, path))
+        if count > 10_000_000:
+            raise ValueError(f"{path}: unreasonable GGUF array length {count}")
+        if elem_type in _GGUF_SCALAR:
+            fmt, width = _GGUF_SCALAR[elem_type]
+            if keep and count <= 64:
+                raw = _gguf_read_exact(f, width * count, path)
+                return [struct.unpack_from(fmt, raw, i * width)[0] for i in range(count)]
+            f.seek(width * count, 1)
+            return None
+        if elem_type == 8:
+            if keep and count <= 64:
+                return [_gguf_read_str(f, path) for _ in range(count)]
+            for _ in range(count):
+                (slen,) = struct.unpack("<Q", _gguf_read_exact(f, 8, path))
+                f.seek(slen, 1)
+            return None
+        for _ in range(count):
+            _gguf_skip_or_read_value(f, elem_type, False, path)
+        return None
+    if vtype in _GGUF_SCALAR:
+        fmt, width = _GGUF_SCALAR[vtype]
+        if keep:
+            return struct.unpack(fmt, _gguf_read_exact(f, width, path))[0]
+        f.seek(width, 1)
+        return None
+    raise ValueError(f"{path}: unknown GGUF value type {vtype}")
+
+
+def read_gguf_header(path: str | Path) -> tuple[dict[str, dict], dict]:
+    """Parse GGUF v2/v3 header with stdlib only; returns `(tensors, meta)`."""
+    p = Path(path)
+    with p.open("rb") as f:
+        magic = f.read(4)
+        if magic != b"GGUF":
+            raise ValueError(f"{p}: not a GGUF file")
+        (version,) = struct.unpack("<I", _gguf_read_exact(f, 4, p))
+        if version not in (2, 3):
+            raise ValueError(f"{p}: unsupported GGUF version {version} (expected 2 or 3)")
+        tensor_count, kv_count = struct.unpack("<QQ", _gguf_read_exact(f, 16, p))
+        meta: dict = {}
+        orig_shapes: dict[str, list[int]] = {}
+        for _ in range(kv_count):
+            key = _gguf_read_str(f, p)
+            (vtype,) = struct.unpack("<I", _gguf_read_exact(f, 4, p))
+            is_orig = key.startswith("comfy.gguf.orig_shape.")
+            keep = is_orig or key in _GGUF_KEEP_META_KEYS
+            val = _gguf_skip_or_read_value(f, vtype, keep, p)
+            if is_orig and isinstance(val, list):
+                orig_shapes[key[len("comfy.gguf.orig_shape."):]] = [int(v) for v in val]
+            elif keep and val is not None:
+                meta[key] = val
+
+        tensors: dict[str, dict] = {}
+        for _ in range(tensor_count):
+            name = _gguf_read_str(f, p)
+            (n_dims,) = struct.unpack("<I", _gguf_read_exact(f, 4, p))
+            if n_dims > 16:
+                raise ValueError(f"{p}: invalid GGUF tensor rank {n_dims} on {name!r}")
+            dims = struct.unpack(f"<{n_dims}Q", _gguf_read_exact(f, 8 * n_dims, p)) if n_dims else ()
+            ggml_type_id, offset = struct.unpack("<IQ", _gguf_read_exact(f, 12, p))
+            # GGUF stores dimensions in GGML order (innermost first); reverse for PyTorch order.
+            shape = orig_shapes.get(name) or [int(d) for d in reversed(dims)]
+            dtype = _GGML_TYPES.get(ggml_type_id, f"GGML_{ggml_type_id}")
+            tensors[name] = {"dtype": dtype, "shape": shape, "offset": int(offset)}
+    return tensors, meta
 
 
 def _read_tensor_bytes(
@@ -427,11 +553,102 @@ def _classify_layer(
     }
 
 
+def _inspect_gguf_model(
+    p: Path, *, all_tensors: bool = False, model_id: int = 0, is_ref: bool = False
+) -> tuple[dict, dict[str, dict]]:
+    """Classify every layer of a GGUF checkpoint from its binary header (zero torch)."""
+    tensors, gguf_meta = read_gguf_header(p)
+    entries: dict[str, dict] = {}
+    weight_count = 0
+
+    for key, info in tensors.items():
+        dtype = str(info.get("dtype") or "")
+        shape = [int(v) for v in (info.get("shape") or ())]
+        if key.endswith(".weight"):
+            weight_count += 1
+            layer = key[: -len(".weight")]
+            is_fp = dtype in _FP_DTYPES
+            fmt = "keep" if is_fp else f"gguf_{dtype.lower()}"
+            gsize = None if is_fp else _GGML_BLOCK_SIZE.get(dtype)
+            gran = None if is_fp else ("blockwise" if gsize is not None else "unknown")
+            rej = selection.rejected(layer, tuple(shape))
+            anomalies: list[str] = []
+            if not is_fp and rej in ("denylist", "not-2d"):
+                anomalies.append("unexpected_quantized_non_linear")
+            entries[layer] = {
+                "present": True,
+                "is_weight": True,
+                "dtype": dtype,
+                "shape": shape,
+                "logical_shape": list(shape),
+                "format": fmt,
+                "format_source": "gguf",
+                "granularity": gran,
+                "group_size": gsize,
+                "act_quant": "none",
+                "comfy_quant": None,
+                "flags": {"structural_reject": rej},
+                "scales": {},
+                "anomalies": anomalies,
+            }
+        elif all_tensors:
+            entries[key] = {
+                "present": True,
+                "is_weight": False,
+                "dtype": dtype,
+                "shape": shape,
+                "logical_shape": list(shape),
+                "format": "tensor",
+                "format_source": "gguf",
+                "granularity": None,
+                "group_size": None,
+                "act_quant": "none",
+                "comfy_quant": None,
+                "flags": {"structural_reject": None},
+                "scales": {},
+                "anomalies": [],
+            }
+
+    format_counts: dict[str, dict] = {}
+    total_params = 0
+    weight_entries = [e for e in entries.values() if e.get("is_weight", True)]
+    for e in weight_entries:
+        n = 1
+        for d in e.get("logical_shape") or e["shape"]:
+            n *= d
+        total_params += n
+        c = format_counts.setdefault(e["format"], {"layers": 0, "params": 0})
+        c["layers"] += 1
+        c["params"] += n
+    for c in format_counts.values():
+        c["pct"] = round(100.0 * c["params"] / total_params, 2) if total_params else 0.0
+    kept = sum(1 for e in weight_entries if e["format"] == "keep")
+    summary: dict = {
+        "id": model_id,
+        "name": p.name,
+        "path": str(p),
+        "size_bytes": int(p.stat().st_size) if p.is_file() else 0,
+        "is_ref": bool(is_ref),
+        "total_tensors": len(tensors),
+        "weight_count": weight_count,
+        "ditquant_meta": None,
+        "format_counts": dict(sorted(format_counts.items(), key=lambda kv: -kv[1]["params"])),
+        "kept_count": kept,
+        "quantized_count": len(weight_entries) - kept,
+        "anomaly_count": sum(1 for e in entries.values() if e["anomalies"]),
+    }
+    if gguf_meta:
+        summary["gguf_meta"] = gguf_meta
+    return summary, entries
+
+
 def inspect_model(
     path: str | Path, *, all_tensors: bool = False, model_id: int = 0, is_ref: bool = False
 ) -> tuple[dict, dict[str, dict]]:
     """Classify every layer of one checkpoint from its header; returns (summary, entries)."""
     p = Path(path)
+    if p.suffix.lower() == ".gguf" or _is_gguf_file(p):
+        return _inspect_gguf_model(p, all_tensors=all_tensors, model_id=model_id, is_ref=is_ref)
     header, data_start = read_header(p)
     meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
 

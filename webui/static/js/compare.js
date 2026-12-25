@@ -36,6 +36,8 @@ function saveRuntimeSelection() {
       height: $("cmpHeight").value.trim(),
       sampler: $("cmpSampler").value.trim(),
       scheduler: $("cmpScheduler").value.trim(),
+      loader_mode: $("cmpLoaderMode").value || "auto",
+      loaders: $("cmpLoaders").value.trim(),
     }));
   } catch (_) {}
 }
@@ -58,9 +60,13 @@ export function restoreSavedCompareRuntime() {
   if (!$("cmpVaePath").value && saved.vae && vaeNames.has(saved.vae)) {
     $("cmpVaePath").value = saved.vae;
   }
+  if (saved.loader_mode && ["auto", "native", "custom"].includes(saved.loader_mode)) {
+    $("cmpLoaderMode").value = saved.loader_mode;
+  }
   for (const [id, key] of [
     ["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpWidth", "width"],
     ["cmpHeight", "height"], ["cmpSampler", "sampler"], ["cmpScheduler", "scheduler"],
+    ["cmpLoaders", "loaders"],
   ]) {
     if (!$(id).value && saved[key] != null && String(saved[key]).trim()) {
       $(id).value = String(saved[key]).trim();
@@ -106,6 +112,7 @@ export function renderCompareModelControls() {
       x.addEventListener("click", () => {
         state.cmpCandidates = state.cmpCandidates.filter((p) => p !== x.dataset.removeCand);
         renderCompareModelControls();
+        refreshCompareModelHints();
         updateCompareUI();
       });
     });
@@ -427,7 +434,58 @@ function renderSamplingHintBar() {
   bar.classList.remove("hidden");
 }
 
+let cmpDetectSeq = 0;
+
+function renderDetectedLoaders() {
+  const box = $("cmpLoaderDetected");
+  const useBtn = $("cmpUseDetectedLoaders");
+  const wrap = $("cmpLoaderCustomWrap");
+  const mode = $("cmpLoaderMode").value || "auto";
+  wrap.classList.toggle("hidden", mode !== "custom");
+
+  const det = state.cmpDetectedLoaders;
+  const customItems = (det && Array.isArray(det.items))
+    ? det.items.filter((it) => it.detected)
+    : [];
+  const copyable = customItems.filter((it) => it.scoped_spec);
+  useBtn.classList.toggle("hidden", mode !== "custom" || !copyable.length);
+
+  if (!customItems.length || mode === "native") {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = customItems.map((it) => {
+    if (it.error) {
+      return `<div class="text-err" title="${esc(it.error)}">✗ ${esc(it.name)}: ${esc(it.reason || it.format)} (${esc(it.installed === false ? "not installed" : "manual spec needed")})</div>`;
+    }
+    return `<div class="text-ok" title="${esc(it.reason || "")}">✓ ${esc(it.name)} → <code>${esc(it.spec)}</code></div>`;
+  }).join("");
+}
+
+export async function refreshCompareLoaderDetection() {
+  const paths = [$("cmpRef").value, ...state.cmpCandidates].filter(Boolean);
+  const seq = ++cmpDetectSeq;
+  if (!paths.length) {
+    state.cmpDetectedLoaders = null;
+    renderDetectedLoaders();
+    return;
+  }
+  try {
+    const res = await api.detectLoaders(paths);
+    if (seq !== cmpDetectSeq) return;
+    state.cmpDetectedLoaders = res && res.ok ? res : null;
+  } catch (_) {
+    if (seq !== cmpDetectSeq) return;
+    state.cmpDetectedLoaders = null;
+  }
+  renderDetectedLoaders();
+  updateCompareUI();
+}
+
 export async function refreshCompareModelHints() {
+  refreshCompareLoaderDetection();
   const paths = [...state.cmpCandidates, $("cmpRef").value].filter(Boolean);
   if (!paths.length) {
     state.cmpModelHints = null;
@@ -689,6 +747,14 @@ function comparePayload() {
     const v = $(elId).value.trim();
     if (v) p[key] = v;
   }
+  const loaderMode = $("cmpLoaderMode").value || "auto";
+  p.loader_mode = loaderMode;
+  if (loaderMode === "auto") {
+    p.auto_loader_needed = Boolean(state.cmpDetectedLoaders && state.cmpDetectedLoaders.needs_auto);
+  } else if (loaderMode === "custom") {
+    const lv = $("cmpLoaders").value.trim();
+    if (lv) p.loaders = lv;
+  }
   return p;
 }
 
@@ -712,6 +778,7 @@ export function updateCompareUI() {
   const cands = state.cmpCandidates;
   $("cmpCandCount").textContent = `${cands.length} selected`;
   $("cmpImagesSteps").disabled = !$("cmpImages").checked;
+  renderDetectedLoaders();
   updateSampleActionButtons();
   updateSampleCounters();
 
@@ -742,6 +809,24 @@ export function updateCompareUI() {
   const hasVae = Boolean(effectiveCompareVae() || (state.cmpModelHints && state.cmpModelHints.vae));
   if (($("cmpPixels").value !== "none" || $("cmpImages").checked) && !hasVae) {
     warns.push("No VAE selected (and none found in candidate metadata) — select a VAE for pixel metrics & PNG saving.");
+  }
+  const loaderMode = $("cmpLoaderMode").value || "auto";
+  const detItems = (state.cmpDetectedLoaders && Array.isArray(state.cmpDetectedLoaders.items))
+    ? state.cmpDetectedLoaders.items.filter((it) => it.detected)
+    : [];
+  if (loaderMode === "auto") {
+    for (const it of detItems) {
+      if (it.error) errs.push(it.error);
+    }
+  } else if (loaderMode === "native") {
+    if (detItems.length) {
+      const names = detItems.map((it) => `${it.name} (${it.format})`).join(", ");
+      warns.push(`Third-party format detected (${names}) — switch Model Loader to Auto or Custom to load.`);
+    }
+  } else if (loaderMode === "custom") {
+    if (detItems.length && !$("cmpLoaders").value.trim()) {
+      warns.push("Third-party format detected — enter --loader specs, click Use detected, or switch to Auto.");
+    }
   }
 
   renderPreflight(
@@ -791,6 +876,24 @@ async function handleRunCompare() {
 export function initCompare() {
   $("cmpRefreshModels").addEventListener("click", () => hooks.loadModels({ refresh: true }));
   $("cmpClipRecipeTip").addEventListener("click", () => $("cmpRecipeBox").classList.toggle("hidden"));
+  $("cmpLoadersTip").addEventListener("click", () => $("cmpLoadersHelp").classList.toggle("hidden"));
+  $("cmpUseDetectedLoaders").addEventListener("click", () => {
+    const det = state.cmpDetectedLoaders;
+    if (!det || !Array.isArray(det.items)) return;
+    const seen = new Set();
+    const specs = [];
+    for (const it of det.items) {
+      if (it.detected && it.scoped_spec && !seen.has(it.scoped_spec)) {
+        seen.add(it.scoped_spec);
+        specs.push(it.scoped_spec);
+      }
+    }
+    if (specs.length) {
+      $("cmpLoaders").value = specs.join("; ");
+      saveRuntimeSelection();
+      updateCompareUI();
+    }
+  });
 
   $("cmpRefFilter").addEventListener("input", renderCompareModelControls);
   $("cmpModelFilter").addEventListener("input", renderCompareModelControls);
@@ -930,17 +1033,18 @@ export function initCompare() {
     updateCompareUI();
   });
 
-  // Persist user's manual CLIP/VAE and sampling overrides to localStorage
+  // Persist user's manual CLIP/VAE, sampling overrides, and custom loaders to localStorage
   for (const id of [
     "cmpClipPath", "cmpClipType", "cmpVaePath",
     "cmpSteps", "cmpWidth", "cmpHeight", "cmpCfg", "cmpSampler", "cmpScheduler",
+    "cmpLoaderMode", "cmpLoaders",
   ]) {
     const persist = () => {
       saveRuntimeSelection();
       updateCompareUI();
     };
     $(id).addEventListener("change", persist);
-    if (!id.startsWith("cmpClip") && id !== "cmpVaePath") $(id).addEventListener("input", persist);
+    if (!id.startsWith("cmpClip") && id !== "cmpVaePath" && id !== "cmpLoaderMode") $(id).addEventListener("input", persist);
   }
   for (const id of [
     "cmpPixels", "cmpImages", "cmpImagesSteps",

@@ -157,6 +157,7 @@ export const api = {
   validateQuantize: (payload) => postJSON("/api/validate", payload),
   runQuantize: (payload, handlers) => streamPost("/api/run", payload, handlers),
   previewCompare: (payload) => postJSON("/api/compare/preview", payload),
+  detectLoaders: (models) => postJSON("/api/compare/detect-loaders", { models }),
   runCompare: (payload, handlers) => streamPost("/api/compare", payload, handlers),
   cancelRun: () => postJSON("/api/cancel", {}),
   listCompareRuns: () => requestJSON("/api/compare/runs"),

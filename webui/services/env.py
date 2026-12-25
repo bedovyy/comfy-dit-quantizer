@@ -774,7 +774,7 @@ def comfyui_index(cfg: BridgeConfig, config: str | None = None) -> dict | None:
                 models_map: dict[str, list[dict[str, str]]] = {}
                 roots: set[str] = set()
                 ext_map = {
-                    "diffusion": ("*.safetensors", "*.sft"),
+                    "diffusion": ("*.safetensors", "*.sft", "*.gguf"),
                     "clip": ("*.safetensors", "*.sft", "*.pt", "*.bin", "*.ckpt"),
                     "vae": ("*.safetensors", "*.sft", "*.pt", "*.bin", "*.ckpt"),
                 }
@@ -928,7 +928,10 @@ def list_model_items(cfg: BridgeConfig, kind: str, config: str | None = None) ->
         real = os.path.realpath(full)
         if real not in seen_real:
             seen_real.add(real)
-            items.append({"name": str(it.get("name") or Path(full).name), "path": full})
+            item: dict[str, Any] = {"name": str(it.get("name") or Path(full).name), "path": full}
+            if full.lower().endswith(".gguf"):
+                item["quantizable"] = False
+            items.append(item)
 
     # Also include quantized outputs and explicit --models-dir contents
     extra_scans: list[tuple[Path, str]] = [
@@ -944,14 +947,17 @@ def list_model_items(cfg: BridgeConfig, kind: str, config: str | None = None) ->
     for base_dir, prefix in extra_scans:
         if not base_dir.is_dir():
             continue
-        for rel in iter_matching(base_dir, ("*.safetensors",)):
+        for rel in iter_matching(base_dir, ("*.safetensors", "*.sft", "*.gguf")):
             full = str((base_dir / rel).resolve())
             real = os.path.realpath(full)
             if real in seen_real:
                 continue
             seen_real.add(real)
             disp = f"{prefix}{rel}" if prefix and not rel.startswith(prefix) else rel
-            items.append({"name": disp, "path": full})
+            item = {"name": disp, "path": full}
+            if full.lower().endswith(".gguf"):
+                item["quantizable"] = False
+            items.append(item)
 
     return sorted(items, key=lambda i: i["name"])
 

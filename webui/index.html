@@ -513,6 +513,32 @@
             </div>
           </div>
 
+          <div class="subblock mt-sm">
+            <div class="flex-row row-between">
+              <span class="subblock-title">Model Loader</span>
+              <div class="flex-row row-tight">
+                <button class="xs hidden" id="cmpUseDetectedLoaders" type="button" title="Copy auto-detected specs into custom input">Use detected</button>
+                <button class="tip-btn" id="cmpLoadersTip" type="button" title="Show custom loader syntax examples">?</button>
+              </div>
+            </div>
+            <select id="cmpLoaderMode" class="mt-sm">
+              <option value="auto" selected>Auto (detect from header)</option>
+              <option value="native">Native only (ComfyUI stock)</option>
+              <option value="custom">Custom (--loader specs)</option>
+            </select>
+            <div id="cmpLoaderDetected" class="muted-sm mt-sm hidden"></div>
+            <div id="cmpLoaderCustomWrap" class="hidden mt-sm">
+              <input id="cmpLoaders" placeholder="e.g. ComfyUI-FITQ; *.gguf=ComfyUI-GGUF:UnetLoaderGGUF" spellcheck="false">
+            </div>
+            <pre class="recipe-pop hidden" id="cmpLoadersHelp">Optional third-party model loaders (never imported for native models):
+• Auto mode:            --loader auto (GGUF, FITQ, user/loaders/*.py)
+• Type A (core hook):   ComfyUI-FITQ
+• Type B (node class):  *.gguf=ComfyUI-GGUF:UnetLoaderGGUF
+• With overrides:       *.gguf=ComfyUI-GGUF:UnetLoaderGGUFAdvanced:dequant_dtype=float16
+• Type C (plugin):      *custom*=my_loader.py  (under user/loaders/)
+Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...` for reference).</pre>
+          </div>
+
           <div class="grid2 mt-sm">
             <div>
               <label class="field-lbl"><span>Pixel metrics (--pixels)</span></label>

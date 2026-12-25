@@ -15,8 +15,8 @@ import {
   updateQuantizeUI,
 } from "./quantize.js";
 import {
-  handoffFromQuantize, initCompare, loadSampleSpec, renderCompareModelControls,
-  restoreSavedCompareRuntime, showSpecEditorMode, updateCompareUI,
+  handoffFromQuantize, initCompare, loadSampleSpec, refreshCompareLoaderDetection,
+  renderCompareModelControls, restoreSavedCompareRuntime, showSpecEditorMode, updateCompareUI,
 } from "./compare.js";
 import { initResults, loadCompareRuns, selectCompareRun } from "./results.js";
 import { initInspector, refreshInspector, renderInspectorModels } from "./inspector.js";
@@ -336,6 +336,7 @@ async function loadModels({ refresh = false } = {}) {
     fillNamedFileSelect($("cfgVaePath"), state.vaes, cfgVae, "(none)");
     renderQuantizeModelList();
     renderCompareModelControls();
+    refreshCompareLoaderDetection();
     renderInspectorModels();
     refreshInspector();
     updateQuantizeUI();

@@ -21,10 +21,11 @@ import {
 // ---------------------------------------------------------------------------
 export function renderQuantizeModelList() {
   const q = ($("modelFilter").value || "").trim().toLowerCase();
-  const list = q ? state.models.filter((m) => m.name.toLowerCase().includes(q)) : state.models;
+  const quantizable = state.models.filter((m) => m.quantizable !== false);
+  const list = q ? quantizable.filter((m) => m.name.toLowerCase().includes(q)) : quantizable;
   const box = $("qModelList");
   if (!list.length) {
-    box.innerHTML = `<div class="empty-note">${state.models.length ? "No models match filter." : "No .safetensors models found."}</div>`;
+    box.innerHTML = `<div class="empty-note">${quantizable.length ? "No models match filter." : "No .safetensors models found."}</div>`;
     return;
   }
   box.innerHTML = list.map((m) => {

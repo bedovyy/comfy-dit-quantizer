@@ -316,6 +316,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_run()
         if url.path == "/api/compare/preview":
             return self._api_compare_preview()
+        if url.path == "/api/compare/detect-loaders":
+            return self._api_compare_detect_loaders()
         if url.path == "/api/compare":
             return self._api_compare()
         if url.path == "/api/cancel":
@@ -497,11 +499,15 @@ class Handler(BaseHTTPRequestHandler):
         orig = bridge.resolve_model_path(b, orig_val)
         if orig is None or not orig.is_file():
             return self._json({"error": f"reference model not found: {orig_val}"}, 404)
+        if orig.suffix.lower() == ".gguf":
+            return self._json({"error": "compare-weights only supports .safetensors checkpoints"}, 400)
         ckpt_paths: list[str] = []
         for val in ckpts:
             p = bridge.resolve_model_path(b, val)
             if p is None or not p.is_file():
                 return self._json({"error": f"model file not found: {val}"}, 404)
+            if p.suffix.lower() == ".gguf":
+                return self._json({"error": f"compare-weights only supports .safetensors checkpoints: {p.name}"}, 400)
             ckpt_paths.append(str(p))
         bundle_arg = str(payload.get("bundle") or "").strip()
         bundle_path: str | None = None
@@ -707,6 +713,15 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             return self._json(*err)
         return self._json({"argv": bridge.preview_compare_argv(_bridge_cfg(), payload)})
+
+    def _api_compare_detect_loaders(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        models = payload.get("models") or []
+        if not isinstance(models, list):
+            return self._json({"error": "models must be a list"}, 400)
+        return self._json(bridge.detect_compare_loaders(_bridge_cfg(), [str(m) for m in models]))
 
     def _api_compare(self) -> None:
         payload, err = self._read_json_body()

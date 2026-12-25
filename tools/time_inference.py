@@ -28,6 +28,7 @@ configure_cuda_allocator()
 
 import torch  # noqa: E402
 
+from tools import custom_loaders as cl  # noqa: E402
 from tools.compare_latents import inherited_model_facts, load_spec  # noqa: E402
 from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 from ditquant.ptq import inputs  # noqa: E402
@@ -62,7 +63,13 @@ def main(argv=None) -> int:
     ap.add_argument("--repeat", type=int, default=3, help="timed runs after the warmup (default 3)")
     ap.add_argument("--warmup", type=int, default=1, help="untimed runs first (default 1)")
     add_sampling_overrides(ap)
+    cl.add_loader_args(ap)
     args = ap.parse_args(argv)
+
+    try:
+        loader_registry = cl.registry_from_args(args)
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from exc
 
     spec, samples = load_spec(args.input)
     samples = apply_overrides(samples, args)
@@ -99,7 +106,7 @@ def main(argv=None) -> int:
         try:
             for name, path in models:
                 bars.set_desc(name)
-                model = env.load_diffusion_model(path)
+                model = cl.load_model(env, path, loader_registry, is_ref=False, log=bars.write)
                 for _ in range(args.warmup):
                     bars.begin()
                     timed_sample(model, positive, negative, s, bars.callback)

@@ -40,11 +40,20 @@ _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
 # ---------------------------------------------------------------------------
 # Content-addressed cache keys (stdlib only)
 # ---------------------------------------------------------------------------
-def model_cache_id(path: str | Path) -> str:
-    """Content identity of a checkpoint (16-hex SHA-256 via `ditquant.provenance`)."""
+def model_cache_id(path: str | Path, *, loader: str | None = None) -> str:
+    """Content identity of a checkpoint (16-hex SHA-256 via `ditquant.provenance`).
+
+    When a custom *loader* is active, mixes its canonical ID into the digest so
+    the same file loaded with different loaders or overrides never collides;
+    when *loader* is None/empty, returns the plain file SHA-16 for 100%
+    backward compatibility with existing cache entries.
+    """
     from ditquant.provenance import file_sha16
 
-    return file_sha16(path)
+    base = file_sha16(path)
+    if not loader:
+        return base
+    return hashlib.sha256(f"{base}|loader={loader}".encode("utf-8")).hexdigest()[:16]
 
 
 def legacy_model_cache_id(name: str, path: str | None = None) -> str:
@@ -159,6 +168,7 @@ def update_model_meta(
     *,
     name: str | None = None,
     size_bytes: int | None = None,
+    loader: str | None = None,
     sample_timings: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Atomically merge and write `<cache_dir>/<model_id>/meta.json`."""
@@ -169,6 +179,8 @@ def update_model_meta(
         meta["name"] = str(name)
     if size_bytes is not None:
         meta["size_bytes"] = int(size_bytes)
+    if loader:
+        meta["loader"] = str(loader)
     meta["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     samples = meta.get("samples")
     if not isinstance(samples, dict):

@@ -447,3 +447,93 @@ def test_zero_in_weight_zeros_or_codebook_is_not_zero_scale_anomaly(tmp_path):
     assert e["flags"]["has_correction"] is True
     assert "zero_scale" not in e["anomalies"]
     assert summary["anomaly_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# GGUF v2/v3 zero-torch header inspection
+# ---------------------------------------------------------------------------
+def _gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _write_gguf(path: Path, tensors: list[tuple[str, list[int], int]], kv: list[tuple[str, int, bytes]] | None = None):
+    """Write a minimal valid GGUF v3 header (zero external dependencies)."""
+    kv = kv or []
+    buf = bytearray()
+    buf.extend(b"GGUF")
+    buf.extend(struct.pack("<I", 3))  # version 3
+    buf.extend(struct.pack("<QQ", len(tensors), len(kv)))
+    for k, vtype, raw_val in kv:
+        buf.extend(_gguf_str(k))
+        buf.extend(struct.pack("<I", vtype))
+        buf.extend(raw_val)
+    offset = 0
+    for name, ggml_dims, ggml_type_id in tensors:
+        buf.extend(_gguf_str(name))
+        buf.extend(struct.pack("<I", len(ggml_dims)))
+        for d in ggml_dims:
+            buf.extend(struct.pack("<Q", d))
+        buf.extend(struct.pack("<IQ", ggml_type_id, offset))
+        offset += 64
+    path.write_bytes(bytes(buf))
+    return path
+
+
+def test_gguf_header_inspection_and_cross_format_compare(tmp_path):
+    # GGUF stores dims reversed: [in_features, out_features] -> PyTorch [out, in]
+    orig_shape_kv = struct.pack("<IQ", 5, 2) + struct.pack("<ii", 4, 32)  # ARRAY of 2 INT32
+    # Also include a large dummy array to verify fast skipping
+    skip_arr_kv = struct.pack("<IQ", 4, 8) + struct.pack("<8I", *range(8))
+    gguf_path = _write_gguf(
+        tmp_path / "model-Q4_K_M.gguf",
+        tensors=[
+            ("blocks.0.mlp.layer1.weight", [8, 4], 12),      # Q4_K, PyTorch [4, 8]
+            ("blocks.0.mlp.layer2.weight", [128], 14),       # Q6_K, orig_shape overrides to [4, 32]
+            ("blocks.0.attn.q_proj.weight", [8, 4], 30),     # BF16 (keep), PyTorch [4, 8]
+            ("blocks.0.norm.weight", [8, 16], 8),            # Q8_0 on norm -> anomaly
+            ("blocks.0.mlp.layer1.bias", [4], 0),            # F32 bias (non-weight)
+        ],
+        kv=[
+            ("general.architecture", 8, _gguf_str("anima")),
+            ("comfy.gguf.orig_shape.blocks.0.mlp.layer2.weight", 9, orig_shape_kv),
+            ("dummy.tokens", 9, skip_arr_kv),
+        ],
+    )
+
+    summary, entries = insp.inspect_model(gguf_path)
+    assert summary["weight_count"] == 4
+    assert summary["kept_count"] == 1
+    assert summary["quantized_count"] == 3
+    assert summary["gguf_meta"]["general.architecture"] == "anima"
+
+    e1 = entries["blocks.0.mlp.layer1"]
+    assert e1["format"] == "gguf_q4_k" and e1["format_source"] == "gguf"
+    assert e1["dtype"] == "Q4_K" and e1["shape"] == [4, 8]
+    assert e1["granularity"] == "blockwise" and e1["group_size"] == 256
+    assert e1["act_quant"] == "none"
+
+    e2 = entries["blocks.0.mlp.layer2"]
+    assert e2["format"] == "gguf_q6_k" and e2["shape"] == [4, 32]
+
+    q = entries["blocks.0.attn.q_proj"]
+    assert q["format"] == "keep" and q["dtype"] == "BF16" and q["granularity"] is None
+
+    norm = entries["blocks.0.norm"]
+    assert "unexpected_quantized_non_linear" in norm["anomalies"]
+
+    # Non-weight tensor appears only when all_tensors=True
+    assert "blocks.0.mlp.layer1.bias" not in entries
+    _, full = insp.inspect_model(gguf_path, all_tensors=True)
+    assert full["blocks.0.mlp.layer1.bias"]["format"] == "tensor"
+
+    # Cross-container comparison: BF16 safetensors ref vs GGUF candidate
+    ref = _ref_model(tmp_path)
+    cmp = insp.compare_checkpoints(str(ref), [str(gguf_path)])
+    assert cmp["ok"] is True and len(cmp["models"]) == 2
+    by_name = {L["name"]: L for L in cmp["layers"]}
+    assert by_name["blocks.0.attn.q_proj"]["diff"] is False
+    assert by_name["blocks.0.mlp.layer1"]["diff"] is True
+    assert by_name["blocks.0.mlp.layer1"]["per_model"][1]["format"] == "gguf_q4_k"
+    assert by_name["blocks.0.mlp.layer2"]["per_model"][1]["shape"] == [4, 32]
+    assert "shape_mismatch" not in by_name["blocks.0.mlp.layer2"]["per_model"][1]["anomalies"]

@@ -1608,6 +1608,122 @@ def test_model_compare_weights_endpoint_validation_and_result(tmp_path, monkeypa
         with urlopen(base + "/api/model-compare/weights/result?id=" + rid) as r:
             got = json.loads(r.read().decode("utf-8"))
         assert got["orig"] == str(ref) and got[str(quant)]["mean_sqnr_db"] == 41.2
+
+        # .gguf is rejected cleanly by Phase 2 compare-weights endpoint (400)
+        gguf = tmp_path / "model-Q4_K_M.gguf"
+        gguf.write_bytes(b"GGUF")
+        req_gguf = Request(
+            base + "/api/model-compare/weights",
+            data=json.dumps({"orig": str(ref), "ckpts": [str(gguf)]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc_g:
+            urlopen(req_gguf)
+        assert exc_g.value.code == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_compare_argv_and_model_listing_support_custom_loaders_and_gguf(tmp_path):
+    br = _bridge()
+    models_dir = tmp_path / "models"
+    (models_dir / "diffusion_models").mkdir(parents=True)
+    ref = models_dir / "diffusion_models" / "orig.safetensors"
+    gguf = models_dir / "diffusion_models" / "cand-Q4_K_M.gguf"
+    ref.write_bytes(b"sft")
+    gguf.write_bytes(b"GGUF")
+
+    cfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        models_dir_source="cli",
+        results_dir=tmp_path / "results",
+        comfyui=tmp_path / "ComfyUI",
+        save_dir=models_dir,
+    )
+    items = br.list_model_items(cfg, "diffusion")
+    by_name = {it["name"]: it for it in items}
+    assert "orig.safetensors" in by_name and by_name["orig.safetensors"].get("quantizable", True) is True
+    assert "cand-Q4_K_M.gguf" in by_name and by_name["cand-Q4_K_M.gguf"]["quantizable"] is False
+
+    # No loaders -> no --loader flags
+    argv_plain = br.preview_compare_argv(
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json"}
+    )
+    assert "--loader" not in argv_plain
+
+    # Multiple loaders with `;` + kwargs preserved
+    loaders_str = "ComfyUI-FITQ; *.gguf=ComfyUI-GGUF:UnetLoaderGGUFAdvanced:dequant_dtype=float16,patch_on_device=true"
+    argv_prev = br.preview_compare_argv(
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json", "loaders": loaders_str}
+    )
+    loader_vals = [argv_prev[i + 1] for i, tok in enumerate(argv_prev) if tok == "--loader"]
+    assert loader_vals == [
+        "ComfyUI-FITQ",
+        "*.gguf=ComfyUI-GGUF:UnetLoaderGGUFAdvanced:dequant_dtype=float16,patch_on_device=true",
+    ]
+
+    argv_run, _run, err = br.build_compare_argv(
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json", "loaders": loaders_str}
+    )
+    assert err is None and argv_run is not None
+    run_loaders = [argv_run[i + 1] for i, tok in enumerate(argv_run) if tok == "--loader"]
+    assert run_loaders == loader_vals
+
+    # loader_mode="auto" emits --loader auto only when needed; "native" emits none even with stale loaders
+    argv_auto_none = br.preview_compare_argv(
+        cfg, {"models": [str(ref), str(ref)], "input": "samples/dit-natural-64.json", "loader_mode": "auto", "auto_loader_needed": False}
+    )
+    assert "--loader" not in argv_auto_none
+    argv_auto_yes = br.preview_compare_argv(
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json", "loader_mode": "auto", "auto_loader_needed": True}
+    )
+    assert [argv_auto_yes[i + 1] for i, tok in enumerate(argv_auto_yes) if tok == "--loader"] == ["auto"]
+    argv_native = br.preview_compare_argv(
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json", "loader_mode": "native", "loaders": loaders_str}
+    )
+    assert "--loader" not in argv_native
+
+
+def test_http_compare_detect_loaders_endpoint(tmp_path):
+    import struct
+
+    srv_mod = _server()
+    br = _bridge()
+    comfy = tmp_path / "ComfyUI"
+    (comfy / "custom_nodes" / "ComfyUI-GGUF").mkdir(parents=True)
+    (comfy / "custom_nodes" / "ComfyUI-GGUF" / "__init__.py").write_text("", encoding="utf-8")
+
+    ref = _write_tiny_safetensors(tmp_path / "orig.safetensors", {
+        "blocks.0.q.weight": ("BF16", [4, 4], struct.pack("<16H", *([0x3F80] * 16))),
+    })
+    gguf = tmp_path / "cand-Q4_K_M.gguf"
+    gguf.write_bytes(b"GGUF\x03\x00\x00\x00")
+
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO, models_dir=tmp_path, results_dir=tmp_path / "res", comfyui=comfy,
+        _bridge=br.BridgeConfig(repo_root=REPO, models_dir=tmp_path, results_dir=tmp_path / "res", comfyui=comfy),
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        req = Request(
+            base + "/api/compare/detect-loaders",
+            data=json.dumps({"models": [str(ref), str(gguf)]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req) as r:
+            got = json.loads(r.read().decode("utf-8"))
+        assert got["ok"] is True and got["needs_auto"] is True
+        by_name = {it["name"]: it for it in got["items"]}
+        assert by_name["orig.safetensors"]["detected"] is False
+        assert by_name["cand-Q4_K_M.gguf"]["detected"] is True
+        assert by_name["cand-Q4_K_M.gguf"]["spec"] == "ComfyUI-GGUF:UnetLoaderGGUF"
+        assert by_name["cand-Q4_K_M.gguf"]["installed"] is True
     finally:
         httpd.shutdown()
         httpd.server_close()

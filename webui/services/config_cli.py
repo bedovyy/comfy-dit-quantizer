@@ -596,6 +596,27 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
             if key == "sample_order" and str(val) in ("sequential", "custom"):
                 continue
             argv += [opt, str(val)]
+    loader_mode = str(payload.get("loader_mode") or "").strip().lower()
+    raw_loaders = payload.get("loaders")
+    if loader_mode == "native":
+        pass
+    elif loader_mode == "auto":
+        if payload.get("auto_loader_needed", True):
+            argv += ["--loader", "auto"]
+    elif raw_loaders:
+        root_str = str(cfg.repo_root)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        from tools.custom_loaders import split_loader_specs
+
+        specs: list[str] = []
+        if isinstance(raw_loaders, list):
+            for item in raw_loaders:
+                specs.extend(split_loader_specs(str(item)))
+        elif isinstance(raw_loaders, str):
+            specs.extend(split_loader_specs(raw_loaders))
+        for spec in specs:
+            argv += ["--loader", spec]
     if payload.get("force"):
         argv.append("--force")
     return argv
