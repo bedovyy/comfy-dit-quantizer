@@ -320,26 +320,100 @@ def _block_key(layer: str) -> str:
     return block_of(layer) or "~" + layer
 
 
-def _bundle_hit(cfg, src: str, hessian_dir: str | None) -> bool:
-    """Whether this run's global Hessians are already in `hessian_dir`."""
-    if not hessian_dir:
-        return False
+def _clip_bytes(cfg) -> int:
+    """Size of the configured CLIP text encoder file in bytes, or 0 if unset/unresolvable."""
+    from . import paths as pathsmod
+    from .config import calibration_settings
+
+    cal = calibration_settings(cfg)
+    clip = cal.get("clip") or {}
+    path = clip.get("path") if isinstance(clip, dict) else None
+    if not path:
+        return 0
     try:
+        resolved = pathsmod.resolve_model(
+            path, pathsmod.comfyui_root(), "clip", cal.get("folders")
+        )
+        return int(Path(resolved).stat().st_size)
+    except (FileNotFoundError, OSError):
+        return 0
+
+
+def _awq_host_bytes(shapes: dict[str, tuple[int, ...]], awq_cfg: dict) -> int:
+    """Deduplicated CPU RAM held by `AWQCollector` / loaded `AWQStats`."""
+    if not shapes:
+        return 0
+    from .ptq.dedup import sibling_units
+
+    rows = max(1, int(awq_cfg.get("max_calls", 16))) * max(
+        1, int(awq_cfg.get("tokens_per_step", 128))
+    )
+    total = 0
+    for unit in sibling_units(shapes):
+        k = int(shapes[unit[0]][-1])
+        # x_sub: [rows, k] bf16 (2 B) + act_scale & act_amax_ch: 2 * [k] fp32 (8 B)
+        total += rows * k * 2 + k * 8
+    return total
+
+
+def _cache_status(
+    cfg,
+    src: str,
+    hessian_dir: str | None,
+    awq_targets: dict[str, tuple[int, ...]] | None = None,
+    in_targets: dict[str, tuple[int, ...]] | None = None,
+) -> tuple[bool, bool, bool]:
+    """Return `(hessian_hit, awq_hit, input_amax_hit)` computing identity at most once."""
+    if not hessian_dir:
+        return False, False, False
+    try:
+        from .config import calibration_settings
         from .ptq import calibration as calmod
         from .ptq import cumulative
         from .ptq.hessian import read_manifest
 
+        cal = calibration_settings(cfg)
         identity = calmod.bundle_identity(cfg, src)
-        if calmod.bundle_path(hessian_dir, identity).is_file():
-            return True
-        cum = cumulative.cumulative_path(hessian_dir, identity)
-        if cum.is_file():
-            covered = cumulative.covered(read_manifest(cum))
-            if covered is not None:
-                return cumulative.missing_indices(covered, identity["prompt_hashes"]) == []
+        hess_hit = False
+        matched_meta: dict = {}
+        exact = calmod.bundle_path(hessian_dir, identity)
+        if exact.is_file():
+            hess_hit = True
+            matched_meta = read_manifest(exact)
+        else:
+            cum = cumulative.cumulative_path(hessian_dir, identity)
+            if cum.is_file():
+                meta = read_manifest(cum)
+                covered = cumulative.covered(meta)
+                if covered is not None and (
+                    cumulative.missing_indices(covered, identity["prompt_hashes"]) == []
+                ):
+                    hess_hit = True
+                    matched_meta = meta
+
+        awq_hit = False
+        if awq_targets:
+            awq_cfg = cal["awq"]
+            awq_p = calmod.awq_cache_path(hessian_dir, identity, awq_cfg)
+            if awq_p.is_file():
+                awq_hit = calmod.verify_awq_cache(
+                    read_manifest(awq_p), identity, awq_cfg, set(awq_targets)
+                )
+
+        in_amax_hit = False
+        extra_in = set(in_targets or ()) - set(awq_targets or ())
+        if extra_in and hess_hit:
+            raw_amax = matched_meta.get("input_amax")
+            if isinstance(raw_amax, dict):
+                in_amax_hit = extra_in <= set(raw_amax)
+        return hess_hit, awq_hit, in_amax_hit
     except Exception:
-        return False
-    return False
+        return False, False, False
+
+
+def _bundle_hit(cfg, src: str, hessian_dir: str | None) -> bool:
+    """Whether this run's global Hessians are already in `hessian_dir`."""
+    return _cache_status(cfg, src, hessian_dir)[0]
 
 
 def estimate_memory(
@@ -373,6 +447,8 @@ def estimate_memory(
 
     targets: dict[str, tuple[int, ...]] = {}
     calibrated: dict[str, tuple[int, ...]] = {}
+    awq_targets: dict[str, tuple[int, ...]] = {}
+    in_targets: dict[str, tuple[int, ...]] = {}
     needs_delta = False
     for layer, (shape, dtype, _nbytes) in layers.items():
         if len(shape) != 2 or dtype not in _QUANT_DTYPES:
@@ -383,6 +459,10 @@ def estimate_memory(
         if quantizable(qtype, ctx, layer, shape, named) is not None:
             continue
         targets[layer] = shape
+        if qtype.uses_awq(ctx):
+            awq_targets[layer] = shape
+        if qtype.input_scale_multiplier(ctx) is not None:
+            in_targets[layer] = shape
         if ctx.algorithm != "rtn":
             calibrated[layer] = shape
             try:
@@ -399,31 +479,72 @@ def estimate_memory(
     # flight instead of buffering the entire output model in Host RAM.
     stream_buf = min(model_bytes, max(max_layer_bytes, 1) * 3) if model_bytes else 0
 
-    if not calibrated:
-        return MemoryEstimate(
-            mode="rtn",
-            vram_est=max_layer_bytes * 4,
-            ram_est=stream_buf,
-            model_bytes=model_bytes,
-            k_max=k_max,
-            sum_k2=0,
-            n_passes=1,
-            notes=["no Hessian: RTN streaming buffers only"],
-        )
-
-    notes: list[str] = []
     try:
         from .ptq import hooks as hooksmod
 
         dynamic = bool(hooksmod._dynamic_vram())
     except Exception:
         dynamic = False
+    resolution = int(cal.get("resolution", 1024))
+    margin = _activation_margin(resolution)
+    base_layers = {
+        layer: shape
+        for layer, (shape, _dtype, _n) in layers.items()
+        if len(shape) == 2 and rejected(layer, shape) is None
+    }
+
+    if not calibrated:
+        if not awq_targets and not in_targets:
+            return MemoryEstimate(
+                mode="rtn",
+                vram_est=max_layer_bytes * 4,
+                ram_est=stream_buf,
+                model_bytes=model_bytes,
+                k_max=k_max,
+                sum_k2=0,
+                n_passes=1,
+                notes=["no Hessian: RTN streaming buffers only"],
+            )
+        notes = []
+        _, awq_cached, _ = _cache_status(cfg, srcs[0], hessian_dir, awq_targets, in_targets)
+        need_awq_pass = bool(awq_targets) and not awq_cached
+        need_in_pass = bool(set(in_targets) - set(awq_targets))
+        awq_shapes = (
+            {**base_layers, **awq_targets}
+            if (need_awq_pass and hessian_dir)
+            else awq_targets
+        )
+        awq_ram = _awq_host_bytes(awq_shapes, cal["awq"]) if awq_targets else 0
+        vram_est = max_layer_bytes * 4
+        if need_awq_pass or need_in_pass:
+            clip_b = _clip_bytes(cfg)
+            clip_vram = (clip_b + GIB) if clip_b else 0
+            act_vram = max((0 if dynamic else model_bytes) + margin, clip_vram)
+            vram_est = max(vram_est, act_vram)
+            kind = "awq" if need_awq_pass else "input_scale"
+            notes.append(f"{kind} calibration pass: ~{act_vram / GIB:.1f} GiB VRAM")
+            if clip_b:
+                notes.append(f"clip encoder ~{clip_b / GIB:.1f} GiB")
+        elif awq_targets:
+            notes.append(f"awq cache hit: stats buffer {awq_ram / GIB:.1f} GiB")
+        if awq_ram and need_awq_pass:
+            notes.append(f"awq stats host buffer {awq_ram / GIB:.1f} GiB")
+        return MemoryEstimate(
+            mode="rtn",
+            vram_est=vram_est,
+            ram_est=stream_buf + awq_ram,
+            model_bytes=model_bytes,
+            k_max=k_max,
+            sum_k2=0,
+            n_passes=1 if (need_awq_pass or need_in_pass) else 0,
+            notes=notes,
+        )
+
+    notes: list[str] = []
     if not dynamic:
         notes.append(
             "weights assumed resident in VRAM (DynamicVRAM is not active before ComfyUI loads)"
         )
-    resolution = int(cal.get("resolution", 1024))
-    margin = _activation_margin(resolution)
     notes.append(f"activation margin {margin / GIB:.1f} GiB at {resolution} px")
 
     compute_dtype = str(cal.get("compute_dtype", "auto"))
@@ -435,17 +556,23 @@ def estimate_memory(
     )
 
     try:
+        from .ptq.dedup import estimate_hessian_gpu_bytes
         from .ptq.kernels import packed_tile_bytes, triton_available
 
         has_triton_gpu = triton_available("cuda")
     except Exception:
         has_triton_gpu = False
         packed_tile_bytes = None  # type: ignore[assignment]
+        estimate_hessian_gpu_bytes = None  # type: ignore[assignment]
 
-    def _acc_bytes(shapes_iter) -> int:
+    def _acc_bytes(shapes_obj) -> int:
+        if isinstance(shapes_obj, dict) and estimate_hessian_gpu_bytes is not None:
+            return estimate_hessian_gpu_bytes(
+                shapes_obj, packed=bool(has_triton_gpu and packed_tile_bytes is not None), dedup=True
+            )
         if has_triton_gpu and packed_tile_bytes is not None:
-            return sum(packed_tile_bytes(s[-1]) for s in shapes_iter)
-        return sum(4 * s[-1] * s[-1] for s in shapes_iter)
+            return sum(packed_tile_bytes(s[-1]) for s in shapes_obj)
+        return sum(4 * s[-1] * s[-1] for s in shapes_obj)
 
     if mode == "sequential":
         group_bytes: dict[str, int] = {}
@@ -460,10 +587,24 @@ def estimate_memory(
         max_group_bytes = max(group_bytes.values(), default=0)
         sum_k2 = sum(group_sum.values())
         phase1 = phase1_mult * k_max * k_max
-        vram = max((0 if dynamic else model_bytes) + max_group_bytes + margin, phase1)
+        clip_b = _clip_bytes(cfg)
+        clip_vram = (clip_b + GIB) if clip_b else 0
+        vram = max((0 if dynamic else model_bytes) + max_group_bytes + margin, phase1, clip_vram)
+        if clip_b:
+            notes.append(f"clip encoder ~{clip_b / GIB:.1f} GiB")
         # Packed FP32 triangles (2*K^2) for non-delta sequential blocks; 4*K^2 with dXXT.
         seq_hess_mult = 4 if needs_delta else 2
         ram = model_bytes + seq_hess_mult * max_group
+        if awq_targets:
+            by_blk: dict[str, dict[str, tuple[int, ...]]] = {}
+            for layer, shape in awq_targets.items():
+                by_blk.setdefault(_block_key(layer), {})[layer] = shape
+            blk_awq_ram = max(
+                (_awq_host_bytes(blk, cal["awq"]) for blk in by_blk.values()),
+                default=0,
+            )
+            ram += blk_awq_ram
+            notes.append(f"awq per-block stats buffer {blk_awq_ram / GIB:.2f} GiB")
         if needs_delta:
             per_block = per_block if per_block is not None else cal.get("per_block")
             if per_block is None:
@@ -498,11 +639,7 @@ def estimate_memory(
         )
 
     # global
-    base = {
-        layer: shape
-        for layer, (shape, _dtype, _n) in layers.items()
-        if len(shape) == 2 and rejected(layer, shape) is None
-    }
+    base = base_layers
     extras = {layer: shape for layer, shape in calibrated.items() if layer not in base}
     sum_k2 = sum(s[-1] * s[-1] for s in base.values()) + sum(s[-1] * s[-1] for s in extras.values())
     k_max = max([k_max] + [s[-1] for s in base.values()] + [s[-1] for s in extras.values()])
@@ -511,15 +648,37 @@ def estimate_memory(
     # without allocating the CPU int64 `_lower_index` table.
     index_cache = 0 if has_triton_gpu else 4 * k_max * k_max
 
-    cached = _bundle_hit(cfg, srcs[0], hessian_dir) if hessian_dir else False
+    cached, awq_cached, in_amax_cached = _cache_status(
+        cfg, srcs[0], hessian_dir, awq_targets, in_targets
+    )
+    need_awq_pass = bool(awq_targets) and not awq_cached
+    need_in_pass = bool(set(in_targets) - set(awq_targets)) and cached and not in_amax_cached
+    awq_shapes = (
+        {**base, **awq_targets}
+        if (need_awq_pass and hessian_dir)
+        else awq_targets
+    )
+    awq_ram = _awq_host_bytes(awq_shapes, cal["awq"]) if awq_targets else 0
+
     n_passes = 0
     calib_vram = 0
     hess_host = 0
+    runs_comfy = (not cached) or need_awq_pass or need_in_pass
+    clip_b = _clip_bytes(cfg) if runs_comfy else 0
+    clip_vram = (clip_b + GIB) if clip_b else 0
+
     if cached:
         notes.append("bundle cache hit: calibration excluded")
+        if need_awq_pass or need_in_pass:
+            act_vram = max((0 if dynamic else model_bytes) + margin, clip_vram)
+            calib_vram = max(calib_vram, act_vram)
+            kind = "awq" if need_awq_pass else "input_scale"
+            notes.append(f"{kind} calibration pass (cache miss): ~{act_vram / GIB:.1f} GiB VRAM")
+        elif awq_targets:
+            notes.append(f"awq cache hit: stats buffer {awq_ram / GIB:.1f} GiB")
     else:
-        base_acc = _acc_bytes(base.values())
-        extra_acc = _acc_bytes(extras.values())
+        base_acc = _acc_bytes(base)
+        extra_acc = _acc_bytes(extras)
         pass_shapes = base if base else extras
         pass_acc = base_acc if base else extra_acc
         other_acc = extra_acc if base else 0
@@ -534,7 +693,7 @@ def estimate_memory(
         except Exception:
             n_passes = 1
         per_pass_bytes = max(pass_acc / n_passes if pass_acc else 0, other_acc)
-        calib_vram = (0 if dynamic else model_bytes) + per_pass_bytes + margin
+        calib_vram = max((0 if dynamic else model_bytes) + per_pass_bytes + margin, clip_vram)
         # finish_packed stores 1-D lower triangles (~1*K^2 fp16, ~2*K^2 fp32)
         hess_host = 2 * sum_k2 if str(cal.get("hessian_dtype", "fp16")) == "fp32" else sum_k2
         notes.append(
@@ -544,8 +703,17 @@ def estimate_memory(
             f"hessian host buffer {hess_host / GIB:.1f} GiB "
             f"({cal.get('hessian_dtype', 'fp16')})"
         )
+        if awq_targets:
+            if awq_cached:
+                notes.append(f"awq cache hit: stats buffer {awq_ram / GIB:.1f} GiB")
+            else:
+                notes.append(f"awq piggyback on pass 1: stats buffer {awq_ram / GIB:.1f} GiB")
+    if clip_b:
+        notes.append(f"clip encoder ~{clip_b / GIB:.1f} GiB")
+    if awq_ram and cached and need_awq_pass:
+        notes.append(f"awq stats host buffer {awq_ram / GIB:.1f} GiB")
     vram = max(calib_vram, phase1)
-    ram = stream_buf + hess_host + index_cache
+    ram = stream_buf + hess_host + index_cache + awq_ram
     notes.append(f"phase-1 buffers {phase1_mult}*k_max^2 = {phase1 / GIB:.1f} GiB (k_max={k_max})")
     return MemoryEstimate(
         mode="global",

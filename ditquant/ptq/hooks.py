@@ -52,11 +52,17 @@ def disable_force_forward(module) -> None:
     except (AttributeError, TypeError):
         pass
 
-from .dedup import SharedInputTracker, _input_sig, _sig_matches, _tensor_probe
+from .dedup import (
+    SharedInputTracker,
+    _input_sig,
+    _sig_matches,
+    _tensor_probe,
+    estimate_hessian_gpu_bytes,
+)
 from .kernels import (
     MIN_PACKED_K,
     SYRK_TILE,
-    packed_tile_bytes,
+    awq_col_abs_stats_accum,
     packed_tile_count,
     syrk_packed_tiles,
     tiles_to_dense,
@@ -1241,9 +1247,10 @@ class HessianCollector:
         # Packed lower-triangle Triton SYRK cuts GPU accumulator VRAM in half
         # (~2*K^2 vs 4*K^2) and eliminates the temporary fp32 activation cast.
         can_triton_cuda = (not delta_only) and triton_available("cuda")
-        gpu_total = sum(
-            packed_tile_bytes(k) if can_triton_cuda else k * k * 4
-            for k in self.k.values()
+        gpu_total = estimate_hessian_gpu_bytes(
+            self.shapes,
+            packed=can_triton_cuda,
+            dedup=bool(dedup and not delta_only and len(self.k) > 1),
         )
         host_total = sum(k * k * 4 for k in self.k.values())
         factor = 2 if has_delta else 1
@@ -1800,7 +1807,17 @@ class AWQCollector:
     strided token subsample (`<= max_calls * tokens_per_step` rows in BF16 on
     CPU, using deterministic reservoir sampling across calls so all prompts and
     denoising timesteps are represented evenly).
+
+    Optimizations:
+    - Copy-on-Divergence shared-input deduplication across sibling projections
+      (e.g. `q/k/v/gate`, `mlp.gate/up`), cutting hook work and host RAM ~2x.
+    - Single-pass fused Triton column reduction (`awq_col_abs_stats_accum`)
+      with zero `[M, K]` `x.abs()` temporaries and zero steady-state allocations.
+    - Asynchronous D2H staging through a bounded pinned host slab (64 MiB)
+      flushed in batches instead of per-layer synchronous GPU->CPU stalls.
     """
+
+    _STAGE_ELEMS = 32 * 1024 * 1024  # 64 MiB of BF16 elements
 
     def __init__(
         self,
@@ -1808,27 +1825,180 @@ class AWQCollector:
         *,
         tokens_per_step: int = 128,
         max_calls: int = 16,
+        dedup: bool = True,
     ):
         self.shapes = dict(shapes)
         self.k = {n: s[-1] for n, s in shapes.items()}
         self.tokens_per_step = max(1, int(tokens_per_step))
         self.max_calls = max(1, int(max_calls))
+        self._dedup = bool(dedup and len(self.k) > 1)
         self._act_sum: dict[str, torch.Tensor] = {}
         self._act_amax: dict[str, torch.Tensor] = {}
         self._calls: dict[str, int] = {n: 0 for n in self.k}
-        self._x_subs: dict[str, list[torch.Tensor]] = {n: [] for n in self.k}
+        self._x_subs: dict[str, list[torch.Tensor | None]] = {n: [] for n in self.k}
         self._rngs: dict[str, random.Random] = {n: random.Random(0) for n in self.k}
+        # Shared-input Copy-on-Divergence tracking
+        self._alias_of: dict[str, str | None] = {n: None for n in self.k}
+        self._aliases: dict[str, set[str]] = {}
+        self._discover: OrderedDict[str, tuple[weakref.ref, tuple, torch.Tensor | None]] = OrderedDict()
+        # owner -> (raw_x, sig, cpu_probe_or_None, prev_rng_state, mod_slot, prev_sub)
+        self._rewind: dict[str, tuple] = {}
+        self._rewind_sum: dict[str, torch.Tensor] = {}
+        self._rewind_amax: dict[str, torch.Tensor] = {}
+        # Asynchronous pinned staging slab for CUDA -> CPU x_sub transfers
+        self._stage_buf: torch.Tensor | None = None
+        self._stage_pos: int = 0
+        self._stage_entries: list[tuple[str, int, int, int, tuple[int, int]]] = []
+        self._pin_failed: bool = False
         self._handles = []
         self._forced_modules = []
         self.unseen_layers: list[str] = []
         self.input_amax: dict[str, float] = {}
         self.paused = False
 
+    @property
+    def aliased_layers(self) -> int:
+        return sum(1 for v in self._alias_of.values() if v is not None)
+
     def attach(self, model) -> None:
         for name, module in resolve_modules(model, self.shapes).items():
             if enable_force_forward(module):
                 self._forced_modules.append(module)
             self._handles.append(module.register_forward_pre_hook(self._hook(name)))
+
+    def flush_staged(self) -> None:
+        """Complete any pending async D2H `x_sub` copies and move them to pageable CPU RAM."""
+        if not self._stage_entries:
+            return
+        if torch.cuda.is_available():
+            torch.cuda.current_stream().synchronize()
+        buf = self._stage_buf
+        assert buf is not None
+        for name, slot, off, nelem, sh in self._stage_entries:
+            self._x_subs[name][slot] = buf[off : off + nelem].view(sh).clone()
+        self._stage_entries.clear()
+        self._stage_pos = 0
+
+    def _maybe_release_rewind(self, owner: str) -> None:
+        if owner not in self._rewind:
+            return
+        group = self._aliases.get(owner)
+        if not group or all(self._calls[a] == self._calls[owner] for a in group):
+            self._rewind.pop(owner, None)
+
+    def _materialize(self, alias_name: str, owner: str) -> None:
+        """Split `alias_name` out of `owner` with exact accumulated stats and reservoir state."""
+        self.flush_staged()
+        rec = self._rewind.get(owner)
+        behind = rec is not None and (self._calls[alias_name] + 1 == self._calls[owner])
+        with _pause_malloc_graph():
+            if behind:
+                self._act_sum[alias_name] = self._rewind_sum[owner].clone()
+                self._act_amax[alias_name] = self._rewind_amax[owner].clone()
+            else:
+                self._act_sum[alias_name] = self._act_sum[owner].clone()
+                self._act_amax[alias_name] = self._act_amax[owner].clone()
+
+        subs = list(self._x_subs[owner])
+        if behind:
+            assert rec is not None
+            _, _, _, prev_rng, mod_slot, prev_sub = rec
+            if mod_slot == -1:
+                if subs:
+                    subs.pop()
+            elif mod_slot is not None and mod_slot < len(subs):
+                subs[mod_slot] = prev_sub
+            self._rngs[alias_name].setstate(prev_rng)
+        else:
+            self._rngs[alias_name].setstate(self._rngs[owner].getstate())
+        self._x_subs[alias_name] = subs
+
+        self._alias_of[alias_name] = None
+        group = self._aliases.get(owner)
+        if group is not None:
+            group.discard(alias_name)
+            if not group:
+                self._aliases.pop(owner, None)
+                self._rewind.pop(owner, None)
+                self._rewind_sum.pop(owner, None)
+                self._rewind_amax.pop(owner, None)
+                return
+        self._maybe_release_rewind(owner)
+
+    def _flush_lagging(self, owner: str) -> None:
+        group = self._aliases.get(owner)
+        if not group:
+            self._rewind.pop(owner, None)
+            return
+        owner_calls = self._calls[owner]
+        for alias_name in [a for a in list(group) if self._calls[a] < owner_calls]:
+            self._materialize(alias_name, owner)
+        self._maybe_release_rewind(owner)
+
+    def _rewind_matches(self, raw_x: torch.Tensor, x: torch.Tensor, sig: tuple, rec: tuple) -> bool:
+        _ref_raw, rec_sig, rec_probe = rec[0], rec[1], rec[2]
+        if sig != rec_sig:
+            return False
+        if rec_sig[4] is not None:
+            return True
+        if rec_probe is not None:
+            return bool(torch.equal(_tensor_probe(x), rec_probe))
+        # `_ref_raw` stays alive in `rec` until all aliases finish, preventing
+        # CUDA `data_ptr()` ABA reuse, and call-0 discovery already probed content.
+        return True
+
+    def _stage_x_sub(self, name: str, x: torch.Tensor, slot: int, tok_cap: int, want: int) -> None:
+        subs = self._x_subs[name]
+        m_tok = x.shape[0]
+        if not x.is_cuda or self._pin_failed:
+            if m_tok <= tok_cap:
+                sub = x.to(device="cpu", dtype=torch.bfloat16, copy=True)
+            else:
+                stride = max(1, m_tok // tok_cap)
+                sub = x[::stride][:tok_cap].to(device="cpu", dtype=torch.bfloat16, copy=True)
+            if slot == -1:
+                subs.append(sub)
+            else:
+                subs[slot] = sub
+            return
+
+        with _pause_malloc_graph():
+            if m_tok <= tok_cap:
+                src_gpu = x.to(dtype=torch.bfloat16).contiguous()
+            else:
+                stride = max(1, m_tok // tok_cap)
+                src_gpu = x[::stride][:tok_cap].to(dtype=torch.bfloat16).contiguous()
+            n_rows = src_gpu.shape[0]
+            need = n_rows * want
+
+            if self._stage_buf is None or self._stage_buf.numel() < need:
+                self.flush_staged()
+                cap = max(self._STAGE_ELEMS, need * 2)
+                try:
+                    self._stage_buf = torch.empty(cap, dtype=torch.bfloat16, pin_memory=True)
+                except RuntimeError:
+                    self._pin_failed = True
+                    self._stage_buf = None
+                    sub = src_gpu.to(device="cpu", copy=True)
+                    if slot == -1:
+                        subs.append(sub)
+                    else:
+                        subs[slot] = sub
+                    return
+                self._stage_pos = 0
+
+            if self._stage_pos + need > self._stage_buf.numel():
+                self.flush_staged()
+
+            dst_view = self._stage_buf[self._stage_pos : self._stage_pos + need].view(n_rows, want)
+            dst_view.copy_(src_gpu, non_blocking=True)
+            if slot == -1:
+                subs.append(None)
+                target_slot = len(subs) - 1
+            else:
+                target_slot = slot
+            self._stage_entries.append((name, target_slot, self._stage_pos, need, (n_rows, want)))
+            self._stage_pos += need
 
     def _hook(self, name: str):
         want = self.k[name]
@@ -1841,61 +2011,133 @@ class AWQCollector:
             raw_x = args[0]
             if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want or raw_x.numel() == 0:
                 return
-            with _pause_malloc_graph():
-                x = _flatten(raw_x.detach())
-                xa = x.abs()
-                c_mean = xa.mean(dim=0, dtype=torch.float32)
-                c_max = xa.amax(dim=0).float()
-                if name not in self._act_sum:
-                    self._act_sum[name] = c_mean
-                    self._act_amax[name] = c_max
-                else:
-                    if self._act_sum[name].device != c_mean.device:
-                        c_mean = c_mean.to(self._act_sum[name].device)
-                        c_max = c_max.to(self._act_amax[name].device)
-                    self._act_sum[name] = self._act_sum[name] + c_mean
-                    self._act_amax[name] = torch.maximum(self._act_amax[name], c_max)
+            x = _flatten(raw_x.detach())
 
-                call_idx = self._calls[name]
-                self._calls[name] = call_idx + 1
+            sig = None
+            if self._dedup:
+                sig = _input_sig(raw_x)
+                owner = self._alias_of[name]
+                if owner is not None:
+                    rec = self._rewind.get(owner)
+                    if (
+                        rec is not None
+                        and self._calls[name] + 1 == self._calls[owner]
+                        and self._rewind_matches(raw_x, x, sig, rec)
+                    ):
+                        self._calls[name] += 1
+                        self._maybe_release_rewind(owner)
+                        return
+                    self._materialize(name, owner)
 
-                # Deterministic reservoir sampling over forward calls so early and
-                # late timesteps/prompts share equal representation within bounded RAM.
-                subs = self._x_subs[name]
-                slot: int | None
-                if len(subs) < call_cap:
-                    slot = -1
-                else:
-                    j = self._rngs[name].randrange(call_idx + 1)
-                    slot = j if j < call_cap else None
+                if name in self._aliases:
+                    self._flush_lagging(name)
 
-                if slot is not None:
-                    m_tok = x.shape[0]
-                    if m_tok <= tok_cap:
-                        sub = x.to(device="cpu", dtype=torch.bfloat16, copy=True)
-                    else:
-                        stride = max(1, m_tok // tok_cap)
-                        sub = x[::stride][:tok_cap].to(
-                            device="cpu", dtype=torch.bfloat16, copy=True
-                        )
-                    if slot == -1:
-                        subs.append(sub)
-                    else:
-                        subs[slot] = sub
+                if self._calls[name] == 0:
+                    for cand_owner, (cref, csig, cprobe) in reversed(self._discover.items()):
+                        if cref() is None:
+                            continue
+                        if self._calls[cand_owner] == 1 and _sig_matches(x, sig, csig, cprobe):
+                            self._alias_of[name] = cand_owner
+                            self._aliases.setdefault(cand_owner, set()).add(name)
+                            self._calls[name] = 1
+                            if cand_owner not in self._rewind_sum:
+                                with _pause_malloc_graph():
+                                    self._rewind_sum[cand_owner] = torch.empty_like(
+                                        self._act_sum[cand_owner]
+                                    )
+                                    self._rewind_amax[cand_owner] = torch.empty_like(
+                                        self._act_amax[cand_owner]
+                                    )
+                            return
+
+            has_aliases = self._dedup and (name in self._aliases)
+            prev_rng = None
+            prev_sub = None
+            is_first = name not in self._act_sum
+            if is_first:
+                with _pause_malloc_graph():
+                    self._act_sum[name] = torch.empty(want, dtype=torch.float32, device=x.device)
+                    self._act_amax[name] = torch.empty(want, dtype=torch.float32, device=x.device)
+            elif has_aliases:
+                self._rewind_sum[name].copy_(self._act_sum[name])
+                self._rewind_amax[name].copy_(self._act_amax[name])
+                prev_rng = self._rngs[name].getstate()
+
+            awq_col_abs_stats_accum(
+                x, self._act_sum[name], self._act_amax[name], is_first=is_first
+            )
+
+            call_idx = self._calls[name]
+            self._calls[name] = call_idx + 1
+
+            # Deterministic reservoir sampling over forward calls so early and
+            # late timesteps/prompts share equal representation within bounded RAM.
+            subs = self._x_subs[name]
+            slot: int | None
+            if len(subs) < call_cap:
+                slot = -1
+            else:
+                j = self._rngs[name].randrange(call_idx + 1)
+                slot = j if j < call_cap else None
+
+            if has_aliases and slot is not None and slot >= 0:
+                if subs[slot] is None or any(
+                    en == name and es == slot for en, es, *_ in self._stage_entries
+                ):
+                    self.flush_staged()
+                prev_sub = subs[slot]
+
+            if slot is not None:
+                self._stage_x_sub(name, x, slot, tok_cap, want)
+
+            if self._dedup:
+                assert sig is not None
+                if has_aliases:
+                    cpu_probe = _tensor_probe(x) if (sig[4] is None and not x.is_cuda) else None
+                    self._rewind[name] = (raw_x, sig, cpu_probe, prev_rng, slot, prev_sub)
+                if call_idx == 0:
+                    try:
+                        ref = weakref.ref(raw_x)
+                    except TypeError:
+                        ref = None
+                    if ref is not None:
+                        if sig[4] is None:
+                            with _pause_malloc_graph():
+                                probe = _tensor_probe(x)
+                        else:
+                            probe = None
+                        self._discover[name] = (ref, sig, probe)
+                        self._discover.move_to_end(name)
+                        for k_old in list(self._discover):
+                            if self._discover[k_old][0]() is None:
+                                self._discover.pop(k_old, None)
+                        while len(self._discover) > 8:
+                            self._discover.popitem(last=False)
 
         return hook
 
     def detach(self) -> None:
+        self.flush_staged()
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
         for module in self._forced_modules:
             disable_force_forward(module)
         self._forced_modules.clear()
+        self._discover.clear()
+        self._rewind.clear()
+        self._rewind_sum.clear()
+        self._rewind_amax.clear()
+        self._stage_buf = None
+        self._stage_pos = 0
 
     def finish(self, *, allow_unseen: bool = True):
         from .awq import AWQStats
 
+        self.flush_staged()
+        if self._dedup:
+            for owner in list(self._aliases):
+                self._flush_lagging(owner)
         self.detach()
         empty = sorted(n for n, c in self._calls.items() if c == 0)
         if empty and (not allow_unseen or len(empty) == len(self._calls)):
@@ -1907,17 +2149,28 @@ class AWQCollector:
         out: dict[str, AWQStats] = {}
         in_amax: dict[str, float] = {}
         for name in self.k:
+            if self._alias_of.get(name) is not None:
+                continue
             cnt = self._calls[name]
             if cnt <= 0:
                 continue
             sc = (self._act_sum[name] / float(cnt)).cpu()
             am = self._act_amax[name].cpu()
-            subs = self._x_subs[name]
-            x_cat = torch.cat(subs, dim=0) if subs else torch.empty((0, self.k[name]), dtype=torch.bfloat16)
+            subs = [t for t in self._x_subs[name] if t is not None]
+            x_cat = (
+                torch.cat(subs, dim=0)
+                if subs
+                else torch.empty((0, self.k[name]), dtype=torch.bfloat16)
+            )
             out[name] = AWQStats(act_scale=sc, act_amax_ch=am, x_sub=x_cat)
             in_amax[name] = float(am.max().item()) if am.numel() else 0.0
+        for name, owner in self._alias_of.items():
+            if owner is not None and owner in out:
+                out[name] = out[owner]
+                in_amax[name] = in_amax[owner]
         self.input_amax = in_amax
         self._act_sum.clear()
         self._act_amax.clear()
         self._x_subs.clear()
+        self._aliases.clear()
         return out

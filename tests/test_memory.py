@@ -403,3 +403,95 @@ def test_validate_only_ignores_an_existing_output_as_dst(tmp_path, capsys):
     # an in-place DST (same path as the source) is not counted twice either
     assert cli.main([str(cfg), str(s1), str(s1), "--validate-only"]) == 0
     assert json.loads(capsys.readouterr().out)["memory"]["estimate"]["model_bytes"] == only
+
+
+def test_estimate_accounts_for_awq_input_scale_and_clip(tmp_path, monkeypatch):
+    from ditquant.ptq import calibration
+    from ditquant.ptq.awq import AWQStats, save_awq_cache
+
+    src = _model(
+        tmp_path,
+        tensors={
+            "blocks.0.attn.wq.weight": torch.zeros(64, 64, dtype=torch.bfloat16),
+            "blocks.0.attn.wk.weight": torch.zeros(64, 64, dtype=torch.bfloat16),
+            "blocks.0.mlp.down.weight": torch.zeros(64, 64, dtype=torch.bfloat16),
+        },
+    )
+    cfg_rtn_awq = parse(
+        {
+            "algorithm": "rtn",
+            "rules": [{"match": [""], "policy": "nvfp4", "options": {"awq": True}}],
+            "calibration": {"awq": {"tokens_per_step": 16, "max_calls": 4}},
+        },
+        "t",
+    )
+    cfg_ldlq_awq = parse(
+        {
+            "algorithm": "ldlq",
+            "rules": [
+                {"match": [""], "policy": "nvfp4", "options": {"awq": True, "input_scale": 1.25}}
+            ],
+            "calibration": {"awq": {"tokens_per_step": 16, "max_calls": 4}},
+        },
+        "t",
+    )
+
+    # Simulate an 8 GiB CLIP encoder
+    monkeypatch.setattr(memory, "_clip_bytes", lambda _cfg: 8 << 30)
+
+    # 1. RTN + AWQ without cache must include CLIP/model VRAM and AWQ host RAM
+    est_rtn = memory.estimate_memory(cfg_rtn_awq, [str(src)], Plan(cfg_rtn_awq))
+    assert est_rtn.mode == "rtn"
+    assert est_rtn.vram_est >= 9 << 30  # 8 GiB CLIP + 1 GiB headroom
+    assert est_rtn.ram_est > est_rtn.model_bytes
+    assert any("awq calibration pass" in n for n in est_rtn.notes)
+    assert any("clip encoder" in n for n in est_rtn.notes)
+
+    # 2. Global LDLQ + AWQ with cached Hessian ONLY (AWQ cache miss): must STILL include AWQ pass + CLIP VRAM + AWQ RAM!
+    hdir = tmp_path / "hess"
+    hdir.mkdir()
+    ident = calibration.bundle_identity(cfg_ldlq_awq, str(src))
+    calibration.bundle_path(hdir, ident).write_bytes(b"")
+    est_miss = memory.estimate_memory(
+        cfg_ldlq_awq, [str(src)], Plan(cfg_ldlq_awq), hessian_dir=str(hdir)
+    )
+    assert est_miss.vram_est >= 9 << 30
+    assert est_miss.ram_est > est_miss.model_bytes
+    assert any("awq calibration pass" in n for n in est_miss.notes)
+
+    # 3. Once AWQ cache is ALSO present, VRAM drops back to Phase-1 only while RAM still includes AWQ stats buffer
+    awq_cfg = {
+        "tokens_per_step": 16,
+        "max_calls": 4,
+    }
+    awq_path = calibration.awq_cache_path(hdir, ident, awq_cfg)
+    st = AWQStats(
+        act_scale=torch.ones(64, dtype=torch.float32),
+        act_amax_ch=torch.ones(64, dtype=torch.float32),
+        x_sub=torch.ones(64, 64, dtype=torch.bfloat16),
+    )
+    stats = {
+        "blocks.0.attn.wq": st,
+        "blocks.0.attn.wk": st,
+        "blocks.0.mlp.down": st,
+    }
+    save_awq_cache(awq_path, stats, calibration._awq_manifest(cfg_ldlq_awq, ident, n_prompts=64))
+
+    est_hit = memory.estimate_memory(
+        cfg_ldlq_awq, [str(src)], Plan(cfg_ldlq_awq), hessian_dir=str(hdir)
+    )
+    assert est_hit.vram_est == memory.PHASE1_BYTES_PER_K2 * 64 * 64
+    assert est_hit.ram_est > est_hit.model_bytes
+    assert any("awq cache hit" in n for n in est_hit.notes)
+
+    # 4. Global LDLQ + input_scale (no AWQ) with legacy cached Hessian lacking `input_amax`: must include input_scale pass!
+    cfg_in = parse(
+        {
+            "algorithm": "ldlq",
+            "rules": [{"match": [""], "policy": "nvfp4", "options": {"input_scale": 1.25}}],
+        },
+        "t",
+    )
+    est_in = memory.estimate_memory(cfg_in, [str(src)], Plan(cfg_in), hessian_dir=str(hdir))
+    assert est_in.vram_est >= 9 << 30
+    assert any("input_scale calibration pass" in n for n in est_in.notes)

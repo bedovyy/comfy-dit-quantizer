@@ -160,6 +160,8 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 | `awq.tokens_per_step` | `128` | Strided tokens kept per forward call. |
 | `awq.max_calls` | `16` | Max reservoir-sampled forward calls per layer. |
 
+In `mode: global`, AWQ-Lite stats piggyback onto pass 1 of fresh Hessian calibration (0 extra diffusion passes) and are cached alongside Hessian bundles in `--hessian-dir` (`<model>-<key>-awq.safetensors`, deduplicated across shared-input siblings) so rule changes and `alpha_step` sweeps reuse them directly.
+
 ## Hessian bundle cache
 
 A Hessian bundle is **format-independent**, so one calibration serves all formats for the same model and sampling settings:

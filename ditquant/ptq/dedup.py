@@ -206,3 +206,88 @@ class SharedInputTracker:
     def clear_all(self) -> None:
         self.clear_ephemeral()
         self._aliases.clear()
+
+
+# Known sibling projection leaf names that share an identical input activation
+# tensor when they sit under the same parent module with matching input width K.
+_QKV_LEAVES = frozenset(
+    {"q", "k", "v", "wq", "wk", "wv", "q_proj", "k_proj", "v_proj", "to_q", "to_k", "to_v"}
+)
+_QKV_EXTRA_GATE = frozenset({"gate", "gate_proj"})
+_MLP_PAIR_LEAVES = frozenset({"gate", "up", "gate_proj", "up_proj", "w1", "w3"})
+
+
+def sibling_units(shapes: dict[str, tuple[int, ...]]) -> list[list[str]]:
+    """Partition `shapes` into atomic sibling units for pass splitting and dedup sizing.
+
+    Known shared-input sibling projections under the same non-empty parent module
+    and identical input width `K` (e.g. `blocks.0.attn.{wq,wk,wv,gate}`,
+    `blocks.0.self_attn.{q_proj,k_proj,v_proj}`, `blocks.0.mlp.{gate,up}`) stay
+    in one unit so multi-pass splitting never breaks shared-input deduplication.
+    Every other layer remains its own singleton unit.
+    """
+    by_parent_k: dict[tuple[str, int], list[tuple[str, str]]] = {}
+    units: list[list[str]] = []
+    for name in sorted(shapes):
+        if "." not in name:
+            units.append([name])
+            continue
+        parent, leaf = name.rsplit(".", 1)
+        by_parent_k.setdefault((parent, int(shapes[name][-1])), []).append((name, leaf))
+
+    for (_parent, _k), items in by_parent_k.items():
+        if len(items) == 1:
+            units.append([items[0][0]])
+            continue
+        qkv = [name for name, leaf in items if leaf in _QKV_LEAVES]
+        claimed: set[str] = set()
+        if len(qkv) >= 2:
+            # Architectures like Krea2 run `attn.gate` on the exact same pre-norm
+            # input as `attn.{wq,wk,wv}`.
+            qkv_ext = qkv + [name for name, leaf in items if leaf in _QKV_EXTRA_GATE]
+            units.append(sorted(qkv_ext))
+            claimed.update(qkv_ext)
+        mlp = [
+            name
+            for name, leaf in items
+            if name not in claimed and leaf in _MLP_PAIR_LEAVES
+        ]
+        if len(mlp) >= 2:
+            units.append(sorted(mlp))
+            claimed.update(mlp)
+        for name, _leaf in items:
+            if name not in claimed:
+                units.append([name])
+
+    return units
+
+
+def estimate_hessian_gpu_bytes(
+    shapes: dict[str, tuple[int, ...]],
+    *,
+    packed: bool,
+    dedup: bool = True,
+    safety: float = 1.05,
+) -> int:
+    """Estimate FP32 Hessian accumulator bytes on GPU, accounting for sibling dedup.
+
+    Each `sibling_units()` group shares one accumulator at runtime. When dedup
+    reduces the predicted layer count, a small `safety` headroom (default 5%,
+    clamped at the raw undeduped total) guards against unexpected divergence.
+    """
+    if not shapes:
+        return 0
+    from .kernels import packed_tile_bytes
+
+    def _layer_bytes(k: int) -> int:
+        return packed_tile_bytes(k) if packed else k * k * 4
+
+    raw_total = sum(_layer_bytes(int(s[-1])) for s in shapes.values())
+    if not dedup or len(shapes) <= 1:
+        return raw_total
+
+    units = sibling_units(shapes)
+    if len(units) >= len(shapes):
+        return raw_total
+    dedup_total = sum(_layer_bytes(int(shapes[u[0]][-1])) for u in units)
+    return min(raw_total, int(dedup_total * safety))

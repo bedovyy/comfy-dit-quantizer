@@ -125,6 +125,7 @@ async function loadInspectorBundles() {
   try {
     const data = await api.listHessians();
     for (const f of (data && data.files) || []) {
+      if (f.is_awq) continue;
       const o = document.createElement("option");
       o.value = f.name;
       const bits = [f.n_prompts ? `${f.n_prompts}p` : null, f.model || null, f.is_cumulative ? "cumulative" : null].filter(Boolean);

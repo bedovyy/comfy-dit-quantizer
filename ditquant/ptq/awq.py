@@ -18,11 +18,16 @@ transforming `H' = diag(pqs) @ H @ diag(pqs)` and `dXXT' = diag(pqs) @ dXXT @ di
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
+from ..streaming import ColdSafetensorsReader, StreamingSafetensorsWriter
+
 NVFP4_DIV = 448.0 * 6.0  # F8_E4M3_MAX * F4_E2M1_MAX = 2688.0
+AWQ_MANIFEST_KEY = "ditquant"
 
 
 @dataclass
@@ -166,3 +171,102 @@ def search_awq_pre_quant_scale(
             best_pqs = pqs_bf16
 
     return best_pqs, best_alpha
+
+
+def save_awq_cache(
+    path: str | Path,
+    stats: dict[str, AWQStats],
+    meta: dict,
+) -> None:
+    """Persist `AWQStats` to one safetensors file with shared-input alias dedup.
+
+    Mirrors `hessian.save_bundle`: stores each canonical owner's `act_scale`,
+    `act_amax_ch`, and `x_sub` once and records shared-input aliases in
+    `__metadata__["ditquant"]["aliases"]`. Does not mutate `stats` so callers
+    can reuse the in-memory dict immediately.
+    """
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    ordered = sorted(stats)
+    aliases: dict[str, str] = {}
+    seen_ptrs: dict[tuple, str] = {}
+    for layer in ordered:
+        st = stats[layer]
+        sig = (
+            st.act_scale.data_ptr(),
+            st.act_scale.storage_offset(),
+            tuple(st.act_scale.shape),
+            st.act_amax_ch.data_ptr(),
+            st.act_amax_ch.storage_offset(),
+            st.x_sub.data_ptr(),
+            st.x_sub.storage_offset(),
+            tuple(st.x_sub.shape),
+        )
+        owner = seen_ptrs.get(sig)
+        if owner is not None:
+            aliases[layer] = owner
+        else:
+            seen_ptrs[sig] = layer
+
+    meta_out = {k: v for k, v in meta.items() if k not in ("aliases", "layers", "kind", "dtype")}
+    meta_out["kind"] = "awq"
+    meta_out["dtype"] = "awq"
+    meta_out["layers"] = ordered
+    if aliases:
+        meta_out["aliases"] = aliases
+    record = json.dumps(meta_out, separators=(",", ":"))
+
+    unique_count = len(ordered) - len(aliases)
+    expected = max(16, unique_count * 3)
+    with StreamingSafetensorsWriter(out, expected_tensors=expected, async_write=False) as writer:
+        for layer in ordered:
+            if layer in aliases:
+                continue
+            st = stats[layer]
+            writer.write_tensor(f"{layer}.act_scale", st.act_scale.float().contiguous())
+            writer.write_tensor(f"{layer}.act_amax_ch", st.act_amax_ch.float().contiguous())
+            writer.write_tensor(f"{layer}.x_sub", st.x_sub.to(torch.bfloat16).contiguous())
+        writer.finalize(out, metadata={AWQ_MANIFEST_KEY: record})
+
+
+def load_awq_cache(
+    path: str | Path,
+    needed_layers: set[str] | None = None,
+) -> tuple[dict[str, AWQStats], dict]:
+    """Load cached `AWQStats` (streaming cold read), preserving shared-input aliases."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"AWQ cache missing: {p}")
+    with ColdSafetensorsReader(p, evict=True) as reader:
+        raw = reader.meta.get(AWQ_MANIFEST_KEY)
+        meta = json.loads(raw) if raw else {}
+        if meta.get("kind") != "awq":
+            raise ValueError(f"{p.name}: not an AWQ cache file (kind={meta.get('kind')!r})")
+
+        stored = {k[: -len(".act_scale")] for k in reader.keys if k.endswith(".act_scale")}
+        raw_aliases = meta.get("aliases") or {}
+        aliases: dict[str, str] = {}
+        if isinstance(raw_aliases, dict):
+            for alias, owner in raw_aliases.items():
+                if isinstance(alias, str) and isinstance(owner, str) and owner in stored:
+                    aliases[alias] = owner
+
+        all_layers = stored | set(aliases)
+        want = (all_layers & needed_layers) if needed_layers is not None else all_layers
+
+        owners_needed = sorted({aliases.get(layer, layer) for layer in want})
+        owner_stats: dict[str, AWQStats] = {}
+        for owner in owners_needed:
+            owner_stats[owner] = AWQStats(
+                act_scale=reader.get_tensor(f"{owner}.act_scale").float(),
+                act_amax_ch=reader.get_tensor(f"{owner}.act_amax_ch").float(),
+                x_sub=reader.get_tensor(f"{owner}.x_sub").to(torch.bfloat16),
+            )
+
+    stats: dict[str, AWQStats] = {}
+    for layer in sorted(want):
+        owner = aliases.get(layer, layer)
+        if owner in owner_stats:
+            stats[layer] = owner_stats[owner]
+    return stats, meta

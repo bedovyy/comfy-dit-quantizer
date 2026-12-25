@@ -38,6 +38,7 @@ def triton_available(device: torch.device | str | None = None) -> bool:
     return torch.cuda.is_available()
 
 
+from .awq_stats import awq_col_abs_stats_accum  # noqa: E402
 from .ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format  # noqa: E402
 from .syrk import (  # noqa: E402
     MIN_PACKED_K,
@@ -54,6 +55,7 @@ __all__ = [
     "HAS_TRITON",
     "MIN_PACKED_K",
     "SYRK_TILE",
+    "awq_col_abs_stats_accum",
     "launch_ptq_block",
     "packed_tile_bytes",
     "packed_tile_count",

@@ -1761,5 +1761,55 @@ rules:
     assert 'id="insModelFilter"' in html and 'id="insRefFilter"' not in html
 
 
+def test_webui_hessian_cache_tags_and_skips_awq_files(tmp_path):
+    from ditquant import provenance
+
+    br = _bridge()
+    models_dir = tmp_path / "models"
+    hdir = tmp_path / "hessians"
+    models_dir.mkdir()
+    hdir.mkdir()
+    src = _write_tiny_safetensors(
+        models_dir / "toy.safetensors",
+        {"blocks.0.attn.wq.weight": ("BF16", [16, 32], bytes(16 * 32 * 2))},
+    )
+    sha = provenance.file_sha16(src)
+    awq_meta = json.dumps({
+        "kind": "awq",
+        "dtype": "awq",
+        "source": {"name": "toy.safetensors", "sha256_16": sha},
+        "layers": ["blocks.0.attn.wq"],
+        "n_prompts": 4,
+        "steps": 8,
+        "cfg": 1.0,
+    })
+    _write_tiny_safetensors(
+        hdir / f"{sha}-deadbeef1234-awq.safetensors",
+        {"blocks.0.attn.wq.act_scale": ("F32", [32], bytes(32 * 4))},
+        metadata={"ditquant": awq_meta},
+    )
+    cfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        results_dir=tmp_path / "results",
+        hessians_dir=hdir,
+        comfyui=None,
+    )
+    listed = br.list_hessian_bundles(cfg)
+    assert listed["count"] == 1
+    assert listed["files"][0]["is_awq"] is True
+    assert listed["files"][0]["dtype"] == "awq"
+
+    checked = br.check_hessian_cache(cfg, {
+        "src": "toy.safetensors",
+        "config_text": "algorithm: ldlq\nrules:\n  - {match: [''], policy: nvfp4}\n",
+        "config_ext": ".yaml",
+        "flags": {"mode": "global"},
+    })
+    assert checked["status"] == "miss"
+    assert checked["same_model_count"] == 0
+    assert checked["closest"] is None
+
+
 
 

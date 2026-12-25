@@ -23,9 +23,10 @@ from ..selection import quantizable, rejected
 from ..source import Source
 from . import cumulative, inputs
 from .comfy_env import ComfyEnv
+from .dedup import estimate_hessian_gpu_bytes, sibling_units
 from .hessian import PackedTriangle, file_sha16, load_bundle, read_manifest, save_bundle
 from .hooks import AWQCollector, HessianCollector, InputAmaxCollector, gpu_budget, model_reserve
-from .kernels import packed_tile_bytes, triton_available
+from .kernels import triton_available
 
 
 def _estimate_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
@@ -33,11 +34,11 @@ def _estimate_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
     return sum(shape[-1] * shape[-1] for shape in shapes.values())
 
 
-def _estimate_gpu_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
+def _estimate_gpu_bytes(shapes: dict[str, tuple[int, ...]], *, dedup: bool = True) -> int:
     """GPU FP32 accumulator bytes: packed lower-triangle tiles (~2*K^2) with Triton, else 4*K^2."""
-    if triton_available("cuda"):
-        return sum(packed_tile_bytes(shape[-1]) for shape in shapes.values())
-    return sum(shape[-1] * shape[-1] * 4 for shape in shapes.values())
+    return estimate_hessian_gpu_bytes(
+        shapes, packed=triton_available("cuda"), dedup=dedup
+    )
 
 
 def _available_bytes() -> int:
@@ -54,13 +55,34 @@ def _available_bytes() -> int:
 
 
 def _split(shapes: dict[str, tuple[int, ...]], n: int) -> list[dict[str, tuple[int, ...]]]:
-    """Balance layers across n passes by K^2, largest first."""
-    groups: list[dict[str, tuple[int, ...]]] = [dict() for _ in range(n)]
-    weight = [0] * n
-    for name in sorted(shapes, key=lambda s: -shapes[s][-1]):
+    """Balance layers across `n` passes by unique `K^2`, keeping shared-input siblings together."""
+    if not shapes or n <= 1:
+        return [dict(shapes)] if shapes else []
+    target_n = min(n, len(shapes))
+    units = sibling_units(shapes)
+    # If caller explicitly asked for more passes than sibling units exist, split
+    # the largest multi-layer units so `-g N` still produces `target_n` passes.
+    while len(units) < target_n:
+        multi_idx = max(
+            (i for i, u in enumerate(units) if len(u) > 1),
+            key=lambda i: (len(units[i]), shapes[units[i][0]][-1]),
+            default=None,
+        )
+        if multi_idx is None:
+            break
+        u = units.pop(multi_idx)
+        mid = len(u) // 2
+        units.append(u[:mid])
+        units.append(u[mid:])
+
+    groups: list[dict[str, tuple[int, ...]]] = [dict() for _ in range(target_n)]
+    weight = [0] * target_n
+    for unit in sorted(units, key=lambda u: (-shapes[u[0]][-1], -len(u), u[0])):
         i = weight.index(min(weight))
-        groups[i][name] = shapes[name]
-        weight[i] += shapes[name][-1] ** 2
+        for name in unit:
+            groups[i][name] = shapes[name]
+        # Each sibling unit shares one accumulator on GPU, so weight it once.
+        weight[i] += shapes[unit[0]][-1] ** 2
     return [g for g in groups if g]
 
 
@@ -508,20 +530,115 @@ def calibrate_input_amax(
     return amax, unseen
 
 
+def awq_cache_path(
+    hessian_dir: str | Path, identity: dict, awq_cfg: dict
+) -> Path:
+    """`<dir>/<model>-<awq_key>-awq.safetensors` keyed by prompts + sampling + AWQ collector params."""
+    tps = int(awq_cfg.get("tokens_per_step", 128))
+    mc = int(awq_cfg.get("max_calls", 16))
+    awq_key = hashlib.sha256(f"{identity['key']}|awq|{tps}|{mc}".encode()).hexdigest()[:12]
+    return Path(hessian_dir) / f"{identity['source']['sha256_16']}-{awq_key}-awq.safetensors"
+
+
+def _awq_manifest(
+    cfg: Config,
+    identity: dict,
+    n_prompts: int,
+    unseen: list[str] | None = None,
+) -> dict:
+    cal = calibration_settings(cfg)
+    sampling = inputs.sampling(cal)
+    awq_cfg = cal["awq"]
+    meta = {
+        "kind": "awq",
+        "version": __version__,
+        "mode": "global",
+        "source": identity["source"],
+        "arch": identity["arch"],
+        "clip": identity["clip"],
+        "prompts": identity["prompts"],
+        "prompt_hashes": identity.get("prompt_hashes"),
+        "n_prompts": n_prompts,
+        "steps": sampling["steps"],
+        "resolution": sampling["resolution"],
+        "cfg": sampling["cfg"],
+        "seed": sampling["seed"],
+        "sampler": sampling["sampler"],
+        "scheduler": sampling["scheduler"],
+        "negative": sampling["negative"],
+        "compute_dtype": str(cal.get("compute_dtype", "auto")),
+        "awq": {
+            "tokens_per_step": int(awq_cfg["tokens_per_step"]),
+            "max_calls": int(awq_cfg["max_calls"]),
+        },
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    if unseen:
+        meta["unseen"] = sorted(set(unseen))
+    return meta
+
+
+def verify_awq_cache(
+    meta: dict,
+    identity: dict,
+    awq_cfg: dict,
+    needed_layers: set[str],
+) -> bool:
+    """Return True when cached AWQ stats match this run and cover `needed_layers`."""
+    if not meta or meta.get("kind") != "awq":
+        return False
+    stored_src = (meta.get("source") or {}).get("sha256_16")
+    if stored_src != identity["source"]["sha256_16"]:
+        return False
+    if meta.get("arch") != identity.get("arch"):
+        return False
+    have_clip, want_clip = meta.get("clip"), identity.get("clip")
+    if bool(have_clip) != bool(want_clip):
+        return False
+    if have_clip and want_clip and _differs(want_clip, have_clip):
+        return False
+    for key in (
+        "steps",
+        "resolution",
+        "cfg",
+        "seed",
+        "sampler",
+        "scheduler",
+        "negative",
+        "prompts",
+        "compute_dtype",
+    ):
+        if meta.get(key) != identity.get(key):
+            return False
+    m_awq = meta.get("awq") if isinstance(meta.get("awq"), dict) else {}
+    if (
+        m_awq.get("tokens_per_step") != int(awq_cfg["tokens_per_step"])
+        or m_awq.get("max_calls") != int(awq_cfg["max_calls"])
+    ):
+        return False
+    covered = set(meta.get("layers") or ()) | set(meta.get("unseen") or ())
+    return needed_layers <= covered
+
+
 def calibrate_awq(
     cfg: Config,
     src: str,
     shapes: dict[str, tuple[int, ...]],
     *,
+    hessian_dir: str | Path | None = None,
+    identity: dict | None = None,
     quiet: bool = False,
 ) -> tuple[dict[str, object], list[str]]:
-    """Collect per-channel activation stats + token subsamples for NVFP4 AWQ-Lite.
+    """Collect (or load cached) per-channel activation stats + token subsamples for NVFP4 AWQ-Lite.
 
-    Runs one calibration pass with zero Hessian VRAM overhead. Also records
-    exact per-channel activation `amax`, which callers reuse for `input_scale`.
+    Runs one calibration pass with zero Hessian VRAM overhead. When `hessian_dir`
+    is set, caches the deduplicated base-layer stats under `<hessian_dir>` so
+    subsequent runs with different rules reuse them without re-running diffusion.
     """
     if not shapes:
         return {}, []
+    from .awq import load_awq_cache, save_awq_cache
+
     cal = calibration_settings(cfg)
     awq_cfg = cal["awq"]
     try:
@@ -533,11 +650,30 @@ def calibrate_awq(
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
 
+    cache_path: Path | None = None
+    needed_set = set(shapes)
+    if hessian_dir:
+        if identity is None:
+            identity = _identity(cfg, src, comfyui, _base_targets(src) or shapes)
+        cache_path = awq_cache_path(hessian_dir, identity, awq_cfg)
+        if cache_path.is_file():
+            meta = read_manifest(cache_path)
+            if verify_awq_cache(meta, identity, awq_cfg, needed_set):
+                stats, _ = load_awq_cache(cache_path, needed_layers=needed_set)
+                unseen = sorted(needed_set & set(meta.get("unseen") or ()))
+                log(
+                    f"  awq: reusing cached stats from {cache_path.name} "
+                    f"({len(stats)} layer(s))"
+                )
+                return stats, unseen
+
+    collect_shapes = ({**_base_targets(src), **shapes} if cache_path is not None else dict(shapes))
+
     with ComfyEnv(comfyui, cal.get("folders")) as env:
         model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
         from .hooks import linear_shapes
 
-        lin_shapes, _ = linear_shapes(model, shapes)
+        lin_shapes, _ = linear_shapes(model, collect_shapes)
         if not lin_shapes:
             del model
             env.unload()
@@ -592,15 +728,30 @@ def calibrate_awq(
                         callback=bars.callback,
                         disable_pbar=True,
                     )
+                    collector.flush_staged()
                     bars.end()
                     bars.outer()
                     bars.reset_inner()
-            stats = collector.finish(allow_unseen=True)
-            unseen = list(collector.unseen_layers)
+            aliased = collector.aliased_layers
+            all_stats = collector.finish(allow_unseen=True)
+            all_unseen = list(collector.unseen_layers)
         finally:
             bars.close()
         del model
         env.unload()
+
+    if aliased:
+        log(f"  awq shared-input dedup: {aliased}/{len(lin_shapes)} layers aliased")
+    if cache_path is not None and identity is not None and all_stats:
+        save_awq_cache(
+            cache_path,
+            all_stats,
+            _awq_manifest(cfg, identity, len(prompts), all_unseen),
+        )
+        log(f"  awq: cached {len(all_stats)} layers -> {cache_path.name}")
+
+    stats = {k: v for k, v in all_stats.items() if k in needed_set}
+    unseen = sorted(u for u in all_unseen if u in needed_set)
     if unseen:
         log(f"  awq: {len(unseen)} layer(s) unseen during calibration (skipped)")
     return stats, unseen
@@ -616,6 +767,9 @@ def _collect(
     groups: int | None = None,
     extra: bool = False,
     prompts: list[str] | None = None,
+    awq_shapes: dict[str, tuple[int, ...]] | None = None,
+    awq_out: dict[str, object] | None = None,
+    awq_unseen_out: list[str] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict]:
     """Run the sampler over `shapes` and return (H, manifest).
 
@@ -663,6 +817,9 @@ def _collect(
         # Every target non-linear: nothing to measure, but the bundle is still
         # written with its `nonlinear` record so those layers stay plain.
         if shapes:
+            awq_lin_shapes: dict[str, tuple[int, ...]] = {}
+            if awq_shapes:
+                awq_lin_shapes, _ = linear_shapes(model, awq_shapes)
             passes = _passes(shapes, src, groups or cal.get("groups"), log,
                              reserve=model_reserve(model))
             clip = None
@@ -696,6 +853,7 @@ def _collect(
             # the steps of the pass that is running, both reused in place.
             bars = Bars(len(passes) * len(prompts), sampling["steps"], desc="prompts")
             last_device: str | None = None
+            awq_cfg = cal["awq"]
             try:
                 for i, group in enumerate(passes):
                     collector = HessianCollector(
@@ -705,6 +863,14 @@ def _collect(
                         log(f"  hessians on {collector.device.type}")
                         last_device = collector.device.type
                     collector.attach(model)
+                    awq_collector: AWQCollector | None = None
+                    if i == 0 and awq_lin_shapes:
+                        awq_collector = AWQCollector(
+                            awq_lin_shapes,
+                            tokens_per_step=int(awq_cfg["tokens_per_step"]),
+                            max_calls=int(awq_cfg["max_calls"]),
+                        )
+                        awq_collector.attach(model)
                     show_compact = not quiet and not bars.enabled and not bars.json_progress and len(passes) == 1
                     if not quiet and bars.json_progress and len(passes) == 1:
                         log(f"  prompts: {len(prompts)} x {sampling['steps']} steps")
@@ -729,6 +895,8 @@ def _collect(
                                 callback=bars.callback,
                                 disable_pbar=True,
                             )
+                            if awq_collector is not None:
+                                awq_collector.flush_staged()
                             bars.end()
                             bars.outer()
                             bars.reset_inner()
@@ -741,6 +909,11 @@ def _collect(
                                     sys.stdout.write(f" {n + 1}/{len(prompts)}\n")
                                     compact_col = 0
                                 sys.stdout.flush()
+                    except BaseException:
+                        collector.detach()
+                        if awq_collector is not None:
+                            awq_collector.detach()
+                        raise
                     finally:
                         if show_compact and compact_col > 0:
                             done_n = min(len(prompts), n + 1) if len(prompts) else 0
@@ -752,6 +925,18 @@ def _collect(
                     if collector.unseen_layers:
                         unseen.extend(collector.unseen_layers)
                     del collector
+                    if awq_collector is not None:
+                        awq_aliased = awq_collector.aliased_layers
+                        got_awq = awq_collector.finish(allow_unseen=True)
+                        if awq_out is not None:
+                            awq_out.update(got_awq)
+                        if awq_unseen_out is not None:
+                            awq_unseen_out.extend(awq_collector.unseen_layers)
+                        log(
+                            f"  awq piggyback: captured {len(got_awq)} layers on pass 1 "
+                            f"(0 extra passes, {awq_aliased}/{len(awq_lin_shapes)} aliased)"
+                        )
+                        del awq_collector
                     if len(passes) > 1 and torch.cuda.is_available():
                         torch.cuda.empty_cache()
                     if aliased and i == 0:
@@ -940,9 +1125,11 @@ def _seed_candidates(
     pattern = f"{source}-*-x{extras}.safetensors" if extras else f"{source}-*.safetensors"
     want = identity["settings_key"]
     for path in sorted(Path(hessian_dir).glob(pattern)):
-        if path in found:
+        if path in found or path.name.endswith("-awq.safetensors"):
             continue
         meta = read_manifest(path)
+        if meta.get("kind") == "awq":
+            continue
         hashes = cumulative.covered(meta)
         if hashes is None or meta.get("extras") != extras:
             continue
@@ -1004,6 +1191,8 @@ def prepare_bundle(
     dtype: str | None = None,
     groups: int | None = None,
     extra: bool = False,
+    awq_shapes: dict[str, tuple[int, ...]] | None = None,
+    awq_out: dict[str, object] | None = None,
 ) -> Path:
     """Find or build the bundle for this run's prompts; returns its path.
 
@@ -1104,10 +1293,48 @@ def prepare_bundle(
         collect_cfg = cfg
         if out_dtype != cal.get("hessian_dtype", "fp16"):
             collect_cfg = _with_hessian_dtype(cfg, out_dtype)
+        # Piggyback AWQ stats on pass 1 when measuring the full prompt list fresh
+        # (and no valid AWQ cache already covers the requested AWQ targets).
+        piggyback_shapes: dict[str, tuple[int, ...]] | None = None
+        piggyback_buf: dict[str, object] | None = None
+        piggyback_unseen: list[str] = []
+        awq_path: Path | None = None
+        if (
+            not extra
+            and awq_shapes
+            and base_H is None
+            and not picked
+            and len(missing) == len(prompts)
+        ):
+            awq_path = awq_cache_path(hessian_dir, identity, cal["awq"])
+            if not (
+                awq_path.is_file()
+                and verify_awq_cache(read_manifest(awq_path), identity, cal["awq"], set(awq_shapes))
+            ):
+                piggyback_shapes = {**shapes, **awq_shapes}
+                piggyback_buf = {}
+        collect_kw: dict[str, object] = {}
+        if piggyback_shapes:
+            collect_kw["awq_shapes"] = piggyback_shapes
+            collect_kw["awq_out"] = piggyback_buf
+            collect_kw["awq_unseen_out"] = piggyback_unseen
         new_H, meta = _collect(
             collect_cfg, src, shapes, identity, quiet=quiet, groups=groups, extra=extra,
             prompts=[prompts[i] for i in missing],
+            **collect_kw,
         )
+        if piggyback_buf:
+            from .awq import save_awq_cache
+
+            assert awq_path is not None
+            save_awq_cache(
+                awq_path,
+                piggyback_buf,
+                _awq_manifest(cfg, identity, len(prompts), piggyback_unseen),
+            )
+            log(f"  awq: cached {len(piggyback_buf)} layers -> {awq_path.name}")
+            if awq_out is not None:
+                awq_out.update(piggyback_buf)
         H = cumulative.merge(base_H, new_H) if base_H is not None else new_H
         if base_H is not None:
             merged_amax = _merge_input_amax([base_amax, meta.get("input_amax")])
@@ -1147,6 +1374,8 @@ def calibrate(
     dtype: str | None = None,
     groups: int | None = None,
     identity: dict | None = None,
+    awq_shapes: dict[str, tuple[int, ...]] | None = None,
+    awq_out: dict[str, object] | None = None,
 ) -> dict:
     """Measure the base Hessians and write one bundle file. Returns its identity.
 
@@ -1165,7 +1394,14 @@ def calibrate(
     collect_cfg = cfg
     if out_dtype != calibration_settings(cfg).get("hessian_dtype", "fp16"):
         collect_cfg = _with_hessian_dtype(cfg, out_dtype)
-    H, meta = _collect(collect_cfg, src, shapes, identity, quiet=quiet, groups=groups)
+    collect_kw: dict[str, object] = {}
+    if awq_shapes:
+        collect_kw["awq_shapes"] = awq_shapes
+        collect_kw["awq_out"] = awq_out
+    H, meta = _collect(
+        collect_cfg, src, shapes, identity, quiet=quiet, groups=groups,
+        **collect_kw,
+    )
     save_bundle(out_path, H, meta, dtype=out_dtype)
     log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
     return identity

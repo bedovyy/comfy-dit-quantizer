@@ -359,3 +359,267 @@ def test_cli_clip_and_clip_type_overrides(capsys):
     out2 = json.loads(capsys.readouterr().out)
     assert rc2 == 2 and out2["ok"] is False
     assert any("clip" in e.lower() for e in out2["errors"])
+
+
+def test_awq_collector_shared_input_dedup_and_copy_on_divergence():
+    class SharedNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wq = nn.Linear(32, 16, bias=False)
+            self.wk = nn.Linear(32, 16, bias=False)
+            self.wv = nn.Linear(32, 16, bias=False)
+            self.wo = nn.Linear(16, 32, bias=False)
+
+        def forward(self, x, *, diverge_k=None, skip_v=False):
+            q = self.wq(x)
+            k = self.wk(x if diverge_k is None else diverge_k)
+            v = self.wv(x) if not skip_v else torch.zeros_like(q)
+            return self.wo(q + k + v)
+
+    m = SharedNet().eval()
+    patcher = types.SimpleNamespace(model=m)
+    shapes = {"wq": (16, 32), "wk": (16, 32), "wv": (16, 32), "wo": (32, 16)}
+
+    torch.manual_seed(7)
+    xs = [torch.randn(24, 32) * (i + 1) for i in range(8)]
+    alt = torch.randn(24, 32) * 5.0
+
+    # Pure shared-input case (no divergence): wq/wk/wv must alias and share exact tensors.
+    col_ref = AWQCollector(shapes, tokens_per_step=8, max_calls=4, dedup=False)
+    col_ded = AWQCollector(shapes, tokens_per_step=8, max_calls=4, dedup=True)
+    col_ref.attach(patcher)
+    col_ded.attach(patcher)
+    with torch.inference_mode():
+        for x in xs:
+            m(x)
+    assert col_ded.aliased_layers == 2
+    st_ref = col_ref.finish()
+    st_ded = col_ded.finish()
+    assert st_ded["wk"].act_scale.data_ptr() == st_ded["wq"].act_scale.data_ptr()
+    assert st_ded["wv"].x_sub.data_ptr() == st_ded["wq"].x_sub.data_ptr()
+    for name in shapes:
+        assert torch.allclose(st_ded[name].act_scale, st_ref[name].act_scale, rtol=1e-5, atol=1e-5)
+        assert torch.allclose(st_ded[name].act_amax_ch, st_ref[name].act_amax_ch, rtol=1e-5, atol=1e-5)
+        assert torch.equal(st_ded[name].x_sub, st_ref[name].x_sub)
+
+    # Copy-on-Divergence: wk gets a different tensor on step 3, wv skips step 5.
+    col_ref2 = AWQCollector(shapes, tokens_per_step=8, max_calls=4, dedup=False)
+    col_ded2 = AWQCollector(shapes, tokens_per_step=8, max_calls=4, dedup=True)
+    col_ref2.attach(patcher)
+    col_ded2.attach(patcher)
+    with torch.inference_mode():
+        for i, x in enumerate(xs):
+            m(x, diverge_k=(alt if i == 3 else None), skip_v=(i == 5))
+    st_ref2 = col_ref2.finish()
+    st_ded2 = col_ded2.finish()
+    for name in shapes:
+        assert torch.allclose(st_ded2[name].act_scale, st_ref2[name].act_scale, rtol=1e-5, atol=1e-5)
+        assert torch.allclose(st_ded2[name].act_amax_ch, st_ref2[name].act_amax_ch, rtol=1e-5, atol=1e-5)
+        assert torch.equal(st_ded2[name].x_sub, st_ref2[name].x_sub)
+
+
+def test_awq_cache_roundtrip_dedup_and_seed_isolation(tmp_path):
+    from safetensors import safe_open
+    from ditquant.ptq.awq import load_awq_cache, save_awq_cache
+    from ditquant.ptq.calibration import (
+        _awq_manifest,
+        _seed_candidates,
+        awq_cache_path,
+        verify_awq_cache,
+    )
+    from ditquant.ptq.hessian import read_manifest
+
+    cfg = config.parse(
+        {
+            "algorithm": "ldlq",
+            "calibration": {
+                "steps": 8,
+                "cfg": 1.0,
+                "negative": "worst quality",
+                "awq": {"alpha_step": 0.1, "tokens_per_step": 16, "max_calls": 4},
+            },
+            "rules": [{"match": [""], "policy": "nvfp4", "options": {"awq": True}}],
+        }
+    )
+    ident = {
+        "key": "abc123def456",
+        "settings_key": "set123456789",
+        "source": {"name": "toy.safetensors", "bytes": 123, "sha256_16": "0123456789abcdef"},
+        "arch": "arch000011112222",
+        "clip": None,
+        "compute_dtype": "auto",
+        "steps": 8,
+        "resolution": 1024,
+        "cfg": 1.0,
+        "seed": 39,
+        "sampler": "euler",
+        "scheduler": "simple",
+        "negative": "worst quality",
+        "prompts": "pr00001111222233",
+        "prompt_hashes": ["h1", "h2"],
+    }
+    awq_cfg = config.calibration_settings(cfg)["awq"]
+
+    shared = AWQStats(
+        act_scale=torch.rand(32, dtype=torch.float32),
+        act_amax_ch=torch.rand(32, dtype=torch.float32) * 4.0,
+        x_sub=torch.randn(64, 32, dtype=torch.bfloat16),
+    )
+    uniq = AWQStats(
+        act_scale=torch.rand(32, dtype=torch.float32),
+        act_amax_ch=torch.rand(32, dtype=torch.float32) * 2.0,
+        x_sub=torch.randn(64, 32, dtype=torch.bfloat16),
+    )
+    stats = {
+        "blocks.0.attn.wq": shared,
+        "blocks.0.attn.wk": shared,
+        "blocks.0.attn.wo": uniq,
+    }
+    path = awq_cache_path(tmp_path, ident, awq_cfg)
+    assert path.name.endswith("-awq.safetensors")
+
+    meta = _awq_manifest(cfg, ident, n_prompts=2, unseen=["blocks.0.dead"])
+    save_awq_cache(path, stats, meta)
+
+    # Shared-input aliases must only be written once on disk.
+    with safe_open(str(path), framework="pt") as sf:
+        keys = set(sf.keys())
+    assert "blocks.0.attn.wk.act_scale" in keys
+    assert "blocks.0.attn.wq.act_scale" not in keys
+    assert "blocks.0.attn.wo.act_scale" in keys
+
+    disk_meta = read_manifest(path)
+    assert verify_awq_cache(disk_meta, ident, awq_cfg, set(stats) | {"blocks.0.dead"})
+    # Changing alpha_step alone still hits the cache.
+    assert verify_awq_cache(disk_meta, ident, {**awq_cfg, "alpha_step": 0.2}, set(stats))
+    # Changing max_calls, steps, or requesting an uncovered layer invalidates cache.
+    assert not verify_awq_cache(disk_meta, ident, {**awq_cfg, "max_calls": 8}, set(stats))
+    assert not verify_awq_cache(disk_meta, {**ident, "steps": 16}, awq_cfg, set(stats))
+    assert not verify_awq_cache(disk_meta, ident, awq_cfg, set(stats) | {"blocks.1.missing"})
+
+    loaded, _ = load_awq_cache(path, needed_layers=set(stats))
+    assert set(loaded) == set(stats)
+    assert loaded["blocks.0.attn.wq"].x_sub.data_ptr() == loaded["blocks.0.attn.wk"].x_sub.data_ptr()
+    for k, ref_st in stats.items():
+        assert torch.equal(loaded[k].act_scale, ref_st.act_scale)
+        assert torch.equal(loaded[k].act_amax_ch, ref_st.act_amax_ch)
+        assert torch.equal(loaded[k].x_sub, ref_st.x_sub)
+
+    # Hessian cumulative seed scan must completely ignore `-awq.safetensors` files.
+    assert _seed_candidates(ident, ["p1", "p2"], tmp_path) == []
+
+
+def test_prepare_bundle_piggybacks_awq_and_caches(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+    from ditquant.ptq import calibration as calmod
+    from ditquant.ptq.hessian import PackedTriangle
+
+    src = tmp_path / "toy.safetensors"
+    save_file({"blocks.0.proj.weight": torch.randn(16, 32, dtype=torch.bfloat16)}, str(src))
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("cat\ndog\n", encoding="utf-8")
+
+    cfg = config.parse(
+        {
+            "algorithm": "ldlq",
+            "calibration": {
+                "prompts": str(pfile),
+                "steps": 4,
+                "cfg": 1.0,
+                "awq": {"tokens_per_step": 8, "max_calls": 2},
+            },
+            "rules": [{"match": [""], "policy": "nvfp4", "options": {"awq": True}}],
+        }
+    )
+    ident = calmod.bundle_identity(cfg, str(src))
+    awq_shapes = {"blocks.0.proj": (16, 32)}
+    collect_calls: list[dict] = []
+
+    def fake_collect(cfg_, src_, shapes_, ident_, **kwargs):
+        collect_calls.append({"awq_shapes": kwargs.get("awq_shapes")})
+        if kwargs.get("awq_shapes") and kwargs.get("awq_out") is not None:
+            kwargs["awq_out"]["blocks.0.proj"] = AWQStats(
+                act_scale=torch.ones(32, dtype=torch.float32),
+                act_amax_ch=torch.full((32,), 3.0, dtype=torch.float32),
+                x_sub=torch.ones(16, 32, dtype=torch.bfloat16),
+            )
+        tril = torch.ones(32 * 33 // 2, dtype=torch.float16)
+        H = {"blocks.0.proj": PackedTriangle(data=tril, scale=torch.tensor([1.0]), k=32)}
+        meta = calmod._manifest(cfg_, ident_, H, [], n_prompts=2)
+        return H, meta
+
+    monkeypatch.setattr(calmod, "_collect", fake_collect)
+    hdir = tmp_path / "hessians"
+    awq_out: dict = {}
+    bundle_p = calmod.prepare_bundle(
+        cfg, str(src), ident, hdir, quiet=True, awq_shapes=awq_shapes, awq_out=awq_out
+    )
+    assert bundle_p.is_file()
+    assert len(collect_calls) == 1 and collect_calls[0]["awq_shapes"] is not None
+    assert "blocks.0.proj" in awq_out
+    awq_p = calmod.awq_cache_path(hdir, ident, config.calibration_settings(cfg)["awq"])
+    assert awq_p.is_file()
+
+    # Subsequent calibrate_awq hits the piggybacked cache without touching ComfyEnv.
+    monkeypatch.setattr(calmod.paths, "comfyui_root", lambda: tmp_path)
+    stats, unseen = calmod.calibrate_awq(
+        cfg, str(src), awq_shapes, hessian_dir=hdir, identity=ident, quiet=True
+    )
+    assert unseen == [] and "blocks.0.proj" in stats
+    assert torch.equal(stats["blocks.0.proj"].act_amax_ch, awq_out["blocks.0.proj"].act_amax_ch)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda")
+def test_triton_awq_stats_kernel_and_cuda_collector_match_cpu():
+    from ditquant.ptq.kernels import awq_col_abs_stats_accum
+
+    torch.manual_seed(0)
+    for dt in (torch.bfloat16, torch.float16, torch.float32):
+        k = 2112  # non-power-of-two width to exercise tail masking
+        xs = [torch.randn(517, k, device="cuda", dtype=dt) * (i + 1) for i in range(4)]
+        # Also exercise a strided view
+        xs[2] = torch.randn(1034, k, device="cuda", dtype=dt)[::2]
+
+        s_gpu = torch.empty(k, device="cuda", dtype=torch.float32)
+        m_gpu = torch.empty(k, device="cuda", dtype=torch.float32)
+        s_ref = torch.zeros(k, device="cuda", dtype=torch.float32)
+        m_ref = torch.zeros(k, device="cuda", dtype=torch.float32)
+        for i, x in enumerate(xs):
+            awq_col_abs_stats_accum(x, s_gpu, m_gpu, is_first=(i == 0))
+            xa = x.abs()
+            s_ref = s_ref + xa.mean(dim=0, dtype=torch.float32)
+            m_ref = torch.maximum(m_ref, xa.amax(dim=0).float())
+        assert torch.allclose(s_gpu, s_ref, rtol=1e-4, atol=1e-4)
+        assert torch.allclose(m_gpu, m_ref, rtol=1e-5, atol=1e-5)
+
+    # Full CUDA AWQCollector with dedup + CoD + async pinned staging vs CPU dedup=False
+    class CudaSharedNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wq = nn.Linear(128, 64, bias=False)
+            self.wk = nn.Linear(128, 64, bias=False)
+            self.wv = nn.Linear(128, 64, bias=False)
+
+        def forward(self, x, alt_k=None):
+            return self.wq(x) + self.wk(x if alt_k is None else alt_k) + self.wv(x)
+
+    net = CudaSharedNet().cuda().to(torch.bfloat16).eval()
+    patcher = types.SimpleNamespace(model=net)
+    shapes = {"wq": (64, 128), "wk": (64, 128), "wv": (64, 128)}
+    col_cuda = AWQCollector(shapes, tokens_per_step=16, max_calls=3, dedup=True)
+    col_ref = AWQCollector(shapes, tokens_per_step=16, max_calls=3, dedup=False)
+    col_cuda.attach(patcher)
+    col_ref.attach(patcher)
+
+    batches = [torch.randn(40, 128, device="cuda", dtype=torch.bfloat16) * (i + 1) for i in range(6)]
+    alt_k = torch.randn(40, 128, device="cuda", dtype=torch.bfloat16) * 7.0
+    with torch.inference_mode():
+        for i, x in enumerate(batches):
+            net(x, alt_k=(alt_k if i == 3 else None))
+    st_cuda = col_cuda.finish()
+    st_ref = col_ref.finish()
+    for name in shapes:
+        assert torch.allclose(st_cuda[name].act_scale, st_ref[name].act_scale, rtol=1e-4, atol=1e-4)
+        assert torch.allclose(st_cuda[name].act_amax_ch, st_ref[name].act_amax_ch, rtol=1e-5, atol=1e-5)
+        assert torch.equal(st_cuda[name].x_sub, st_ref[name].x_sub)

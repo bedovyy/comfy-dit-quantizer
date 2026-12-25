@@ -74,3 +74,61 @@ def test_splits_to_fit_the_gpu_budget(tmp_path):
     assert len(groups_p) == 2
     assert sum(len(g) for g in groups_p) == 6
     assert logs_packed and "2 passes" in logs_packed[0]
+
+
+def test_sibling_units_and_split_keep_shared_inputs_together(tmp_path):
+    from ditquant.ptq.dedup import estimate_hessian_gpu_bytes, sibling_units
+
+    shapes: dict[str, tuple[int, ...]] = {}
+    for b in range(4):
+        shapes[f"blocks.{b}.attn.wq"] = (6144, 6144)
+        shapes[f"blocks.{b}.attn.wk"] = (1536, 6144)
+        shapes[f"blocks.{b}.attn.wv"] = (1536, 6144)
+        shapes[f"blocks.{b}.attn.gate"] = (6144, 6144)
+        shapes[f"blocks.{b}.attn.wo"] = (6144, 6144)
+        shapes[f"blocks.{b}.mlp.gate"] = (16384, 6144)
+        shapes[f"blocks.{b}.mlp.up"] = (16384, 6144)
+        shapes[f"blocks.{b}.mlp.down"] = (6144, 16384)
+
+    units = sibling_units(shapes)
+    unit_sets = [set(u) for u in units]
+    for b in range(4):
+        assert {
+            f"blocks.{b}.attn.wq",
+            f"blocks.{b}.attn.wk",
+            f"blocks.{b}.attn.wv",
+            f"blocks.{b}.attn.gate",
+        } in unit_sets
+        assert {f"blocks.{b}.mlp.gate", f"blocks.{b}.mlp.up"} in unit_sets
+        assert {f"blocks.{b}.attn.wo"} in unit_sets
+        assert {f"blocks.{b}.mlp.down"} in unit_sets
+
+    # 2-pass split must keep every shared-input sibling group in the same pass.
+    groups = _split(shapes, 2)
+    assert len(groups) == 2
+    assert sum(len(g) for g in groups) == len(shapes)
+    for b in range(4):
+        attn_grp = {
+            f"blocks.{b}.attn.wq",
+            f"blocks.{b}.attn.wk",
+            f"blocks.{b}.attn.wv",
+            f"blocks.{b}.attn.gate",
+        }
+        mlp_grp = {f"blocks.{b}.mlp.gate", f"blocks.{b}.mlp.up"}
+        assert any(attn_grp <= set(g) for g in groups)
+        assert any(mlp_grp <= set(g) for g in groups)
+
+    # Dedup-aware GPU estimate is substantially below raw undeduped sum.
+    raw_bytes = estimate_hessian_gpu_bytes(shapes, packed=True, dedup=False)
+    dedup_bytes = estimate_hessian_gpu_bytes(shapes, packed=True, dedup=True)
+    assert dedup_bytes < raw_bytes * 0.80
+
+    # Budget between dedup_bytes and raw_bytes fits in 1 pass instead of 2.
+    src = tmp_path / "m.safetensors"
+    src.write_bytes(b"")
+    mid_budget = (dedup_bytes + raw_bytes) // 2
+    with mock.patch("ditquant.ptq.calibration.gpu_budget", lambda reserve=0: mid_budget), \
+            mock.patch("ditquant.ptq.calibration._available_bytes", lambda: 1 << 40), \
+            mock.patch("ditquant.ptq.calibration.triton_available", lambda *a, **k: True):
+        one_pass = _passes(shapes, str(src), None, lambda _m: None)
+    assert len(one_pass) == 1

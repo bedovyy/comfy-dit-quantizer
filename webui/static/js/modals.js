@@ -229,9 +229,11 @@ function renderHessianList() {
     if (f.dtype) parts.push(f.dtype);
     if (f.layers) parts.push(`${f.layers}L`);
     if (f.mtime) parts.push(f.mtime);
-    const kindPill = f.is_cumulative
-      ? `<span class="pill cyan">cum</span>`
-      : `<span class="pill">exact</span>`;
+    const kindPill = f.is_awq
+      ? `<span class="pill">awq</span>`
+      : f.is_cumulative
+        ? `<span class="pill cyan">cum</span>`
+        : `<span class="pill">exact</span>`;
     return `<div class="hess-row">
       <input type="checkbox" data-hess-chk="${esc(f.name)}"${chk}>
       <div class="hess-info">

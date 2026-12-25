@@ -584,6 +584,8 @@ def _prepare_global_calibration(
     groups: int | None,
     calibrate_only: bool,
     quiet: bool,
+    awq_targets: dict[str, tuple[int, ...]] | None = None,
+    awq_out: dict[str, Any] | None = None,
 ) -> tuple[Any, set[str], set[str], bool]:
     """Load, verify, or collect global Hessian bundle (+ overlay) for *src*."""
     from .ptq.calibration import (
@@ -632,11 +634,13 @@ def _prepare_global_calibration(
                 base_path = prepare_bundle(
                     cfg, src, identity, hessian_dir, quiet=quiet,
                     dtype=hessian_dtype, groups=groups,
+                    awq_shapes=awq_targets, awq_out=awq_out,
                 )
             elif not base_path.is_file():
                 log(f"calibrating -> {base_path}", quiet)
                 calibrate(cfg, src, base_path, quiet=quiet, dtype=hessian_dtype,
-                          groups=groups, identity=identity)
+                          groups=groups, identity=identity,
+                          awq_shapes=awq_targets, awq_out=awq_out)
             base = load_bundle(base_path)
             verify_bundle(base.meta, identity, quiet=quiet)
         overlay = None
@@ -681,25 +685,23 @@ def _prepare_global_calibration(
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _calibrate_activation_options(
-    cfg: Config,
+def _scan_activation_targets(
     src: str,
     plan: Plan,
-    cal: dict[str, Any],
-    hess: Any,
-    nonlinear: set[str],
-    unseen: set[str],
-    quiet: bool,
-) -> tuple[dict[str, Any], dict[str, float]]:
-    """Collect optional AWQ-Lite stats and static `input_scale` activation amax."""
+    nonlinear: set[str] | None = None,
+    unseen: set[str] | None = None,
+) -> tuple[dict[str, tuple[int, ...]], dict[str, tuple[int, ...]]]:
+    """Scan checkpoint header for layers requesting AWQ-Lite or static `input_scale`."""
     awq_targets: dict[str, tuple[int, ...]] = {}
     in_targets: dict[str, tuple[int, ...]] = {}
+    skip_nl = nonlinear or ()
+    skip_un = unseen or ()
     with Source(src) as s_scan:
         for key in s_scan.weights():
             if not key.endswith(".weight"):
                 continue
             layer = key[: -len(".weight")]
-            if layer in nonlinear or layer in unseen:
+            if layer in skip_nl or layer in skip_un:
                 continue
             qtype, ctx, named = plan.resolve(layer)
             if qtype is None or ctx is None:
@@ -714,18 +716,50 @@ def _calibrate_activation_options(
                     awq_targets[layer] = shape
                 if want_in:
                     in_targets[layer] = shape
+    return awq_targets, in_targets
+
+
+def _calibrate_activation_options(
+    cfg: Config,
+    src: str,
+    plan: Plan,
+    cal: dict[str, Any],
+    hess: Any,
+    nonlinear: set[str],
+    unseen: set[str],
+    quiet: bool,
+    *,
+    hessian_dir: str | None = None,
+    awq_precollected: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, float]]:
+    """Collect optional AWQ-Lite stats and static `input_scale` activation amax."""
+    awq_targets, in_targets = _scan_activation_targets(src, plan, nonlinear, unseen)
 
     awq_stats: dict[str, Any] = {}
     input_amax_map: dict[str, float] = {}
     if awq_targets:
-        from .ptq.calibration import calibrate_awq
+        if awq_precollected and set(awq_targets) <= (set(awq_precollected) | unseen):
+            awq_stats = {
+                layer: awq_precollected[layer]
+                for layer in awq_targets
+                if layer in awq_precollected
+            }
+            log(
+                f"awq: reusing {len(awq_stats)} layer(s) captured during Hessian pass "
+                f"(alpha_step={cal['awq']['alpha_step']:g})",
+                quiet,
+            )
+        else:
+            from .ptq.calibration import calibrate_awq
 
-        log(
-            f"awq: calibrating activation stats for {len(awq_targets)} layer(s) "
-            f"(alpha_step={cal['awq']['alpha_step']:g})",
-            quiet,
-        )
-        awq_stats, _ = calibrate_awq(cfg, src, awq_targets, quiet=quiet)
+            log(
+                f"awq: calibrating activation stats for {len(awq_targets)} layer(s) "
+                f"(alpha_step={cal['awq']['alpha_step']:g})",
+                quiet,
+            )
+            awq_stats, _ = calibrate_awq(
+                cfg, src, awq_targets, hessian_dir=hessian_dir, quiet=quiet
+            )
         for layer, st in awq_stats.items():
             if layer in in_targets and st.act_amax_ch.numel():
                 input_amax_map[layer] = float(st.act_amax_ch.max().item())
@@ -826,7 +860,9 @@ def run(
 
     nonlinear: set[str] = set()
     unseen: set[str] = set()
+    piggyback_awq: dict[str, Any] = {}
     if needs_hessian(cfg):
+        want_awq_targets, _ = _scan_activation_targets(srcs[0], plan)
         hess, nonlinear, unseen, finished = _prepare_global_calibration(
             cfg,
             srcs[0],
@@ -835,6 +871,8 @@ def run(
             groups=groups,
             calibrate_only=calibrate_only,
             quiet=quiet,
+            awq_targets=want_awq_targets or None,
+            awq_out=piggyback_awq,
         )
         if finished:
             log(format_peak(_peak_dict(est, tracker.vram(), tracker.ram())), quiet)
@@ -842,12 +880,23 @@ def run(
     elif calibrate_only:
         raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")
 
-    cal_peak = tracker.vram() if needs_hessian(cfg) else None
-    tracker.reset()
-
     awq_stats, input_amax_map = _calibrate_activation_options(
-        cfg, srcs[0], plan, cal, hess, nonlinear, unseen, quiet
+        cfg,
+        srcs[0],
+        plan,
+        cal,
+        hess,
+        nonlinear,
+        unseen,
+        quiet,
+        hessian_dir=hessian_dir,
+        awq_precollected=piggyback_awq or None,
     )
+    piggyback_awq.clear()
+
+    ran_cal = bool(needs_hessian(cfg) or awq_stats or input_amax_map)
+    cal_peak = tracker.vram() if ran_cal else None
+    tracker.reset()
 
     total = _count_weights(srcs, requantize)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

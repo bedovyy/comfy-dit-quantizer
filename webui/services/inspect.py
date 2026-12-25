@@ -513,8 +513,10 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     if hdir.is_dir():
         want_set = Counter(run_hashes)
         for p in sorted(hdir.glob(f"{source_sha}-*.safetensors")):
+            if p.name.endswith("-awq.safetensors"):
+                continue
             m = _read_hessian_manifest(p)
-            if not m or m.get("extras"):
+            if not m or m.get("extras") or m.get("kind") == "awq":
                 continue
             diffs: list[str] = []
             if m.get("steps") is not None and int(m["steps"]) != steps:
@@ -604,6 +606,7 @@ def list_hessian_bundles(cfg: BridgeConfig) -> dict[str, Any]:
                 "dtype": str(m.get("dtype") or ""),
                 "layers": len(layers) if layers else None,
                 "is_cumulative": rel.endswith("-cum.safetensors"),
+                "is_awq": bool(m.get("kind") == "awq" or rel.endswith("-awq.safetensors")),
                 "prompt_preset": preset,
             })
     files.sort(key=lambda it: it["mtime_ts"], reverse=True)
