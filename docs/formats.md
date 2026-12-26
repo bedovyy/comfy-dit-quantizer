@@ -51,6 +51,30 @@ Median denoising time on `anima-turbo-v1.2b` (RTX 5090, 8 steps, 1024 px, `pytho
 
 Full quality and speed tables across Anima, Anima-Turbo, Flux 2 Klein 4B, and Krea2 are in [spec_docs/benchmarks.md](../spec_docs/benchmarks.md).
 
+## Per-layer micro-benchmark (size, fidelity, latency)
+
+Measured on an RTX 5090 (SM 12.0) using real `anima-turbo-v1.2b` BF16 weights and captured 1024×1024 step-1 activations across three `blocks.10` layers (`self_attn.q_proj` `4096×2048→2048`, `mlp.layer1` `4096×2048→8192`, `mlp.layer2` `4096×8192→2048`; `72.0 MiB` BF16 weights total). All formats use RTN quantization with zero dequantization fallbacks (`float8_e5m2` omitted because `E5M2 × E5M2` matmul is unsupported). Effective `bpw` counts every tensor in `state_dict` (scales and codebooks included); `Output SNR`, `Cosine`, and `Rel RMSE` are averaged across the 3 layers against FP32 matmul, while `CPU` and `GPU` times are summed across the 3 layers:
+
+| Format | Effective bpw | Size vs BF16 | Weight SQNR | Output SNR | Cosine | Rel RMSE | CPU sum | GPU sum | GPU speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bf16` *(reference)* | 16.00 | 100.0% | ∞ | 55.68 dB | 0.999999 | 0.16% | 18.1 µs | 1745.3 µs | 1.00× |
+| **`int8_tensorwise`** *(row + convrot)* | 8.01 | 50.1% | **40.50 dB** | **41.30 dB** | **0.999963** | **0.86%** | **140.7 µs** | 734.2 µs | 2.38× |
+| `int8_tensorwise` *(plain tensorwise)* | 8.00 | 50.0% | 27.87 dB | 28.33 dB | 0.999042 | 4.15% | 152.1 µs | 699.9 µs | 2.49× |
+| **`w6a8_int8`** | 6.51 | 40.7% | 33.63 dB | 36.80 dB | 0.999895 | 1.45% | 168.8 µs | 784.8 µs | 2.22× |
+| `w5a8_int8` | 5.51 | 34.4% | 27.85 dB | 31.63 dB | 0.999655 | 2.63% | 166.2 µs | 781.7 µs | 2.23× |
+| `mxfp8` | 8.25 | 51.6% | 31.47 dB | 32.99 dB | 0.999749 | 2.25% | 198.6 µs | 777.3 µs | 2.25× |
+| `float8_e4m3fn` | 8.00 | 50.0% | 26.24 dB | 29.26 dB | 0.999409 | 3.44% | 152.3 µs | 779.2 µs | 2.24× |
+| **`asym_w4a8_int8`** | 4.51 | 28.2% | 22.72 dB | **26.62 dB** | 0.998911 | 4.67% | 168.8 µs | 785.7 µs | 2.22× |
+| **`nvfp4`** *(single-call `nvfp4_linear`, static)* | **4.50** | **28.1%** | 20.50 dB | 22.05 dB | 0.996878 | 7.92% | **148.3 µs** | **432.0 µs** | **4.04×** |
+| `nvfp4` *(2-stage, static)* | 4.50 | 28.1% | 20.50 dB | 22.05 dB | 0.996878 | 7.92% | 274.6 µs | 470.3 µs | 3.71× |
+| **`w3a8_int8`** | **3.51** | **21.9%** | 16.53 dB | 20.46 dB | 0.995548 | 9.49% | 169.2 µs | 786.0 µs | 2.22× |
+| `convrot_w4a4` | 4.01 | 25.1% | 16.20 dB | 20.28 dB | 0.995260 | 9.73% | 181.8 µs | 812.9 µs | 2.15× |
+
+Notes:
+- All `w3a8`–`w6a8` variants share the INT8 Tensor Core GEMM path (~2.22× GPU speedup), cleanly trading storage size against fidelity (`w6a8_int8` beats `mxfp8` in size, SNR, and dispatch latency).
+- On RTX 5090 (SM 12.0), `convrot_w4a4` runs through the INT8 fallback path (native INT4 MMA is used on SM 8.x and AMD RDNA 3/4).
+- Numbers above are RTN-only; `ldlq`/`gptq` + `awq` (`pre_quant_scale`) substantially improve 3–4-bit end-to-end quality, and `nvfp4_linear` also fuses `pre_quant_scale` into quantization when AWQ is enabled.
+
 ## Choosing a format
 
 - **Best overall quality & speed (8-bit)**: `int8_tensorwise` (or `mxfp8` with `global` `ldlq` + `actorder: true` on Blackwell).
