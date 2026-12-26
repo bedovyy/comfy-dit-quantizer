@@ -200,10 +200,14 @@ def inspect_config_text(
         max_prompts=max_p,
         user_dir=user_dir,
     )
+    from ditquant.catalog import analyze_config_fallbacks
+
+    fallbacks = analyze_config_fallbacks(raw, eff)
     return {
         "ok": True,
         "parse_error": None,
         "schema_errors": schema_errors,
+        "fallbacks": fallbacks,
         "format": "json" if suffix.lower() == ".json" else "yaml",
         "raw": raw,
         "algorithm": algo,

@@ -21,12 +21,20 @@ from __future__ import annotations
 import torch
 
 from ..kernels.ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format
-from .base import Algorithm, _damped_cholesky, actorder_perm, use_fp64_factor
+from .base import (
+    Algorithm,
+    _damped_cholesky,
+    actorder_perm,
+    report_runtime_fallback,
+    use_fp64_factor,
+)
 
 
-def _unit_lower(H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False):
+def _unit_lower(
+    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False, layer: str = ""
+):
     """Unit lower-triangular factor of H = L D L^T (damped like GPTQ's factor)."""
-    L = _damped_cholesky(H, damp, tries, force_fp64=force_fp64)
+    L = _damped_cholesky(H, damp, tries, force_fp64=force_fp64, layer=layer)
     # Clone diagonal before in-place division: `torch.diagonal(L)` views `L`.
     diag = torch.diagonal(L).clone()
     L.div_(diag.unsqueeze(0))
@@ -43,6 +51,7 @@ def _loop(
     block: int = 128,
     *,
     group_order: list[int] | None = None,
+    layer: str = "",
 ) -> torch.Tensor:
     """Blocked QuIP LDLQ loop: quantize last column first, feed (W - hatW) back.
 
@@ -63,8 +72,18 @@ def _loop(
         else None
     )
     if otfg is not None and (otfg <= 0 or n % otfg != 0):
+        report_runtime_fallback(
+            "fit_group_shape",
+            f"in_features={n} not divisible by fit_group={otfg} -> fallback: on-the-fly fit_group off",
+            layer=layer,
+        )
         otfg = None
     if otfg is not None and group_order is not None and len(group_order) * otfg != n:
+        report_runtime_fallback(
+            "fit_group_shape",
+            f"group_order size {len(group_order)}*{otfg} != {n} -> fallback: on-the-fly fit_group off",
+            layer=layer,
+        )
         otfg = None
 
     if otfg is not None:
@@ -74,6 +93,14 @@ def _loop(
                 if key in grid and torch.is_tensor(grid[key]):
                     grid[key] = grid[key].to(device=W.device, dtype=torch.float32).contiguous()
         desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if otfg <= 128 else None
+        if desc is None and W.device.type == "cuda":
+            reason = f"group_size={otfg} > 128" if otfg > 128 else "Triton unavailable/unsupported"
+            report_runtime_fallback(
+                "triton_ptq",
+                f"Triton PTQ kernel skipped ({reason}) -> fallback: PyTorch column loop",
+                layer=layer,
+                max_immediate=1,
+            )
         # Exact scalar LDLQ (QuIP Theorem 1) per-column weight: D_jj = L_jj^2.
         d_col = diag.pow(2).clamp_min(1e-12).contiguous() if diag is not None else None
         T = W.clone()
@@ -131,6 +158,14 @@ def _loop(
         return Q
 
     desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if block <= 128 else None
+    if desc is None and W.device.type == "cuda":
+        reason = f"block={block} > 128" if block > 128 else "Triton unavailable/unsupported"
+        report_runtime_fallback(
+            "triton_ptq",
+            f"Triton PTQ kernel skipped ({reason}) -> fallback: PyTorch column loop",
+            layer=layer,
+            max_immediate=1,
+        )
     if desc is not None:
         perm_i32 = perm_to_int32(index, W.device)
         T = W.clone()
@@ -213,10 +248,21 @@ class LDLQ(Algorithm):
         # The loop walks last-to-first, so the heaviest columns/groups go last in
         # the permuted order and are quantized first.
         perm = actorder_perm(H, self.actorder, self.actorder_group, descending=False)
+        if (
+            self.actorder == "group"
+            and self.actorder_group is not None
+            and self.actorder_group > 1
+            and k % self.actorder_group != 0
+        ):
+            report_runtime_fallback(
+                "actorder_group_shape",
+                f"in_features={k} not divisible by group={self.actorder_group} -> fallback: global actorder (fit_group off)",
+                layer=self.layer,
+            )
         if perm is not None:
             H = H[perm][:, perm]
         fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
-        Lu = _unit_lower(H, self.damp, force_fp64=fp64)
+        Lu = _unit_lower(H, self.damp, force_fp64=fp64, layer=self.layer)
         diag = getattr(Lu, "_ldlq_diag", None)
         Lu_f = Lu.float()
         if diag is not None:
@@ -234,10 +280,10 @@ class LDLQ(Algorithm):
             g_order = getattr(perm, "_group_order", None)
             index = perm.to(W.device)
             W = W[:, index]
-            Q = _loop(W, Lu, index, qtype, grid, block=self.block, group_order=g_order)
+            Q = _loop(W, Lu, index, qtype, grid, block=self.block, group_order=g_order, layer=self.layer)
             out = torch.empty_like(Q)
             out[:, index] = Q
             Q = out
         else:
-            Q = _loop(W, Lu, None, qtype, grid, block=self.block)
+            Q = _loop(W, Lu, None, qtype, grid, block=self.block, layer=self.layer)
         return Q.to(w.dtype)

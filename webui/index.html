@@ -317,6 +317,7 @@
                       <option value="true">true (global Hessian-ordered)</option>
                       <option value="group">group (group-preserving + fit)</option>
                     </select>
+                    <div class="field-fb hidden" id="cfgActorderFb"></div>
                   </div>
                   <div><label class="field-lbl"><span>Damp</span></label><input id="cfgDamp" type="number" min="0" step="0.005" placeholder="0.01"></div>
                   <div>
@@ -327,6 +328,7 @@
                       <option value="energy">energy</option>
                       <option value="unit_gain">unit_gain</option>
                     </select>
+                    <div class="field-fb hidden" id="cfgRefitFb"></div>
                   </div>
                   <div id="cfgBlockCarryWrap">
                     <label class="field-lbl"><span>Block / Carry</span></label>
@@ -334,6 +336,7 @@
                       <input id="cfgBlock" class="num-sm" type="number" min="1" placeholder="128">
                       <label class="inline-chk mono"><input type="checkbox" id="cfgCarry" checked> carry</label>
                     </div>
+                    <div class="field-fb hidden" id="cfgBlockCarryFb"></div>
                   </div>
                 </div>
               </div>
@@ -343,6 +346,7 @@
                   <div><label class="field-lbl"><span>GPTAQ alpha</span></label><input id="cfgAlpha" type="number" min="0" step="0.05" placeholder="0.25"></div>
                   <div><label class="inline-chk"><input type="checkbox" id="cfgTrust" checked> trust region</label></div>
                 </div>
+                <div class="field-fb hidden" id="cfgGptaqFb"></div>
               </div>
 
               <div id="cfgAwqFields" class="subblock hidden">
@@ -352,6 +356,8 @@
                   <div><label class="field-lbl"><span>AWQ max_calls</span></label><input id="cfgAwqCalls" type="number" min="1" placeholder="16"></div>
                 </div>
               </div>
+
+              <div class="fallback-banner hidden" id="qCfgFallbackBox"></div>
 
               <details class="drawer" id="cfgSamplingDrawer">
                 <summary>Sampling &amp; Prompts <span class="hint" id="cfgSamplingSummary"></span></summary>

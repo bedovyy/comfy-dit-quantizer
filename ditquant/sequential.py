@@ -560,6 +560,7 @@ def run_sequential(
     from .ptq import algo as algos
     from .ptq import inputs
     from .ptq.algo import gptaq as gptaq_mod
+    from .ptq.algo.base import reset_runtime_fallbacks, runtime_fallback_summary
     from .ptq.hooks import (
         AWQCollector,
         BlockChainProbe,
@@ -591,6 +592,7 @@ def run_sequential(
     if arch_file:
         log(f"architectures: {arch_file}", quiet)
     gptaq_mod.reset_stats()
+    reset_runtime_fallbacks(quiet=quiet)
 
     rows: list = []
     resolved: dict[str, dict] = {}
@@ -851,6 +853,10 @@ def run_sequential(
                                         in_col.detach()
                         else:
                             if chain is not None:
+                                log(
+                                    f"  fallback: {name}: single-stream block chain verification failed -> full-model capture",
+                                    quiet,
+                                )
                                 _clear_chain(chain)
                                 chain = None
                             q_cap = None
@@ -904,6 +910,17 @@ def run_sequential(
                                         quiet,
                                     )
                                 else:
+                                    if q_cap.overflow:
+                                        log(
+                                            f"  fallback: {name}: single-stream chain capture exceeded max_ram_gb "
+                                            f"({max_bytes / 2**30:.1f} GiB) -> full-model per block",
+                                            quiet,
+                                        )
+                                    elif end_gi > gi and edges and not q_cap.replay_safe:
+                                        log(
+                                            f"  fallback: {name}: single-stream chain inputs not replay-safe -> full-model per block",
+                                            quiet,
+                                        )
                                     q_cap.clear()
                         H = (
                             collector.finish_packed("fp32", allow_unseen=True)
@@ -946,7 +963,11 @@ def run_sequential(
                                         chain["q_cap"],
                                         chain["edges"][gi - chain["start_gi"]],
                                     )
-                                except Exception:
+                                except Exception as exc:
+                                    log(
+                                        f"  fallback: {name}: single-stream chain advance failed ({type(exc).__name__}) -> full-model next block",
+                                        quiet,
+                                    )
                                     _clear_chain(chain)
                                     chain = None
                             else:
@@ -1079,7 +1100,11 @@ def run_sequential(
                                 )
                                 orig_weights.clear()
                                 advance_block_calls(block_mod, chain["q_cap"], edge)
-                            except Exception:
+                            except Exception as exc:
+                                log(
+                                    f"  fallback: {name}: dual-stream chain advance failed ({type(exc).__name__}) -> full-model next block",
+                                    quiet,
+                                )
                                 orig_weights.clear()
                                 _clear_chain(chain)
                                 chain = None
@@ -1090,6 +1115,10 @@ def run_sequential(
                         del orig_weights
                     elif block_info is not None:
                         if chain is not None:
+                            log(
+                                f"  fallback: {name}: dual-stream block chain verification failed -> full-model capture",
+                                quiet,
+                            )
                             _clear_chain(chain)
                             chain = None
                         _block_path, block_mod = block_info
@@ -1257,12 +1286,30 @@ def run_sequential(
                                         f"[{gi + 1}..{end_gi + 1}] (dual-stream FP+Q)",
                                         quiet,
                                     )
-                                except Exception:
+                                except Exception as exc:
+                                    log(
+                                        f"  fallback: {name}: dual-stream chain init failed ({type(exc).__name__}) -> single-block replay",
+                                        quiet,
+                                    )
                                     orig_weights.clear()
                                     fp_cap.clear()
                                     block_cap.clear()
                                     chain = None
                             else:
+                                if (
+                                    not disable_chain
+                                    and end_gi > gi
+                                    and edges
+                                    and block_cap.replay_safe
+                                    and not block_cap.overflow
+                                    and bool(block_cap.calls)
+                                    and block_cap.bytes * 2 > max_bytes
+                                ):
+                                    log(
+                                        f"  fallback: {name}: dual-stream chain needs {block_cap.bytes * 2 / 2**30:.1f} GiB "
+                                        f"(> max_ram_gb {max_bytes / 2**30:.1f} GiB) -> single-block replay",
+                                        quiet,
+                                    )
                                 orig_weights.clear()
                                 block_cap.clear()
                                 if fp_cap is not None:
@@ -1280,7 +1327,7 @@ def run_sequential(
                                 else "block-replay unsupported"
                             )
                             log(
-                                f"  note: {name}: {reason}; using full-model GPTAQ passes",
+                                f"  fallback: {name}: {reason} -> full-model GPTAQ passes",
                                 quiet,
                             )
 
@@ -1480,6 +1527,9 @@ def run_sequential(
         line = gptaq_mod.stats_line()
         if line:
             log(line, quiet)
+        fb_line = runtime_fallback_summary()
+        if fb_line:
+            log(fb_line, quiet)
         vram = tracker.vram() if tracker is not None else (None, None)
         peak = _peak_dict(estimate, vram, tracker.ram() if tracker is not None else None)
         memory = _memory_block(estimate, peak)

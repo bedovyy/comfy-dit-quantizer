@@ -32,6 +32,7 @@ from .layer_runner import (
     _warn_named_denied,
     algorithm_block,  # noqa: F401
     log,
+    log_config_fallbacks,
     progress,
 )
 from .memory import (
@@ -640,6 +641,10 @@ def run(
         cfg, srcs, plan, hessian_dir if mode == "global" else None, quiet,
         mode=mode, per_block=per_block, calibrate_only=calibrate_only,
     )
+    log_config_fallbacks(cfg, quiet=quiet)
+    from .ptq.algo.base import reset_runtime_fallbacks, runtime_fallback_summary
+
+    reset_runtime_fallbacks(quiet=quiet)
     tracker = PeakTracker()
 
     if mode == "sequential":
@@ -796,6 +801,11 @@ def run(
                             "1", "true", "yes"
                         )
                         use_prefetch = device.type == "cuda" and not prefetch_disabled
+                        if prefetch_disabled and device.type == "cuda" and idx_src == 0:
+                            log(
+                                "fallback: CPU prefetch disabled via DITQUANT_DISABLE_PREFETCH -> synchronous layer reads",
+                                quiet,
+                            )
 
                         def _schedule_next_prefetch(
                             pf: _LayerPrefetcher,
@@ -1087,6 +1097,10 @@ def run(
                     file=sys.stderr,
                     flush=True,
                 )
+
+            fb_line = runtime_fallback_summary()
+            if fb_line:
+                log(fb_line, quiet)
 
             if kept:
                 detail = ", ".join(f"{n} {c}" for n, c in sorted(kept.items()))

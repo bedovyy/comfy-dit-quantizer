@@ -375,6 +375,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.validate_only:
+        from .catalog import analyze_config_fallbacks
+        from .config import calibration_settings
         from .pipeline import validate_plan
 
         try:
@@ -382,9 +384,12 @@ def main(argv: list[str] | None = None) -> int:
         except ConfigError as exc:
             print(json.dumps({"ok": False, "errors": [str(exc)]}))
             return 2
-        out: dict = {"ok": True, "config": cfg.as_dict()}
+        out: dict = {
+            "ok": True,
+            "config": cfg.as_dict(),
+            "fallbacks": analyze_config_fallbacks(cfg.as_dict(), calibration_settings(cfg)),
+        }
         if srcs:
-            from .config import calibration_settings
             from .memory import check_memory, estimate_memory, estimate_time, probe_hardware
             from .policy import Plan
 

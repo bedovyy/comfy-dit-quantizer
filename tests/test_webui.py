@@ -125,7 +125,7 @@ calibration:
     assert eff["awq"]["alpha_step"] == pytest.approx(0.05)
 
 
-def test_bridge_flag_scoping_by_mode_and_tristate_actorder():
+def test_bridge_flag_scoping_by_mode_and_tristate_actorder(tmp_path):
     br = _bridge()
     # Global mode omits --per-block; keeps --hessian-dir & --hessian-dtype
     g = br.build_flag_args({
@@ -162,6 +162,46 @@ def test_bridge_flag_scoping_by_mode_and_tristate_actorder():
         ".yaml",
     )
     assert any("actorder" in e for e in bad_info["schema_errors"])
+
+    # Schema exposes format_capabilities and inspect_config_text reports predictable fallbacks
+    schema = br.get_schema(REPO)
+    assert "format_capabilities" in schema
+    assert schema["format_capabilities"]["mxfp8"]["fit_group"] is None
+    assert schema["format_capabilities"]["nvfp4"]["fit_group"]["size"] == 16
+    assert schema["format_capabilities"]["nvfp4"]["refit_channel"] is False
+    assert schema["format_capabilities"]["int8_tensorwise"]["refit_channel"]["when"] == "per_channel"
+
+    fb_info = br.inspect_config_text(
+        REPO,
+        "algorithm: ldlq\ncalibration:\n  ptq: {actorder: group, refit_channel: ls}\nrules:\n  - {match: [''], policy: mxfp8}\n",
+        ".yaml",
+    )
+    assert fb_info["ok"]
+    fb_codes = {x["code"] for x in fb_info["fallbacks"]}
+    assert fb_codes == {"actorder_group_fallback", "refit_channel_unsupported"}
+
+    # nvfp4 with actorder: group has no actorder fallback
+    assert info["fallbacks"] == []
+
+    # CLI --validate-only JSON carries identical fallback advisories
+    import json
+    import subprocess
+    import sys
+
+    tmp_cfg = tmp_path / "fb_validate.yaml"
+    tmp_cfg.write_text(
+        "algorithm: ldlq\ncalibration:\n  ptq: {actorder: group}\nrules:\n  - {match: [''], policy: mxfp8}\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(REPO / "main.py"), "quantize", "--validate-only", str(tmp_cfg)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    parsed = json.loads(proc.stdout)
+    assert parsed["ok"] is True
+    assert [x["code"] for x in parsed["fallbacks"]] == ["actorder_group_fallback"]
 
 
 def test_bridge_compare_preview_and_progress_normalization(tmp_path):

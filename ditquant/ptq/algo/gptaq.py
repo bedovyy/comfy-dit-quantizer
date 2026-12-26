@@ -30,7 +30,14 @@ import os
 
 import torch
 
-from .base import Algorithm, actorder_perm, hessian_factor, no_tf32, use_fp64_factor
+from .base import (
+    Algorithm,
+    actorder_perm,
+    hessian_factor,
+    no_tf32,
+    report_runtime_fallback,
+    use_fp64_factor,
+)
 from .gptq import _loop as _gptq_loop
 
 # Per-build counters for the two decisions that sit between alpha and the
@@ -69,6 +76,7 @@ def asymmetric_target_shift(
     grid_step: float | None = None,
     grid_step_mult: float = 0.5,
     double: bool = False,
+    layer: str = "",
 ) -> tuple[torch.Tensor, bool]:
     """Compute `W* = W + alpha * W @ dXXT @ (UᵀU)` with optional per-row L2 cap.
 
@@ -100,6 +108,11 @@ def asymmetric_target_shift(
 
     if not bool(torch.isfinite(delta).all()):
         if not double:
+            report_runtime_fallback(
+                "gptaq_shift_fp64",
+                "FP32 asymmetric shift non-finite -> fallback: FP64 retry",
+                layer=layer,
+            )
             return asymmetric_target_shift(
                 w,
                 U,
@@ -109,7 +122,13 @@ def asymmetric_target_shift(
                 grid_step=grid_step,
                 grid_step_mult=grid_step_mult,
                 double=True,
+                layer=layer,
             )
+        report_runtime_fallback(
+            "gptaq_shift_skipped",
+            "FP64 asymmetric shift non-finite -> fallback: unshifted GPTQ target",
+            layer=layer,
+        )
         return wf.clone(), False
 
     delta_f = delta.float()
@@ -201,16 +220,29 @@ class GPTAQ(Algorithm):
         if dXXT is not None and dXXT.shape != (k, k):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
         perm = actorder_perm(H, self.actorder, self.actorder_group, descending=True)
+        if (
+            self.actorder == "group"
+            and self.actorder_group is not None
+            and self.actorder_group > 1
+            and k % self.actorder_group != 0
+        ):
+            report_runtime_fallback(
+                "actorder_group_shape",
+                f"in_features={k} not divisible by group={self.actorder_group} -> fallback: global actorder (fit_group off)",
+                layer=self.layer,
+            )
         H_work = H[perm][:, perm] if perm is not None else H
         use_double = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
-        U = hessian_factor(H_work, self.damp, force_fp64=use_double)
+        U = hessian_factor(H_work, self.damp, force_fp64=use_double, layer=self.layer)
         return U, perm, H, dXXT, use_double, extra.get("grid_step")
 
     def _run_branch(self, W_in, U, perm, qtype, grid, group_order=None):
         if perm is None:
-            return _gptq_loop(W_in, U, qtype, grid, self.block, self.carry)
+            return _gptq_loop(W_in, U, qtype, grid, self.block, self.carry, layer=self.layer)
         idx = perm.to(W_in.device)
-        permuted = _gptq_loop(W_in, U, qtype, grid, self.block, self.carry, idx, group_order=group_order)
+        permuted = _gptq_loop(
+            W_in, U, qtype, grid, self.block, self.carry, idx, group_order=group_order, layer=self.layer
+        )
         full = torch.empty_like(permuted)
         full[:, idx] = permuted
         return full
@@ -244,6 +276,7 @@ class GPTAQ(Algorithm):
             max_rel_shift=cap,
             grid_step=step,
             double=use_double,
+            layer=self.layer,
         )
         if capped:
             STATS["capped"] += 1

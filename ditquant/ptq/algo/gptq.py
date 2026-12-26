@@ -9,7 +9,13 @@ from __future__ import annotations
 import torch
 
 from ..kernels.ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format
-from .base import Algorithm, actorder_perm, hessian_factor, use_fp64_factor
+from .base import (
+    Algorithm,
+    actorder_perm,
+    hessian_factor,
+    report_runtime_fallback,
+    use_fp64_factor,
+)
 
 
 def _loop(
@@ -22,6 +28,7 @@ def _loop(
     index: torch.Tensor | list[int] | None = None,
     *,
     group_order: list[int] | None = None,
+    layer: str = "",
 ) -> torch.Tensor:
     k = W.shape[1]
     U = U.to(device=W.device, dtype=W.dtype)
@@ -31,8 +38,18 @@ def _loop(
         else None
     )
     if otfg is not None and (otfg <= 0 or k % otfg != 0):
+        report_runtime_fallback(
+            "fit_group_shape",
+            f"in_features={k} not divisible by fit_group={otfg} -> fallback: on-the-fly fit_group off",
+            layer=layer,
+        )
         otfg = None
     if otfg is not None and group_order is not None and len(group_order) * otfg != k:
+        report_runtime_fallback(
+            "fit_group_shape",
+            f"group_order size {len(group_order)}*{otfg} != {k} -> fallback: on-the-fly fit_group off",
+            layer=layer,
+        )
         otfg = None
 
     if otfg is not None:
@@ -45,6 +62,14 @@ def _loop(
                 if key in grid and torch.is_tensor(grid[key]):
                     grid[key] = grid[key].to(device=W.device, dtype=torch.float32).contiguous()
         desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if otfg <= 128 else None
+        if desc is None and W.device.type == "cuda":
+            reason = f"group_size={otfg} > 128" if otfg > 128 else "Triton unavailable/unsupported"
+            report_runtime_fallback(
+                "triton_ptq",
+                f"Triton PTQ kernel skipped ({reason}) -> fallback: PyTorch column loop",
+                layer=layer,
+                max_immediate=1,
+            )
         # Exact scalar GPTQ per-column compensated weight: D_jj = 1 / U_jj^2.
         d_col = U.diagonal().float().clamp_min(1e-8).pow(-2).contiguous()
         for i0 in range(0, k, panel):
@@ -97,6 +122,14 @@ def _loop(
         return W
 
     desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if block <= 128 else None
+    if desc is None and W.device.type == "cuda":
+        reason = f"block={block} > 128" if block > 128 else "Triton unavailable/unsupported"
+        report_runtime_fallback(
+            "triton_ptq",
+            f"Triton PTQ kernel skipped ({reason}) -> fallback: PyTorch column loop",
+            layer=layer,
+            max_immediate=1,
+        )
     if desc is not None:
         perm_i32 = perm_to_int32(index, W.device)
         for i0 in range(0, k, block):
@@ -174,20 +207,33 @@ class GPTQ(Algorithm):
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
         perm = actorder_perm(H, self.actorder, self.actorder_group, descending=True)
+        if (
+            self.actorder == "group"
+            and self.actorder_group is not None
+            and self.actorder_group > 1
+            and k % self.actorder_group != 0
+        ):
+            report_runtime_fallback(
+                "actorder_group_shape",
+                f"in_features={k} not divisible by group={self.actorder_group} -> fallback: global actorder (fit_group off)",
+                layer=self.layer,
+            )
         if perm is not None:
             H = H[perm][:, perm]
         fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
-        return hessian_factor(H, self.damp, force_fp64=fp64), perm
+        return hessian_factor(H, self.damp, force_fp64=fp64, layer=self.layer), perm
 
     def run(self, w, grid, qtype, state):
         U, perm = state
         W = w.detach().float().clone()
         if perm is None:
-            out = _loop(W, U, qtype, grid, self.block, self.carry)
+            out = _loop(W, U, qtype, grid, self.block, self.carry, layer=self.layer)
             return out.to(w.dtype)
         g_order = getattr(perm, "_group_order", None)
         idx = perm.to(W.device)
-        permuted = _loop(W[:, idx].clone(), U, qtype, grid, self.block, self.carry, idx, group_order=g_order)
+        permuted = _loop(
+            W[:, idx].clone(), U, qtype, grid, self.block, self.carry, idx, group_order=g_order, layer=self.layer
+        )
         full = torch.empty_like(permuted)
         full[:, idx] = permuted
         return full.to(w.dtype)

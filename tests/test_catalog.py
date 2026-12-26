@@ -117,3 +117,93 @@ def test_all_shipped_configs_validate():
     for path in yamls:
         cfg = config.load(path)
         assert cfg.source == str(path)
+
+
+def test_format_capabilities_match_quant_types():
+    """Single-source FORMAT_CAPABILITIES must match live QuantType hooks across all policies."""
+    from ditquant.quant_type import QuantContext, get
+    from ditquant.quant_type.base import QuantType
+
+    assert set(catalog.FORMAT_CAPABILITIES) == set(catalog.POLICIES)
+    for name in catalog.POLICIES:
+        qt = get(name)
+        ctx = QuantContext()
+        assert catalog.policy_fit_group_size(name, ctx.options) == qt.actorder_group_size(ctx), name
+        assert catalog.policy_block_limit(name, ctx.options) == qt.block_limit(ctx), name
+        has_refit = type(qt).refit_channel is not QuantType.refit_channel
+        assert catalog.policy_supports_refit_channel(name, ctx.options) is has_refit, name
+
+    # Option-dependent parity
+    nv_no_sweep = QuantContext(options={"scale_sweep": False})
+    assert catalog.policy_fit_group_size("nvfp4", nv_no_sweep.options) is None
+    assert get("nvfp4").actorder_group_size(nv_no_sweep) is None
+    assert catalog.policy_supports_refit_channel("int8_tensorwise", {"per_channel": False}) is False
+    assert catalog.policy_supports_refit_channel("int8_tensorwise", {"per_channel": True}) is True
+    w4_g32 = QuantContext(options={"group_size": 32})
+    assert catalog.policy_fit_group_size("asym_w4a8_int8", w4_g32.options) == 32
+    assert get("asym_w4a8_int8").actorder_group_size(w4_g32) == 32
+    assert catalog.policy_block_limit("asym_w4a8_int8", w4_g32.options) == 32
+    assert get("asym_w4a8_int8").block_limit(w4_g32) == 32
+
+
+def test_analyze_config_fallbacks_covers_feature_overlaps():
+    """analyze_config_fallbacks detects predictable config/option fallbacks cleanly."""
+    # 1. actorder="group" on MXFP8 -> full fallback to true (global)
+    fb = catalog.analyze_config_fallbacks(
+        {"algorithm": "ldlq", "rules": [{"match": [""], "policy": "mxfp8"}]},
+        {"actorder": "group"},
+    )
+    assert [x["code"] for x in fb] == ["actorder_group_fallback"]
+    assert fb[0]["scope"] == "all" and fb[0]["fallback"] == "fallback: true"
+
+    # 2. Mixed nvfp4 + mxfp8 with actorder="group" -> partial fallback
+    fb_mix = catalog.analyze_config_fallbacks(
+        {
+            "algorithm": "ldlq",
+            "rules": [
+                {"match": ["attn"], "policy": "nvfp4"},
+                {"match": [""], "policy": "mxfp8"},
+            ],
+        },
+        {"actorder": "group"},
+    )
+    assert [x["code"] for x in fb_mix] == ["actorder_group_fallback"]
+    assert fb_mix[0]["scope"] == "partial"
+
+    # 3. actorder=True on nvfp4 disables fit_group; refit_channel on nvfp4 -> fallback: off
+    fb_nv = catalog.analyze_config_fallbacks(
+        {"algorithm": "ldlq", "rules": [{"match": [""], "policy": "nvfp4"}]},
+        {"actorder": True, "refit_channel": "ls"},
+    )
+    codes = {x["code"]: x for x in fb_nv}
+    assert "actorder_disables_fit_group" in codes
+    assert codes["refit_channel_unsupported"]["fallback"] == "fallback: off"
+
+    # 4. carry=False caps block on gptq+nvfp4 (and does NOT falsely trigger Triton >128)
+    fb_cap = catalog.analyze_config_fallbacks(
+        {"algorithm": "gptq", "rules": [{"match": [""], "policy": "nvfp4"}]},
+        {"carry": False, "block": 256},
+    )
+    assert [x["code"] for x in fb_cap] == ["block_capped"]
+    assert fb_cap[0]["fallback"] == "fallback: block=16"
+
+    # 5. block=256 on int8_tensorwise -> PyTorch loop fallback; carry=False on ldlq -> ignored
+    fb_blk = catalog.analyze_config_fallbacks(
+        {"algorithm": "ldlq", "rules": [{"match": [""], "policy": "int8_tensorwise"}]},
+        {"carry": False, "block": 256},
+    )
+    assert {x["code"] for x in fb_blk} == {"carry_ignored_ldlq", "block_triton_fallback"}
+
+    # 6. convrot=False + convrot_groupsize -> ignored; rtn_frozen on PTQ -> ignored; gptaq alpha=0 -> gptq
+    fb_misc = catalog.analyze_config_fallbacks(
+        {
+            "algorithm": "gptaq",
+            "rules": [{"match": [""], "policy": "int8_tensorwise", "options": {"convrot": False, "convrot_groupsize": 64}}],
+        },
+        {"rtn_frozen": True, "alpha": 0.0},
+    )
+    assert {x["code"] for x in fb_misc} == {
+        "convrot_groupsize_ignored",
+        "rtn_frozen_ignored",
+        "gptaq_alpha_zero",
+    }

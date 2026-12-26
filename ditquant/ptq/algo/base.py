@@ -102,6 +102,59 @@ def use_fp64_factor(weight_dtype: torch.dtype, compute_dtype: str = "auto") -> b
     )
 
 
+_RUNTIME_FALLBACK_COUNTS: dict[str, int] = {}
+_RUNTIME_FALLBACK_SAMPLES: dict[str, list[str]] = {}
+_RUNTIME_FALLBACK_QUIET: bool = False
+_RUNTIME_FALLBACK_MAX_IMMEDIATE = 3
+
+
+def reset_runtime_fallbacks(*, quiet: bool = False) -> None:
+    """Clear per-run runtime fallback counters and set quiet flag."""
+    global _RUNTIME_FALLBACK_QUIET
+    _RUNTIME_FALLBACK_COUNTS.clear()
+    _RUNTIME_FALLBACK_SAMPLES.clear()
+    _RUNTIME_FALLBACK_QUIET = bool(quiet)
+
+
+def report_runtime_fallback(
+    kind: str,
+    detail: str,
+    *,
+    layer: str = "",
+    max_immediate: int = _RUNTIME_FALLBACK_MAX_IMMEDIATE,
+) -> None:
+    """Record a mid-run fallback and log immediately (capped per kind to avoid spam)."""
+    count = _RUNTIME_FALLBACK_COUNTS.get(kind, 0) + 1
+    _RUNTIME_FALLBACK_COUNTS[kind] = count
+    if layer:
+        samples = _RUNTIME_FALLBACK_SAMPLES.setdefault(kind, [])
+        if len(samples) < 3 and layer not in samples:
+            samples.append(layer)
+    if _RUNTIME_FALLBACK_QUIET:
+        return
+    if count <= max_immediate:
+        from ..progress import write
+
+        prefix = f"{layer}: " if layer else ""
+        write(f"fallback: {prefix}{detail}")
+    elif count == max_immediate + 1:
+        from ..progress import write
+
+        write(f"fallback: ({kind}) suppressing further per-layer messages; summary at end")
+
+
+def runtime_fallback_summary() -> str | None:
+    """One-line summary of all mid-run fallbacks recorded since reset, or None."""
+    if not _RUNTIME_FALLBACK_COUNTS:
+        return None
+    parts = []
+    for kind, count in _RUNTIME_FALLBACK_COUNTS.items():
+        samples = _RUNTIME_FALLBACK_SAMPLES.get(kind) or []
+        ex = f" (e.g. {samples[0]})" if samples else ""
+        parts.append(f"{kind}={count}{ex}")
+    return "fallbacks: " + ", ".join(parts)
+
+
 def actorder_perm(
     H: torch.Tensor,
     actorder: bool | str,
@@ -159,6 +212,7 @@ def _try_cholesky(
     dtype: torch.dtype,
     *,
     verify_residual: bool = False,
+    layer: str = "",
 ) -> torch.Tensor | None:
     """In-place damped Cholesky in `dtype`, returning None if non-SPD/ill-conditioned."""
     ctx = no_tf32(H.device) if dtype == torch.float32 else no_tf32("cpu")
@@ -177,6 +231,13 @@ def _try_cholesky(
                         del L
                         continue
                 del A, diag
+                if i > 0:
+                    eff_damp = damp * (10.0**i)
+                    report_runtime_fallback(
+                        "damp_escalated",
+                        f"Cholesky required damp escalation {damp:g} -> {eff_damp:g} ({10**i}x)",
+                        layer=layer,
+                    )
                 return L
         del A, diag
         return None
@@ -190,6 +251,7 @@ def _try_upper_factor(
     dtype: torch.dtype,
     *,
     verify_residual: bool = False,
+    layer: str = "",
 ) -> torch.Tensor | None:
     """Compute upper-triangular `U` with `UᵀU = (H + λI)⁻¹` via flip-Cholesky.
 
@@ -210,6 +272,7 @@ def _try_upper_factor(
         diag = A.diagonal().clone()
         L = None
         v_probe = None
+        used_try = 0
         for i in range(tries):
             if i > 0:
                 A.diagonal().copy_(diag)
@@ -222,6 +285,7 @@ def _try_upper_factor(
                         del L_try
                         continue
                 L = L_try
+                used_try = i
                 break
         del A, diag
         if L is None:
@@ -239,32 +303,52 @@ def _try_upper_factor(
         del B
         if not bool(torch.isfinite(U).all()):
             return None
+        if used_try > 0:
+            eff_damp = damp * (10.0**used_try)
+            report_runtime_fallback(
+                "damp_escalated",
+                f"Cholesky required damp escalation {damp:g} -> {eff_damp:g} ({10**used_try}x)",
+                layer=layer,
+            )
         return U
 
 
 def _upper_inverse_factor(
-    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False
+    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False, layer: str = ""
 ) -> torch.Tensor:
     """Upper-triangular `U` with `UᵀU = H⁻¹` in working precision (fp32 or fp64)."""
     k = H.shape[0]
     base = _diag_base(H)
     if base <= 0.0:
+        report_runtime_fallback(
+            "zero_hessian",
+            "zero Hessian diagonal -> fallback: identity factor (RTN equivalent)",
+            layer=layer,
+        )
         return torch.eye(k, dtype=torch.float64 if force_fp64 else H.dtype, device=H.device)
+    tried_fp32 = False
     if not force_fp64 and H.dtype != torch.float64 and not _is_fast_fp64_gpu(H.device):
         # Try fp32 at the base damping only with Freivalds O(K^2) verification:
         # if fp32 loses SPD or accuracy on an ill-conditioned layer, fall back
         # to fp64 at the same base damping instead of raising damping 10x prematurely.
-        U = _try_upper_factor(H, damp, base, 1, torch.float32, verify_residual=True)
+        tried_fp32 = True
+        U = _try_upper_factor(H, damp, base, 1, torch.float32, verify_residual=True, layer=layer)
         if U is not None:
             return U
-    U = _try_upper_factor(H, damp, base, tries, torch.float64)
+    if tried_fp32:
+        report_runtime_fallback(
+            "cholesky_fp64",
+            "FP32 Cholesky ill-conditioned -> fallback: FP64 factorization",
+            layer=layer,
+        )
+    U = _try_upper_factor(H, damp, base, tries, torch.float64, layer=layer)
     if U is None:
         raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
     return U
 
 
 def hessian_factor(
-    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False
+    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False, layer: str = ""
 ) -> torch.Tensor:
     """The object GPTQ's column loop indexes: `U` upper triangular, `UᵀU = H⁻¹`.
 
@@ -285,31 +369,31 @@ def hessian_factor(
     bf16 rounding is enough to make the damped matrix indefinite. pinv is not a
     fallback, its off-diagonals blow up and the updates diverge into garbage.
     """
-    return _upper_inverse_factor(H, damp, tries, force_fp64=force_fp64).float()
+    return _upper_inverse_factor(H, damp, tries, force_fp64=force_fp64, layer=layer).float()
 
 
 def hessian_inverse(
-    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False
+    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False, layer: str = ""
 ) -> torch.Tensor:
     """`H⁻¹` itself, for callers that need the symmetric inverse rather than `U`.
 
     Derived as `UᵀU` from the same single factorization as `hessian_factor` so
     `hessian_pair` agrees with both helpers bit-for-bit.
     """
-    U = _upper_inverse_factor(H, damp, tries, force_fp64=force_fp64)
+    U = _upper_inverse_factor(H, damp, tries, force_fp64=force_fp64, layer=layer)
     return (U.T @ U).float()
 
 
 def hessian_pair(
-    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False
+    H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False, layer: str = ""
 ):
     """`(U, H⁻¹)` from a single damped factorization."""
-    U = _upper_inverse_factor(H, damp, tries, force_fp64=force_fp64)
+    U = _upper_inverse_factor(H, damp, tries, force_fp64=force_fp64, layer=layer)
     return U.float(), (U.T @ U).float()
 
 
 def _damped_cholesky(
-    H: torch.Tensor, damp: float, tries: int, *, force_fp64: bool = False
+    H: torch.Tensor, damp: float, tries: int, *, force_fp64: bool = False, layer: str = ""
 ) -> torch.Tensor:
     # No dead-column handling here, deliberately: a column of X that is zero in
     # every sample zeroes that row of H, so the row of the triangular factor
@@ -324,12 +408,25 @@ def _damped_cholesky(
         # the objective is flat, any quantization is optimal. The identity
         # factor makes every loop reduce to plain rounding (RTN) instead of a
         # damped Cholesky of a zero matrix, which cannot succeed.
+        report_runtime_fallback(
+            "zero_hessian",
+            "zero Hessian diagonal -> fallback: identity factor (RTN equivalent)",
+            layer=layer,
+        )
         return torch.eye(k, dtype=torch.float64 if force_fp64 else H.dtype, device=H.device)
+    tried_fp32 = False
     if not force_fp64 and H.dtype != torch.float64 and not _is_fast_fp64_gpu(H.device):
-        L = _try_cholesky(H, damp, base, 1, torch.float32, verify_residual=True)
+        tried_fp32 = True
+        L = _try_cholesky(H, damp, base, 1, torch.float32, verify_residual=True, layer=layer)
         if L is not None:
             return L
-    L = _try_cholesky(H, damp, base, tries, torch.float64)
+    if tried_fp32:
+        report_runtime_fallback(
+            "cholesky_fp64",
+            "FP32 Cholesky ill-conditioned -> fallback: FP64 factorization",
+            layer=layer,
+        )
+    L = _try_cholesky(H, damp, base, tries, torch.float64, layer=layer)
     if L is None:
         raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
     return L

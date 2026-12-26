@@ -39,6 +39,16 @@ def log(msg: str, quiet: bool = False) -> None:
         write(msg)
 
 
+def log_config_fallbacks(cfg: Config, quiet: bool = False) -> list[dict[str, Any]]:
+    """Log predictable config/option overlap fallbacks upfront before work starts."""
+    from .catalog import analyze_config_fallbacks
+
+    advisories = analyze_config_fallbacks(cfg.as_dict(), calibration_settings(cfg))
+    for adv in advisories:
+        log(f"fallback: {adv['message']}", quiet)
+    return advisories
+
+
 def progress(done: int, total: int, layer: str) -> None:
     print(f"PROGRESS {json.dumps({'i': done, 'n': total, 'layer': layer})}", flush=True)
 

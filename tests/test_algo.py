@@ -353,3 +353,55 @@ def test_actorder_group_size_matches_on_the_fly_fit_group_formats():
     assert get_type("w6a8_int8").actorder_group_size(QuantContext()) == 16
     for name in ("mxfp8", "int8_tensorwise", "float8_e4m3fn", "float8_e5m2", "convrot_w4a4"):
         assert get_type(name).actorder_group_size(QuantContext()) is None, name
+
+
+def test_runtime_fallback_logging_and_summary(capsys):
+    """Runtime fallbacks log immediately (rate-limited) and produce a summary line."""
+    from ditquant.ptq.algo.base import (
+        report_runtime_fallback,
+        reset_runtime_fallbacks,
+        runtime_fallback_summary,
+    )
+    from ditquant.ptq.algo.gptaq import asymmetric_target_shift
+    from ditquant.ptq.algo.ldlq import LDLQ
+
+    reset_runtime_fallbacks(quiet=False)
+    assert runtime_fallback_summary() is None
+
+    # 1. Zero Hessian -> identity fallback + group shape mismatch fallback
+    w = torch.randn(8, 24)
+    H_zero = torch.zeros(24, 24)
+    alg = LDLQ(actorder="group", actorder_group=16)
+    alg.layer = "blocks.0.mlp"
+    alg.prepare(w, H_zero)
+
+    # 2. GPTAQ non-finite shift -> FP64 retry -> unshifted fallback
+    U = torch.eye(8)
+    d_inf = torch.full((8, 8), float("inf"))
+    shifted, capped = asymmetric_target_shift(
+        torch.randn(4, 8), U, d_inf, alpha=0.25, layer="blocks.1.attn"
+    )
+    assert shifted.shape == (4, 8) and not capped
+
+    # 3. Rate limiting suppresses per-layer messages after 3 repeats
+    for i in range(5):
+        report_runtime_fallback("demo_fb", "retrying slow path", layer=f"L{i}")
+
+    out = capsys.readouterr().out
+    assert "fallback: blocks.0.mlp: in_features=24 not divisible by group=16" in out
+    assert "fallback: blocks.0.mlp: zero Hessian diagonal -> fallback: identity factor" in out
+    assert "fallback: blocks.1.attn: FP32 asymmetric shift non-finite -> fallback: FP64 retry" in out
+    assert "fallback: blocks.1.attn: FP64 asymmetric shift non-finite -> fallback: unshifted GPTQ target" in out
+    assert "suppressing further per-layer messages" in out
+    assert "L4: retrying slow path" not in out
+
+    summary = runtime_fallback_summary()
+    assert summary is not None
+    assert "zero_hessian=1" in summary
+    assert "actorder_group_shape=1" in summary
+    assert "gptaq_shift_fp64=1" in summary
+    assert "gptaq_shift_skipped=1" in summary
+    assert "demo_fb=5" in summary
+
+    reset_runtime_fallbacks(quiet=False)
+    assert runtime_fallback_summary() is None

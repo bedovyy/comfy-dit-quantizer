@@ -265,7 +265,10 @@ function commitCfgGuiChange({ rerenderGui = false } = {}) {
   state.cfgDumpPending = true;
   $("cfgDirtyHint").textContent = "• unsaved";
   if (rerenderGui) renderConfigGui();
-  else renderLayerTree();
+  else {
+    renderConfigFallbacks(effectiveQuantizeState());
+    renderLayerTree();
+  }
   clearTimeout(dumpTimer);
   dumpTimer = setTimeout(() => { flushConfigDump(); }, 80);
 }
@@ -341,6 +344,11 @@ export function renderConfigBadges() {
   if (info.has_drop) pills.push(`<span class="pill warn">drop</span>`);
   if (info.has_clip) pills.push(`<span class="pill">clip: ${esc(info.clip.path)}</span>`);
   else if (info.needs_comfyui) pills.push(`<span class="pill warn">no calibration.clip</span>`);
+  const fbs = Array.isArray(info.fallbacks) ? info.fallbacks : [];
+  if (fbs.length) {
+    const tip = fbs.map((f) => f.message || f.fallback || "").filter(Boolean).join("\n");
+    pills.push(`<span class="pill warn" title="${esc(tip)}">⚠ ${fbs.length} fallback${fbs.length === 1 ? "" : "s"}</span>`);
+  }
   box.innerHTML = pills.join("");
 }
 
@@ -380,6 +388,371 @@ export function effectiveQuantizeState() {
     : 0;
 
   return { raw, info, effCal, effAlgo, effScale, isPtq, isGptaq, usesAwq, usesInScale, needsCal, effMode, hasClip, effPromptCount };
+}
+
+function _policyCap(policy) {
+  const caps = (state.schema && state.schema.format_capabilities) || {};
+  return caps[policy] || null;
+}
+
+function _optInt(opts, key, defVal) {
+  const raw = opts && opts[key];
+  if (raw === undefined || raw === null || raw === "") return defVal;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : defVal;
+}
+
+function policyFitGroupSize(policy, opts) {
+  const cap = _policyCap(policy);
+  const spec = cap && cap.fit_group;
+  if (!spec || typeof spec !== "object") return null;
+  const o = opts || {};
+  if (typeof spec.when === "string") {
+    const active = Object.prototype.hasOwnProperty.call(o, spec.when)
+      ? Boolean(o[spec.when])
+      : Boolean(spec.when_default ?? true);
+    return active ? Number(spec.size) : null;
+  }
+  if (typeof spec.opt === "string") return _optInt(o, spec.opt, Number(spec.default));
+  return null;
+}
+
+function policySupportsRefit(policy, opts) {
+  const cap = _policyCap(policy);
+  if (!cap) return false;
+  const spec = cap.refit_channel;
+  if (typeof spec === "boolean") return spec;
+  if (spec && typeof spec === "object" && typeof spec.when === "string") {
+    const o = opts || {};
+    return Object.prototype.hasOwnProperty.call(o, spec.when)
+      ? Boolean(o[spec.when])
+      : Boolean(spec.when_default ?? true);
+  }
+  return false;
+}
+
+function policyBlockLimit(policy, opts) {
+  const cap = _policyCap(policy);
+  if (!cap) return null;
+  const spec = cap.block_limit;
+  if (typeof spec === "number") return spec;
+  if (spec && typeof spec === "object" && typeof spec.opt === "string") {
+    return _optInt(opts || {}, spec.opt, Number(spec.default));
+  }
+  return null;
+}
+
+function uniqueOrdered(arr) {
+  return [...new Set(arr)];
+}
+
+export function computeConfigFallbacks(s) {
+  const raw = s.raw || {};
+  const special = new Set((state.schema && state.schema.special_policies) || ["keep", "drop", "error"]);
+  const rules = Array.isArray(raw.rules) ? raw.rules : [];
+  const entries = [];
+  rules.forEach((r, idx) => {
+    if (!r || typeof r !== "object") return;
+    const pol = String(r.policy || "");
+    if (!pol || special.has(pol) || !_policyCap(pol)) return;
+    entries.push({
+      idx,
+      policy: pol,
+      algorithm: String(r.algorithm || s.effAlgo || "rtn"),
+      options: (r.options && typeof r.options === "object") ? r.options : {},
+    });
+  });
+  const defPol = String(raw.default || "keep");
+  if (!special.has(defPol) && _policyCap(defPol)) {
+    entries.push({ idx: null, policy: defPol, algorithm: String(s.effAlgo || "rtn"), options: {} });
+  }
+
+  const ptqEntries = entries.filter((e) => e.algorithm !== "rtn");
+  const rtnEntries = entries.filter((e) => e.algorithm === "rtn");
+  const fitGroupPolicies = uniqueOrdered(ptqEntries.filter((e) => policyFitGroupSize(e.policy, e.options) !== null).map((e) => e.policy));
+  const noFitGroupPolicies = uniqueOrdered(ptqEntries.filter((e) => policyFitGroupSize(e.policy, e.options) === null).map((e) => e.policy));
+  const refitSupportedPolicies = uniqueOrdered(ptqEntries.filter((e) => policySupportsRefit(e.policy, e.options)).map((e) => e.policy));
+  const refitUnsupportedPolicies = uniqueOrdered(ptqEntries.filter((e) => !policySupportsRefit(e.policy, e.options)).map((e) => e.policy));
+
+  const advisories = [];
+  const ignoredGs = entries
+    .filter((e) => e.policy === "int8_tensorwise" && e.idx !== null && e.options.convrot === false && Object.prototype.hasOwnProperty.call(e.options, "convrot_groupsize"))
+    .map((e) => e.idx);
+  if (ignoredGs.length) {
+    advisories.push({
+      code: "convrot_groupsize_ignored",
+      field: "rule_opt",
+      rule_indices: ignoredGs,
+      scope: ignoredGs.length === entries.length ? "all" : "partial",
+      fallback: "ignored (convrot: false)",
+      policies: ["int8_tensorwise"],
+      message: `rule ${ignoredGs.map((i) => `#${i + 1}`).join(", ")} (int8_tensorwise): convrot_groupsize is ignored while convrot=false`,
+    });
+  }
+
+  const cal = s.effCal || {};
+  if (Boolean(cal.rtn_frozen) && !rtnEntries.length && ptqEntries.length) {
+    advisories.push({
+      code: "rtn_frozen_ignored",
+      field: "rtn_frozen",
+      scope: "all",
+      fallback: "ignored (non-RTN)",
+      policies: uniqueOrdered(ptqEntries.map((e) => e.policy)),
+      message: "ptq.rtn_frozen=true only applies to algorithm=rtn (ignored for PTQ rules)",
+    });
+  }
+
+  if (ptqEntries.length) {
+    const ao = cal.actorder === "group" ? "group" : Boolean(cal.actorder);
+    if (ao === "group" && noFitGroupPolicies.length) {
+      advisories.push({
+        code: "actorder_group_fallback",
+        field: "actorder",
+        scope: fitGroupPolicies.length ? "partial" : "all",
+        fallback: fitGroupPolicies.length ? "partial fallback: true" : "fallback: true",
+        policies: noFitGroupPolicies,
+        message: fitGroupPolicies.length
+          ? `ptq.actorder='group' -> group-preserving on ${fitGroupPolicies.join(", ")}; fallback: true (global) on ${noFitGroupPolicies.join(", ")}`
+          : `ptq.actorder='group' -> fallback: true (global) on ${noFitGroupPolicies.join(", ")} (no active on-the-fly fit_group)`,
+      });
+    } else if (ao === true && fitGroupPolicies.length) {
+      advisories.push({
+        code: "actorder_disables_fit_group",
+        field: "actorder",
+        scope: noFitGroupPolicies.length ? "partial" : "all",
+        fallback: "fit_group: off",
+        policies: fitGroupPolicies,
+        message: `ptq.actorder=true disables on-the-fly fit_group on ${fitGroupPolicies.join(", ")} (use actorder: 'group' to keep fit_group active)`,
+      });
+    }
+
+    const refit = cal.refit_channel;
+    if (refit && refit !== "false") {
+      const refitLbl = refit === true ? "ls" : String(refit);
+      if (refitUnsupportedPolicies.length) {
+        advisories.push({
+          code: "refit_channel_unsupported",
+          field: "refit_channel",
+          scope: refitSupportedPolicies.length ? "partial" : "all",
+          fallback: refitSupportedPolicies.length ? "partial fallback: off" : "fallback: off",
+          policies: refitUnsupportedPolicies,
+          message: refitSupportedPolicies.length
+            ? `ptq.refit_channel=${refitLbl} -> applied on ${refitSupportedPolicies.join(", ")}; fallback: off on ${refitUnsupportedPolicies.join(", ")}`
+            : `ptq.refit_channel=${refitLbl} -> fallback: off (ignored on ${refitUnsupportedPolicies.join(", ")}: no per-channel scale)`,
+        });
+      }
+    }
+
+    const block = Number.parseInt(cal.block ?? 128, 10) || 128;
+    const carry = Boolean(cal.carry ?? true);
+    const ldlqEntries = ptqEntries.filter((e) => e.algorithm === "ldlq");
+    const gptqEntries = ptqEntries.filter((e) => e.algorithm === "gptq" || e.algorithm === "gptaq");
+
+    if (!carry && ldlqEntries.length) {
+      advisories.push({
+        code: "carry_ignored_ldlq",
+        field: "carry",
+        scope: gptqEntries.length ? "partial" : "all",
+        fallback: "fallback: carry=true (ldlq)",
+        policies: uniqueOrdered(ldlqEntries.map((e) => e.policy)),
+        message: "ptq.carry=false is ignored by ldlq (LDLQ always propagates error globally)",
+      });
+    }
+    if (!carry && gptqEntries.length) {
+      const capped = [];
+      for (const e of gptqEntries) {
+        const lim = policyBlockLimit(e.policy, e.options);
+        if (lim !== null && block > lim) capped.push([e.policy, lim]);
+      }
+      if (capped.length) {
+        const capPols = uniqueOrdered(capped.map(([p]) => p));
+        const minLim = Math.min(...capped.map(([, l]) => l));
+        const limsStr = [...new Set(capped.map(([, l]) => l))].sort((a, b) => a - b).join("/");
+        advisories.push({
+          code: "block_capped",
+          field: "block",
+          scope: capped.length === gptqEntries.length ? "all" : "partial",
+          fallback: `fallback: block=${minLim}`,
+          policies: capPols,
+          message: `ptq.block=${block} -> capped to ${limsStr} on ${capPols.join(", ")} (carry=false stays inside one scale group)`,
+        });
+      }
+    }
+
+    const tritonPols = [];
+    let tritonReason = "";
+    for (const e of ptqEntries) {
+      const fg = ao === true ? null : policyFitGroupSize(e.policy, e.options);
+      if (fg !== null) {
+        if (fg > 128) {
+          tritonPols.push(e.policy);
+          if (!tritonReason) tritonReason = `group_size=${fg} > 128`;
+        }
+      } else {
+        const lim = policyBlockLimit(e.policy, e.options);
+        const effB = (!carry && (e.algorithm === "gptq" || e.algorithm === "gptaq") && lim !== null)
+          ? Math.min(block, lim) : block;
+        if (effB > 128) {
+          tritonPols.push(e.policy);
+          if (!tritonReason) tritonReason = `ptq.block=${effB} > 128`;
+        }
+      }
+    }
+    if (tritonPols.length) {
+      const uPols = uniqueOrdered(tritonPols);
+      advisories.push({
+        code: "block_triton_fallback",
+        field: "block",
+        scope: uPols.length === ptqEntries.length ? "all" : "partial",
+        fallback: "fallback: PyTorch loop",
+        policies: uPols,
+        message: `${tritonReason} exceeds fused Triton kernel limit (<=128) on ${uPols.join(", ")} -> fallback: PyTorch column loop (slower)`,
+      });
+    }
+
+    const gptaqEntries = ptqEntries.filter((e) => e.algorithm === "gptaq");
+    if (gptaqEntries.length) {
+      const alpha = cal.alpha === undefined || cal.alpha === null || cal.alpha === "" ? 0.25 : Number(cal.alpha);
+      if (Number.isFinite(alpha) && alpha === 0) {
+        advisories.push({
+          code: "gptaq_alpha_zero",
+          field: "gptaq",
+          scope: gptaqEntries.length === ptqEntries.length ? "all" : "partial",
+          fallback: "fallback: gptq",
+          policies: uniqueOrdered(gptaqEntries.map((e) => e.policy)),
+          message: "gptaq.alpha=0.0 skips asymmetric target shift -> fallback: plain GPTQ",
+        });
+      }
+    }
+  }
+
+  return {
+    ptqEntries,
+    fitGroupPolicies,
+    noFitGroupPolicies,
+    refitSupportedPolicies,
+    refitUnsupportedPolicies,
+    advisories,
+  };
+}
+
+function renderConfigFallbacks(s) {
+  const fb = computeConfigFallbacks(s);
+  const auto = $("calibAuto") ? $("calibAuto").checked : true;
+  const aoSel = $("cfgActorder");
+  const aoFb = $("cfgActorderFb");
+  const refSel = $("cfgRefit");
+  const refFb = $("cfgRefitFb");
+  const blkEl = $("cfgBlock");
+  const blkFb = $("cfgBlockCarryFb");
+  const gptaqFb = $("cfgGptaqFb");
+  const banner = $("qCfgFallbackBox");
+
+  if (aoSel) aoSel.classList.remove("field-has-fb");
+  if (refSel) refSel.classList.remove("field-has-fb");
+  if (blkEl) blkEl.classList.remove("field-has-fb");
+
+  if (s.needsCal && s.isPtq && aoSel && aoFb) {
+    const aoVal = aoSel.value;
+    const optGroup = [...aoSel.options].find((o) => o.value === "group");
+    if (optGroup) {
+      if (fb.ptqEntries.length && !fb.fitGroupPolicies.length) {
+        optGroup.textContent = "group (fallback: true)";
+        optGroup.disabled = aoVal !== "group";
+      } else if (fb.fitGroupPolicies.length && fb.noFitGroupPolicies.length) {
+        optGroup.textContent = "group (fit + fallback: true)";
+        optGroup.disabled = false;
+      } else {
+        optGroup.textContent = "group (group-preserving + fit)";
+        optGroup.disabled = false;
+      }
+    }
+    const aoAdv = fb.advisories.find((a) => a.field === "actorder");
+    if (aoAdv) {
+      aoFb.textContent = aoAdv.code === "actorder_group_fallback"
+        ? `${aoAdv.fallback} (${aoAdv.policies.join(", ")})`
+        : `${aoAdv.fallback} (${aoAdv.policies.join(", ")} · use group)`;
+      aoFb.title = aoAdv.message;
+      aoFb.className = "field-fb";
+      aoSel.classList.add("field-has-fb");
+    } else {
+      aoFb.className = "field-fb hidden";
+      aoFb.textContent = "";
+    }
+  } else if (aoFb) {
+    aoFb.className = "field-fb hidden";
+  }
+
+  if (s.needsCal && s.isPtq && refSel && refFb) {
+    const refVal = refSel.value;
+    const noRefitSupport = fb.ptqEntries.length > 0 && fb.refitSupportedPolicies.length === 0;
+    const optOff = [...refSel.options].find((o) => o.value === "false");
+    if (optOff) {
+      optOff.textContent = noRefitSupport ? "off (unsupported · fallback: off)" : "off";
+    }
+    const refAdv = fb.advisories.find((a) => a.field === "refit_channel");
+    if (noRefitSupport && refVal === "false") {
+      refSel.disabled = true;
+      refFb.textContent = `fallback: off (${fb.refitUnsupportedPolicies.join(", ")})`;
+      refFb.title = `refit_channel requires per-channel scale (not supported on ${fb.refitUnsupportedPolicies.join(", ")})`;
+      refFb.className = "field-fb muted";
+    } else {
+      refSel.disabled = auto;
+      if (refAdv) {
+        refFb.textContent = `${refAdv.fallback} (${refAdv.policies.join(", ")})`;
+        refFb.title = refAdv.message;
+        refFb.className = "field-fb";
+        refSel.classList.add("field-has-fb");
+      } else {
+        refFb.className = "field-fb hidden";
+        refFb.textContent = "";
+      }
+    }
+  } else if (refFb) {
+    refFb.className = "field-fb hidden";
+  }
+
+  if (s.needsCal && s.isPtq && blkFb) {
+    const blkAdvs = fb.advisories.filter((a) => a.field === "block" || a.field === "carry");
+    if (blkAdvs.length) {
+      blkFb.textContent = blkAdvs.map((a) => a.fallback).join(" · ");
+      blkFb.title = blkAdvs.map((a) => a.message).join("\n");
+      blkFb.className = "field-fb";
+      if (blkEl && blkAdvs.some((a) => a.field === "block")) blkEl.classList.add("field-has-fb");
+    } else {
+      blkFb.className = "field-fb hidden";
+      blkFb.textContent = "";
+    }
+  } else if (blkFb) {
+    blkFb.className = "field-fb hidden";
+  }
+
+  if (s.needsCal && s.isGptaq && gptaqFb) {
+    const gAdv = fb.advisories.find((a) => a.field === "gptaq");
+    if (gAdv) {
+      gptaqFb.textContent = `${gAdv.fallback} (alpha=0 skips shift)`;
+      gptaqFb.title = gAdv.message;
+      gptaqFb.className = "field-fb";
+    } else {
+      gptaqFb.className = "field-fb hidden";
+      gptaqFb.textContent = "";
+    }
+  } else if (gptaqFb) {
+    gptaqFb.className = "field-fb hidden";
+  }
+
+  if (banner) {
+    if (fb.advisories.length) {
+      banner.classList.remove("hidden");
+      banner.innerHTML =
+        `<div class="fb-head">⚠ Active fallbacks (${fb.advisories.length})</div>` +
+        `<ul>` + fb.advisories.map((a) => `<li>${esc(a.message)}</li>`).join("") + `</ul>`;
+    } else {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+    }
+  }
+  return fb;
 }
 
 export function renderConfigGui() {
@@ -439,6 +812,7 @@ export function renderConfigGui() {
       const optsObj = (r.options && typeof r.options === "object") ? r.options : {};
       let optsHtml = "";
       if (specs.length) {
+        const convrotOff = pol === "int8_tensorwise" && optsObj.convrot === false;
         optsHtml = `<div class="rule-opts"><span class="hint">options:</span>` + specs.map((sp) => {
           const cur = optsObj[sp.key];
           if (sp.type === "bool") {
@@ -453,7 +827,11 @@ export function renderConfigGui() {
               presets.map(([v, lbl]) => `<option value="${esc(v)}"${v === selVal ? " selected" : ""}>${esc(lbl)}</option>`).join("") +
               `</select></label>`;
           }
-          return `<label>${esc(sp.key)} <input type="number" min="1" data-ropt="${esc(sp.key)}" data-rtype="int" value="${cur ?? ""}" placeholder="${esc(sp.default)}"></label>`;
+          const isIgnoredGs = convrotOff && sp.key === "convrot_groupsize";
+          const disAttr = isIgnoredGs ? " disabled" : "";
+          const clsAttr = isIgnoredGs ? ` class="opt-disabled" title="Ignored when convrot is false"` : "";
+          const fbTag = isIgnoredGs ? ` <span class="opt-fb">fallback: off</span>` : "";
+          return `<label${clsAttr}>${esc(sp.key)} <input type="number" min="1" data-ropt="${esc(sp.key)}" data-rtype="int" value="${cur ?? ""}" placeholder="${esc(sp.default)}"${disAttr}>${fbTag}</label>`;
         }).join("") + `</div>`;
       }
 
@@ -526,7 +904,9 @@ export function renderConfigGui() {
             else r.options[key] = parseInt(v, 10);
           }
           if (!Object.keys(r.options).length) delete r.options;
-          commitCfgGuiChange({ rerenderGui: key === "awq" || key === "input_scale" });
+          commitCfgGuiChange({
+            rerenderGui: ["awq", "input_scale", "convrot", "per_channel", "scale_sweep", "group_size"].includes(key),
+          });
         });
       });
       card.querySelectorAll("[data-rmove]").forEach((btn) => {
@@ -603,10 +983,13 @@ export function renderConfigGui() {
     $("cfgGlobalFields").classList.toggle("hidden", s.effMode !== "global");
     $("cfgSeqFields").classList.toggle("hidden", s.effMode !== "sequential");
     $("cfgPtqFields").classList.toggle("hidden", !s.isPtq);
-    $("cfgBlockCarryWrap").classList.toggle("hidden", s.effAlgo === "ldlq");
+    const hasBlockAlgo = s.effAlgo === "gptq" || s.effAlgo === "gptaq"
+      || rules.some((r) => r && (r.algorithm === "gptq" || r.algorithm === "gptaq"));
+    $("cfgBlockCarryWrap").classList.toggle("hidden", !hasBlockAlgo);
     $("cfgGptaqFields").classList.toggle("hidden", !s.isGptaq);
     $("cfgAwqFields").classList.toggle("hidden", !s.usesAwq);
   }
+  renderConfigFallbacks(s);
   renderLayerTree();
 }
 
@@ -704,7 +1087,10 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
         setSub("ptq", "damp", damp ? parseFloat(damp) : defs.damp, defs.damp ?? 0.01);
         const refit = $("cfgRefit").value;
         setSub("ptq", "refit_channel", refit === "false" ? false : refit, false);
-        if (raw.algorithm !== "ldlq") {
+        const rulesArr = Array.isArray(raw.rules) ? raw.rules : [];
+        const hasBlockAlgo = raw.algorithm === "gptq" || raw.algorithm === "gptaq"
+          || rulesArr.some((r) => r && (r.algorithm === "gptq" || r.algorithm === "gptaq"));
+        if (hasBlockAlgo) {
           const blk = $("cfgBlock").value.trim();
           setSub("ptq", "block", blk ? parseInt(blk, 10) : defs.block, defs.block ?? 128);
           setSub("ptq", "carry", $("cfgCarry").checked, Boolean(defs.carry ?? true));
@@ -838,6 +1224,23 @@ export function runQuantizePreflight(s, selectedSrcs) {
     }
     if (!s.hasClip) {
       warns.push("Config has no calibration.clip — select a CLIP in Config Editor if this model uses one.");
+    }
+  }
+
+  const fb = computeConfigFallbacks(s);
+  for (const adv of fb.advisories) {
+    warns.push(`fallback: ${adv.message}`);
+  }
+  if (s.isPtq && !(s.effCal.carry ?? true) && s.effCal.actorder) {
+    const aoGroup = s.effCal.actorder === "group";
+    const badCarry = uniqueOrdered(
+      fb.ptqEntries
+        .filter((e) => (e.algorithm === "gptq" || e.algorithm === "gptaq"))
+        .filter((e) => policyBlockLimit(e.policy, e.options) !== null && !(aoGroup && policyFitGroupSize(e.policy, e.options) !== null))
+        .map((e) => e.policy)
+    );
+    if (badCarry.length) {
+      errs.push(`actorder with carry: false is not supported on ${badCarry.join(", ")} (set carry: true or actorder: false).`);
     }
   }
 
@@ -1147,6 +1550,13 @@ async function handleValidate() {
         html += `<div class="muted-sm mt-sm">${est.notes.map((n) => "• " + esc(n)).join("<br>")}</div>`;
       }
     }
+    if (Array.isArray(res.fallbacks) && res.fallbacks.length) {
+      for (const fbItem of res.fallbacks) {
+        const msg = fbItem.message || String(fbItem);
+        html += `<div class="pill warn mt-sm">⚠ fallback: ${esc(msg)}</div>`;
+        appendLog("quantize", `fallback: ${msg}`, "warn");
+      }
+    }
     if (res.errors && res.errors.length) {
       html += `<ul class="modal-err-list mt-sm">${res.errors.map((e) => `<li>${esc(e)}</li>`).join("")}</ul>`;
       showErrorModal({ title: "CLI Validation Failed", code: res.exit_code, errors: res.errors });
@@ -1345,11 +1755,11 @@ export function initQuantize({ onHandoffToCompare }) {
   $("openHessiansBtn").addEventListener("click", openHessianModal);
   $("cfgClipRecipeTip").addEventListener("click", () => $("cfgRecipeBox").classList.toggle("hidden"));
 
-  for (const id of ["cfgAlgorithm", "cfgScale", "cfgCalMode"]) {
+  for (const id of ["cfgAlgorithm", "cfgScale", "cfgCalMode", "cfgDefault"]) {
     $(id).addEventListener("change", () => applyCfgGuiToObj({ rerenderGui: true }));
   }
   for (const id of [
-    "cfgDefault", "cfgDowncast", "cfgContainer", "cfgScope", "cfgRegex",
+    "cfgDowncast", "cfgContainer", "cfgScope", "cfgRegex",
     "cfgClipPath", "cfgClipType", "cfgVaePath", "cfgComputeDtype",
     "cfgHessianDir", "cfgHessianDtype", "cfgGroups", "cfgPerBlock",
     "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",

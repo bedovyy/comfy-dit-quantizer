@@ -287,6 +287,7 @@ def catalog_names(repo_root: Path) -> dict[str, Any] | None:
         from ditquant.catalog import (
             ALGORITHMS,
             DTYPES,
+            FORMAT_CAPABILITIES,
             FORMAT_OPTION_SPECS,
             FORMAT_SHAPE_RULES,
             POLICIES,
@@ -300,6 +301,7 @@ def catalog_names(repo_root: Path) -> dict[str, Any] | None:
             "dtypes": list(DTYPES),
             "format_options": {k: list(v) for k, v in FORMAT_OPTION_SPECS.items()},
             "format_shape_rules": {k: dict(v) for k, v in FORMAT_SHAPE_RULES.items()},
+            "format_capabilities": {k: dict(v) for k, v in FORMAT_CAPABILITIES.items()},
         }
     except Exception:
         return None
@@ -487,6 +489,7 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
     }
     fmt_opts_map = cat.get("format_options") or {}
     fmt_shape_map = cat.get("format_shape_rules") or {}
+    fmt_cap_map = cat.get("format_capabilities") or {}
     cat_public = {k: cat[k] for k in ("policies", "algorithms", "scales", "dtypes")}
     lits = _read_config_literals(repo_root)
     cal_defaults = dict(_FALLBACK_CAL_DEFAULTS)
@@ -511,6 +514,7 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
         "special_policies": list(lits.get("SPECIAL_POLICIES") or ("keep", "drop", "error")),
         "format_options": {p: list(fmt_opts_map.get(p, [])) for p in cat_public.get("policies", [])},
         "format_shape_rules": {p: dict(fmt_shape_map.get(p, {})) for p in cat_public.get("policies", [])},
+        "format_capabilities": {p: dict(fmt_cap_map.get(p, {})) for p in cat_public.get("policies", [])},
         "clip_types": clip_types,
         "clip_recipes": clip_recipes,
         "calibrated_algorithms": [a for a in algos if a != "rtn"],

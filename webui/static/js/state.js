@@ -372,7 +372,7 @@ export function appendLog(kind, text, cls = "") {
   let lineCls = cls;
   if (!lineCls) {
     if (/^(error:|traceback|.*Error:)/i.test(text)) lineCls = "err";
-    else if (/^(warning:|note:)/i.test(text)) lineCls = "warn";
+    else if (/^\s*(warning:|note:|fallbacks?:)/i.test(text)) lineCls = "warn";
   }
   div.className = "ln " + lineCls;
   div.textContent = text;
