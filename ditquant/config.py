@@ -495,6 +495,8 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
         raise ConfigError(
             f"algorithm: {base.algorithm!r} unknown (known: rtn, {', '.join(algorithm_names())})"
         )
+    if default not in SPECIAL_POLICIES:
+        get_type(default).check(base.context(Rule(("",), default)))
 
     rules = raw.get("rules") or []
     if not isinstance(rules, list):

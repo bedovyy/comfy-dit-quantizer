@@ -6,7 +6,7 @@
 import { api } from "../api.js";
 import {
   $, appendLog, esc, fillGroupedAssetSelect, fillNamedFileSelect, fillSelectOptions,
-  hooks, isUserAsset, renderPreflight, state, stripUserPrefix,
+  hooks, isUserAsset, renderPreflight, renderTimeEstBox, state, stripUserPrefix,
 } from "./state.js";
 import { confirmUnsavedAction, showErrorModal } from "./modals.js";
 import { handleCancel, runCompareJob } from "./jobs.js";
@@ -531,24 +531,36 @@ export async function refreshCompareModelHints() {
   } catch (_) {}
 }
 
-export function handoffFromQuantize() {
-  if (!state.qLastBuild || !(state.env && state.env.comfyui)) return;
+export function handoffFromQuantize(build = null) {
+  const info = (build && typeof build === "object") ? build : state.qLastBuild;
+  if (!info || !(state.env && state.env.comfyui)) return;
   hooks.showView("compare");
-  if (state.qLastBuild.src && [...$("cmpRef").options].some((o) => o.value === state.qLastBuild.src)) {
-    $("cmpRef").value = state.qLastBuild.src;
+  if (info.src) {
+    const sel = $("cmpRef");
+    if (![...sel.options].some((o) => o.value === info.src)) {
+      const m = (state.models || []).find((x) => x.path === info.src);
+      const o = document.createElement("option");
+      o.value = info.src;
+      o.textContent = m ? m.name : String(info.src).split(/[\\/]/).pop();
+      o.title = info.src;
+      sel.appendChild(o);
+    }
+    sel.value = info.src;
   }
-  if (state.qLastBuild.dstPath) {
-    state.cmpCandidates = [state.qLastBuild.dstPath];
+  if (info.dstPath) {
+    state.cmpCandidates = [info.dstPath];
   }
-  const cal = (state.cfgObj && state.cfgObj.calibration) || {};
-  if (cal.clip && cal.clip.path) {
-    fillNamedFileSelect($("cmpClipPath"), state.clips, cal.clip.path, "(from spec / metadata)");
-  }
-  if (cal.clip && cal.clip.type) {
-    fillNamedFileSelect($("cmpClipType"), (state.schema && state.schema.clip_types) || [], cal.clip.type, "(auto / from metadata)");
-  }
-  if (cal.vae && cal.vae.path) {
-    fillNamedFileSelect($("cmpVaePath"), state.vaes, cal.vae.path, "(from spec / metadata)");
+  if (!build) {
+    const cal = (state.cfgObj && state.cfgObj.calibration) || {};
+    if (cal.clip && cal.clip.path) {
+      fillNamedFileSelect($("cmpClipPath"), state.clips, cal.clip.path, "(from spec / metadata)");
+    }
+    if (cal.clip && cal.clip.type) {
+      fillNamedFileSelect($("cmpClipType"), (state.schema && state.schema.clip_types) || [], cal.clip.type, "(auto / from metadata)");
+    }
+    if (cal.vae && cal.vae.path) {
+      fillNamedFileSelect($("cmpVaePath"), state.vaes, cal.vae.path, "(from spec / metadata)");
+    }
   }
   saveRuntimeSelection();
   renderCompareModelControls();
@@ -777,10 +789,22 @@ function scheduleComparePreview() {
   cmpPreviewTimer = setTimeout(async () => {
     const seq = ++cmpPreviewSeq;
     try {
-      const res = await api.previewCompare(comparePayload());
-      if (seq === cmpPreviewSeq) $("cmpCmdPreview").textContent = (res.argv || []).join(" ");
+      const payload = comparePayload();
+      if (state.sampleDirty && $("cmpSampleText").value) {
+        payload.sample_text = $("cmpSampleText").value;
+      }
+      const res = await api.previewCompare(payload);
+      if (seq === cmpPreviewSeq) {
+        $("cmpCmdPreview").textContent = (res.argv || []).join(" ");
+        state.cmpTimeEst = res.timing || null;
+        renderTimeEstBox($("cmpTimeEstBox"), state.cmpTimeEst);
+      }
     } catch (err) {
-      if (seq === cmpPreviewSeq) $("cmpCmdPreview").textContent = "(preview unavailable: " + err.message + ")";
+      if (seq === cmpPreviewSeq) {
+        $("cmpCmdPreview").textContent = "(preview unavailable: " + err.message + ")";
+        state.cmpTimeEst = null;
+        renderTimeEstBox($("cmpTimeEstBox"), null);
+      }
     }
   }, 100);
 }

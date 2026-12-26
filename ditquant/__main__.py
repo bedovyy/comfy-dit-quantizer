@@ -14,17 +14,18 @@ from . import __version__
 # (module, attr, pass_argv, needs_cuda_env, summary)
 _COMMANDS: dict[str, tuple[str, str, bool, bool, str]] = {
     "quantize": ("ditquant.cli", "main", True, True, "Quantize a ComfyUI diffusion model"),
-    "webui": ("webui.server", "main", False, False, "Launch the local Studio WebUI server"),
+    "webui": ("webui.server", "main", True, False, "Launch the local Studio WebUI server"),
     "compare": ("tools.compare_latents", "main", True, True, "Compare latent & pixel quality across checkpoints"),
     "compare-weights": ("tools.compare_weights", "main", True, True, "Compare weight-space SQNR / Hessian error"),
     "inspect-models": ("tools.inspect_models", "main", True, False, "Inspect & compare checkpoint quantization metadata (zero-torch)"),
+    "patch": ("tools.patch_checkpoint", "main", True, False, "Inspect modifiability & patch safetensors checkpoints without re-quantizing"),
     "compare-images": ("tools.compare_images", "main", True, True, "Compare already-rendered PNG directories"),
     "contact-sheet": ("tools.contact_sheet", "main", True, False, "Build side-by-side contact sheets from a compare run"),
     "inspect-bundle": ("tools.inspect_bundle", "main", True, False, "Inspect a saved Hessian calibration bundle"),
-    "fetch-captions": ("tools.fetch_captions", "main", False, False, "Fetch Danbooru tag calibration/eval prompt sets"),
+    "fetch-captions": ("tools.fetch_captions", "main", True, False, "Fetch Danbooru tag calibration/eval prompt sets"),
     "check-load": ("tools.check_comfy_load", "main", True, True, "Verify ComfyUI can load a quantized checkpoint"),
     "time-inference": ("tools.time_inference", "main", True, True, "Benchmark end-to-end denoising throughput"),
-    "profile": ("tools.profile_quantize", "main", False, True, "Profile quantization kernels on synthetic layers"),
+    "profile": ("tools.profile_quantize", "main", True, True, "Profile quantization kernels on synthetic layers"),
 }
 
 _ALIASES: dict[str, str] = {

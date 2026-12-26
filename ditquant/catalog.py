@@ -77,3 +77,92 @@ FORMAT_OPTION_SPECS: dict[str, list[dict[str, object]]] = {
     ],
     "mxfp8": [],
 }
+
+#: Per-policy kernel input-dimension (`k = in_features`) alignment rules.
+#: Single torch-free source of truth shared by `QuantType.supports_shape()`,
+#: WebUI Hessian cache target checks, and the frontend Layer Tree via `/api/schema`.
+FORMAT_SHAPE_RULES: dict[str, dict[str, object]] = {
+    "float8_e4m3fn": {},
+    "float8_e5m2": {},
+    "nvfp4": {},
+    "mxfp8": {"k_div": [32]},
+    "int8_tensorwise": {
+        "k_opt_div": [
+            {"key": "convrot_groupsize", "default": 256, "when": "convrot", "when_default": True},
+        ],
+    },
+    "convrot_w4a4": {
+        "k_opt_div": [{"key": "convrot_groupsize", "default": 256}],
+    },
+    "w3a8_int8": {
+        "k_div": [16],
+        "k_opt_div": [
+            {"key": "group_size", "default": 16},
+            {"key": "convrot_groupsize", "default": 256},
+        ],
+    },
+    "asym_w4a8_int8": {
+        "k_div": [16],
+        "k_opt_div": [
+            {"key": "group_size", "default": 16},
+            {"key": "convrot_groupsize", "default": 256},
+        ],
+    },
+    "w5a8_int8": {
+        "k_div": [16],
+        "k_opt_div": [
+            {"key": "group_size", "default": 16},
+            {"key": "convrot_groupsize", "default": 256},
+        ],
+    },
+    "w6a8_int8": {
+        "k_div": [16],
+        "k_opt_div": [
+            {"key": "group_size", "default": 16},
+            {"key": "convrot_groupsize", "default": 256},
+        ],
+    },
+}
+
+
+def supports_policy_shape(
+    policy: str,
+    shape: tuple[int, ...],
+    opts: dict[str, object] | None = None,
+) -> bool:
+    """Return True when a 2-D weight of *shape* satisfies *policy*'s kernel alignment."""
+    if len(shape) != 2:
+        return False
+    k = int(shape[1])
+    if k <= 0:
+        return False
+    rule = FORMAT_SHAPE_RULES.get(policy)
+    if not rule:
+        return True
+    k_divs = rule.get("k_div")
+    if isinstance(k_divs, (list, tuple)):
+        for d in k_divs:
+            if isinstance(d, int) and d > 0 and k % d != 0:
+                return False
+    o = opts or {}
+    opt_divs = rule.get("k_opt_div")
+    if isinstance(opt_divs, (list, tuple)):
+        for entry in opt_divs:
+            if not isinstance(entry, dict):
+                continue
+            when = entry.get("when")
+            if isinstance(when, str):
+                active = bool(o[when]) if when in o else bool(entry.get("when_default", True))
+                if not active:
+                    continue
+            default_d = int(entry["default"])
+            raw = o.get(str(entry["key"]))
+            try:
+                d = int(raw) if raw not in (None, "") else default_d
+            except (TypeError, ValueError):
+                d = default_d
+            if d <= 0:
+                d = default_d
+            if k % d != 0:
+                return False
+    return True

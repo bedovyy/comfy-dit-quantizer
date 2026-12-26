@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
 import shutil
 import sys
+from pathlib import Path
 from typing import Any
 
 from .env import BridgeConfig, effective_compare_cache_dir, resolve_under
+
 
 def _compare_cache_mod(cfg: BridgeConfig):
     root_str = str(cfg.repo_root)

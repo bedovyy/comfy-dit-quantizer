@@ -55,7 +55,7 @@ def timeit(fn, *, sync=True):
     return time.perf_counter() - t0, out
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sizes", default="2048x2048", help="out x in, e.g. 2048x2048")
     ap.add_argument("--layers", type=int, default=1, help="how many layers to time")
@@ -69,7 +69,7 @@ def main() -> int:
     ap.add_argument("--scale", help="override the config's scale (default amax)")
     ap.add_argument("--block", type=int, help="override the config's block (default 128)")
     ap.add_argument("--policy", help="quant format to time (default int8_tensorwise)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     # Profiling the wrong path is worse than not profiling, so the settings come
     # from the same config the build reads -- including the format and the
@@ -81,7 +81,8 @@ def main() -> int:
     if args.layer and not args.config:
         ap.error("--layer names a layer of --config; give both or neither")
     if args.config:
-        from ditquant.config import calibration_settings, load as load_config
+        from ditquant.config import calibration_settings
+        from ditquant.config import load as load_config
 
         loaded = load_config(args.config)
         cal = calibration_settings(loaded)

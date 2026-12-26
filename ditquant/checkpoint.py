@@ -82,13 +82,16 @@ class Writer:
         qtype: QuantType,
         *,
         extra_tensors: dict[str, torch.Tensor] | None = None,
+        conf_extra: dict | None = None,
     ) -> None:
         for key, tensor in qtype.state_dict(qt, f"{layer}.weight").items():
             self._put(key, tensor)
         if extra_tensors:
             for suffix, tensor in extra_tensors.items():
                 self._put(f"{layer}.{suffix}", tensor)
-        conf = qtype.comfy_conf(qt)
+        conf = dict(qtype.comfy_conf(qt))
+        if conf_extra:
+            conf.update(conf_extra)
         if self.container == "metadata":
             self.layers[self._renamed(layer)] = conf
         else:

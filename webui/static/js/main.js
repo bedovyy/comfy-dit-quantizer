@@ -20,6 +20,7 @@ import {
 } from "./compare.js";
 import { initResults, loadCompareRuns, selectCompareRun } from "./results.js";
 import { initInspector, refreshInspector, renderInspectorModels } from "./inspector.js";
+import { initPatch, openInPatch, refreshPatchBundles, renderPatchModels } from "./patch.js";
 
 // ---------------------------------------------------------------------------
 // Theme (Dark / Light / System radio)
@@ -134,13 +135,14 @@ function initSplitters() {
 // ---------------------------------------------------------------------------
 function showView(name) {
   state.view = name;
-  for (const v of ["quantize", "compare", "results", "inspector"]) {
+  for (const v of ["quantize", "compare", "results", "inspector", "patch"]) {
     const id = "view" + v[0].toUpperCase() + v.slice(1);
     const navId = "nav" + v[0].toUpperCase() + v.slice(1);
     $(id).classList.toggle("active", v === name);
     $(navId).classList.toggle("active", v === name);
   }
   if (name === "inspector") refreshInspector();
+  if (name === "patch") refreshPatchBundles();
   if (name === "results") {
     if (!state.runs.length) {
       loadCompareRuns().then(() => {
@@ -230,6 +232,7 @@ async function refreshHessiansBadge(knownData = null) {
   try {
     const data = knownData || await api.listHessians();
     updateHessianPillText({ count: data.count || 0, total_bytes: data.total_bytes || 0 });
+    hooks.refreshPatchBundles(data);
   } catch (_) {}
 }
 
@@ -302,13 +305,14 @@ function renderEnvStrip(env) {
 
 async function loadModels({ refresh = false } = {}) {
   const cfg = $("config").value;
-  const btns = [$("refreshModels"), $("cmpRefreshModels"), $("insRefreshModels")].filter(Boolean);
+  const btns = [$("refreshModels"), $("cmpRefreshModels"), $("insRefreshModels"), $("patchRefreshModels")].filter(Boolean);
   if (refresh) {
     state.refreshingModels = true;
     btns.forEach((b) => { b.disabled = true; b.textContent = "Refreshing…"; });
     updateQuantizeUI();
     updateCompareUI();
     hooks.updateInspectorUI();
+    hooks.updatePatchUI();
     $("qModelList")?.classList.add("loading-soft");
     $("cmpCandList")?.classList.add("loading-soft");
     $("insCandList")?.classList.add("loading-soft");
@@ -328,6 +332,8 @@ async function loadModels({ refresh = false } = {}) {
     }
     state.cmpCandidates = state.cmpCandidates.filter((p) => state.models.some((m) => m.path === p));
     state.inspector.candidates = state.inspector.candidates.filter((p) => state.models.some((m) => m.path === p));
+    if (state.patch.src && !state.models.some((m) => m.path === state.patch.src)) state.patch.src = "";
+    if (state.patch.donor && !state.models.some((m) => m.path === state.patch.donor)) state.patch.donor = "";
     fillNamedFileSelect($("cmpClipPath"), state.clips, $("cmpClipPath").value, "(from spec / metadata)");
     fillNamedFileSelect($("cmpVaePath"), state.vaes, $("cmpVaePath").value, "(from spec / metadata)");
     restoreSavedCompareRuntime();
@@ -341,9 +347,11 @@ async function loadModels({ refresh = false } = {}) {
     refreshCompareLoaderDetection();
     renderInspectorModels();
     refreshInspector();
+    renderPatchModels();
     updateQuantizeUI();
     updateCompareUI();
     hooks.updateInspectorUI();
+    hooks.updatePatchUI();
   } catch (err) {
     appendLog("quantize", `Failed to list models: ${err.message}`, "err");
   } finally {
@@ -356,6 +364,7 @@ async function loadModels({ refresh = false } = {}) {
       updateQuantizeUI();
       updateCompareUI();
       hooks.updateInspectorUI();
+      hooks.updatePatchUI();
     }
   }
 }
@@ -405,6 +414,9 @@ hooks.refreshHessiansBadge = refreshHessiansBadge;
 hooks.openHessianModal = openHessianModal;
 hooks.refreshCompareCacheBadge = refreshCompareCacheBadge;
 hooks.openCompareCacheModal = openCompareCacheModal;
+hooks.openInPatch = openInPatch;
+hooks.refreshPatchBundles = refreshPatchBundles;
+hooks.handoffToCompare = handoffFromQuantize;
 
 initTheme();
 initSidebar();
@@ -414,9 +426,11 @@ initNav();
 bindConsoleScroll($("console"), "quantize");
 bindConsoleScroll($("cmpConsole"), "compare");
 bindConsoleScroll($("insConsole"), "weight-compare");
+bindConsoleScroll($("patchConsole"), "patch");
 initQuantize({ onHandoffToCompare: handoffFromQuantize });
 initCompare();
 initInspector();
+initPatch();
 initResults();
 
 Promise.all([loadEnv(), loadCompareRuns()]).then(() => reconnectActiveJob());

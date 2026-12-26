@@ -109,7 +109,7 @@ def quantizable(
     if why == "denylist" and not overrides_deny(layer, named):
         return why
     if (
-        why == "not-in-indexed-block"
+        why in ("not-in-indexed-block", "small-N")
         and any(DENY.search(part) for part in layer.split("."))
         and not overrides_deny(layer, named)
     ):

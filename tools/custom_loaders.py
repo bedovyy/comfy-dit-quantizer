@@ -40,17 +40,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-from dataclasses import dataclass, field
 import fnmatch
 import importlib.util
 import inspect
 import json
 import os
-from pathlib import Path
 import re
 import struct
 import sys
 import types
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 ENV_VAR = "DITQUANT_LOADERS"
@@ -118,20 +118,12 @@ def _custom_node_installed(comfyui_path: str | Path | None, node_dir: str) -> bo
 
 
 def _read_safetensors_header_and_offset(path: Path) -> tuple[dict[str, Any], int] | None:
+    from ditquant.safetensors_meta import read_safetensors_header
+
     try:
-        with path.open("rb") as f:
-            raw_len = f.read(8)
-            if len(raw_len) != 8:
-                return None
-            (length,) = struct.unpack("<Q", raw_len)
-            if length <= 0 or length > 256 * 1024 * 1024:
-                return None
-            header = json.loads(f.read(length).decode("utf-8"))
-        if isinstance(header, dict):
-            return header, 8 + length
+        return read_safetensors_header(path)
     except (OSError, struct.error, ValueError):
         return None
-    return None
 
 
 def _is_fitq_safetensors(path: Path, header: dict[str, Any], data_start: int) -> bool:

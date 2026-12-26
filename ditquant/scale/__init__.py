@@ -31,11 +31,13 @@ def percentile(
     if dim is None:
         flat = a.flatten().float()
         if flat.numel() > n_samples:
-            idx = torch.randperm(flat.numel(), device=flat.device)[:n_samples]
+            gen = torch.Generator(device=flat.device).manual_seed(0)
+            idx = torch.randperm(flat.numel(), generator=gen, device=flat.device)[:n_samples]
             flat = flat[idx]
         return torch.quantile(flat, p) / maxval
     if a.shape[1] > n_samples:
-        idx = torch.randperm(a.shape[1], device=a.device)[:n_samples]
+        gen = torch.Generator(device=a.device).manual_seed(0)
+        idx = torch.randperm(a.shape[1], generator=gen, device=a.device)[:n_samples]
         a = a[:, idx]
     return (torch.quantile(a.float(), p, dim=dim) / maxval).float()
 

@@ -2,17 +2,17 @@
 from __future__ import annotations
 
 import argparse
-from http.server import ThreadingHTTPServer
 import io
 import json
-from pathlib import Path
 import sys
 import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from PIL import Image
 import pytest
+from PIL import Image
 
 from webui import bridge as _WEBUI_BRIDGE
 from webui import server as _WEBUI_SERVER
@@ -635,9 +635,9 @@ def test_bridge_short_run_id_layers_and_hessian_check_http(tmp_path):
     # Create 7 models with very long names -> auto run name must stay short (<80 chars)
     long_models = []
     hdr_json = json.dumps({
-        "blocks.0.self_attn.q_proj.weight": {"dtype": "BF16", "shape": [64, 64], "data_offsets": [0, 8192]},
-        "blocks.0.adaln_modulation.weight": {"dtype": "BF16", "shape": [64, 64], "data_offsets": [8192, 16384]},
-        "time_embed.0.weight": {"dtype": "F32", "shape": [64, 64], "data_offsets": [16384, 32768]},
+        "blocks.0.self_attn.q_proj.weight": {"dtype": "BF16", "shape": [16, 256], "data_offsets": [0, 8192]},
+        "blocks.0.adaln_modulation.weight": {"dtype": "BF16", "shape": [16, 256], "data_offsets": [8192, 16384]},
+        "time_embed.0.weight": {"dtype": "F32", "shape": [16, 256], "data_offsets": [16384, 32768]},
         "blocks.0.norm.weight": {"dtype": "F32", "shape": [64], "data_offsets": [32768, 33024]},
     }).encode("utf-8")
     blob = struct.pack("<Q", len(hdr_json)) + hdr_json + (b"\x00" * 33024)
@@ -1809,6 +1809,871 @@ def test_webui_hessian_cache_tags_and_skips_awq_files(tmp_path):
     assert checked["status"] == "miss"
     assert checked["same_model_count"] == 0
     assert checked["closest"] is None
+
+
+def test_http_patch_inspect_preview_and_run_endpoints(tmp_path):
+    import struct
+
+    srv_mod = _server()
+    br = _bridge()
+    models_dir = tmp_path / "models"
+    save_dir = models_dir / "quantized"
+    hdir = tmp_path / "hessians"
+    res_dir = tmp_path / "results"
+    save_dir.mkdir(parents=True)
+    hdir.mkdir()
+    res_dir.mkdir()
+
+    cq_raw = json.dumps({"format": "nvfp4"}).encode("utf-8")
+    src = _write_tiny_safetensors(
+        models_dir / "demo-nvfp4.safetensors",
+        {
+            "blocks.0.attn.q.weight": ("U8", [16, 16], bytes(256)),
+            "blocks.0.attn.q.weight_scale": ("F8_E4M3", [16, 2], bytes([0x38] * 32)),
+            "blocks.0.attn.q.weight_scale_2": ("F32", [1], struct.pack("<f", 0.25)),
+            "blocks.0.attn.q.input_scale": ("F32", [1], struct.pack("<f", 0.02)),
+            "blocks.0.attn.q.pre_quant_scale": ("BF16", [32], bytes([0x80, 0x3F] * 32)),
+            "blocks.0.attn.q.comfy_quant": ("U8", [len(cq_raw)], cq_raw),
+        },
+    )
+    bcfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        save_dir=models_dir,
+        results_dir=res_dir,
+        hessians_dir=hdir,
+        comfyui=None,
+    )
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=models_dir,
+        save_dir=models_dir,
+        results_dir=res_dir,
+        hessians_dir=hdir,
+        comfyui=None,
+        gpu=None,
+        _bridge=bcfg,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        # 1. /api/patch/inspect reports AWQ lock and capabilities
+        req_ins = Request(
+            base + "/api/patch/inspect",
+            data=json.dumps({"src": str(src)}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_ins) as r:
+            insp = json.loads(r.read().decode("utf-8"))
+        assert insp["ok"] is True
+        assert insp["summary"]["awq_layers"] == 1
+        assert insp["layers"][0]["capabilities"]["input_scale_inject"]["source_needed"] == "awq_only"
+
+        # 2. /api/patch/preview dry-runs full_precision_mm + input_scale_mult
+        ops = [
+            {"op": "input_scale_mult", "match": ["attn.q"], "factor": 2.0},
+            {"op": "full_precision_mm", "match": ["attn.q"], "value": True},
+        ]
+        req_prev = Request(
+            base + "/api/patch/preview",
+            data=json.dumps({"src": str(src), "dst": "quantized/demo-patched.safetensors", "ops": ops}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_prev) as r:
+            prev = json.loads(r.read().decode("utf-8"))
+        assert prev["ok"] is True
+        assert prev["summary"]["modified_layers"] == 1
+        assert prev["layer_diffs"][0]["after"]["input_scale"] == pytest.approx(0.04, rel=1e-5)
+        assert prev["layer_diffs"][0]["after"]["full_precision_matrix_mult"] is True
+
+        # 3. /api/patch/run starts job (JSON) and GET /api/job/stream streams SSE to completion
+        req_run = Request(
+            base + "/api/patch/run",
+            data=json.dumps({"src": str(src), "dst": "quantized/demo-patched.safetensors", "ops": ops}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_run, timeout=30) as r:
+            started = json.loads(r.read().decode("utf-8"))
+        assert started["ok"] is True and started["job"]["kind"] == "patch"
+        with urlopen(base + "/api/job/stream?after=0", timeout=30) as r:
+            sse_text = r.read().decode("utf-8")
+        assert "event: done" in sse_text
+        assert '"exit_code": 0' in sse_text
+        # Static asset ETag / 304 Not Modified under HTTP/1.1
+        with urlopen(base + "/static/api.js") as r:
+            etag = r.headers.get("ETag")
+            assert etag and r.status == 200
+        req_304 = Request(base + "/static/api.js", headers={"If-None-Match": etag})
+        with pytest.raises(HTTPError) as exc_304:
+            urlopen(req_304)
+        assert exc_304.value.code == 304
+        # Last-Event-ID header skips already-seen SSE events
+        req_resume = Request(base + "/api/job/stream", headers={"Last-Event-ID": "999999"})
+        with urlopen(req_resume, timeout=10) as r:
+            resumed = r.read().decode("utf-8")
+        assert resumed == ""
+        out_p = models_dir / "quantized" / "demo-patched.safetensors"
+        assert out_p.is_file()
+        # Re-inspect output to verify patch landed
+        out_insp = br.inspect_patch_checkpoint(bcfg, {"src": str(out_p)})
+        assert out_insp["ok"] is True
+        assert out_insp["layers"][0]["full_precision_matrix_mult"] is True
+        assert out_insp["layers"][0]["input_scale_value"] == pytest.approx(0.04, rel=1e-5)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    html = (REPO / "webui" / "index.html").read_text(encoding="utf-8")
+    assert 'id="navPatch"' in html and 'id="viewPatch"' in html
+    assert "Model Patch" in html
+    assert 'id="patchExpandBtn"' in html and 'id="patchCollapseBtn"' in html
+    assert "patch-tree" in html
+    assert (REPO / "webui" / "static" / "js" / "patch.js").is_file()
+
+
+def test_http_preview_endpoints_return_timing_estimates(tmp_path):
+    import struct
+
+    srv_mod = _server()
+    br = _bridge()
+    models_dir = tmp_path / "models"
+    work_dir = tmp_path / "work"
+    res_dir = work_dir / "results"
+    hdir = work_dir / "hessians"
+    cdir = work_dir / "compare_cache"
+    for d in (models_dir, res_dir, hdir, cdir):
+        d.mkdir(parents=True)
+
+    cq = json.dumps({"format": "nvfp4"}).encode("utf-8")
+    orig = _write_tiny_safetensors(
+        models_dir / "orig.safetensors",
+        {"blocks.0.attn.q.weight": ("BF16", [16, 32], bytes(16 * 32 * 2))},
+    )
+    quant = _write_tiny_safetensors(
+        models_dir / "quant.safetensors",
+        {
+            "blocks.0.attn.q.weight": ("U8", [16, 16], bytes(256)),
+            "blocks.0.attn.q.weight_scale": ("F8_E4M3", [16, 2], bytes(32)),
+            "blocks.0.attn.q.weight_scale_2": ("F32", [1], struct.pack("<f", 0.2)),
+            "blocks.0.attn.q.comfy_quant": ("U8", [len(cq)], cq),
+        },
+    )
+    bcfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        save_dir=models_dir,
+        work_dir=work_dir,
+        results_dir=res_dir,
+        hessians_dir=hdir,
+        compare_cache_dir=cdir,
+        comfyui=None,
+        gpu="NVIDIA GeForce RTX 5090, 32607 MiB",
+    )
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=models_dir,
+        save_dir=models_dir,
+        work_dir=work_dir,
+        results_dir=res_dir,
+        hessians_dir=hdir,
+        compare_cache_dir=cdir,
+        comfyui=None,
+        gpu=bcfg.gpu,
+        _bridge=bcfg,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        # 1. Quantize preview returns timing estimate
+        req_q = Request(
+            base + "/api/preview",
+            data=json.dumps({
+                "config": "all-int8-convrot-ldlq.yaml",
+                "src": [str(orig)],
+                "dst": "out.safetensors",
+                "hessian_status": "miss",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_q) as r:
+            q_out = json.loads(r.read().decode("utf-8"))
+        assert "timing" in q_out and q_out["timing"]["display"]
+        assert any(s["name"] == "calibration" for s in q_out["timing"]["stages"])
+
+        # 2. Compare preview returns cache-aware timing estimate
+        req_c = Request(
+            base + "/api/compare/preview",
+            data=json.dumps({
+                "models": [str(orig), str(quant)],
+                "input": "dit-natural-64.json",
+                "max_samples": 8,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_c) as r:
+            c_out = json.loads(r.read().decode("utf-8"))
+        assert "timing" in c_out and c_out["timing"]["total_pairs"] == 16
+        assert c_out["timing"]["cache_hits"] == 0
+
+        # 3. Patch preview returns timing estimate
+        req_p = Request(
+            base + "/api/patch/preview",
+            data=json.dumps({
+                "src": str(quant),
+                "dst": "patched.safetensors",
+                "ops": [{"op": "full_precision_mm", "value": True}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_p) as r:
+            p_out = json.loads(r.read().decode("utf-8"))
+        assert "timing" in p_out and p_out["timing"]["display"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    html = (REPO / "webui" / "index.html").read_text(encoding="utf-8")
+    for dom_id in ("qTimeEstBox", "cmpTimeEstBox", "patchTimeEstBox", "owTimingBox", "patchConfirmModal"):
+        assert f'id="{dom_id}"' in html
+
+
+def test_schema_defaults_and_nonblocking_sha_cache(tmp_path):
+    """Schema `defaults` includes all policies; large files hash in background without stalling."""
+    import time
+
+    from ditquant.safetensors_meta import sha16_cached_or_background
+
+    br = _bridge()
+    schema = br.get_schema(REPO, None)
+    assert "keep" in schema["defaults"] and "error" in schema["defaults"]
+    assert "nvfp4" in schema["defaults"] and "int8_tensorwise" in schema["defaults"]
+
+    big_dummy = tmp_path / "model.safetensors"
+    big_dummy.write_bytes(b"hello world" * 100)
+    idx_dir = tmp_path / "cache"
+
+    # Force async background path with sync_max_bytes=0: returns immediately with is_hashing=True
+    sha, hashing = sha16_cached_or_background(big_dummy, idx_dir, sync_max_bytes=0)
+    assert sha is None and hashing is True
+
+    # Wait briefly for daemon worker to persist into _sha_index.json, then re-query -> instant hit
+    for _ in range(50):
+        sha2, hashing2 = sha16_cached_or_background(big_dummy, idx_dir, sync_max_bytes=0)
+        if sha2 is not None:
+            assert hashing2 is False and len(sha2) == 16
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("background sha worker did not populate _sha_index.json")
+
+
+def test_http11_keepalive_unread_post_bodies_and_dump_inspect(tmp_path):
+    """HTTP/1.1 Keep-Alive sockets stay clean after POST /api/files/refresh, /api/cancel, 404, and 413."""
+    import http.client
+
+    srv_mod = _server()
+    br = _bridge()
+
+    models_dir = tmp_path / "models"
+    (models_dir / "diffusion_models").mkdir(parents=True)
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+    bcfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        save_dir=models_dir,
+        work_dir=tmp_path / "work",
+        results_dir=res_dir,
+        hessians_dir=tmp_path / "hess",
+        compare_cache_dir=tmp_path / "ccache",
+        comfyui=None,
+    )
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=models_dir,
+        save_dir=models_dir,
+        work_dir=bcfg.work_dir,
+        results_dir=res_dir,
+        hessians_dir=bcfg.hessians_dir,
+        compare_cache_dir=bcfg.compare_cache_dir,
+        comfyui=None,
+        gpu=None,
+        _bridge=bcfg,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            # 1. POST /api/files/refresh with {} body -> immediate GET on SAME Keep-Alive socket
+            conn.request("POST", "/api/files/refresh", body="{}", headers={"Content-Type": "application/json"})
+            r1 = conn.getresponse()
+            assert r1.status == 200 and json.loads(r1.read())["ok"] is True
+
+            conn.request("GET", "/api/files?kind=models")
+            r2 = conn.getresponse()
+            assert r2.status == 200 and isinstance(json.loads(r2.read()), list)
+
+            # 2. POST /api/cancel (404 idle, unread {}) -> immediate GET on SAME Keep-Alive socket
+            conn.request("POST", "/api/cancel", body="{}", headers={"Content-Type": "application/json"})
+            r3 = conn.getresponse()
+            assert r3.status == 404
+            r3.read()
+
+            conn.request("GET", "/api/job/status")
+            r4 = conn.getresponse()
+            assert r4.status == 200 and json.loads(r4.read())["active"] is False
+
+            # 3. Unknown POST 404 with JSON body -> immediate GET on SAME Keep-Alive socket
+            conn.request("POST", "/api/does-not-exist", body='{"a":1}', headers={"Content-Type": "application/json"})
+            r5 = conn.getresponse()
+            assert r5.status == 404
+            r5.read()
+
+            conn.request("GET", "/api/schema")
+            r6 = conn.getresponse()
+            assert r6.status == 200 and "defaults" in json.loads(r6.read())
+
+            # 4. Single-roundtrip POST /api/config/dump with inspect=True
+            dump_body = json.dumps({
+                "raw": {"scale": "amax", "algorithm": "rtn", "rules": [{"match": [""], "policy": "int8_tensorwise"}]},
+                "format": "yaml",
+                "inspect": True,
+                "name": "t.yaml",
+            })
+            conn.request("POST", "/api/config/dump", body=dump_body, headers={"Content-Type": "application/json"})
+            r7 = conn.getresponse()
+            d7 = json.loads(r7.read())
+            assert r7.status == 200 and "int8_tensorwise" in d7["text"]
+            assert d7["info"]["ok"] is True and d7["info"]["algorithm"] == "rtn"
+
+            # 5. Oversize Content-Length -> 413 with Connection: close
+            conn.putrequest("POST", "/api/config/inspect")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(srv_mod.MAX_BODY + 128))
+            conn.endheaders()
+            r8 = conn.getresponse()
+            assert r8.status == 413
+            assert (r8.getheader("Connection") or "").lower() == "close"
+            r8.read()
+        finally:
+            conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_job_stream_explicit_id_pinning(tmp_path):
+    """GET /api/job/stream?id=<job_id> pins to the exact job and rejects invalid/missing IDs."""
+    import http.client
+    import os
+
+    srv_mod = _server()
+    br = _bridge()
+    bcfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=tmp_path / "m",
+        results_dir=tmp_path / "r",
+        comfyui=None,
+    )
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO, models_dir=bcfg.models_dir, results_dir=bcfg.results_dir, comfyui=None, gpu=None, _bridge=bcfg
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/api/job/stream?id=notanint")
+            r_bad = conn.getresponse()
+            assert r_bad.status == 400
+            r_bad.read()
+
+            conn.request("GET", "/api/job/stream?id=999999")
+            r_miss = conn.getresponse()
+            assert r_miss.status == 404
+            r_miss.read()
+        finally:
+            conn.close()
+
+        j1 = srv_mod.JOBS.start("test", [sys.executable, "-c", "print('FIRST_JOB_TOKEN')"], REPO, dict(os.environ))
+        j1.proc.wait(timeout=5)
+        j2 = srv_mod.JOBS.start("test", [sys.executable, "-c", "print('SECOND_JOB_TOKEN')"], REPO, dict(os.environ))
+        j2.proc.wait(timeout=5)
+
+        # Even after j2 became JOBS.current, ?id=<j1.id> still streams j1's exact log!
+        with urlopen(f"http://127.0.0.1:{port}/api/job/stream?id={j1.id}&after=0", timeout=5) as resp:
+            body = resp.read().decode("utf-8")
+        assert "FIRST_JOB_TOKEN" in body and "SECOND_JOB_TOKEN" not in body
+        assert "event: done" in body
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_provenance_and_sha_index_bidirectional_sync(tmp_path, monkeypatch):
+    """Streaming register_sha16 writes _sha_index.json and provenance.file_sha16 reads it back."""
+    from ditquant import provenance
+    from ditquant.safetensors_meta import sha16_cached_or_background
+
+    work_dir = tmp_path / "work"
+    monkeypatch.setenv("DITQUANT_WORK_DIR", str(work_dir))
+    monkeypatch.delenv("DITQUANT_COMPARE_CACHE_DIR", raising=False)
+
+    ckpt = tmp_path / "dummy.safetensors"
+    ckpt.write_bytes(b"synthetic checkpoint payload")
+    fake_sha = "0123456789abcdef"
+
+    provenance._REGISTERED_SHA.clear()
+    provenance.register_sha16(ckpt, fake_sha)
+
+    # WebUI singleflight lookup hits immediately without background hashing (sync_max_bytes=0)
+    idx_dir = work_dir / "compare_cache"
+    got_sha, hashing = sha16_cached_or_background(ckpt, idx_dir, sync_max_bytes=0)
+    assert got_sha == fake_sha and hashing is False
+
+    # Clear both in-memory caches: provenance.file_sha16 reads from _sha_index.json instead of rehashing
+    provenance._REGISTERED_SHA.clear()
+    provenance._sha16_cached.cache_clear()
+    assert provenance.file_sha16(ckpt) == fake_sha
+    provenance._REGISTERED_SHA.clear()
+    provenance._sha16_cached.cache_clear()
+
+
+def test_hessian_cache_check_disjoint_merge_and_overlay(tmp_path):
+    """check_hessian_cache detects Strategy-3 disjoint multi-bundle merge and -x<hash> overlays."""
+    import struct
+
+    from ditquant.safetensors_meta import (
+        arch_hash16,
+        hashes_hash16,
+        hessian_exact_key,
+        hessian_settings_key,
+        hessian_settings_parts,
+        prompt_hash16,
+        prompts_hash16,
+        shapes_signature16,
+    )
+
+    br = _bridge()
+    models_dir = tmp_path / "models"
+    diff_dir = models_dir / "diffusion_models"
+    diff_dir.mkdir(parents=True)
+    hdir = tmp_path / "hessians"
+    hdir.mkdir()
+    ccache = tmp_path / "compare_cache"
+    ccache.mkdir()
+
+    def _write_st(path: Path, hdr: dict, payload_len: int = 0) -> None:
+        raw_h = json.dumps(hdr).encode("utf-8")
+        path.write_bytes(struct.pack("<Q", len(raw_h)) + raw_h + (b"\x00" * payload_len))
+
+    ckpt = diff_dir / "tiny.safetensors"
+    _write_st(
+        ckpt,
+        {
+            "blocks.0.attn.q.weight": {"dtype": "BF16", "shape": [16, 256], "data_offsets": [0, 8192]},
+            "blocks.0.adaln_modulation.weight": {"dtype": "BF16", "shape": [16, 256], "data_offsets": [8192, 16384]},
+        },
+        payload_len=16384,
+    )
+
+    cfg_b = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        results_dir=tmp_path / "res",
+        hessians_dir=hdir,
+        compare_cache_dir=ccache,
+        comfyui=None,
+    )
+
+    prompts = ["alpha", "beta", "gamma", "delta"]
+    p_hashes = [prompt_hash16(p) for p in prompts]
+    prompt_text = "\n".join(prompts) + "\n"
+
+    from ditquant.safetensors_meta import compute_file_sha16
+
+    src_sha = compute_file_sha16(ckpt)
+    base_shapes = {"blocks.0.attn.q": (16, 256)}
+    extra_shapes = {"blocks.0.adaln_modulation": (16, 256)}
+    arch = arch_hash16(base_shapes)
+    extras_sig = shapes_signature16(extra_shapes)
+
+    parts = hessian_settings_parts(src_sha, arch, None, 30, 1024, 5.0, 39, "euler", "simple", "", "auto")
+    skey = hessian_settings_key(parts)
+    ekey = hessian_exact_key(parts, prompts_hash16(prompts))
+
+    def _bundle_meta(ph_slice: list[str], layers: list[str], extras: str | None = None, exact_p_hash: str | None = None) -> dict:
+        m = {
+            "source": {"name": ckpt.name, "bytes": ckpt.stat().st_size, "sha256_16": src_sha},
+            "arch": arch,
+            "clip": None,
+            "steps": 30,
+            "resolution": 1024,
+            "cfg": 5.0,
+            "seed": 39,
+            "sampler": "euler",
+            "scheduler": "simple",
+            "negative": "",
+            "compute_dtype": "auto",
+            "prompts": exact_p_hash if exact_p_hash is not None else hashes_hash16(ph_slice),
+            "prompt_hashes": ph_slice,
+            "n_prompts": len(ph_slice),
+            "layers": layers,
+        }
+        if extras:
+            m["extras"] = extras
+        return m
+
+    # Two disjoint cumulative-format bundles covering [alpha, beta] and [gamma, delta]
+    b1 = hdir / f"{src_sha}-seed1.safetensors"
+    b2 = hdir / f"{src_sha}-seed2.safetensors"
+    _write_st(b1, {"__metadata__": {"ditquant": json.dumps(_bundle_meta(p_hashes[:2], ["blocks.0.attn.q"]))}})
+    _write_st(b2, {"__metadata__": {"ditquant": json.dumps(_bundle_meta(p_hashes[2:], ["blocks.0.attn.q"]))}})
+
+    base_cfg_yaml = "algorithm: ldlq\ncalibration:\n  negative: ''\nrules:\n  - {match: [''], policy: int8_tensorwise}\n"
+    res_merged = br.check_hessian_cache(cfg_b, {
+        "config": "test.yaml",
+        "config_text": base_cfg_yaml,
+        "src": [str(ckpt)],
+        "prompt_text": prompt_text,
+    })
+    assert res_merged["status"] == "merged"
+    assert res_merged["covered_prompts"] == 4 and res_merged["missing_prompts"] == 0
+    assert len(res_merged["merged_files"]) == 2 and res_merged["settings_key"] == skey
+
+    # Config explicitly naming denylisted adaln_modulation requires an overlay -> base cached, overlay missing
+    ov_cfg_yaml = (
+        "algorithm: ldlq\n"
+        "calibration:\n"
+        "  negative: ''\n"
+        "rules:\n"
+        "  - {match: ['adaln_modulation'], policy: int8_tensorwise}\n"
+        "  - {match: [''], policy: int8_tensorwise}\n"
+    )
+    res_ov_miss = br.check_hessian_cache(cfg_b, {
+        "config": "test.yaml",
+        "config_text": ov_cfg_yaml,
+        "src": [str(ckpt)],
+        "prompt_text": prompt_text,
+    })
+    assert res_ov_miss["overlay_layers"] == 1
+    assert res_ov_miss["overlay_miss"] is True
+    assert res_ov_miss["status"] == "partial"
+
+    # Once the exact overlay bundle exists -> full merged hit + overlay exact!
+    ov_file = hdir / f"{src_sha}-{ekey}-x{extras_sig}.safetensors"
+    _write_st(
+        ov_file,
+        {"__metadata__": {"ditquant": json.dumps(
+            _bundle_meta(p_hashes, ["blocks.0.adaln_modulation"], extras=extras_sig, exact_p_hash=prompts_hash16(prompts))
+        )}},
+    )
+    res_ov_hit = br.check_hessian_cache(cfg_b, {
+        "config": "test.yaml",
+        "config_text": ov_cfg_yaml,
+        "src": [str(ckpt)],
+        "prompt_text": prompt_text,
+    })
+    assert res_ov_hit["status"] == "merged"
+    assert res_ov_hit["overlay_status"] == "exact"
+    assert not res_ov_hit.get("overlay_miss")
+
+    # list_hessian_bundles marks overlay bundle with is_overlay=True
+    listed = br.list_hessian_bundles(cfg_b)
+    by_name = {it["name"]: it for it in listed["files"]}
+    assert by_name[ov_file.name]["is_overlay"] is True
+    assert by_name[b1.name]["is_overlay"] is False
+
+
+def test_hessian_cache_target_rules_parity_and_overlay_only(tmp_path):
+    """WebUI zero-torch target split matches core Plan/selection across deny, scope, regex, shape, and overlay-only."""
+    import struct
+
+    from ditquant.safetensors_meta import (
+        arch_hash16,
+        compute_file_sha16,
+        hessian_exact_key,
+        hessian_settings_parts,
+        prompt_hash16,
+        prompts_hash16,
+        shapes_signature16,
+    )
+
+    br = _bridge()
+    models_dir = tmp_path / "models"
+    diff_dir = models_dir / "diffusion_models"
+    diff_dir.mkdir(parents=True)
+    hdir = tmp_path / "hessians"
+    hdir.mkdir()
+    ccache = tmp_path / "compare_cache"
+    ccache.mkdir()
+
+    def _write_st(path: Path, hdr: dict, payload_len: int = 0) -> None:
+        raw_h = json.dumps(hdr).encode("utf-8")
+        path.write_bytes(struct.pack("<Q", len(raw_h)) + raw_h + (b"\x00" * payload_len))
+
+    ckpt = diff_dir / "flux_like.safetensors"
+    _write_st(
+        ckpt,
+        {
+            "model.diffusion_model.double_blocks.0.attn.q.weight": {
+                "dtype": "BF16", "shape": [16, 256], "data_offsets": [0, 8192],
+            },
+            "model.diffusion_model.double_blocks.0.adaln_modulation.weight": {
+                "dtype": "BF16", "shape": [16, 256], "data_offsets": [8192, 16384],
+            },
+            # Unaligned K=48 for int8_tensorwise (convrot_groupsize=256) -> must never enter extras
+            "model.diffusion_model.double_blocks.0.adaln_small.weight": {
+                "dtype": "BF16", "shape": [16, 48], "data_offsets": [16384, 17920],
+            },
+        },
+        payload_len=17920,
+    )
+
+    cfg_b = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        results_dir=tmp_path / "res",
+        hessians_dir=hdir,
+        compare_cache_dir=ccache,
+        comfyui=None,
+    )
+
+    prompts = ["p0", "p1"]
+    p_hashes = [prompt_hash16(p) for p in prompts]
+    prompt_text = "\n".join(prompts) + "\n"
+    src_sha = compute_file_sha16(ckpt)
+    base_shapes = {"model.diffusion_model.double_blocks.0.attn.q": (16, 256)}
+    extra_shapes = {"model.diffusion_model.double_blocks.0.adaln_modulation": (16, 256)}
+    arch = arch_hash16(base_shapes)
+    extras_sig = shapes_signature16(extra_shapes)
+
+    parts = hessian_settings_parts(src_sha, arch, None, 30, 1024, 5.0, 39, "euler", "simple", "", "auto")
+    ekey = hessian_exact_key(parts, prompts_hash16(prompts))
+
+    def _meta(layers: list[str], extras: str | None = None) -> dict:
+        m = {
+            "source": {"name": ckpt.name, "bytes": ckpt.stat().st_size, "sha256_16": src_sha},
+            "arch": arch,
+            "clip": None,
+            "steps": 30,
+            "resolution": 1024,
+            "cfg": 5.0,
+            "seed": 39,
+            "sampler": "euler",
+            "scheduler": "simple",
+            "negative": "",
+            "compute_dtype": "auto",
+            "prompts": prompts_hash16(prompts),
+            "prompt_hashes": p_hashes,
+            "n_prompts": len(prompts),
+            "layers": layers,
+        }
+        if extras:
+            m["extras"] = extras
+        return m
+
+    base_bundle = hdir / f"{src_sha}-{ekey}.safetensors"
+    _write_st(base_bundle, {"__metadata__": {"ditquant": json.dumps(_meta(list(base_shapes)))}})
+
+    # 1. `match: ["double_blocks"]` must NOT override denylist (`adaln_*`) -> exact base hit, 0 overlay layers!
+    cfg_block_match = (
+        "algorithm: ldlq\n"
+        "calibration:\n  negative: ''\n"
+        "rules:\n  - {match: ['double_blocks'], policy: int8_tensorwise}\n"
+    )
+    r1 = br.check_hessian_cache(cfg_b, {
+        "config": "t.yaml", "config_text": cfg_block_match, "src": [str(ckpt)], "prompt_text": prompt_text,
+    })
+    assert r1["status"] == "exact" and r1["overlay_layers"] == 0 and not r1.get("overlay_miss")
+
+    # 2. Substring `scope: ["diffusion_model.double_blocks."]` matches `model.diffusion_model.double_blocks.0.*`
+    #    and root `regex: true` + `supports_shape` selects ONLY aligned `adaln_modulation` (not K=48 `adaln_small`).
+    cfg_sub_scope = (
+        "algorithm: ldlq\n"
+        "regex: true\n"
+        "scope: ['diffusion_model.double_blocks.']\n"
+        "calibration:\n  negative: ''\n"
+        "rules:\n"
+        "  - {match: ['adaln_.*'], policy: int8_tensorwise}\n"
+        "  - {match: ['.*'], policy: int8_tensorwise}\n"
+    )
+    r2 = br.check_hessian_cache(cfg_b, {
+        "config": "t.yaml", "config_text": cfg_sub_scope, "src": [str(ckpt)], "prompt_text": prompt_text,
+    })
+    assert r2["overlay_layers"] == 1 and r2["overlay_miss"] is True and r2["status"] == "partial"
+
+    # 3. Empty `scope: []` allows all layers (does NOT filter everything out)
+    cfg_empty_scope = (
+        "algorithm: ldlq\n"
+        "scope: []\n"
+        "calibration:\n  negative: ''\n"
+        "rules:\n"
+        "  - {match: ['adaln_modulation'], policy: int8_tensorwise}\n"
+        "  - {match: [''], policy: int8_tensorwise}\n"
+    )
+    r3 = br.check_hessian_cache(cfg_b, {
+        "config": "t.yaml", "config_text": cfg_empty_scope, "src": [str(ckpt)], "prompt_text": prompt_text,
+    })
+    assert r3["overlay_layers"] == 1 and r3["overlay_miss"] is True and r3["status"] == "partial"
+
+    # 4. Zero calibrated layers (all matched rules keep/rtn) -> status="none"
+    cfg_no_cal = (
+        "algorithm: ldlq\n"
+        "calibration:\n  negative: ''\n"
+        "rules:\n  - {match: [''], policy: int8_tensorwise, algorithm: rtn}\n"
+    )
+    r4 = br.check_hessian_cache(cfg_b, {
+        "config": "t.yaml", "config_text": cfg_no_cal, "src": [str(ckpt)], "prompt_text": prompt_text,
+    })
+    assert r4["status"] == "none"
+
+    # 5. Overlay-only config (no base layers calibrated) hits -x<hash> even with NO base bundle!
+    base_bundle.unlink()
+    ov_bundle = hdir / f"{src_sha}-{ekey}-x{extras_sig}.safetensors"
+    _write_st(ov_bundle, {"__metadata__": {"ditquant": json.dumps(_meta(list(extra_shapes), extras=extras_sig))}})
+    cfg_ov_only = (
+        "algorithm: ldlq\n"
+        "default: keep\n"
+        "calibration:\n  negative: ''\n"
+        "rules:\n  - {match: ['adaln_modulation'], policy: int8_tensorwise}\n"
+    )
+    r5 = br.check_hessian_cache(cfg_b, {
+        "config": "t.yaml", "config_text": cfg_ov_only, "src": [str(ckpt)], "prompt_text": prompt_text,
+    })
+    assert r5["status"] == "exact" and r5.get("overlay_only") is True and r5["overlay_layers"] == 1
+
+
+def test_server_main_respects_work_and_compare_cache_env(tmp_path, monkeypatch):
+    """webui/server.py falls back to $DITQUANT_WORK_DIR and $DITQUANT_COMPARE_CACHE_DIR when flags omitted."""
+    srv_mod = _server()
+    work = tmp_path / "custom_work"
+    cc = tmp_path / "custom_ccache"
+    monkeypatch.setenv("DITQUANT_WORK_DIR", str(work))
+    monkeypatch.setenv("DITQUANT_COMPARE_CACHE_DIR", str(cc))
+
+    captured = {}
+
+    class _DummyServer:
+        def __init__(self, addr, _handler):
+            captured["addr"] = addr
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            captured["closed"] = True
+
+    monkeypatch.setattr(srv_mod, "ThreadingHTTPServer", _DummyServer)
+    prev_cfg = srv_mod.CFG
+    try:
+        rc = srv_mod.main(["--port", "0"])
+        assert rc == 0
+        assert srv_mod.CFG.work_dir == work.resolve()
+        assert srv_mod.CFG.results_dir == (work / "results").resolve()
+        assert srv_mod.CFG.hessians_dir == (work / "hessians").resolve()
+        assert srv_mod.CFG.compare_cache_dir == cc.resolve()
+        assert captured.get("closed") is True
+    finally:
+        srv_mod.CFG = prev_cfg
+
+
+def test_schema_exposes_format_shape_rules_and_csrf_post_guard(tmp_path):
+    """Schema exposes FORMAT_SHAPE_RULES from catalog, and cross-site/non-JSON POSTs are blocked."""
+    import http.client
+
+    from ditquant.catalog import FORMAT_SHAPE_RULES
+
+    srv_mod = _server()
+    br = _bridge()
+    schema = br.get_schema(REPO, None)
+    assert schema["format_shape_rules"] == {k: dict(v) for k, v in FORMAT_SHAPE_RULES.items()}
+
+    bcfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=tmp_path / "m",
+        results_dir=tmp_path / "r",
+        comfyui=None,
+    )
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO, models_dir=bcfg.models_dir, results_dir=bcfg.results_dir, comfyui=None, gpu=None, _bridge=bcfg
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        # 1. Cross-site Sec-Fetch-Site -> 403
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(
+                "POST", "/api/files/refresh", body="{}",
+                headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+            )
+            r1 = conn.getresponse()
+            assert r1.status == 403
+            r1.read()
+        finally:
+            conn.close()
+
+        # 2. Mismatched Origin -> 403
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(
+                "POST", "/api/files/refresh", body="{}",
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            )
+            r2 = conn.getresponse()
+            assert r2.status == 403
+            r2.read()
+        finally:
+            conn.close()
+
+        # 3. text/plain Content-Type -> 415
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(
+                "POST", "/api/files/refresh", body="{}",
+                headers={"Content-Type": "text/plain"},
+            )
+            r3 = conn.getresponse()
+            assert r3.status == 415
+            r3.read()
+        finally:
+            conn.close()
+
+        # 4. Matching same-origin Host + Origin + application/json -> 200
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(
+                "POST", "/api/files/refresh", body="{}",
+                headers={
+                    "Content-Type": "application/json",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Origin": f"http://127.0.0.1:{port}",
+                },
+            )
+            r4 = conn.getresponse()
+            assert r4.status == 200 and json.loads(r4.read())["ok"] is True
+        finally:
+            conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+
+
 
 
 

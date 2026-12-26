@@ -192,7 +192,7 @@ def _interleave(buckets: dict[str, list[list[str]]], start: int, count: int) -> 
     return out
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out-calib", type=Path, default=Path("prompts/danbooru-64.txt"),
                    help="output calibration prompt .txt file")
@@ -212,7 +212,7 @@ def main() -> int:
     p.add_argument("--vae", default="qwen_image_vae.safetensors")
     p.add_argument("--size", type=int, default=1024)
     p.add_argument("--steps", type=int, default=8)
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     per_cat = max(4, (args.calib + args.eval + len(CATEGORIES) - 1) // len(CATEGORIES) + 2)
     buckets = collect_stratified(

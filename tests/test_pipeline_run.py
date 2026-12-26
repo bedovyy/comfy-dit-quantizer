@@ -126,3 +126,72 @@ def test_drop_policy_omits_tensors_and_records_resolved(tmp_path, write_checkpoi
     assert dumped["layers"]["last.up"] == {"policy": "drop"}
     assert dumped["layers"]["blocks.0.mlp.layer1"]["policy"] == "int8_tensorwise"
 
+
+def test_scalar_scale_with_refit_channel_does_not_corrupt_weights():
+    """per_channel=False scalar scale must skip per-channel refit_channel instead of amplifying wq."""
+    from ditquant.layer_runner import _quantize
+    from ditquant.metrics import compare
+    from ditquant.quant_type import get as get_type
+
+    g = torch.Generator().manual_seed(11)
+    # Deliberately give rows wildly different magnitudes so per-channel refit would emit mul != 1
+    w = (torch.randn(N, K, generator=g) * 0.05).bfloat16()
+    w[0] *= 20.0
+    H = torch.eye(K, dtype=torch.float32) * 10.0
+
+    cfg = parse({
+        "algorithm": "ldlq",
+        "calibration": {"ptq": {"refit_channel": True}},
+        "rules": [{"match": [""], "policy": "int8_tensorwise", "options": {"per_channel": False, "convrot": False}}],
+    }, "t")
+    qtype = get_type("int8_tensorwise")
+    ctx = cfg.context(cfg.rules[0])
+    qt = _quantize(w, qtype, ctx, "blocks.0.mlp.layer1", {"blocks.0.mlp.layer1": H}, cfg, torch.device("cpu"), quiet=True)
+    m = compare(w, qt.dequantize(), 8.0)
+    assert m.sqnr > 30.0, f"scalar scale with refit_channel corrupted weights: {m}"
+
+
+def test_multi_shard_rtn_merge_succeeds(tmp_path, write_checkpoint):
+    """Data-free RTN merges multiple sharded SRC checkpoints into one quantized file."""
+    g = torch.Generator().manual_seed(19)
+    s1 = write_checkpoint(
+        {"blocks.0.mlp.layer1.weight": (torch.randn(N, K, generator=g) * 0.05).bfloat16()},
+        name="shard1.safetensors",
+    )
+    s2 = write_checkpoint(
+        {
+            "blocks.1.mlp.layer1.weight": (torch.randn(N, K, generator=g) * 0.05).bfloat16(),
+            "blocks.0.adaln_modulation.1.weight": (torch.randn(8, K, generator=g) * 0.05).bfloat16(),
+        },
+        name="shard2.safetensors",
+    )
+    dst = tmp_path / "merged.safetensors"
+    rc = run(_cfg(), [str(s1), str(s2)], str(dst), quiet=True)
+    assert rc == 0
+    with Source(dst) as s:
+        assert "blocks.0.mlp.layer1" in s.conf
+        assert "blocks.1.mlp.layer1" in s.conf
+        assert "blocks.0.adaln_modulation.1.weight" in s.keys
+        assert "blocks.0.adaln_modulation.1" not in s.conf
+
+
+def test_multi_shard_calibrated_run_raises_config_error(tmp_path, write_checkpoint):
+    """Multi-shard SRC... merge is RTN-only; calibrated configs fail fast with ConfigError."""
+    from ditquant.config import ConfigError
+
+    s1 = write_checkpoint(_tensors(), name="shard1.safetensors")
+    s2 = write_checkpoint(_tensors(), name="shard2.safetensors")
+    cfg = parse({"algorithm": "ldlq", "rules": [{"match": [""], "policy": "int8_tensorwise"}]}, "t")
+    with pytest.raises(ConfigError, match="data-free RTN only"):
+        run(cfg, [str(s1), str(s2)], str(tmp_path / "out.safetensors"), quiet=True)
+
+
+def test_self_test_honors_quiet(capsys):
+    """self_test(..., quiet=True) suppresses stdout output."""
+    from ditquant.pipeline import self_test
+
+    rc = self_test(_cfg(), quiet=True)
+    assert rc == 0
+    assert capsys.readouterr().out == ""
+
+

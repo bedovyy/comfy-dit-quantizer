@@ -12,34 +12,28 @@ usage: python main.py inspect-models [--ref ORIG.safetensors] CKPT [CKPT...]
 from __future__ import annotations
 
 import argparse
-from collections import Counter
-from functools import lru_cache
 import json
 import math
 import os
 import struct
 import sys
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ditquant import selection  # noqa: E402  (stdlib-only module: re)
+from ditquant.safetensors_meta import (  # noqa: E402
+    QUANT_SIDECAR_SUFFIXES,
+    read_safetensors_header,
+)
 
 SCALE_READ_CAP = 2 * 1024 * 1024  # bytes read from any single sidecar tensor
 
 #: Auxiliary tensors that describe a quantized layer (longest suffix first).
-SIDECAR_SUFFIXES = (
-    "weight_scale_2",
-    "weight_scale",
-    "scale_weight",
-    "weight_s_rel",
-    "weight_s_channel",
-    "input_scale",
-    "scale_input",
-    "pre_quant_scale",
-    "weight_zeros",
-    "weight_correction",
-    "weight_codebook",
+SIDECAR_SUFFIXES = tuple(
+    sorted((s for s in QUANT_SIDECAR_SUFFIXES if s != "comfy_quant"), key=len, reverse=True)
 )
 #: Which sidecar is the weight grid scale (granularity is read from its shape).
 _WEIGHT_SCALE_PRIORITY = ("weight_scale", "scale_weight", "weight_s_rel", "weight_s_channel")
@@ -185,17 +179,7 @@ def _get_np():
 
 def read_header(path: str | Path) -> tuple[dict, int]:
     """Parse the safetensors JSON header; returns (header, data_start_offset)."""
-    with Path(path).open("rb") as f:
-        raw = f.read(8)
-        if len(raw) != 8:
-            raise ValueError(f"{path}: not a safetensors file (short header)")
-        (length,) = struct.unpack("<Q", raw)
-        if length <= 0 or length > 256 * 1024 * 1024:
-            raise ValueError(f"{path}: invalid safetensors header length {length}")
-        header = json.loads(f.read(length).decode("utf-8"))
-    if not isinstance(header, dict):
-        raise ValueError(f"{path}: invalid safetensors header")
-    return header, 8 + length
+    return read_safetensors_header(path)
 
 
 def _is_gguf_file(path: Path) -> bool:
@@ -598,6 +582,20 @@ def _classify_layer(
     flags: dict = {"structural_reject": rej}
     if "pre_quant_scale" in has:
         flags["awq_lite"] = True
+    if isinstance(conf, dict):
+        if conf.get("full_precision_matrix_mult"):
+            flags["full_precision_mm"] = True
+        if fmt == "convrot_w4a4":
+            pconf = conf.get("params") if isinstance(conf.get("params"), dict) else {}
+            ldt = str(conf.get("linear_dtype", pconf.get("linear_dtype", "int4")))
+            if ldt != "int4":
+                flags["linear_dtype"] = ldt
+        dq_sub = conf.get("ditquant") if isinstance(conf.get("ditquant"), dict) else {}
+        raw_ism = dq_sub.get("input_scale")
+        if raw_ism is None:
+            raw_ism = conf.get("ditquant.input_scale")
+        if isinstance(raw_ism, (int, float)) and not isinstance(raw_ism, bool) and float(raw_ism) > 0:
+            flags["input_scale_mult"] = round(float(raw_ism), 6)
     if "weight_zeros" in has:
         flags["has_zeros"] = True
     if "weight_correction" in has:
@@ -992,8 +990,9 @@ def compare_checkpoints(
         return (
             e["dtype"], tuple(e.get("logical_shape") or e["shape"]), e["format"], e.get("granularity"),
             e.get("group_size"), e.get("act_quant"),
-            bool(f.get("awq_lite")), bool(f.get("has_zeros")),
-            bool(f.get("has_correction")), f.get("structural_reject"),
+            bool(f.get("awq_lite")), bool(f.get("full_precision_mm")), f.get("linear_dtype"),
+            f.get("input_scale_mult"),
+            bool(f.get("has_zeros")), bool(f.get("has_correction")), f.get("structural_reject"),
         )
 
     for name in names:

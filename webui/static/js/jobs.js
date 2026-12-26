@@ -15,6 +15,7 @@ const PHASE_LABELS = {
   pixels: ["scoring pixels (GPU)", "violet"],
   images: ["saving PNGs", "accent"],
   compare_weights: ["scoring weights", "cyan"],
+  patch: ["patching checkpoint", "accent"],
 };
 
 export function setGlobalRunning(on, kind = null) {
@@ -34,16 +35,24 @@ export function setGlobalRunning(on, kind = null) {
     badgeIns.classList.toggle("hidden", !(on && kind === "weight-compare"));
     badgeIns.classList.toggle("live", on && kind === "weight-compare");
   }
+  const badgePatch = $("badgePatch");
+  if (badgePatch) {
+    badgePatch.classList.toggle("hidden", !(on && kind === "patch"));
+    badgePatch.classList.toggle("live", on && kind === "patch");
+  }
   $("cancel").disabled = !on;
   $("cmpCancel").disabled = !on;
   const insCancel = $("insCancel");
   if (insCancel) insCancel.disabled = !on;
+  const patchCancel = $("patchCancel");
+  if (patchCancel) patchCancel.disabled = !on;
   $("config").disabled = on;
   const cfgFilter = $("cfgFilter");
   if (cfgFilter) cfgFilter.disabled = on;
   hooks.updateQuantizeUI();
   hooks.updateCompareUI();
   hooks.updateInspectorUI();
+  hooks.updatePatchUI();
 }
 
 function startElapsedTimer(elId, initialSec = 0) {
@@ -89,9 +98,11 @@ export function updateProgressUI(prefix, p) {
     : "";
 
   if (p.steps && p.steps > 1 && p.step !== null && p.step !== undefined) {
-    subWrap.classList.remove("hidden");
-    subFill.style.width = `${Math.min(100, Math.round((100 * p.step) / p.steps))}%`;
-  } else {
+    if (subWrap) {
+      subWrap.classList.remove("hidden");
+      subFill.style.width = `${Math.min(100, Math.round((100 * p.step) / p.steps))}%`;
+    }
+  } else if (subWrap) {
     subWrap.classList.add("hidden");
   }
 }
@@ -383,10 +394,101 @@ export async function runWeightCompareJob(payload) {
   try {
     const res = await api.runWeightCompare(payload);
     if (res && res.result_id) state.inspector.resultId = res.result_id;
-    await api.streamJob(0, makeWeightCompareHandlers());
+    const jobId = res && res.job && res.job.id != null ? res.job.id : null;
+    await api.streamJob(0, makeWeightCompareHandlers(), { jobId });
   } catch (err) {
     appendLog("weight-compare", `error: ${err.message}`, "err");
     showErrorModal({ title: "Weight analysis request failed", errors: [err.message], cmd: state.lastRunCmd });
+  } finally {
+    stopTimer();
+    setGlobalRunning(false);
+  }
+}
+
+export function resetPatchOutput(phaseText = "idle", label = "Waiting for patch") {
+  $("patchDoneBanner")?.classList.add("hidden");
+  $("patchPhasePill").textContent = phaseText;
+  $("patchPhasePill").className = "pill accent";
+  $("patchProgLabel").textContent = label;
+  $("patchPct").textContent = "0%";
+  $("patchCount").textContent = "0/0";
+  $("patchElapsed").textContent = "0.0s";
+  $("patchEta").textContent = "–";
+  $("patchEta").title = "";
+  $("patchProgFill").style.width = "0%";
+  $("patchProgFill").className = "progfill";
+  $("patchConsole").innerHTML = "";
+}
+
+function makePatchHandlers({ srcPath = "", dstInfo = null, dstNorm = "" } = {}) {
+  return {
+    onCmd: ({ argv }) => {
+      state.lastRunCmd = (argv || []).join(" ");
+      const el = $("patchCmdPreview");
+      if (el) el.textContent = state.lastRunCmd;
+    },
+    onProgress: (p) => updateProgressUI("patch", p),
+    onLog: (line) => {
+      appendLog("patch", line);
+      state.lastLogTail.push(line);
+      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+    },
+    onDone: async ({ exit_code, dst, dst_path, src }) => {
+      const ok = exit_code === 0;
+      $("patchPhasePill").textContent = ok ? "completed" : `failed (${exit_code})`;
+      $("patchPhasePill").className = "pill " + (ok ? "ok" : "err");
+      if (ok) $("patchProgFill").style.width = "100%";
+      $("patchProgFill").className = "progfill " + (ok ? "ok" : "err");
+      $("patchEta").textContent = ok ? "0.0s" : "–";
+      $("patchEta").title = "";
+      appendLog("patch", `── exited with code ${exit_code}`, ok ? "ok" : "err");
+      if (ok) {
+        await hooks.loadModels({ refresh: true });
+        const shownDst = (dstInfo && dstInfo.normalized) || dstNorm || dst || "";
+        const resolvedPath =
+          dst_path
+          || (dstInfo && dstInfo.path)
+          || (state.models.find((m) => m.name === shownDst)?.path)
+          || "";
+        state.patch.lastSaved = { src: srcPath || src || state.patch.src, dstPath: resolvedPath, dstNorm: shownDst };
+        $("patchDoneText").textContent = `✓ Patched ${shownDst || resolvedPath}`;
+        $("patchGoCompareBtn")?.classList.toggle("hidden", !(state.env && state.env.comfyui && resolvedPath));
+        $("patchGoInspectBtn")?.classList.toggle("hidden", !resolvedPath);
+        $("patchDoneBanner")?.classList.remove("hidden");
+      } else {
+        const errLines = state.lastLogTail.filter((l) => /^error:|Error:|Traceback/i.test(l));
+        showErrorModal({
+          title: "Checkpoint patch failed",
+          code: exit_code,
+          errors: errLines.length ? errLines.slice(-6) : [`CLI exited with status ${exit_code}`],
+          cmd: state.lastRunCmd,
+          detail: state.lastLogTail.join("\n"),
+        });
+      }
+    },
+  };
+}
+
+export async function runPatchJob(payload, { checkedDst = null } = {}) {
+  resetPatchOutput("starting", "Streaming patched checkpoint…");
+  setGlobalRunning(true, "patch");
+  state.lastLogTail = [];
+  state.lastRunCmd = "";
+  const stopTimer = startElapsedTimer("patchElapsed");
+  updateProgressUI("patch", { phase: "patch", i: 0, n: 0, pct: 0, label: "Starting patch…" });
+  appendLog("patch", "── starting main.py patch", "sys");
+  try {
+    await api.runPatch(
+      payload,
+      makePatchHandlers({
+        srcPath: payload.src || "",
+        dstInfo: checkedDst,
+        dstNorm: payload.dst || "",
+      })
+    );
+  } catch (err) {
+    appendLog("patch", `error: ${err.message}`, "err");
+    showErrorModal({ title: "Patch request failed", errors: [err.message], cmd: state.lastRunCmd });
   } finally {
     stopTimer();
     setGlobalRunning(false);
@@ -405,8 +507,15 @@ export async function reconnectActiveJob() {
   }
   if (!st || !st.active || !st.kind) return;
 
-  const kind = st.kind === "compare" ? "compare" : st.kind === "weight-compare" ? "weight-compare" : "quantize";
-  const prefix = kind === "compare" ? "cmp" : kind === "weight-compare" ? "ins" : "q";
+  const kind =
+    st.kind === "compare"
+      ? "compare"
+      : st.kind === "weight-compare"
+        ? "weight-compare"
+        : st.kind === "patch"
+          ? "patch"
+          : "quantize";
+  const prefix = kind === "compare" ? "cmp" : kind === "weight-compare" ? "ins" : kind === "patch" ? "patch" : "q";
   hooks.showView(kind === "weight-compare" ? "inspector" : kind);
   if (kind === "compare") {
     hooks.showCompareRightTab("output");
@@ -414,6 +523,8 @@ export async function reconnectActiveJob() {
   } else if (kind === "weight-compare") {
     resetInspectorOutput("running", "Reconnected to running job…");
     hooks.restoreInspectorSelection(st.meta || {});
+  } else if (kind === "patch") {
+    resetPatchOutput("running", "Reconnected to running patch job…");
   } else {
     hooks.showQuantizeRightTab("output");
     resetQuantizeOutput("running", "Reconnected to running job…");
@@ -428,18 +539,28 @@ export async function reconnectActiveJob() {
   const initElapsed = st.elapsed_s != null && Number.isFinite(Number(st.elapsed_s))
     ? Math.max(0, Number(st.elapsed_s))
     : Math.max(0, (Date.now() - (st.started_at ? st.started_at * 1000 : Date.now())) / 1000);
-  const elapId = kind === "compare" ? "cmpElapsed" : kind === "weight-compare" ? "insElapsed" : "qElapsed";
+  const elapId =
+    kind === "compare"
+      ? "cmpElapsed"
+      : kind === "weight-compare"
+        ? "insElapsed"
+        : kind === "patch"
+          ? "patchElapsed"
+          : "qElapsed";
   const stopTimer = startElapsedTimer(elapId, initElapsed);
 
   const kpis = {};
-  const handlers = kind === "compare"
-    ? makeCompareHandlers()
-    : kind === "weight-compare"
-      ? makeWeightCompareHandlers()
-      : makeQuantizeHandlers(kpis, { dstNorm: (st.meta && st.meta.dst) || "" });
+  const handlers =
+    kind === "compare"
+      ? makeCompareHandlers()
+      : kind === "weight-compare"
+        ? makeWeightCompareHandlers()
+        : kind === "patch"
+          ? makePatchHandlers({ dstNorm: (st.meta && st.meta.dst) || "", srcPath: (st.meta && st.meta.src) || "" })
+          : makeQuantizeHandlers(kpis, { dstNorm: (st.meta && st.meta.dst) || "" });
 
   try {
-    await api.streamJob(0, handlers);
+    await api.streamJob(0, handlers, { jobId: st.id != null ? st.id : null });
   } catch (err) {
     appendLog(kind, `reconnect stream error: ${err.message}`, "warn");
   } finally {

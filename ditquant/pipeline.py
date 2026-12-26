@@ -1,10 +1,8 @@
 """Quantization pipeline: optional calibration, then one layer at a time."""
 from __future__ import annotations
 
-import json
 import sys
 import time
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +11,26 @@ import torch
 from . import provenance
 from .checkpoint import Writer
 from .config import (
+    SPECIAL_POLICIES,
     Config,
     ConfigError,
     Rule,
-    SPECIAL_POLICIES,
     calibration_settings,
-    normalize_refit_channel,
+)
+from .layer_runner import (
+    PROGRESS_EVERY,  # noqa: F401
+    QUANT_DTYPES,  # noqa: F401
+    _downcast,
+    _finish,
+    _gate,  # noqa: F401
+    _gate_meta,
+    _memory_block,
+    _peak_dict,
+    _quantize,
+    _warn_named_denied,
+    algorithm_block,  # noqa: F401
+    log,
+    progress,
 )
 from .memory import (
     PeakTracker,
@@ -28,32 +40,23 @@ from .memory import (
     format_peak,
     probe_hardware,
 )
-from .metrics import compare, measure, storage_bits, summary
+from .metrics import compare, measure, storage_bits
 from .policy import Plan
 from .ptq.comfy_env import install_quantized_weight as _install_quantized_weight  # noqa: F401
-from .quant_type import QuantContext, QuantType
-from .selection import quantizable, rejected
+from .selection import quantizable
 from .sequential import (
     block_key as _block_key,  # noqa: F401 (re-exported for tests/callers)
+)
+from .sequential import (
     resolve_per_block,  # noqa: F401
+)
+from .sequential import (
     run_sequential as _run_sequential,
+)
+from .sequential import (
     stage_hessian as _stage_hessian,  # noqa: F401
 )
 from .source import Source
-
-QUANT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-PROGRESS_EVERY = 10
-
-
-def log(msg: str, quiet: bool = False) -> None:
-    if not quiet:
-        from .ptq.progress import write
-
-        write(msg)
-
-
-def progress(done: int, total: int, layer: str) -> None:
-    print(f"PROGRESS {json.dumps({'i': done, 'n': total, 'layer': layer})}", flush=True)
 
 
 def needs_hessian(cfg: Config) -> bool:
@@ -66,29 +69,6 @@ def needs_hessian(cfg: Config) -> bool:
     if cfg.algorithm != "rtn":
         return True
     return any(r.algorithm not in (None, "rtn") for r in cfg.rules)
-
-
-def _downcast(t: torch.Tensor, cfg: Config) -> torch.Tensor:
-    if cfg.downcast_fp32 is not None and t.dtype == torch.float32:
-        return t.to(cfg.downcast_fp32)
-    return t
-
-
-def algorithm_block(cfg: Config, qtype: QuantType, ctx: QuantContext) -> int:
-    """Column block for the algorithm: the config's, capped for block-local runs.
-
-    With `carry` on (the default) the cross-block term makes the loop exact
-    GPTQ, so the block size is a tiling parameter and the result is
-    block-invariant; capping it there only costs BLAS efficiency. With `carry`
-    off the block is the whole feedback horizon, and a format whose scale is
-    per group must not let it cross a group boundary.
-    """
-    cal = calibration_settings(cfg)
-    block = int(cal.get("block", 128))
-    limit = qtype.block_limit(ctx)
-    if limit and not bool(cal.get("carry", True)):
-        block = min(block, limit)
-    return block
 
 
 def _limited_formats(cfg: Config) -> list[str]:
@@ -158,223 +138,6 @@ def _group_by_canonical(weights: list[str], hess: Any) -> tuple[list[str], dict[
     return out, counts
 
 
-def _quantize(
-    w,
-    qtype: QuantType,
-    ctx: QuantContext,
-    layer: str,
-    hess: Any,
-    cfg: Config,
-    device,
-    quiet: bool,
-    extra: dict | None = None,
-    *,
-    H_preloaded: torch.Tensor | None = None,
-    state_cache: dict | None = None,
-    canon_key: Any = None,
-    cache_state: bool = False,
-    pre_quant_scale: torch.Tensor | None = None,
-):
-    cal = calibration_settings(cfg)
-    compute_dtype = str(cal.get("compute_dtype", "auto"))
-    with torch.no_grad():
-        if compute_dtype == "bf16" and w.dtype == torch.float32:
-            w = w.to(torch.bfloat16)
-        orig_dtype = w.dtype
-        pqs_f = (
-            pre_quant_scale.to(device=w.device, dtype=torch.float32).clamp(min=1e-6)
-            if pre_quant_scale is not None
-            else None
-        )
-        w_in = w.float() / pqs_f[None, :] if pqs_f is not None else w
-        if ctx.algorithm == "rtn":
-            if not bool(cal.get("rtn_frozen", False)):
-                return qtype.quantize(w_in, ctx, orig_dtype=orig_dtype)
-            # Round on the same grid the algorithms would use, with no ALS refit, so
-            # an rtn-vs-gptq comparison isolates the feedback and nothing else.
-            if qtype.freeze_needs_unrotated:
-                grid = qtype.freeze(w_in, ctx)
-                wr = qtype.rotate_weight(w_in, ctx)
-            else:
-                wr = qtype.rotate_weight(w_in, ctx)
-                grid = qtype.freeze(wr, ctx, rotated=True)
-            return qtype.quantize(wr, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
-        from .ptq import algo
-        from .ptq.algo.base import use_fp64_factor
-        from .ptq.kernels.nvfp4_sweep import extract_diag_blocks
-
-        w_work = qtype.rotate_weight(w_in, ctx)
-        # Keep the working weight in FP32 through the algorithm loop and into
-        # `qtype.quantize(..., prepared=True)` so BF16 round-trip rounding never
-        # flips quantized codes after error feedback.
-        if w_work.dtype != torch.float32:
-            w_work = w_work.float()
-
-        block = algorithm_block(cfg, qtype, ctx)
-        algorithm = algo.get(
-            ctx.algorithm,
-            damp=float(cal.get("damp", 0.01)),
-            block=block,
-            carry=bool(cal.get("carry", True)),
-            actorder=bool(cal.get("actorder", False)),
-            alpha=float(cal.get("alpha", 0.25)),
-            trust=bool(cal.get("trust", True)),
-            compute_dtype=compute_dtype,
-            weight_dtype=orig_dtype,
-        )
-        algorithm.layer = layer
-
-        refit_mode = normalize_refit_channel(cal.get("refit_channel", False))
-        refit = refit_mode is not None
-        needs_h_freeze = qtype.freeze_needs_hessian(ctx)
-        # Compact Hessian summaries for `freeze(..., H=...)` keep peak VRAM flat:
-        # - NVFP4 needs `[K/16, 16, 16]` (~0.5 MiB) for Local-Hessian sweep (+ its diagonal for mse).
-        # - Other formats with `scale: mse` under LDLQ/GPTQ use exact 1-D compensated
-        #   diagonal weights `D_jj` (`[K]`, ~32 KiB) derived directly from `state`,
-        #   avoiding full `[K, K]` GEMMs and matching post-feedback column errors.
-        cache_diag16_only = needs_h_freeze and qtype.name == "nvfp4"
-        use_state_diag_mse = (
-            needs_h_freeze
-            and ctx.scale == "mse"
-            and qtype.name != "nvfp4"
-            and ctx.algorithm in ("ldlq", "gptq")
-        )
-        dxxt_raw = extra.get("dXXT") if extra else None
-        dxxt_key = (
-            (dxxt_raw.data_ptr(), dxxt_raw.storage_offset())
-            if torch.is_tensor(dxxt_raw)
-            else None
-        )
-        can_cache = (
-            state_cache is not None
-            and pqs_f is None
-            and not refit
-            and ctx.algorithm in ("ldlq", "gptq", "gptaq")
-            and canon_key is not None
-            and (ctx.algorithm == "gptaq" or extra is None)
-        )
-        cache_key = None
-        if can_cache:
-            rot_bs = qtype.rotation_block_size(ctx)
-            rot_sig = rot_bs if rot_bs is not None else (qtype.name, tuple(sorted(ctx.options.items())))
-            cache_key = (
-                canon_key,
-                dxxt_key,
-                ctx.algorithm,
-                float(getattr(algorithm, "damp", 0.01)),
-                bool(getattr(algorithm, "actorder", False)),
-                use_fp64_factor(orig_dtype, compute_dtype),
-                rot_sig,
-                bool(cache_diag16_only),
-            )
-
-        def _state_diag_weights(algo_name: str, st, target_device) -> torch.Tensor | None:
-            if algo_name == "ldlq":
-                lu, perm = st
-                diag = getattr(lu, "_ldlq_diag", None)
-                if diag is None:
-                    return None
-                d = diag.to(device=target_device, dtype=torch.float32).pow(2).clamp_min(1e-12)
-            elif algo_name == "gptq":
-                u, perm = st
-                d = u.diagonal().to(device=target_device, dtype=torch.float32).clamp_min(1e-8).pow(-2)
-            else:
-                return None
-            if perm is not None:
-                inv_d = torch.empty_like(d)
-                inv_d[perm.to(target_device)] = d
-                return inv_d
-            return d
-
-        H = None
-        H_for_freeze = None
-        cache_hit = cache_key is not None and state_cache.get("key") == cache_key
-        if cache_hit:
-            state = state_cache["state"]
-            H_for_freeze = state_cache.get("H_freeze")
-        else:
-            if state_cache is not None:
-                state_cache.clear()
-            H = H_preloaded
-            if H is None:
-                if hasattr(hess, "get_on_device"):
-                    H = hess.get_on_device(layer, device)
-                else:
-                    H = hess.get(layer)
-            if H is None:
-                raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
-            if H.device != device:
-                H = H.to(device, non_blocking=True)
-            if extra and extra.get("dXXT") is not None:
-                # The cross product follows the weight to the device, and later through
-                # the rotation; a format without a rotation still needs the first step.
-                extra = {**extra, "dXXT": extra["dXXT"].to(w_work.device, non_blocking=True).float()}
-            if pqs_f is not None:
-                # AWQ-Lite activation scaling X' = X diag(pqs):
-                # H' = diag(pqs) H diag(pqs), dXXT' = diag(pqs) dXXT diag(pqs).
-                # Creates fresh tensors so any cached unscaled H stays intact.
-                H = H.float() * pqs_f[:, None] * pqs_f[None, :]
-                if extra and extra.get("dXXT") is not None:
-                    extra = {
-                        **extra,
-                        "dXXT": extra["dXXT"].float() * pqs_f[:, None] * pqs_f[None, :],
-                    }
-            if qtype.rotation_block_size(ctx) is not None or qtype.rotation(w_work.shape[1], ctx) is not None:
-                H = qtype.rotate_matrix(H, ctx)
-                if extra and extra.get("dXXT") is not None:
-                    # The activations went through the same rotation, so does the pair.
-                    extra = {**extra, "dXXT": qtype.rotate_matrix(extra["dXXT"], ctx)}
-            if cache_diag16_only:
-                H_for_freeze = extract_diag_blocks(H, 16)
-            elif needs_h_freeze and not use_state_diag_mse:
-                H_for_freeze = H.diagonal().clamp_min(1e-12)
-
-        if use_state_diag_mse:
-            if not cache_hit:
-                state = algorithm.prepare(w_work, H, extra)
-                if cache_key is not None and cache_state:
-                    state_cache["key"] = cache_key
-                    state_cache["state"] = state
-            H_for_freeze = _state_diag_weights(ctx.algorithm, state, w_work.device)
-            freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
-            if qtype.freeze_needs_unrotated:
-                grid = qtype.freeze(w_in, ctx, **freeze_kw)
-            else:
-                grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
-        else:
-            freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
-            if qtype.freeze_needs_unrotated:
-                grid = qtype.freeze(w_in, ctx, **freeze_kw)
-            else:
-                grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
-            if not cache_hit:
-                if extra and extra.get("dXXT") is not None:
-                    # The trust region bounds the correction against the grid it lands on.
-                    extra = {**extra, "grid_step": qtype.grid_step(grid)}
-                state = algorithm.prepare(w_work, H, extra)
-                if cache_key is not None and cache_state:
-                    state_cache["key"] = cache_key
-                    state_cache["state"] = state
-                    if cache_diag16_only or (needs_h_freeze and not use_state_diag_mse):
-                        state_cache["H_freeze"] = H_for_freeze
-            elif ctx.algorithm == "gptaq" and extra and extra.get("dXXT") is not None:
-                # Refresh per-layer grid_step while reusing shared (U, perm, H, dXXT, use_double).
-                state = (*state[:5], qtype.grid_step(grid))
-
-        wq = algorithm.run(w_work, grid, qtype, state)
-        if refit_mode:
-            got = qtype.refit_channel(w_work, wq, H, mode=refit_mode)
-            if got is not None:
-                # The stored per-channel scale carries the gain, so the codes that
-                # get packed are unchanged — only their dequantisation moves.
-                wq, mul = got
-                if isinstance(grid, dict) and "s_channel" in grid:
-                    grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
-                elif torch.is_tensor(grid) and grid.numel() == mul.numel():
-                    grid = grid * mul.reshape(grid.shape).to(grid.dtype)
-        return qtype.quantize(wq, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
-
-
 def _count_weights(srcs, requantize: bool) -> int:
     total = 0
     for src in srcs:
@@ -385,37 +148,8 @@ def _count_weights(srcs, requantize: bool) -> int:
     return total
 
 
-def _warn_named_denied(layer: str, shape: tuple[int, ...], quiet: bool) -> None:
-    """Say so when a rule names a layer the structural rules would have kept.
-
-    The user asked for this layer, so it is quantized -- but naming a layer is
-    not evidence that quantizing it is safe. A broad rule (`match: ["blocks."]`)
-    catches the modulation branches by accident, and those amplify error across
-    every activation in a block.
-    """
-    why = rejected(layer, shape)
-    if not why or quiet:
-        return
-    print(f"warning: {layer} is quantized because a rule names it", file=sys.stderr, flush=True)
-    print(f"         {why}: quality may suffer", file=sys.stderr, flush=True)
-
-
-def _gate_meta(
-    qtype, ctx, layer: str, dtype: torch.dtype, shape: tuple[int, ...], named: tuple[str, ...]
-) -> str | None:
-    """Why this layer keeps its precision (from dtype + shape metadata only)."""
-    if dtype not in QUANT_DTYPES:
-        return f"dtype={dtype}"
-    return quantizable(qtype, ctx, layer, shape, named)
-
-
-def _gate(qtype, ctx, layer: str, w, named: tuple[str, ...]) -> str | None:
-    """Why this layer keeps its precision, or None to go ahead."""
-    return _gate_meta(qtype, ctx, layer, w.dtype, tuple(w.shape), named)
-
-
-def _announce_memory(cfg, srcs, plan, hessian_dir, quiet, mode=None, per_block=None):
-    """Print the one-line memory estimate and any warnings; return the estimate."""
+def _announce_memory(cfg, srcs, plan, hessian_dir, quiet, mode=None, per_block=None, calibrate_only=False):
+    """Print the one-line memory + time estimates and any warnings; return the memory estimate."""
     try:
         est = estimate_memory(
             cfg, srcs, plan, hessian_dir=hessian_dir, mode=mode, per_block=per_block
@@ -425,70 +159,27 @@ def _announce_memory(cfg, srcs, plan, hessian_dir, quiet, mode=None, per_block=N
         return None
     hw = probe_hardware()
     log(format_estimate(est, hw), quiet)
+    try:
+        from .memory import estimate_time
+        from .timing import format_time_estimate
+
+        t_est = estimate_time(
+            cfg,
+            srcs,
+            plan,
+            mem_est=est,
+            hw=hw,
+            hessian_dir=hessian_dir,
+            mode=mode,
+            per_block=per_block,
+            calibrate_only=calibrate_only,
+        )
+        log(format_time_estimate(t_est), quiet)
+    except Exception:
+        pass
     for w in check_memory(est, hw):
         print(f"warning: {w}", file=sys.stderr, flush=True)
     return est
-
-
-def _peak_dict(est, vram, ram_peak) -> dict:
-    alloc, reserved = vram
-    return {
-        "vram_alloc": alloc,
-        "vram_reserved": reserved,
-        "ram_peak": ram_peak,
-        "est_vram": None if est is None else est.vram_est,
-        "est_ram": None if est is None else est.ram_est,
-    }
-
-
-def _memory_block(est, peak, phases=None) -> dict:
-    return {
-        "estimate": est.as_dict() if est is not None else None,
-        "peak": peak,
-        "phases": phases or {},
-    }
-
-
-def _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-            src=None, metrics_json=None, cal_override=None, memory=None) -> int:
-    if verify:
-        problems = writer.verify()
-        if problems:
-            raise ConfigError("output check failed:\n  " + "\n  ".join(problems[:10]))
-
-    writer.save(dst, provenance.build(cfg, src, calibration=cal_override))
-    log(f"wrote {dst} in {time.time() - started:.1f}s ({writer.tensor_count} tensors)", quiet)
-    if memory is not None:
-        log(format_peak(memory["peak"]), quiet)
-
-    if dump:
-        Path(dump).write_text(
-            json.dumps({"config": cfg.as_dict(), "layers": resolved}, indent=2), encoding="utf-8"
-        )
-        log(f"resolved config: {dump}", quiet)
-
-    if metrics_json and (rows or memory is not None):
-        # The per-layer table is what a keep-list gets derived from, so it has to
-        # survive the run in a form another program can read; the memory block
-        # puts the measured peak next to the estimate it came from.
-        payload = {"layers": [{"layer": n, **asdict(m)} for n, m in rows]}
-        if memory is not None:
-            payload["memory"] = memory
-        Path(metrics_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        log(f"layer metrics: {metrics_json}", quiet)
-
-    code = 0
-    if rows and metrics_mode == "summary":
-        log(summary(rows), quiet)
-    if fail_under and rows:
-        key, limit = fail_under
-        bad = [(n, getattr(m, key)) for n, m in rows if getattr(m, key) < limit]
-        if bad:
-            log(f"FAIL: {len(bad)} layer(s) below {key}={limit}", quiet)
-            for n, v in bad[:10]:
-                log(f"  {n}: {key}={v:.3f}", quiet)
-            code = 3
-    return code
 
 
 def _delta_algorithms(cfg: Config) -> set[str]:
@@ -557,6 +248,7 @@ def validate_plan(
     # If COMFYUI_PATH (--comfyui or env) is explicitly set and this plan needs ComfyUI,
     # fail fast here before scanning checkpoints or printing "calibrating -> ...".
     import os
+
     from . import paths as pathsmod
 
     env_comfy = os.environ.get("COMFYUI_PATH")
@@ -830,9 +522,17 @@ def run(
 
     validate_plan(cfg, mode, calibrate_only=calibrate_only, hessian_dir=hessian_dir)
 
+    if len(srcs) > 1:
+        has_act_opt = any(r.options.get("awq") or r.options.get("input_scale") for r in cfg.rules)
+        if needs_hessian(cfg) or (has_act_opt and any(any(_scan_activation_targets(s, plan)) for s in srcs)):
+            raise ConfigError(
+                f"calibrated quantization / activation options take one SRC checkpoint, got {len(srcs)}: "
+                "merging multiple sharded sources (SRC...) is supported for data-free RTN only"
+            )
+
     est = _announce_memory(
         cfg, srcs, plan, hessian_dir if mode == "global" else None, quiet,
-        mode=mode, per_block=per_block,
+        mode=mode, per_block=per_block, calibrate_only=calibrate_only,
     )
     tracker = PeakTracker()
 
@@ -861,6 +561,7 @@ def run(
     nonlinear: set[str] = set()
     unseen: set[str] = set()
     piggyback_awq: dict[str, Any] = {}
+    t_cal_start = time.monotonic()
     if needs_hessian(cfg):
         want_awq_targets, _ = _scan_activation_targets(srcs[0], plan)
         hess, nonlinear, unseen, finished = _prepare_global_calibration(
@@ -874,12 +575,36 @@ def run(
             awq_targets=want_awq_targets or None,
             awq_out=piggyback_awq,
         )
+        cal_elapsed = time.monotonic() - t_cal_start
+        # Record real forward-step throughput when fresh calibration ran (elapsed > 15s filters instant cache hits).
+        if cal_elapsed >= 10.0 and est is not None:
+            try:
+                from .ptq import inputs as inputsmod
+                from .timing import record_forward_step
+
+                n_p = max(1, len(inputsmod.calibration_prompts(cal)))
+                steps_v = max(1, int(cal.get("steps", 30)))
+                cfg_m = 2.0 if float(cal.get("cfg", 5.0)) > 1.0 else 1.0
+                passes = max(1, int(est.n_passes or 1))
+                hw_now = probe_hardware()
+                off = bool(hw_now.vram_total and est.model_bytes and est.model_bytes * 1.08 > hw_now.vram_total * 0.90)
+                record_forward_step(
+                    model_bytes=est.model_bytes,
+                    resolution=int(cal.get("resolution", 1024)),
+                    sec_per_step=cal_elapsed / (n_p * steps_v * cfg_m * passes),
+                    source_sha=provenance.file_sha16(srcs[0]),
+                    offload=off,
+                    phase="calib",
+                )
+            except Exception:
+                pass
         if finished:
             log(format_peak(_peak_dict(est, tracker.vram(), tracker.ram())), quiet)
             return 0
     elif calibrate_only:
         raise ConfigError("--calibrate-only: no rule requests a calibrated algorithm")
 
+    t_act_start = time.monotonic()
     awq_stats, input_amax_map = _calibrate_activation_options(
         cfg,
         srcs[0],
@@ -892,11 +617,33 @@ def run(
         hessian_dir=hessian_dir,
         awq_precollected=piggyback_awq or None,
     )
+    act_elapsed = time.monotonic() - t_act_start
+    if act_elapsed >= 10.0 and est is not None and not piggyback_awq and (awq_stats or input_amax_map):
+        try:
+            from .ptq import inputs as inputsmod
+            from .timing import record_forward_step
+
+            n_p = max(1, len(inputsmod.calibration_prompts(cal)))
+            steps_v = max(1, int(cal.get("steps", 30)))
+            cfg_m = 2.0 if float(cal.get("cfg", 5.0)) > 1.0 else 1.0
+            hw_now = probe_hardware()
+            off = bool(hw_now.vram_total and est.model_bytes and est.model_bytes * 1.08 > hw_now.vram_total * 0.90)
+            record_forward_step(
+                model_bytes=est.model_bytes,
+                resolution=int(cal.get("resolution", 1024)),
+                sec_per_step=act_elapsed / (n_p * steps_v * cfg_m),
+                source_sha=provenance.file_sha16(srcs[0]),
+                offload=off,
+                phase="awq",
+            )
+        except Exception:
+            pass
     piggyback_awq.clear()
 
     ran_cal = bool(needs_hessian(cfg) or awq_stats or input_amax_map)
     cal_peak = tracker.vram() if ran_cal else None
     tracker.reset()
+    t_quant_start = time.monotonic()
 
     total = _count_weights(srcs, requantize)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -929,15 +676,15 @@ def run(
                         state_cache: dict[str, Any] = {}
                         h_cache_key: str | None = None
                         h_cache_val: torch.Tensor | None = None
-                        def _drop_canon(c: str | None) -> None:
+                        def _drop_canon(c: str | None, _sc: dict[str, Any] = state_cache) -> None:
                             nonlocal h_cache_key, h_cache_val
                             if c is None:
                                 return
                             if h_cache_key == c:
                                 h_cache_key = None
                                 h_cache_val = None
-                            if state_cache.get("key") is not None and state_cache["key"][0] == c:
-                                state_cache.clear()
+                            if _sc.get("key") is not None and _sc["key"][0] == c:
+                                _sc.clear()
 
                         for key in ordered_keys:
                             if plan.is_dropped(key):
@@ -1069,6 +816,7 @@ def run(
                                 pre_quant_scale=pqs_bf16,
                             )
                             extra_tensors: dict[str, torch.Tensor] = {}
+                            conf_extra: dict | None = None
                             if pqs_bf16 is not None:
                                 extra_tensors["pre_quant_scale"] = pqs_bf16
                             if in_scale_mult is not None:
@@ -1083,8 +831,15 @@ def run(
                                     in_s = qtype.make_input_scale(eff_amax * in_scale_mult, ctx)
                                     if in_s is not None:
                                         extra_tensors["input_scale"] = in_s
+                                        conf_extra = {
+                                            "ditquant": {"input_scale": round(float(in_scale_mult), 6)}
+                                        }
                             writer.add_quantized(
-                                layer, qt, qtype, extra_tensors=extra_tensors or None
+                                layer,
+                                qt,
+                                qtype,
+                                extra_tensors=extra_tensors or None,
+                                conf_extra=conf_extra,
                             )
                             resolved[layer] = {
                                 "policy": qtype.name,
@@ -1118,6 +873,24 @@ def run(
                         h_cache_val = None
                         state_cache.clear()
             bar.close()
+            quant_elapsed = time.monotonic() - t_quant_start
+            if quant_elapsed >= 1.0 and resolved:
+                try:
+                    from .timing import header_shape_stats, record_quant_solver
+
+                    hs = header_shape_stats(srcs)
+                    pols = {v.get("policy") for v in resolved.values() if isinstance(v, dict)}
+                    algos_r = {v.get("algorithm") for v in resolved.values() if isinstance(v, dict)}
+                    eff_a = "ldlq" if "ldlq" in algos_r else ("gptq" if "gptq" in algos_r else "rtn")
+                    record_quant_solver(
+                        algorithm=eff_a,
+                        fmt_family="nvfp4" if "nvfp4" in pols else "other",
+                        total_params=hs["total_params"],
+                        elapsed_s=quant_elapsed,
+                        awq=bool(awq_stats),
+                    )
+                except Exception:
+                    pass
 
             if fp32_bf16_layers and not quiet:
                 print(
@@ -1159,7 +932,10 @@ def self_test(cfg: Config, quiet: bool = False) -> int:
 
     w = (torch.randn(256, 512) * 0.02).bfloat16()
     seen = set()
-    for rule in cfg.rules:
+    rules = list(cfg.rules)
+    if cfg.default not in SPECIAL_POLICIES:
+        rules.append(Rule(("",), cfg.default))
+    for rule in rules:
         if rule.policy in SPECIAL_POLICIES or rule.policy in seen:
             continue
         seen.add(rule.policy)
@@ -1168,5 +944,5 @@ def self_test(cfg: Config, quiet: bool = False) -> int:
         qtype.check(ctx)
         qt = qtype.quantize(w, ctx)
         m = compare(w, qt.dequantize(), storage_bits(qt, w.numel()))
-        print(f"{qtype.name:20s} {m.row()}")
+        log(f"{qtype.name:20s} {m.row()}", quiet)
     return 0

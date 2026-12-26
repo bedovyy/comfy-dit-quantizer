@@ -225,6 +225,8 @@ def _overrides(cfg, args):
     if not changes:
         return cfg
     cfg = dataclasses.replace(cfg, **changes)
+    if cfg.default not in cfgmod.SPECIAL_POLICIES:
+        get_type(cfg.default).check(cfg.context(cfgmod.Rule(("",), cfg.default)))
     for rule in cfg.rules:
         if rule.policy not in cfgmod.SPECIAL_POLICIES:
             get_type(rule.policy).check(cfg.context(rule))
@@ -367,14 +369,13 @@ def main(argv: list[str] | None = None) -> int:
         out: dict = {"ok": True, "config": cfg.as_dict()}
         if srcs:
             from .config import calibration_settings
-            from .memory import check_memory, estimate_memory, probe_hardware
+            from .memory import check_memory, estimate_memory, estimate_time, probe_hardware
             from .policy import Plan
 
+            plan = Plan(cfg)
+            hdir = calibration_settings(cfg).get("hessian_dir")
             try:
-                est = estimate_memory(
-                    cfg, srcs, Plan(cfg),
-                    hessian_dir=calibration_settings(cfg).get("hessian_dir"),
-                )
+                est = estimate_memory(cfg, srcs, plan, hessian_dir=hdir)
             except ValueError as exc:
                 print(json.dumps({"ok": False, "errors": [str(exc)]}))
                 return 2
@@ -384,6 +385,19 @@ def main(argv: list[str] | None = None) -> int:
                 "hardware": hw.as_dict(),
                 "warnings": check_memory(est, hw),
             }
+            try:
+                t_est = estimate_time(
+                    cfg,
+                    srcs,
+                    plan,
+                    mem_est=est,
+                    hw=hw,
+                    hessian_dir=hdir,
+                    calibrate_only=args.calibrate_only,
+                )
+                out["timing"] = t_est.as_dict()
+            except Exception:
+                pass
         print(json.dumps(out))
         return 0
 

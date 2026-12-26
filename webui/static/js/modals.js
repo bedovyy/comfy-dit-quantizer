@@ -3,7 +3,7 @@
  * Hessian Cache Manager, and Markdown Copy fallback.
  */
 import { api } from "../api.js";
-import { $, esc, fmtBytes, hooks } from "./state.js";
+import { $, esc, fmtBytes, hooks, renderTimeEstBox } from "./state.js";
 
 // ---------------------------------------------------------------------------
 // Error Modal
@@ -46,7 +46,7 @@ export function closeErrorModal() {
 // ---------------------------------------------------------------------------
 let _owResolve = null;
 
-export function confirmOverwrite(dstInfo) {
+export function confirmOverwrite(dstInfo, { timing = null } = {}) {
   return new Promise((resolve) => {
     _owResolve = resolve;
     const mb = dstInfo.size_bytes ? (dstInfo.size_bytes / (1024 * 1024)) : 0;
@@ -54,6 +54,19 @@ export function confirmOverwrite(dstInfo) {
     const meta = [dstInfo.size_bytes ? `Size: ${szStr}` : "", dstInfo.mtime ? `Modified: ${dstInfo.mtime}` : ""].filter(Boolean).join(" · ");
     $("owMessage").innerHTML = `<strong>Warning:</strong> The destination checkpoint already exists on disk. Overwriting will replace it permanently.${meta ? `<div class="modal-note mono">${esc(meta)}</div>` : ""}`;
     $("owPath").textContent = dstInfo.path || dstInfo.normalized || "";
+
+    const tBox = $("owTimingBox");
+    if (tBox) {
+      if (timing && timing.display) {
+        renderTimeEstBox(tBox, timing);
+        if (timing.slow) {
+          tBox.innerHTML += `<div class="time-est-slow-banner">⏱ This operation may take a while (${esc(timing.display)}).</div>`;
+        }
+      } else {
+        tBox.classList.add("hidden");
+        tBox.innerHTML = "";
+      }
+    }
 
     const renBtn = $("owRename");
     const renInfo = $("owRenameInfo");
@@ -82,6 +95,49 @@ export function closeOverwriteModal(choice) {
     _owResolve = null;
     const normalized = choice === true ? "overwrite" : (choice === false || !choice ? "cancel" : String(choice));
     fn(normalized);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Patch Save Confirm Modal (surfaces estimated duration for non-trivial patches)
+// ---------------------------------------------------------------------------
+let _pcResolve = null;
+
+export function confirmPatchSave({ dstNorm = "", dstPath = "", summary = null, timing = null } = {}) {
+  return new Promise((resolve) => {
+    _pcResolve = resolve;
+    const s = summary || {};
+    const parts = [];
+    if (s.modified_layers) parts.push(`${s.modified_layers} modified`);
+    if (s.replaced_layers) parts.push(`${s.replaced_layers} replaced`);
+    if (s.dropped_layers) parts.push(`${s.dropped_layers} dropped`);
+    if (s.downcast_tensors) parts.push(`${s.downcast_tensors} FP32 downcast`);
+    if (s.est_output_bytes) parts.push(`output ~${fmtBytes(s.est_output_bytes)}`);
+    const isSlow = Boolean(timing && timing.slow);
+    $("pcPill").textContent = isSlow ? "time-consuming" : "save check";
+    $("pcPill").className = "pill " + (isSlow ? "warn" : "cyan");
+    $("pcMessage").innerHTML =
+      `<strong>Apply patch and write new checkpoint?</strong>` +
+      (parts.length ? `<div class="modal-note mono">${esc(parts.join(" · "))}</div>` : "") +
+      (isSlow
+        ? `<div class="modal-note text-warn"><strong>⏱ This operation may take a while</strong> — streaming large checkpoint tensors or running conversions.</div>`
+        : "");
+    $("pcPath").textContent = dstPath || dstNorm || "";
+    const tBox = $("pcTimingBox");
+    if (tBox) {
+      if (timing && timing.display) renderTimeEstBox(tBox, timing);
+      else { tBox.classList.add("hidden"); tBox.innerHTML = ""; }
+    }
+    $("patchConfirmModal").classList.add("open");
+  });
+}
+
+export function closePatchConfirmModal(confirmed) {
+  $("patchConfirmModal")?.classList.remove("open");
+  if (_pcResolve) {
+    const fn = _pcResolve;
+    _pcResolve = null;
+    fn(Boolean(confirmed));
   }
 }
 
@@ -234,12 +290,13 @@ function renderHessianList() {
       : f.is_cumulative
         ? `<span class="pill cyan">cum</span>`
         : `<span class="pill">exact</span>`;
+    const ovPill = f.is_overlay ? ` <span class="pill warn">overlay</span>` : "";
     return `<div class="hess-row">
       <input type="checkbox" data-hess-chk="${esc(f.name)}"${chk}>
       <div class="hess-info">
         <div class="flex-row row-wrap">
           <span class="hess-name">${esc(f.name)}</span>
-          ${kindPill}
+          ${kindPill}${ovPill}
         </div>
         <div class="hess-meta">${esc(parts.join(" · ") || "safetensors bundle")}</div>
       </div>
@@ -394,7 +451,7 @@ export function closeMarkdownFallbackModal() {
 
 export function isAnyModalOpen() {
   return [
-    "errorModal", "overwriteModal", "deleteRunModal",
+    "errorModal", "overwriteModal", "patchConfirmModal", "deleteRunModal",
     "unsavedModal", "hessianModal", "compareCacheModal", "mdCopyModal",
   ].some((id) => $(id).classList.contains("open"));
 }
@@ -550,6 +607,12 @@ export function initModals() {
     }
   });
 
+  // Patch save confirm modal
+  $("pcCloseX")?.addEventListener("click", () => closePatchConfirmModal(false));
+  $("pcCancel")?.addEventListener("click", () => closePatchConfirmModal(false));
+  $("pcConfirm")?.addEventListener("click", () => closePatchConfirmModal(true));
+  $("patchConfirmModal")?.addEventListener("click", (e) => { if (e.target === $("patchConfirmModal")) closePatchConfirmModal(false); });
+
   // Markdown copy fallback modal
   $("mdCopyCloseX").addEventListener("click", closeMarkdownFallbackModal);
   $("mdCopyOk").addEventListener("click", closeMarkdownFallbackModal);
@@ -560,6 +623,7 @@ export function initModals() {
     if (e.key === "Escape") {
       closeErrorModal();
       closeOverwriteModal("cancel");
+      closePatchConfirmModal(false);
       closeDeleteRunModal(false);
       closeUnsavedModal("cancel");
       closeHessianModal();

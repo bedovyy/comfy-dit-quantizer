@@ -1,0 +1,397 @@
+"""Shared single-layer quantization, gating, and checkpoint finish helpers.
+
+Lives below both `ditquant.pipeline` (global / RTN orchestration) and
+`ditquant.sequential` (block-by-block / GPTAQ orchestration) so neither
+orchestrator imports from the other in a cycle.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from . import provenance
+from .config import Config, ConfigError, calibration_settings, normalize_refit_channel
+from .memory import format_peak
+from .metrics import summary
+from .quant_type import QuantContext, QuantType
+from .selection import quantizable, rejected
+
+QUANT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+PROGRESS_EVERY = 10
+
+
+def log(msg: str, quiet: bool = False) -> None:
+    if not quiet:
+        from .ptq.progress import write
+
+        write(msg)
+
+
+def progress(done: int, total: int, layer: str) -> None:
+    print(f"PROGRESS {json.dumps({'i': done, 'n': total, 'layer': layer})}", flush=True)
+
+
+def _downcast(t: torch.Tensor, cfg: Config) -> torch.Tensor:
+    if cfg.downcast_fp32 is not None and t.dtype == torch.float32:
+        return t.to(cfg.downcast_fp32)
+    return t
+
+
+def algorithm_block(cfg: Config, qtype: QuantType, ctx: QuantContext) -> int:
+    """Column block for the algorithm: the config's, capped for block-local runs.
+
+    With `carry` on (the default) the cross-block term makes the loop exact
+    GPTQ, so the block size is a tiling parameter and the result is
+    block-invariant; capping it there only costs BLAS efficiency. With `carry`
+    off the block is the whole feedback horizon, and a format whose scale is
+    per group must not let it cross a group boundary.
+    """
+    cal = calibration_settings(cfg)
+    block = int(cal.get("block", 128))
+    limit = qtype.block_limit(ctx)
+    if limit and not bool(cal.get("carry", True)):
+        block = min(block, limit)
+    return block
+
+
+def _quantize(
+    w,
+    qtype: QuantType,
+    ctx: QuantContext,
+    layer: str,
+    hess: Any,
+    cfg: Config,
+    device,
+    quiet: bool,
+    extra: dict | None = None,
+    *,
+    H_preloaded: torch.Tensor | None = None,
+    state_cache: dict | None = None,
+    canon_key: Any = None,
+    cache_state: bool = False,
+    pre_quant_scale: torch.Tensor | None = None,
+):
+    cal = calibration_settings(cfg)
+    compute_dtype = str(cal.get("compute_dtype", "auto"))
+    with torch.no_grad():
+        if compute_dtype == "bf16" and w.dtype == torch.float32:
+            w = w.to(torch.bfloat16)
+        orig_dtype = w.dtype
+        pqs_f = (
+            pre_quant_scale.to(device=w.device, dtype=torch.float32).clamp(min=1e-6)
+            if pre_quant_scale is not None
+            else None
+        )
+        w_in = w.float() / pqs_f[None, :] if pqs_f is not None else w
+        if ctx.algorithm == "rtn":
+            if not bool(cal.get("rtn_frozen", False)):
+                return qtype.quantize(w_in, ctx, orig_dtype=orig_dtype)
+            # Round on the same grid the algorithms would use, with no ALS refit, so
+            # an rtn-vs-gptq comparison isolates the feedback and nothing else.
+            if qtype.freeze_needs_unrotated:
+                grid = qtype.freeze(w_in, ctx)
+                wr = qtype.rotate_weight(w_in, ctx)
+            else:
+                wr = qtype.rotate_weight(w_in, ctx)
+                grid = qtype.freeze(wr, ctx, rotated=True)
+            return qtype.quantize(wr, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
+        from .ptq import algo
+        from .ptq.algo.base import use_fp64_factor
+        from .ptq.kernels.nvfp4_sweep import extract_diag_blocks
+
+        w_work = qtype.rotate_weight(w_in, ctx)
+        # Keep the working weight in FP32 through the algorithm loop and into
+        # `qtype.quantize(..., prepared=True)` so BF16 round-trip rounding never
+        # flips quantized codes after error feedback.
+        if w_work.dtype != torch.float32:
+            w_work = w_work.float()
+
+        block = algorithm_block(cfg, qtype, ctx)
+        algorithm = algo.get(
+            ctx.algorithm,
+            damp=float(cal.get("damp", 0.01)),
+            block=block,
+            carry=bool(cal.get("carry", True)),
+            actorder=bool(cal.get("actorder", False)),
+            alpha=float(cal.get("alpha", 0.25)),
+            trust=bool(cal.get("trust", True)),
+            compute_dtype=compute_dtype,
+            weight_dtype=orig_dtype,
+        )
+        algorithm.layer = layer
+
+        refit_mode = normalize_refit_channel(cal.get("refit_channel", False))
+        refit = refit_mode is not None
+        needs_h_freeze = qtype.freeze_needs_hessian(ctx)
+        # Compact Hessian summaries for `freeze(..., H=...)` keep peak VRAM flat:
+        # - NVFP4 needs `[K/16, 16, 16]` (~0.5 MiB) for Local-Hessian sweep (+ its diagonal for mse).
+        # - Other formats with `scale: mse` under LDLQ/GPTQ use exact 1-D compensated
+        #   diagonal weights `D_jj` (`[K]`, ~32 KiB) derived directly from `state`,
+        #   avoiding full `[K, K]` GEMMs and matching post-feedback column errors.
+        cache_diag16_only = needs_h_freeze and qtype.name == "nvfp4"
+        use_state_diag_mse = (
+            needs_h_freeze
+            and ctx.scale == "mse"
+            and qtype.name != "nvfp4"
+            and ctx.algorithm in ("ldlq", "gptq")
+        )
+        dxxt_raw = extra.get("dXXT") if extra else None
+        dxxt_key = (
+            (dxxt_raw.data_ptr(), dxxt_raw.storage_offset())
+            if torch.is_tensor(dxxt_raw)
+            else None
+        )
+        can_cache = (
+            state_cache is not None
+            and pqs_f is None
+            and not refit
+            and ctx.algorithm in ("ldlq", "gptq", "gptaq")
+            and canon_key is not None
+            and (ctx.algorithm == "gptaq" or extra is None)
+        )
+        cache_key = None
+        if can_cache:
+            rot_bs = qtype.rotation_block_size(ctx)
+            rot_sig = rot_bs if rot_bs is not None else (qtype.name, tuple(sorted(ctx.options.items())))
+            cache_key = (
+                canon_key,
+                dxxt_key,
+                ctx.algorithm,
+                float(getattr(algorithm, "damp", 0.01)),
+                bool(getattr(algorithm, "actorder", False)),
+                use_fp64_factor(orig_dtype, compute_dtype),
+                rot_sig,
+                bool(cache_diag16_only),
+            )
+
+        def _state_diag_weights(algo_name: str, st, target_device) -> torch.Tensor | None:
+            if algo_name == "ldlq":
+                lu, perm = st
+                diag = getattr(lu, "_ldlq_diag", None)
+                if diag is None:
+                    return None
+                d = diag.to(device=target_device, dtype=torch.float32).pow(2).clamp_min(1e-12)
+            elif algo_name == "gptq":
+                u, perm = st
+                d = u.diagonal().to(device=target_device, dtype=torch.float32).clamp_min(1e-8).pow(-2)
+            else:
+                return None
+            if perm is not None:
+                inv_d = torch.empty_like(d)
+                inv_d[perm.to(target_device)] = d
+                return inv_d
+            return d
+
+        H = None
+        H_for_freeze = None
+        cache_hit = cache_key is not None and state_cache.get("key") == cache_key
+        if cache_hit:
+            state = state_cache["state"]
+            H_for_freeze = state_cache.get("H_freeze")
+        else:
+            if state_cache is not None:
+                state_cache.clear()
+            H = H_preloaded
+            if H is None:
+                if hasattr(hess, "get_on_device"):
+                    H = hess.get_on_device(layer, device)
+                else:
+                    H = hess.get(layer)
+            if H is None:
+                raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
+            if H.device != device:
+                H = H.to(device, non_blocking=True)
+            if extra and extra.get("dXXT") is not None:
+                # The cross product follows the weight to the device, and later through
+                # the rotation; a format without a rotation still needs the first step.
+                extra = {**extra, "dXXT": extra["dXXT"].to(w_work.device, non_blocking=True).float()}
+            if pqs_f is not None:
+                # AWQ-Lite activation scaling X' = X diag(pqs):
+                # H' = diag(pqs) H diag(pqs), dXXT' = diag(pqs) dXXT diag(pqs).
+                # Creates fresh tensors so any cached unscaled H stays intact.
+                H = H.float() * pqs_f[:, None] * pqs_f[None, :]
+                if extra and extra.get("dXXT") is not None:
+                    extra = {
+                        **extra,
+                        "dXXT": extra["dXXT"].float() * pqs_f[:, None] * pqs_f[None, :],
+                    }
+            if qtype.rotation_block_size(ctx) is not None or qtype.rotation(w_work.shape[1], ctx) is not None:
+                H = qtype.rotate_matrix(H, ctx)
+                if extra and extra.get("dXXT") is not None:
+                    # The activations went through the same rotation, so does the pair.
+                    extra = {**extra, "dXXT": qtype.rotate_matrix(extra["dXXT"], ctx)}
+            if cache_diag16_only:
+                H_for_freeze = extract_diag_blocks(H, 16)
+            elif needs_h_freeze and not use_state_diag_mse:
+                H_for_freeze = H.diagonal().clamp_min(1e-12)
+
+        if use_state_diag_mse:
+            if not cache_hit:
+                state = algorithm.prepare(w_work, H, extra)
+                if cache_key is not None and cache_state:
+                    state_cache["key"] = cache_key
+                    state_cache["state"] = state
+            H_for_freeze = _state_diag_weights(ctx.algorithm, state, w_work.device)
+            freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
+            if qtype.freeze_needs_unrotated:
+                grid = qtype.freeze(w_in, ctx, **freeze_kw)
+            else:
+                grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
+        else:
+            freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
+            if qtype.freeze_needs_unrotated:
+                grid = qtype.freeze(w_in, ctx, **freeze_kw)
+            else:
+                grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
+            if not cache_hit:
+                if extra and extra.get("dXXT") is not None:
+                    # The trust region bounds the correction against the grid it lands on.
+                    extra = {**extra, "grid_step": qtype.grid_step(grid)}
+                state = algorithm.prepare(w_work, H, extra)
+                if cache_key is not None and cache_state:
+                    state_cache["key"] = cache_key
+                    state_cache["state"] = state
+                    if cache_diag16_only or (needs_h_freeze and not use_state_diag_mse):
+                        state_cache["H_freeze"] = H_for_freeze
+            elif ctx.algorithm == "gptaq" and extra and extra.get("dXXT") is not None:
+                # Refresh per-layer grid_step while reusing shared (U, perm, H, dXXT, use_double).
+                state = (*state[:5], qtype.grid_step(grid))
+
+        wq = algorithm.run(w_work, grid, qtype, state)
+        if refit_mode:
+            can_refit = (
+                (isinstance(grid, dict) and "s_channel" in grid)
+                or (torch.is_tensor(grid) and grid.ndim >= 1 and grid.numel() == w_work.shape[0])
+            )
+            if can_refit:
+                got = qtype.refit_channel(w_work, wq, H, mode=refit_mode)
+                if got is not None:
+                    # The stored per-channel scale carries the gain, so the codes that
+                    # get packed are unchanged — only their dequantisation moves.
+                    wq, mul = got
+                    if isinstance(grid, dict) and "s_channel" in grid:
+                        grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
+                    elif torch.is_tensor(grid) and grid.ndim >= 1 and grid.numel() == mul.numel():
+                        grid = grid * mul.reshape(grid.shape).to(grid.dtype)
+        return qtype.quantize(wq, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
+
+
+def _warn_named_denied(layer: str, shape: tuple[int, ...], quiet: bool) -> None:
+    """Say so when a rule names a layer the structural rules would have kept.
+
+    The user asked for this layer, so it is quantized -- but naming a layer is
+    not evidence that quantizing it is safe. A broad rule (`match: ["blocks."]`)
+    catches the modulation branches by accident, and those amplify error across
+    every activation in a block.
+    """
+    why = rejected(layer, shape)
+    if not why or quiet:
+        return
+    print(f"warning: {layer} is quantized because a rule names it", file=sys.stderr, flush=True)
+    print(f"         {why}: quality may suffer", file=sys.stderr, flush=True)
+
+
+def _gate_meta(
+    qtype, ctx, layer: str, dtype: torch.dtype, shape: tuple[int, ...], named: tuple[str, ...]
+) -> str | None:
+    """Why this layer keeps its precision (from dtype + shape metadata only)."""
+    if dtype not in QUANT_DTYPES:
+        return f"dtype={dtype}"
+    return quantizable(qtype, ctx, layer, shape, named)
+
+
+def _gate(qtype, ctx, layer: str, w, named: tuple[str, ...]) -> str | None:
+    """Why this layer keeps its precision, or None to go ahead."""
+    return _gate_meta(qtype, ctx, layer, w.dtype, tuple(w.shape), named)
+
+
+def _peak_dict(est, vram, ram_peak) -> dict:
+    alloc, reserved = vram
+    return {
+        "vram_alloc": alloc,
+        "vram_reserved": reserved,
+        "ram_peak": ram_peak,
+        "est_vram": None if est is None else est.vram_est,
+        "est_ram": None if est is None else est.ram_est,
+    }
+
+
+def _memory_block(est, peak, phases=None) -> dict:
+    return {
+        "estimate": est.as_dict() if est is not None else None,
+        "peak": peak,
+        "phases": phases or {},
+    }
+
+
+def _finish(
+    cfg,
+    writer,
+    rows,
+    resolved,
+    dst,
+    dump,
+    verify,
+    metrics_mode,
+    fail_under,
+    quiet,
+    started,
+    src=None,
+    metrics_json=None,
+    cal_override=None,
+    memory=None,
+) -> int:
+    if verify:
+        problems = writer.verify()
+        if problems:
+            raise ConfigError("output check failed:\n  " + "\n  ".join(problems[:10]))
+
+    t_save = time.monotonic()
+    writer.save(dst, provenance.build(cfg, src, calibration=cal_override))
+    save_s = time.monotonic() - t_save
+    try:
+        from .timing import record_disk_io
+
+        out_sz = Path(dst).stat().st_size if Path(dst).is_file() else 0
+        if out_sz > 0 and save_s > 0.05:
+            record_disk_io(out_sz, save_s, kind="write")
+    except Exception:
+        pass
+    log(f"wrote {dst} in {time.time() - started:.1f}s ({writer.tensor_count} tensors)", quiet)
+    if memory is not None:
+        log(format_peak(memory["peak"]), quiet)
+
+    if dump:
+        Path(dump).write_text(
+            json.dumps({"config": cfg.as_dict(), "layers": resolved}, indent=2), encoding="utf-8"
+        )
+        log(f"resolved config: {dump}", quiet)
+
+    if metrics_json and (rows or memory is not None):
+        # The per-layer table is what a keep-list gets derived from, so it has to
+        # survive the run in a form another program can read; the memory block
+        # puts the measured peak next to the estimate it came from.
+        payload = {"layers": [{"layer": n, **asdict(m)} for n, m in rows]}
+        if memory is not None:
+            payload["memory"] = memory
+        Path(metrics_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        log(f"layer metrics: {metrics_json}", quiet)
+
+    code = 0
+    if rows and metrics_mode == "summary":
+        log(summary(rows), quiet)
+    if fail_under and rows:
+        key, limit = fail_under
+        bad = [(n, getattr(m, key)) for n, m in rows if getattr(m, key) < limit]
+        if bad:
+            log(f"FAIL: {len(bad)} layer(s) below {key}={limit}", quiet)
+            for n, v in bad[:10]:
+                log(f"  {n}: {key}={v:.3f}", quiet)
+            code = 3
+    return code

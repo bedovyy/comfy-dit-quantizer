@@ -85,6 +85,29 @@ def test_format_option_specs_match_the_registry():
         assert catalog.FORMAT_OPTION_SPECS[name] == get(name).option_schema(), name
 
 
+def test_format_shape_rules_cover_all_policies_and_match_quant_types():
+    """Single-source FORMAT_SHAPE_RULES must cover every policy and drive QuantType.supports_shape."""
+    from ditquant.quant_type import QuantContext, get
+
+    assert set(catalog.FORMAT_SHAPE_RULES) == set(catalog.POLICIES)
+    for name in catalog.POLICIES:
+        qt = get(name)
+        for k in (16, 32, 48, 64, 128, 256, 512):
+            ctx = QuantContext()
+            assert qt.supports_shape(16, k, ctx) is catalog.supports_policy_shape(name, (16, k), ctx.options)
+
+    # Option-dependent alignment checks
+    int8_qt = get("int8_tensorwise")
+    assert int8_qt.supports_shape(16, 48, QuantContext(options={"convrot": False})) is True
+    assert int8_qt.supports_shape(16, 48, QuantContext(options={"convrot": True})) is False
+    assert int8_qt.supports_shape(16, 64, QuantContext(options={"convrot": True, "convrot_groupsize": 64})) is True
+
+    w4_qt = get("asym_w4a8_int8")
+    assert w4_qt.supports_shape(16, 64, QuantContext(options={"group_size": 32, "convrot_groupsize": 64})) is True
+    assert w4_qt.supports_shape(16, 48, QuantContext(options={"group_size": 16, "convrot_groupsize": 16})) is True
+    assert w4_qt.supports_shape(16, 48, QuantContext(options={"group_size": 32, "convrot_groupsize": 16})) is False
+
+
 def test_all_shipped_configs_validate():
     """Every YAML preset shipped under configs/ must pass v2 schema validation."""
     from ditquant import config

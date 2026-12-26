@@ -50,9 +50,6 @@ class MXFP8(QuantType):
         exp = _exponents(amax)
         return {"exp": exp, "scale": _scale_of(exp), "inv": _inv_scale_of(exp)}
 
-    def supports_shape(self, n, k, ctx):
-        return k % BLOCK == 0
-
     def grid_step(self, grid):
         # The grid carries precomputed float scales (or raw uint8 exponents).
         if isinstance(grid, dict) and "scale" in grid:

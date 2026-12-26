@@ -1,15 +1,15 @@
 """Reconnectable background JobManager for WebUI CLI subprocesses."""
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field
 import json
-from pathlib import Path
 import queue
 import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from . import bridge
@@ -64,11 +64,19 @@ class JobManager:
         self._lock = threading.Lock()
         self._next_id = 1
         self._current: JobRecord | None = None
+        self._history: dict[int, JobRecord] = {}
 
     @property
     def current(self) -> JobRecord | None:
         with self._lock:
             return self._current
+
+    def get(self, job_id: int | None = None) -> JobRecord | None:
+        """Look up a job by explicit *job_id*, or return the latest job when None."""
+        with self._lock:
+            if job_id is None:
+                return self._current
+            return self._history.get(job_id)
 
     def status_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -119,6 +127,14 @@ class JobManager:
             if job.meta:
                 self._emit_locked(job, "meta", json.dumps(job.meta))
             self._current = job
+            self._history[job.id] = job
+            if len(self._history) > 16:
+                for old_id in list(self._history):
+                    if len(self._history) <= 16:
+                        break
+                    old_job = self._history[old_id]
+                    if old_job is not self._current and old_job.status != "running":
+                        del self._history[old_id]
 
         t = threading.Thread(target=self._pump, args=(job,), name=f"job-{job.id}", daemon=True)
         t.start()

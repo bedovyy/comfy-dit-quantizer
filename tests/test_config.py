@@ -194,9 +194,24 @@ def test_an_unknown_option_is_a_config_error():
 def test_option_types_are_checked():
     for policy, opts in (("int8_tensorwise", {"convrot": "yes"}),
                          ("int8_tensorwise", {"convrot_groupsize": True}),
-                         ("asym_w4a8_int8", {"group_size": True})):
+                         ("int8_tensorwise", {"convrot_groupsize": 0}),
+                         ("int8_tensorwise", {"convrot_groupsize": 1}),
+                         ("int8_tensorwise", {"convrot_groupsize": -16}),
+                         ("int8_tensorwise", {"convrot_groupsize": 12}),
+                         ("convrot_w4a4", {"convrot_groupsize": 1}),
+                         ("convrot_w4a4", {"convrot_groupsize": 8}),
+                         ("asym_w4a8_int8", {"group_size": True}),
+                         ("asym_w4a8_int8", {"group_size": 0}),
+                         ("asym_w4a8_int8", {"group_size": -4})):
         with pytest.raises(UnsupportedError, match=next(iter(opts))):
             parse({"rules": [{"match": ["a"], "policy": policy, "options": opts}]}, "t")
+
+
+def test_default_policy_is_checked_against_scale_and_algorithm():
+    with pytest.raises(UnsupportedError, match="mxfp8"):
+        parse({"default": "mxfp8", "scale": "mse"}, "t")
+    cfg = parse({"default": "mxfp8", "scale": "amax"}, "t")
+    assert cfg.default == "mxfp8"
 
 
 def test_the_symmetric_option_keeps_its_own_message():
@@ -276,6 +291,7 @@ def test_as_dict_preserves_replace_names():
 
 def test_main_missing_checkout_package_explains_editable_install(monkeypatch, capsys):
     import importlib
+
     from ditquant import __main__ as entry
 
     real_import = importlib.import_module
@@ -357,7 +373,9 @@ def test_drop_policy_validation():
 
 def test_drop_policy_pipeline_cpu_end_to_end(tmp_path, write_checkpoint):
     import json
+
     import torch
+
     from ditquant.pipeline import run
     from ditquant.source import Source
 

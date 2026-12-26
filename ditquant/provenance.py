@@ -12,7 +12,6 @@ what actually matters for reproducing a run.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sys
@@ -21,6 +20,13 @@ from functools import lru_cache
 from pathlib import Path
 
 from . import __version__
+from .safetensors_meta import (
+    compute_file_sha16,
+    default_sha_index_dir,
+    lookup_sha_index,
+    read_sha_index,
+    record_sha_index,
+)
 
 _ATTENTION = {
     "attention_pytorch": "pytorch",
@@ -51,7 +57,6 @@ def attention() -> str | None:
 
 
 _REGISTERED_SHA: dict[tuple[str, int, int], str] = {}
-_HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
 
 
 def _stat_key(path: str | Path) -> tuple[str, int, int]:
@@ -62,31 +67,15 @@ def _stat_key(path: str | Path) -> tuple[str, int, int]:
 
 @lru_cache(maxsize=256)
 def _sha16_cached(realpath: str, size: int, mtime_ns: int) -> str:
-    h = hashlib.sha256()
-    with open(realpath, "rb") as f:
-        fd = f.fileno()
-        if _HAS_FADVISE and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
-            except OSError:
-                pass
-        read_off = 0
-        evict_off = 0
-        for chunk in iter(lambda: f.read(1 << 22), b""):
-            h.update(chunk)
-            read_off += len(chunk)
-            if _HAS_FADVISE and read_off - evict_off >= (64 << 20):
-                try:
-                    os.posix_fadvise(fd, evict_off, read_off - evict_off, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
-                evict_off = read_off
-        if _HAS_FADVISE:
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError:
-                pass
-    return h.hexdigest()[:16]
+    key = (realpath, size, mtime_ns)
+    idx_dir = default_sha_index_dir()
+    if idx_dir is not None:
+        disk_hit = lookup_sha_index(read_sha_index(idx_dir), key)
+        if disk_hit is not None:
+            return disk_hit
+    digest = compute_file_sha16(realpath)
+    _persist_sha16(key, digest)
+    return digest
 
 
 def has_cached_sha16(path: str | Path) -> bool:
@@ -94,6 +83,15 @@ def has_cached_sha16(path: str | Path) -> bool:
         return _stat_key(path) in _REGISTERED_SHA
     except OSError:
         return False
+
+
+def _persist_sha16(key: tuple[str, int, int], digest_hex16: str) -> None:
+    idx_dir = default_sha_index_dir()
+    if idx_dir is not None:
+        try:
+            record_sha_index(idx_dir, key, digest_hex16)
+        except OSError:
+            pass
 
 
 def register_sha16(path: str | Path, digest_hex16: str) -> None:
@@ -105,14 +103,15 @@ def register_sha16(path: str | Path, digest_hex16: str) -> None:
     if len(_REGISTERED_SHA) >= 256:
         _REGISTERED_SHA.pop(next(iter(_REGISTERED_SHA)))
     _REGISTERED_SHA[key] = digest_hex16
+    _persist_sha16(key, digest_hex16)
 
 
 def file_sha16(path: str | Path) -> str:
     """Content identity of a file (first 16 hex chars of SHA-256), cached by stat.
 
-    Uses a streaming pass-through digest when already computed by `Source`, or
-    hashes in 4 MiB chunks with `POSIX_FADV_DONTNEED` so a 24 GB checkpoint
-    never pollutes Linux page cache.
+    Checks the in-process streaming cache first, then the shared `_sha_index.json`
+    disk index, and finally hashes in 4 MiB chunks with `POSIX_FADV_DONTNEED` so a
+    24 GB checkpoint never pollutes Linux page cache.
     """
     key = _stat_key(path)
     hit = _REGISTERED_SHA.get(key)

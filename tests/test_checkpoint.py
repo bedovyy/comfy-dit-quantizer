@@ -51,6 +51,25 @@ def test_metadata_container_roundtrip(tmp_path):
         assert raw["layers"]["blocks.0.mlp"] == {"format": "fake"}
 
 
+def test_add_quantized_conf_extra_roundtrip(tmp_path):
+    """conf_extra merges cleanly into both comfy_quant tensor and metadata containers."""
+    for container in ("comfy_quant", "metadata"):
+        w = Writer(container)
+        w.add_quantized(
+            "blocks.0.attn.q",
+            _quantized(),
+            _FakeType(),
+            conf_extra={"ditquant": {"input_scale": 1.0}},
+        )
+        out = tmp_path / f"extra_{container}.safetensors"
+        w.save(out)
+        with Source(out) as s:
+            assert s.conf["blocks.0.attn.q"] == {
+                "format": "fake",
+                "ditquant": {"input_scale": 1.0},
+            }
+
+
 def test_verify_catches_a_marker_without_weights():
     w = Writer("comfy_quant")
     w.tensors["blocks.0.mlp.comfy_quant"] = encode_conf({"format": "fake"})
@@ -78,3 +97,22 @@ def test_a_quantized_source_is_dequantized_before_requantizing(tmp_path):
         got = s.dequantize("blocks.0.mlp")
     assert got.shape == w.shape
     assert torch.allclose(got.float(), q.float() * scale, rtol=2e-2, atol=1e-2)
+
+
+def test_source_weights_skips_legacy_scale_sidecars(tmp_path):
+    """Legacy `.scale_weight` / `.scale_input` sidecars must not leak through Source.weights()."""
+    from safetensors.torch import save_file
+
+    path = tmp_path / "legacy.safetensors"
+    save_file(
+        {
+            "blocks.0.mlp.weight": torch.zeros(8, 16, dtype=torch.bfloat16),
+            "blocks.0.mlp.scale_weight": torch.ones(1),
+            "blocks.0.mlp.scale_input": torch.ones(1),
+        },
+        str(path),
+    )
+    with Source(path) as s:
+        keys = list(s.weights())
+    assert keys == ["blocks.0.mlp.weight"]
+

@@ -11,8 +11,9 @@ ditquant/
   catalog.py           policy/algorithm/scale/dtype names only (torch-free)
   config.py            YAML/JSON loading, schema validation, Config/Rule
   policy.py            layer name → (QuantType, QuantContext). first match
-  pipeline.py          global orchestration, _quantize(), validation, metrics, self_test
+  pipeline.py          global / RTN orchestration, validation, self_test
   sequential.py        block-by-block sequential & GPTAQ orchestration (DynamicVRAM-aware)
+  layer_runner.py      shared single-layer quantization, gating, and finish helpers (below pipeline & sequential)
   paths.py             model name → actual file (ComfyUI folder_paths preferred)
   provenance.py        build record in the checkpoint header
   streaming.py         ColdSafetensorsReader (offset reads + POSIX_FADV_DONTNEED + aimdo/pinned GPU DMA) and StreamingSafetensorsWriter
@@ -22,6 +23,8 @@ ditquant/
   sample_input.py      load_prompts(); reference images for editing models go here too
   selection.py         structural rules: block membership, denylist, shape gate
   memory.py            VRAM/RAM estimate, warnings, peak tracker (torch-free import)
+  timing.py            zero-torch 2-tier runtime estimator + local EMA history (`timing_history.json`)
+  safetensors_meta.py  zero-torch safetensors header reader, canonical sidecar suffixes, and `_sha_index.json` cache
 prompts/default-64.txt 64 default calibration prompts (plus danbooru/illustration/photo/sdxl-short)
 samples/               model-agnostic evaluation sample presets (`*.json`)
 ditquant/
@@ -48,13 +51,16 @@ ditquant/
     progress.py        progress lines / tqdm bars
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
 webui/bridge.py        thin facade re-exporting `webui/services/*` (single CLI boundary)
-webui/services/        env.py, config_cli.py, runs.py, inspect.py
+webui/services/        env.py, config_cli.py, timing.py, runs.py, inspect.py, patch.py
 webui/jobs.py          reconnectable background JobManager + SSE event ring buffer
 webui/server.py        thin stdlib HTTP + SSE transport delegating to bridge.py & jobs.py
 webui/index.html       UI shell (links static assets)
-webui/static/          api.js, style.css, js/{main,state,modals,jobs,quantize,layers,compare,results,ab_viewer}.js
+webui/static/          api.js, style.css, js/{main,state,modals,jobs,quantize,layers,compare,results,ab_viewer,inspector,patch}.js
 tools/_pixel_metrics.py    shared persistent GPU pixel metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS + ref feature cache) & AsyncPngWriter
 tools/compare_cache.py     shared content-addressed compare latent/PNG cache + refcount cleanup
+tools/custom_loaders.py    opt-in third-party ComfyUI model loader plugins (`--loader auto`, Type A/B/C)
+tools/inspect_models.py    zero-torch safetensors & GGUF header layer inspector and multi-model diff
+tools/patch_checkpoint.py  zero-requantization streaming safetensors checkpoint patcher (`main.py patch`)
 tools/compare_weights.py   GPU weight/Hessian-space NMSE (cold I/O, canonical H reuse, AWQ pre_quant_scale aware)
 tools/compare_latents.py   latent + GPU pixel fidelity (SNR/p10/min, var_ratio, LPIPS/patch_lp/DISTS/MS-SSIM tails, paired win-rates)
 tools/compare_images.py    offline GPU image scoring on `--images` PNGs (threaded prefetch + ref feature cache)

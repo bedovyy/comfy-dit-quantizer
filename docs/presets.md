@@ -54,3 +54,25 @@ Two rules that keep a config honest:
 
 `spec_docs/benchmarks/configs/` keeps the configs that produced the numbers in
 `spec_docs/`. They are records, not recommendations.
+
+## Calibration prompts (`prompts/`)
+
+All built-in prompt files contain 64 prompts interleaved round-robin across 8 categories so any prefix (`max_prompts: 8, 16, 24, 32, 48, 64`) or sequential `per_block` slice stays balanced. Pass a bare filename (e.g. `prompts: danbooru-64.txt`) in YAML or `--prompts`; `user/prompts/` is checked before `prompts/`.
+
+| preset | style & best fit |
+|---|---|
+| `default-64.txt` | Rich multi-clause natural language for modern DiTs (Flux, Z-Image, Qwen-Image, Lumina2, Krea2, SD3.5). Used when `calibration.prompts` is omitted. |
+| `danbooru-64.txt` | Authentic Danbooru general tags for anime models (Anima, Illustrious, NoobAI, Pony). Zero overlap with `samples/anima-danbooru-64.json`. |
+| `illustration-64.txt` | Artistic & illustration prompts across distinct media (ink, watercolour, oil, ukiyo-e, pixel art, vector). |
+| `photo-64.txt` | Photographic & realistic scenes (monochrome, film grain, macro, long exposure, portraits). |
+| `sdxl-short-64.txt` | Concise SDXL-style natural language for shorter-caption checkpoints. |
+
+## Evaluation samples (`samples/`)
+
+Built-in `compare` specs omit `clip` and `vae` so the same 64-prompt evaluation set works across any model family (pass `--clip`/`--clip-type`/`--vae` on CLI or select them in the WebUI Runtime panel; use `--max-samples` to slice).
+
+| preset | style & defaults |
+|---|---|
+| `dit-natural-64.json` | 64 rich natural-language prompts (`steps: 8`, `cfg: 1`, `1024×1024`, `euler`). General DiT default. |
+| `anima-danbooru-64.json` | 64 Danbooru-tag prompts with anime negative prompt (`steps: 8`, `cfg: 1.0`, `1024×1024`, `euler`). Disjoint from `prompts/danbooru-64.txt`. |
+| `sdxl-mixed-64.json` | 64 mixed concise natural-language prompts (`steps: 8`, `cfg: 1.0`, `1024×1024`, `euler`). |

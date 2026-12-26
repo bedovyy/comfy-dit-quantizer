@@ -28,12 +28,13 @@ configure_cuda_allocator()
 
 import torch  # noqa: E402
 
-from tools import custom_loaders as cl  # noqa: E402
-from tools.compare_latents import inherited_model_facts, load_spec  # noqa: E402
-from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
+from ditquant import paths as pathsmod  # noqa: E402
 from ditquant.ptq import inputs  # noqa: E402
 from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
 from ditquant.ptq.progress import Bars  # noqa: E402
+from tools import custom_loaders as cl  # noqa: E402
+from tools.compare_latents import inherited_model_facts, load_spec  # noqa: E402
+from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 
 
 def _sync() -> None:
@@ -48,7 +49,8 @@ def timed_sample(model, positive, negative, s: dict, callback=None) -> float:
         started = time.perf_counter()
         inputs.sample(
             model, positive, negative, latent, s["steps"], s["seed"],
-            cfg=s["cfg"], sampler=s["sampler"], callback=callback, disable_pbar=True,
+            cfg=s["cfg"], sampler=s["sampler"], scheduler=s.get("scheduler", "simple"),
+            callback=callback, disable_pbar=True,
         )
         _sync()
         return time.perf_counter() - started
@@ -58,13 +60,20 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("models", nargs="+", help="checkpoints to time")
     ap.add_argument("--input", required=True, metavar="FILE", help="sample spec JSON")
-    ap.add_argument("--comfyui", required=True, help="ComfyUI checkout to import")
+    ap.add_argument("--comfyui", default=None, help="ComfyUI checkout to import (default: COMFYUI_PATH)")
+    ap.add_argument("--clip", metavar="FILE", help="override CLIP / text encoder filename or path")
+    ap.add_argument("--clip-type", metavar="TYPE", help="override ComfyUI CLIP type (e.g. qwen_image, flux2)")
     ap.add_argument("--sample", default=None, help="which sample to time (default: the first)")
     ap.add_argument("--repeat", type=int, default=3, help="timed runs after the warmup (default 3)")
     ap.add_argument("--warmup", type=int, default=1, help="untimed runs first (default 1)")
     add_sampling_overrides(ap)
     cl.add_loader_args(ap)
     args = ap.parse_args(argv)
+
+    try:
+        comfyui_root = pathsmod.comfyui_root(args.comfyui)
+    except FileNotFoundError as exc:
+        raise SystemExit(f"error: {exc}") from exc
 
     try:
         loader_registry = cl.registry_from_args(args)
@@ -84,13 +93,17 @@ def main(argv=None) -> int:
         raise SystemExit("model names collide; rename the files")
     models = [(Path(p).stem, p) for p in args.models]
 
-    clip_spec, _ = inherited_model_facts(models)
-    clip_spec = spec.get("clip") or clip_spec
+    inherited_clip, _ = inherited_model_facts(models)
+    clip_spec = dict(spec.get("clip") or inherited_clip or {})
+    if args.clip:
+        clip_spec["path"] = args.clip
+    if args.clip_type:
+        clip_spec["type"] = args.clip_type
 
     rows = []
-    with ComfyEnv(args.comfyui) as env:
+    with ComfyEnv(comfyui_root) as env:
         positive = negative = None
-        if clip_spec:
+        if clip_spec.get("path"):
             clip = env.load_clip(clip_spec["path"], clip_spec.get("type", "stable_diffusion"))
             print(f"[clip] {clip_spec['path']} ({clip_spec.get('type')})")
             # Encode once, then let the text encoder go: its VRAM would

@@ -52,70 +52,76 @@ function postJSON(url, body, extra = {}) {
   });
 }
 
-function parseSSEFrame(frame) {
-  let ev = "message";
-  let id = null;
-  const lines = [];
-  for (const line of frame.split("\n")) {
-    if (line.startsWith(":")) continue; // SSE comment / keepalive
-    if (line.startsWith("id:")) id = Number(line.slice(3).trim());
-    else if (line.startsWith("event:")) ev = line.slice(6).trim();
-    else if (line.startsWith("data:")) lines.push(line.slice(5).replace(/^ /, ""));
-  }
-  const text = lines.join("\n");
-  let data = null;
-  try { data = JSON.parse(text); } catch (_) {}
-  return { id, ev, text, data };
-}
-
-async function consumeSSE(res, handlers = {}) {
-  if (!res.ok) {
-    const j = await res.json().catch(() => ({}));
-    throw new ApiError(res.status, j.error || `Request failed (${res.status})`, j);
-  }
-  if (!res.body) {
-    throw new ApiError(500, "Streaming response body unavailable");
-  }
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let idx;
-    while ((idx = buf.indexOf("\n\n")) >= 0) {
-      const raw = buf.slice(0, idx);
-      buf = buf.slice(idx + 2);
-      if (!raw.trim()) continue;
-      const { id, ev, text, data } = parseSSEFrame(raw);
-      if (!linesPresent(ev, text, data)) continue;
-      if (handlers.onSeq && Number.isFinite(id)) handlers.onSeq(id);
-      if (ev === "cmd" && handlers.onCmd) handlers.onCmd(data || {});
-      else if (ev === "meta" && handlers.onMeta) handlers.onMeta(data || {});
-      else if (ev === "progress" && handlers.onProgress) handlers.onProgress(data || {});
-      else if (ev === "log" && handlers.onLog) handlers.onLog(data !== null ? String(data) : text);
-      else if (ev === "done" && handlers.onDone) handlers.onDone(data || {});
-    }
+function parseEventData(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    return null;
   }
 }
 
-function linesPresent(ev, text, data) {
-  return Boolean(text || data !== null || ev !== "message");
-}
-
-async function streamPost(url, payload, handlers = {}) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload || {}),
+/**
+ * Subscribe to a server job stream via standard browser `EventSource`
+ * (automatic `Last-Event-ID` reconnect on transient disconnects).
+ */
+function streamJobEventSource(afterSeq = 0, handlers = {}, { jobId = null } = {}) {
+  const qs = new URLSearchParams({ after: String(afterSeq || 0) });
+  if (jobId != null) qs.set("id", String(jobId));
+  const url = `/api/job/stream?${qs.toString()}`;
+  return new Promise((resolve, reject) => {
+    const es = new EventSource(url);
+    let finished = false;
+    const trackSeq = (ev) => {
+      if (handlers.onSeq && ev.lastEventId) {
+        const id = Number(ev.lastEventId);
+        if (Number.isFinite(id)) handlers.onSeq(id);
+      }
+    };
+    es.addEventListener("cmd", (ev) => {
+      trackSeq(ev);
+      if (handlers.onCmd) handlers.onCmd(parseEventData(ev.data) || {});
+    });
+    es.addEventListener("meta", (ev) => {
+      trackSeq(ev);
+      if (handlers.onMeta) handlers.onMeta(parseEventData(ev.data) || {});
+    });
+    es.addEventListener("progress", (ev) => {
+      trackSeq(ev);
+      if (handlers.onProgress) handlers.onProgress(parseEventData(ev.data) || {});
+    });
+    es.addEventListener("log", (ev) => {
+      trackSeq(ev);
+      if (handlers.onLog) {
+        const parsed = parseEventData(ev.data);
+        handlers.onLog(parsed !== null ? String(parsed) : String(ev.data ?? ""));
+      }
+    });
+    es.addEventListener("done", (ev) => {
+      trackSeq(ev);
+      finished = true;
+      es.close();
+      const data = parseEventData(ev.data) || {};
+      Promise.resolve(handlers.onDone ? handlers.onDone(data) : undefined).then(
+        () => resolve(data),
+        (err) => reject(err)
+      );
+    });
+    es.onerror = () => {
+      if (finished) return;
+      // When the server permanently rejects (e.g. 404/500), EventSource transitions to CLOSED.
+      if (es.readyState === EventSource.CLOSED) {
+        finished = true;
+        es.close();
+        reject(new ApiError(0, "Job stream closed unexpectedly"));
+      }
+    };
   });
-  return consumeSSE(res, handlers);
 }
 
-async function streamGet(url, handlers = {}) {
-  const res = await fetch(url);
-  return consumeSSE(res, handlers);
+async function startAndStreamJob(url, payload, handlers = {}) {
+  const started = await postJSON(url, payload);
+  const jobId = started && started.job && started.job.id != null ? started.job.id : null;
+  return streamJobEventSource(0, handlers, { jobId });
 }
 
 export const api = {
@@ -123,8 +129,7 @@ export const api = {
   getEnv: () => requestJSON("/api/env"),
   getSchema: () => requestJSON("/api/schema"),
   getJobStatus: () => requestJSON("/api/job/status"),
-  streamJob: (afterSeq = 0, handlers = {}) =>
-    streamGet(`/api/job/stream?after=${encodeURIComponent(String(afterSeq || 0))}`, handlers),
+  streamJob: (afterSeq = 0, handlers = {}, opts = {}) => streamJobEventSource(afterSeq, handlers, opts),
   listFiles: (kind, config = "", refresh = false) => {
     const qs = new URLSearchParams({ kind });
     if (config) qs.set("config", config);
@@ -135,13 +140,16 @@ export const api = {
   getConfig: (name) => requestText("/api/config?name=" + encodeURIComponent(name)),
   saveConfig: (name, text) => postJSON("/api/config", { name, text }),
   inspectConfig: (opts) => postJSON("/api/config/inspect", opts),
-  dumpConfig: (raw, format = "yaml") => postJSON("/api/config/dump", { raw, format }),
+  dumpConfig: (raw, format = "yaml", opts = {}) => postJSON("/api/config/dump", { raw, format, ...opts }),
   checkDst: (dst) => postJSON("/api/check-dst", { dst }),
   getModelHints: (models) => postJSON("/api/model-hints", { models }),
   getModelLayers: (model, config = "") => postJSON("/api/model/layers", { model, config }),
   inspectModels: (payload, opts = {}) => postJSON("/api/model-compare/inspect", payload, opts),
   runWeightCompare: (payload) => postJSON("/api/model-compare/weights", payload),
   weightCompareResult: (id) => requestJSON("/api/model-compare/weights/result?id=" + encodeURIComponent(id)),
+  inspectPatch: (payload, opts = {}) => postJSON("/api/patch/inspect", payload, opts),
+  previewPatch: (payload, opts = {}) => postJSON("/api/patch/preview", payload, opts),
+  runPatch: (payload, handlers) => startAndStreamJob("/api/patch/run", payload, handlers),
   listHessians: () => requestJSON("/api/hessians"),
   checkHessianCache: (payload) => postJSON("/api/hessians/check", payload),
   deleteHessians: ({ names = [], all = false }) => postJSON("/api/hessians/delete", { names, all }),
@@ -156,10 +164,10 @@ export const api = {
   deleteUserFile: (kind, name) => postJSON("/api/user-file/delete", { kind, name }),
   previewQuantize: (payload) => postJSON("/api/preview", payload),
   validateQuantize: (payload) => postJSON("/api/validate", payload),
-  runQuantize: (payload, handlers) => streamPost("/api/run", payload, handlers),
+  runQuantize: (payload, handlers) => startAndStreamJob("/api/run", payload, handlers),
   previewCompare: (payload) => postJSON("/api/compare/preview", payload),
   detectLoaders: (models) => postJSON("/api/compare/detect-loaders", { models }),
-  runCompare: (payload, handlers) => streamPost("/api/compare", payload, handlers),
+  runCompare: (payload, handlers) => startAndStreamJob("/api/compare", payload, handlers),
   cancelRun: () => postJSON("/api/cancel", {}),
   listCompareRuns: () => requestJSON("/api/compare/runs"),
   getCompareResult: (name) => requestJSON("/api/compare/result?name=" + encodeURIComponent(name)),

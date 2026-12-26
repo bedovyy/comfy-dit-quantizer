@@ -10,9 +10,7 @@ imported lazily) so `ditquant.cli` keeps working without torch for --help.
 """
 from __future__ import annotations
 
-import json
 import os
-import struct
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +40,7 @@ class HardwareMem:
     vram_total: int | None = None
     ram_avail: int | None = None
     ram_total: int | None = None
+    gpu_name: str | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -53,6 +52,7 @@ class HardwareMem:
             "vram_total_bytes": self.vram_total,
             "ram_avail_bytes": self.ram_avail,
             "ram_total_bytes": self.ram_total,
+            "gpu_name": self.gpu_name,
         }
 
 
@@ -164,16 +164,18 @@ def host_ram_available() -> int | None:
 def probe_hardware() -> HardwareMem:
     """Free/total VRAM (CUDA, when available) and physical RAM, best effort."""
     vram_free = vram_total = None
+    gpu_name = None
     try:
         import torch
 
         if torch.cuda.is_available():
             free, total = torch.cuda.mem_get_info()
             vram_free, vram_total = int(free), int(total)
+            gpu_name = str(torch.cuda.get_device_name(0))
     except Exception:
         pass
     ram_avail, ram_total = _host_ram()
-    return HardwareMem(vram_free, vram_total, ram_avail, ram_total)
+    return HardwareMem(vram_free, vram_total, ram_avail, ram_total, gpu_name)
 
 
 # -- peak tracker ----------------------------------------------------------------
@@ -272,12 +274,10 @@ class PeakTracker:
 
 def _read_json_header(path: str | Path) -> dict:
     """The safetensors JSON header (tensors + __metadata__), stdlib only."""
-    with Path(path).open("rb") as f:
-        raw = f.read(8)
-        if len(raw) != 8:
-            raise ValueError(f"{path}: not a safetensors file (short header)")
-        (length,) = struct.unpack("<Q", raw)
-        return json.loads(f.read(length).decode("utf-8"))
+    from .safetensors_meta import read_safetensors_header
+
+    hdr, _ = read_safetensors_header(path)
+    return hdr
 
 
 def safetensors_metadata(path: str | Path) -> dict:
@@ -802,3 +802,143 @@ def format_peak(peak: dict) -> str:
     if ev is not None and er is not None:
         est_s = f" (est VRAM ~{ev / GIB:.1f}, RAM ~{er / GIB:.1f} GiB)"
     return f"peak memory: {vram} | {ram_s}{est_s}"
+
+
+def estimate_time(
+    cfg,
+    srcs: list[str],
+    plan,
+    *,
+    mem_est: MemoryEstimate | None = None,
+    hw: HardwareMem | None = None,
+    hessian_dir: str | None = None,
+    mode: str | None = None,
+    per_block: int | None = None,
+    calibrate_only: bool = False,
+    history_path: str | Path | None = None,
+):
+    """Estimate end-to-end quantization runtime (Tier 1 analytical + Tier 2 local history)."""
+    from .config import calibration_settings
+    from .provenance import file_sha16
+    from .selection import quantizable
+    from .timing import estimate_quantize_time, header_shape_stats
+
+    cal = calibration_settings(cfg)
+    eff_mode = mode or str(cal.get("mode", "global"))
+    eff_hdir = hessian_dir if hessian_dir is not None else (
+        cal.get("hessian_dir") if eff_mode == "global" else None
+    )
+    if mem_est is None:
+        mem_est = estimate_memory(
+            cfg, srcs, plan, hessian_dir=eff_hdir, mode=eff_mode, per_block=per_block
+        )
+    if hw is None:
+        hw = probe_hardware()
+
+    hstats = header_shape_stats(srcs)
+    layers: dict[str, tuple[tuple[int, ...], str, int]] = {}
+    for src in srcs:
+        for key, (dtype, shape, nbytes) in _read_header(src).items():
+            if key.endswith(".weight"):
+                layers[key[: -len(".weight")]] = (shape, dtype, nbytes)
+    awq_targets: dict[str, tuple[int, ...]] = {}
+    in_targets: dict[str, tuple[int, ...]] = {}
+    calibrated_layers: dict[str, tuple[int, ...]] = {}
+    has_nvfp4 = False
+    algos_used: set[str] = set()
+    for layer, (shape, dtype, _n) in layers.items():
+        if dtype not in _QUANT_DTYPES:
+            continue
+        qtype, ctx, named = plan.resolve(layer)
+        if qtype is None or ctx is None:
+            continue
+        if quantizable(qtype, ctx, layer, shape, named) is not None:
+            continue
+        algos_used.add(ctx.algorithm)
+        if qtype.name == "nvfp4":
+            has_nvfp4 = True
+        if ctx.algorithm != "rtn":
+            calibrated_layers[layer] = shape
+        if qtype.uses_awq(ctx):
+            awq_targets[layer] = shape
+        if qtype.input_scale_multiplier(ctx) is not None:
+            in_targets[layer] = shape
+
+    eff_algo = (
+        "gptaq" if "gptaq" in algos_used
+        else "ldlq" if "ldlq" in algos_used
+        else "gptq" if "gptq" in algos_used
+        else str(getattr(cfg, "algorithm", "rtn") or "rtn")
+    )
+
+    try:
+        from .ptq import inputs as inputsmod
+
+        n_prompts = len(inputsmod.calibration_prompts(cal))
+    except Exception:
+        n_prompts = int(cal.get("max_prompts") or 64)
+
+    cached = awq_cached = in_amax_cached = False
+    if eff_mode == "global" and srcs:
+        cached, awq_cached, in_amax_cached = _cache_status(
+            cfg, srcs[0], eff_hdir, awq_targets, in_targets
+        )
+
+    eff_pb = per_block if per_block is not None else cal.get("per_block")
+    gptaq_overflow = False
+    if eff_mode == "sequential" and eff_algo == "gptaq" and calibrated_layers:
+        group_k: dict[str, int] = {}
+        for layer, shape in calibrated_layers.items():
+            gk = _block_key(layer)
+            group_k[gk] = group_k.get(gk, 0) + shape[-1]
+        pb_val = int(eff_pb) if eff_pb else n_prompts
+        steps_v = int(cal.get("steps", 30))
+        res_v = int(cal.get("resolution", 1024))
+        tokens = max(1, (res_v // 16) ** 2)
+        elem_b = 4 if hstats["has_fp32"] else 2
+        cap_est = pb_val * steps_v * tokens * elem_b * max(group_k.values(), default=0)
+        gptaq_overflow = cap_est > int(float(cal.get("max_ram_gb", 8)) * GIB)
+
+    awq_step = float((cal.get("awq") or {}).get("alpha_step", 0.1))
+    awq_steps = max(2, int(round(1.0 / max(0.01, awq_step))) + 1)
+
+    src_sha = None
+    if srcs and Path(srcs[0]).is_file():
+        try:
+            src_sha = file_sha16(srcs[0])
+        except OSError:
+            src_sha = None
+
+    return estimate_quantize_time(
+        mode=eff_mode,
+        algorithm=eff_algo,
+        model_bytes=mem_est.model_bytes or hstats["model_bytes"],
+        total_params=hstats["total_params"],
+        sum_k3=hstats["sum_k3"],
+        n_passes=max(1, mem_est.n_passes),
+        n_blocks=hstats["n_blocks"],
+        n_prompts=n_prompts,
+        per_block=int(eff_pb) if eff_pb else None,
+        steps=int(cal.get("steps", 30)),
+        cfg_val=float(cal.get("cfg", 5.0)),
+        resolution=int(cal.get("resolution", 1024)),
+        clip_bytes=_clip_bytes(cfg),
+        hessian_cached=cached,
+        awq_cached=awq_cached,
+        in_amax_cached=in_amax_cached,
+        uses_awq=bool(awq_targets),
+        uses_input_scale=bool(in_targets),
+        calibrate_only=bool(calibrate_only),
+        needs_hessian=bool(calibrated_layers),
+        has_nvfp4=has_nvfp4,
+        actorder=bool(cal.get("actorder", False)),
+        scale=str(getattr(cfg, "scale", "amax") or "amax"),
+        awq_alpha_steps=awq_steps,
+        has_fp32_cal=bool(hstats["has_fp32"]),
+        gptaq_overflow=gptaq_overflow,
+        source_sha=src_sha,
+        gpu_name=hw.gpu_name,
+        vram_free_bytes=hw.vram_free,
+        vram_total_bytes=hw.vram_total,
+        history_path=history_path,
+    )

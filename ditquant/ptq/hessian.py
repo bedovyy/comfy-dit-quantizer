@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import math
-import struct
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -180,12 +179,9 @@ def read_manifest(path: str | Path) -> dict:
     p = Path(path)
     if not p.is_file():
         return {}
-    try:
-        with p.open("rb") as f:
-            (length,) = struct.unpack("<Q", f.read(8))
-            header = json.loads(f.read(length))
-    except (OSError, struct.error, ValueError):
-        return {}
+    from ..safetensors_meta import read_safetensors_header_safe
+
+    header = read_safetensors_header_safe(p)
     raw = (header.get("__metadata__") or {}).get(MANIFEST_KEY)
     if not raw:
         return {}

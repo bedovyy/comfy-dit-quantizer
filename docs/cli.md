@@ -11,6 +11,7 @@ All workflows go through the unified entry point `python main.py <command>` (als
 | `compare` | `compare-latents` | Compare latent and pixel quality across checkpoints |
 | `compare-weights` | — | Weight-space SQNR / Rel L2 / Max Abs / Cosine (+ optional Hessian NMSE) across checkpoints |
 | `inspect-models` | — | Zero-torch checkpoint layer inspector & multi-model metadata compare |
+| `patch` | — | Inspect modifiability & patch safetensors checkpoints without re-quantizing |
 | `compare-images` | — | Score already-rendered PNG directories on GPU |
 | `contact-sheet` | — | Build side-by-side contact sheets (with optional 5× diff heatmaps) |
 | `inspect-bundle` | — | Inspect a saved Hessian calibration bundle |
@@ -62,7 +63,7 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--actorder / --no-actorder` | Hessian-ordered columns (overrides `calibration.ptq.actorder`). |
 | `--comfyui DIR` | ComfyUI checkout path for this run (overrides `COMFYUI_PATH`). |
 
-`--mode sequential` cannot be combined with `--calibrate-only` or `--hessian-dir`, and accepts a single `SRC` checkpoint. Format-specific switches (`four_over_six`, `scale_sweep`, `convrot`, `input_scale`, `awq`) live under `rules[].options` — see [config.md](config.md#per-format-options).
+`--mode sequential` cannot be combined with `--calibrate-only` or `--hessian-dir`. Merging multiple sharded `SRC...` checkpoints is supported for data-free RTN only (calibrated runs and activation options require a single checkpoint). Format-specific switches (`four_over_six`, `scale_sweep`, `convrot`, `input_scale`, `awq`) live under `rules[].options` — see [config.md](config.md#per-format-options).
 
 ### Output & diagnostics
 
@@ -74,7 +75,7 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--dump-resolved-config FILE` | Write the resolved per-layer policy map as JSON. |
 | `--verify` | Re-read and validate output structure before exiting. |
 | `-q, --quiet` | Errors and progress only. |
-| `--validate-only` | Validate config (and print peak VRAM/RAM estimate if `SRC` is given) without quantizing. |
+| `--validate-only` | Validate config and print peak VRAM/RAM & runtime estimates if `SRC` is given, without quantizing. |
 | `--dump-paths` | Print all model paths ComfyUI resolves (including `extra_model_paths.yaml`) as JSON. |
 | `-t, --test` | Smoke-test every policy in the config on a synthetic tensor. |
 | `--version` | Print version without importing PyTorch. |
@@ -98,6 +99,34 @@ For every `.weight` tensor it reports the quantization format (from `.comfy_quan
 | `--filter PATTERN` | Substring filter on layer name or format. |
 | `--all-tensors` | Also list non-weight tensors (biases, norms, sidecars) as `tensor` rows. |
 | `--json OUT.json` | Write the structured `{ok, models, layers, summary}` comparison JSON (also consumed by the WebUI Model Compare view). |
+
+## `patch`
+
+```text
+python main.py patch SRC --inspect [--replace-from DONOR] [--bundle CACHE] [--json]
+python main.py patch SRC [DST] [options...] [--dry-run]
+python main.py patch SRC DST --spec patch.yaml [--dry-run]
+```
+
+Zero-requantization, streaming safetensors checkpoint patcher (no GPU, no ComfyUI). Reads headers and tiny sidecars to report which parameters can be edited safely vs. which are baked into weights (`pre_quant_scale` AWQ-Lite, `weight_scale*`, `comfy_quant.format`, `convrot*`, `group_size`), previews diffs with `--dry-run`, and streams patched checkpoints atomically from disk to disk with bounded RAM.
+
+| Option | Meaning |
+|---|---|
+| `--inspect` | Print per-layer modifiability, `comfy_quant` runtime flags, and AWQ-Lite lock status without writing. |
+| `--dry-run` | Plan all changes and show per-layer diffs and blocked layers without writing `DST`. |
+| `--spec FILE` | YAML/JSON file with ordered `ops` (and optional `donor`, `bundle`). |
+| `--match PATTERN` | Filter layers by substring or `/regex/` (repeatable; default matches all layers). |
+| `--input-scale-mult FACTOR` | Multiply existing `input_scale` scalars (safe even on AWQ-Lite layers). |
+| `--input-scale-set VAL` | Set explicit F32 `input_scale` on `nvfp4` / `float8_e4m3fn` / `float8_e5m2`. |
+| `--drop-input-scale` | Remove `input_scale` to revert to dynamic activation quantization. |
+| `--inject-input-scale [MULT]` | Inject `input_scale` from `--bundle` (plain Hessian bundle works on non-AWQ layers; AWQ-Lite layers with `pre_quant_scale` require an AWQ cache `*-awq.safetensors`). |
+| `--full-precision-mm {true,false}` | Toggle `comfy_quant.full_precision_matrix_mult` (keep quantized weights in VRAM, run BF16/FP16 matmul; all quantized formats, including AWQ-Lite). |
+| `--linear-dtype {int4,int8}` | Toggle `comfy_quant.linear_dtype` on `convrot_w4a4` layers (`int4` = W4A4, `int8` = W4A8). |
+| `--replace-from DONOR` | Swap matched layers from another checkpoint (auto-aligns wrapper prefixes, checks logical shape, removes stale sidecars). |
+| `--drop` | Remove matched layers/tensors (requires `--match`). |
+| `--downcast-fp32 {bf16,fp16}` | Downcast unquantized FP32 tensors while preserving FP32 quantization scales. |
+| `--rename-prefix OLD=NEW` | Rewrite tensor key prefixes (repeatable). |
+| `--force` | Allow atomic in-place overwrite when `DST == SRC`. |
 
 ## `compare-weights`
 
@@ -156,6 +185,8 @@ python main.py time-inference orig.safetensors model-Q4_K_M.gguf \
 |---|---|
 | `COMFYUI_PATH` | Default ComfyUI checkout path (overridden by `--comfyui`). |
 | `DITQUANT_USER_DIR` | Directory for user-owned `configs/`, `prompts/`, `samples/`, and `loaders/` (default `<repo>/user`; bare preset names check `user/<kind>/` before built-in `<kind>/`). |
+| `DITQUANT_WORK_DIR` | Base directory for runtime outputs (`results/`, `hessians/`, `compare_cache/`) and local self-calibrating `timing_history.json` (default `<repo>/output`; also used as `--work-dir` fallback by `webui`; override timing path directly via `DITQUANT_TIMING_FILE`). |
+| `DITQUANT_COMPARE_CACHE_DIR` | Override directory for shared comparison cache and `_sha_index.json` checkpoint fingerprint index (default `<work-dir>/compare_cache`; also used as `--compare-cache-dir` fallback by `webui`). |
 | `DITQUANT_LOADERS` | Default `--loader` specs (`;`-separated) for `compare`, `check-load`, and `time-inference` (CLI `--loader` flags take precedence; unset = zero custom-node imports). |
 | `DITQUANT_DISABLE_CUDA_MALLOC=1` | Disable automatic `cudaMallocAsync` allocator (fallback to PyTorch's default caching allocator on driver/GPU issues; mirrors ComfyUI's `--disable-cuda-malloc`). |
 | `DITQUANT_DISABLE_TRITON=1` | Force PyTorch fallback for Triton SYRK and PTQ block kernels (troubleshooting or verifying numerical parity without Triton). |

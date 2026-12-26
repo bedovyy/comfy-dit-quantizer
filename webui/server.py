@@ -13,15 +13,15 @@ roots by `bridge.resolve_under`.
 from __future__ import annotations
 
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import queue
 import subprocess
 import sys
 import tempfile
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -34,7 +34,6 @@ if not __package__:
 
 from . import bridge  # noqa: E402
 from .jobs import JobConflictError, JobManager, JobRecord  # noqa: E402, F401
-
 
 # ---------------------------------------------------------------------------
 # Global runtime state (JobManager + parsed CLI config)
@@ -115,40 +114,85 @@ def catalog_names() -> dict | None:
 # HTTP handler (thin transport -> bridge.py & JOBS)
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
-    server_version = "comfy-dit-quantizer-webui/2.1"
-    protocol_version = "HTTP/1.0"  # stream SSE until close
+    server_version = "comfy-dit-quantizer-webui/2.2"
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args) -> None:
         sys.stderr.write(f"[webui] {self.address_string()} {format % args}\n")
 
+    def _drain_unread_body(self) -> None:
+        """Consume small unread POST bodies or close Keep-Alive socket on large/bad ones."""
+        if self.command != "POST" or getattr(self, "_body_consumed", False):
+            return
+        self._body_consumed = True
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            return
+        try:
+            rem = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return
+        if 0 < rem <= 65536:
+            try:
+                got = self.rfile.read(rem)
+                if len(got) < rem:
+                    self.close_connection = True
+            except OSError:
+                self.close_connection = True
+        elif rem > 65536:
+            self.close_connection = True
+
     def _json(self, obj, status: int = 200) -> None:
+        self._drain_unread_body()
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
     def _bytes(self, body: bytes, content_type: str, cache: str = "no-store") -> None:
+        self._drain_unread_body()
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
     def _read_json_body(self):
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self._body_consumed = True
+            self.close_connection = True
+            return None, ({"error": "chunked Transfer-Encoding not supported"}, 400)
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
+            self._body_consumed = True
+            self.close_connection = True
             return None, ({"error": "bad Content-Length"}, 400)
         if length <= 0:
+            self._body_consumed = True
+            if length < 0:
+                self.close_connection = True
             return None, ({"error": "empty body"}, 400)
         if length > MAX_BODY:
+            self._body_consumed = True
+            self.close_connection = True
             return None, ({"error": "body too large"}, 413)
+        raw = self.rfile.read(length)
+        self._body_consumed = True
+        if len(raw) < length:
+            self.close_connection = True
+            return None, ({"error": "truncated request body"}, 400)
         try:
-            return json.loads(self.rfile.read(length).decode("utf-8")), None
+            return json.loads(raw.decode("utf-8")), None
         except (json.JSONDecodeError, UnicodeDecodeError):
             return None, ({"error": "invalid JSON body"}, 400)
 
@@ -207,13 +251,29 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/job/status":
             return self._json(JOBS.status_dict())
         if url.path == "/api/job/stream":
-            job = JOBS.current
-            if job is None:
-                return self._json({"error": "no job recorded"}, 404)
+            id_raw = q.get("id", [""])[0].strip()
+            if id_raw:
+                try:
+                    job_id = int(id_raw)
+                except ValueError:
+                    return self._json({"error": "invalid job id"}, 400)
+                job = JOBS.get(job_id)
+                if job is None:
+                    return self._json({"error": f"job {job_id} not found"}, 404)
+            else:
+                job = JOBS.current
+                if job is None:
+                    return self._json({"error": "no job recorded"}, 404)
             try:
                 after = int(q.get("after", ["0"])[0] or "0")
             except ValueError:
                 after = 0
+            last_hdr = self.headers.get("Last-Event-ID")
+            if last_hdr:
+                try:
+                    after = max(after, int(last_hdr.strip()))
+                except ValueError:
+                    pass
             return self._stream_job(job, after_seq=after)
         if url.path == "/api/hessians":
             return self._json(bridge.list_hessian_bundles(b))
@@ -268,11 +328,51 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_file(self, path: Path) -> None:
         if not path.is_file():
             return self._json({"error": f"{path.name} missing"}, 500)
+        try:
+            st = path.stat()
+        except OSError:
+            return self._json({"error": f"{path.name} unreadable"}, 500)
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        if inm and (inm == etag or etag in {t.strip() for t in inm.split(",")}):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = path.read_bytes()
         ctype = _MIME.get(path.suffix.lower(), "application/octet-stream")
-        self._bytes(path.read_bytes(), ctype, cache="no-store")
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
 
     # ---- POST --------------------------------------------------------------
+    def _check_post_origin(self) -> tuple[dict, int] | None:
+        """Block browser drive-by CSRF against localhost POST endpoints."""
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return {"error": f"cross-site POST rejected (Sec-Fetch-Site={sfs})"}, 403
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host or urlparse(origin).netloc.lower() != host:
+                return {"error": "cross-origin POST rejected"}, 403
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return {"error": "Content-Type must be application/json"}, 415
+        return None
+
     def do_POST(self) -> None:
+        self._body_consumed = False
+        origin_err = self._check_post_origin()
+        if origin_err is not None:
+            self.close_connection = True
+            return self._json(origin_err[0], origin_err[1])
         url = urlparse(self.path)
         if url.path == "/api/config":
             return self._api_config_post()
@@ -300,6 +400,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_model_compare_inspect()
         if url.path == "/api/model-compare/weights":
             return self._api_model_compare_weights()
+        if url.path == "/api/patch/inspect":
+            return self._api_patch_inspect()
+        if url.path == "/api/patch/preview":
+            return self._api_patch_preview()
+        if url.path == "/api/patch/run":
+            return self._api_patch_run()
         if url.path == "/api/compare-cache/delete":
             return self._api_compare_cache_delete()
         if url.path == "/api/compare/delete-preview":
@@ -374,7 +480,17 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(raw, dict):
             return self._json({"error": "raw must be a JSON object"}, 400)
         fmt = str(payload.get("format") or "yaml")
-        return self._json({"text": bridge.dump_config_text(raw, fmt), "format": fmt})
+        text = bridge.dump_config_text(raw, fmt)
+        out: dict[str, Any] = {"text": text, "format": fmt}
+        if payload.get("inspect"):
+            b = _bridge_cfg()
+            name = str(payload.get("name") or "")
+            cfg_path = bridge.resolve_config(b, name) if name else None
+            suffix = Path(name or f"config.{fmt}").suffix or f".{fmt}"
+            out["info"] = bridge.inspect_config_text(
+                b.repo_root, text, suffix, config_path=cfg_path, user_dir=bridge.effective_user_dir(b)
+            )
+        return self._json(out)
 
     def _api_check_dst(self) -> None:
         payload, err = self._read_json_body()
@@ -532,13 +648,7 @@ class Handler(BaseHTTPRequestHandler):
             "ckpts": ckpt_paths,
             "bundle": bundle_path,
         }
-        try:
-            job = JOBS.start("weight-compare", argv, b.repo_root, bridge.subprocess_env(b), meta=meta)
-        except JobConflictError as exc:
-            return self._json({"error": str(exc)}, 409)
-        except OSError as exc:
-            return self._json({"error": f"spawn failed: {exc}"}, 500)
-        return self._json({"ok": True, "job": job.snapshot(), "result_id": result_id})
+        return self._start_job("weight-compare", argv, meta=meta, extra={"result_id": result_id})
 
     def _api_weight_compare_result(self, q: dict) -> None:
         """Return the parsed `compare-weights --json` output for a finished job."""
@@ -624,7 +734,15 @@ class Handler(BaseHTTPRequestHandler):
         payload, err = self._read_json_body()
         if err:
             return self._json(*err)
-        return self._json({"argv": bridge.preview_quantize_argv(_bridge_cfg(), payload)})
+        b = _bridge_cfg()
+        out: dict[str, Any] = {"argv": bridge.preview_quantize_argv(b, payload)}
+        try:
+            timing = bridge.estimate_quantize_preview(b, payload)
+            if timing is not None:
+                out["timing"] = timing
+        except Exception as exc:
+            sys.stderr.write(f"[webui] warn: quantize timing preview failed: {exc}\n")
+        return self._json(out)
 
     def _api_model_hints(self) -> None:
         payload, err = self._read_json_body()
@@ -706,13 +824,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(verr or {"error": "invalid request"}, 400)
         dst_norm = bridge.normalize_dst(str(payload.get("dst") or ""))
         meta = {"dst": dst_norm} if dst_norm else {}
-        return self._start_and_stream("quantize", argv, meta=meta, cleanup=td)
+        return self._start_job("quantize", argv, meta=meta, cleanup=td)
 
     def _api_compare_preview(self) -> None:
         payload, err = self._read_json_body()
         if err:
             return self._json(*err)
-        return self._json({"argv": bridge.preview_compare_argv(_bridge_cfg(), payload)})
+        b = _bridge_cfg()
+        out: dict[str, Any] = {"argv": bridge.preview_compare_argv(b, payload)}
+        try:
+            timing = bridge.estimate_compare_preview(b, payload)
+            if timing is not None:
+                out["timing"] = timing
+        except Exception as exc:
+            sys.stderr.write(f"[webui] warn: compare timing preview failed: {exc}\n")
+        return self._json(out)
 
     def _api_compare_detect_loaders(self) -> None:
         payload, err = self._read_json_body()
@@ -734,7 +860,41 @@ class Handler(BaseHTTPRequestHandler):
             if td is not None:
                 td.cleanup()
             return self._json(verr or {"error": "invalid request"}, 400)
-        return self._start_and_stream("compare", argv, meta={"run": run_name}, cleanup=td)
+        return self._start_job("compare", argv, meta={"run": run_name}, cleanup=td)
+
+    def _api_patch_inspect(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        res = bridge.inspect_patch_checkpoint(_bridge_cfg(), payload)
+        status = 200 if res.get("ok") else 400
+        return self._json(res, status)
+
+    def _api_patch_preview(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        res = bridge.preview_patch_plan(_bridge_cfg(), payload)
+        status = 200 if res.get("ok") else 400
+        return self._json(res, status)
+
+    def _api_patch_run(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        b = _bridge_cfg()
+        td = tempfile.TemporaryDirectory(prefix="ditquant-patch-")
+        spec_p = Path(td.name) / "patch_spec.json"
+        argv, dst_p, dst_norm, verr = bridge.build_patch_argv(b, payload, spec_path=spec_p)
+        if argv is None or dst_p is None:
+            td.cleanup()
+            return self._json(verr or {"error": "invalid patch request"}, 400)
+        meta = {
+            "dst": dst_norm or dst_p.name,
+            "dst_path": str(dst_p),
+            "src": str(payload.get("src") or ""),
+        }
+        return self._start_job("patch", argv, meta=meta, cleanup=td)
 
     def _api_cancel(self) -> None:
         ok, err = JOBS.cancel()
@@ -742,13 +902,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": err or "no process running"}, 404)
         return self._json({"ok": True})
 
-    def _start_and_stream(
+    def _start_job(
         self,
         kind: str,
         argv: list[str],
         *,
         meta: dict[str, Any] | None = None,
         cleanup: tempfile.TemporaryDirectory | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         b = _bridge_cfg()
         try:
@@ -764,10 +925,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": str(exc)}, 409)
         except OSError as exc:
             return self._json({"error": f"spawn failed: {exc}"}, 500)
-        return self._stream_job(job, after_seq=0)
+        body: dict[str, Any] = {"ok": True, "job": job.snapshot()}
+        if extra:
+            body.update(extra)
+        return self._json(body)
 
     def _stream_job(self, job: JobRecord, *, after_seq: int = 0) -> None:
         backlog, q = JOBS.subscribe(job, after_seq=after_seq)
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -777,7 +942,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def write_sse(seq: int, event: str, data: str) -> bool:
             try:
-                self.wfile.write(f"id: {seq}\nevent: {event}\ndata: {data}\n\n".encode("utf-8"))
+                self.wfile.write(f"id: {seq}\nevent: {event}\ndata: {data}\n\n".encode())
                 self.wfile.flush()
                 return True
             except (BrokenPipeError, ConnectionResetError, OSError):
@@ -811,7 +976,7 @@ class Handler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     global CFG, MODEL_DIRS, CLIP_DIRS
     ap = argparse.ArgumentParser(description="Local WebUI for the comfy-dit-quantizer CLI")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default localhost)")
@@ -848,7 +1013,7 @@ def main() -> None:
         "--work-dir",
         type=Path,
         default=None,
-        help="base directory for runtime outputs (results/, hessians/, compare_cache/; default <repo>/output)",
+        help="base directory for runtime outputs (results/, hessians/, compare_cache/; default $DITQUANT_WORK_DIR or <repo>/output)",
     )
     ap.add_argument(
         "--results-dir",
@@ -866,10 +1031,10 @@ def main() -> None:
         "--compare-cache-dir",
         type=Path,
         default=None,
-        help="where shared comparison latents & PNGs are cached/reused (default <work-dir>/compare_cache)",
+        help="where shared comparison latents & PNGs are cached/reused (default $DITQUANT_COMPARE_CACHE_DIR or <work-dir>/compare_cache)",
     )
     ap.add_argument("--repo-root", type=Path, default=_WEBUI_DIR.parent)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     args.repo_root = args.repo_root.resolve()
     comfy_path, comfy_src, comfy_notice, comfy_err = bridge.resolve_comfyui_arg(args.comfyui)
@@ -894,15 +1059,23 @@ def main() -> None:
         if args.user_dir
         else (Path(env_user_dir).expanduser() if env_user_dir else (args.repo_root / "user"))
     ).resolve()
-    args.work_dir = (args.work_dir or (args.repo_root / "output")).expanduser().resolve()
+    env_work_dir = os.environ.get("DITQUANT_WORK_DIR", "").strip()
+    args.work_dir = (
+        args.work_dir.expanduser()
+        if args.work_dir
+        else (Path(env_work_dir).expanduser() if env_work_dir else (args.repo_root / "output"))
+    ).resolve()
     args.results_dir = (
         args.results_dir.expanduser() if args.results_dir else (args.work_dir / "results")
     ).resolve()
     args.hessians_dir = (
         args.hessians_dir.expanduser() if args.hessians_dir else (args.work_dir / "hessians")
     ).resolve()
+    env_cc_dir = os.environ.get("DITQUANT_COMPARE_CACHE_DIR", "").strip()
     args.compare_cache_dir = (
-        args.compare_cache_dir.expanduser() if args.compare_cache_dir else (args.work_dir / "compare_cache")
+        args.compare_cache_dir.expanduser()
+        if args.compare_cache_dir
+        else (Path(env_cc_dir).expanduser() if env_cc_dir else (args.work_dir / "compare_cache"))
     ).resolve()
     args.results_dir.mkdir(parents=True, exist_ok=True)
     args.hessians_dir.mkdir(parents=True, exist_ok=True)
@@ -948,7 +1121,8 @@ def main() -> None:
     finally:
         JOBS.kill_active()
         httpd.server_close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

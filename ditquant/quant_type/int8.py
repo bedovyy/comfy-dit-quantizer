@@ -11,7 +11,15 @@ import torch
 from comfy_kitchen.tensor import QuantizedTensor, TensorWiseINT8Layout
 
 from ..scale import resolve
-from .base import QuantContext, QuantType, UnsupportedError, compute_channel_refit, convrot_matrix, register
+from .base import (
+    QuantContext,
+    QuantType,
+    UnsupportedError,
+    compute_channel_refit,
+    convrot_matrix,
+    register,
+    validate_convrot_groupsize,
+)
 
 MAXV = 127.0
 
@@ -29,7 +37,7 @@ class Int8Tensorwise(QuantType):
     name = "int8_tensorwise"
     comfy_format = "int8_tensorwise"
     algorithms = frozenset({"rtn", "gptq"})
-    option_types = {"per_channel": bool, "convrot": bool, "convrot_groupsize": int}
+    option_types = {"per_channel": bool, "convrot": bool, "convrot_groupsize": validate_convrot_groupsize}
     option_defaults = {"per_channel": True, "convrot": True, "convrot_groupsize": 256}
 
     # Experimental knobs; the defaults are the measured configuration.
@@ -56,9 +64,6 @@ class Int8Tensorwise(QuantType):
         if k % gs:
             raise UnsupportedError(f"{self.name}: in_features {k} not divisible by {gs}")
         return convrot_matrix(k, gs)
-
-    def supports_shape(self, n, k, ctx):
-        return k % self._gs(ctx) == 0 if self._convrot(ctx) else True
 
     def _params(self, w, s, ctx, orig_dtype=None):
         return TensorWiseINT8Layout.Params(

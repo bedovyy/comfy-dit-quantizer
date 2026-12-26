@@ -18,15 +18,15 @@ Open `http://127.0.0.1:8765` in your browser. If `--comfyui` is omitted, `COMFYU
 | `--comfyui DIR` | `$COMFYUI_PATH` | ComfyUI checkout root (overrides `COMFYUI_PATH` if both are set) |
 | `--models-dir DIR` | auto from ComfyUI | Root folder for diffusion checkpoints (falls back to `./models`) |
 | `--user-dir DIR` | `$DITQUANT_USER_DIR` or `<repo>/user` | User-owned `configs/`, `prompts/`, and `samples/` (Git-ignored; WebUI saves here) |
-| `--work-dir DIR` | `<repo>/output` | Base directory for `results/`, `hessians/`, and `compare_cache/` |
+| `--work-dir DIR` | `$DITQUANT_WORK_DIR` or `<repo>/output` | Base directory for `results/`, `hessians/`, and `compare_cache/` |
 | `--results-dir DIR` | `<work-dir>/results` | Where comparison JSON results are stored |
 | `--hessians-dir DIR` | `<work-dir>/hessians` | Where Hessian calibration bundles are cached and reused |
-| `--compare-cache-dir DIR` | `<work-dir>/compare_cache` | Where shared comparison latents and PNGs are stored |
+| `--compare-cache-dir DIR` | `$DITQUANT_COMPARE_CACHE_DIR` or `<work-dir>/compare_cache` | Where shared comparison latents, PNGs, and `_sha_index.json` are stored |
 
 ## Interface Overview
 
 - **Top bar**: Displays detected GPU, ComfyUI status (`ok` / `unset`), default output directory, and clickable buttons to inspect or prune **Hessians** and **Compare Cache**.
-- **Collapsible sidebar**: Switch between **Quantize**, **Compare**, **Results & Visual**, and **Model Compare**. Click `«` / `»` at the top of the sidebar to collapse it into a compact icon rail (persisted in browser storage) for maximum image comparison space.
+- **Collapsible sidebar**: Switch between **Quantize**, **Compare**, **Results & Visual**, **Model Compare**, and **Model Patch**. Click `«` / `»` at the top of the sidebar to collapse it into a compact icon rail (persisted in browser storage) for maximum image comparison space.
 - **Theme & layout**: Switch between **Dark**, **Light**, and **System** at the bottom of the sidebar. Drag vertical splitters between left/right panes to resize (double-click to reset).
 
 ## Quantize Workflow
@@ -34,8 +34,8 @@ Open `http://127.0.0.1:8765` in your browser. If `--comfyui` is omitted, `COMFYU
 1. **Config (`User` / `Presets`)**: Built-in presets in `configs/` are read-only so `git pull` never conflicts. Editing a preset and clicking **Save to user/** (or **Save As**) copies it under `user/configs/`; user files can be renamed or deleted directly from the toolbar. Switch between **GUI** and **Raw** modes via the segmented toggle.
 2. **Layer Tree**: Toggle **Layers** in the Config Editor toolbar to inspect the selected checkpoint's safetensors structure with live policy colors and mixed gradients. Click `+` on any node to insert a matching rule; inline `/regex/` patterns (e.g. `/.*mlp.*[0-9]/`) are supported alongside substrings.
 3. **Checkpoint & Output**: Pick one source checkpoint. Leaving the output path blank uses an auto-generated filename under the save directory; existing files trigger an overwrite confirmation modal.
-4. **Calibration Set (`User` / `Presets`)**: Select a prompt preset, click **Edit Prompts →** to modify prompts (Copy-on-Write into `user/prompts/`, with Rename/Delete for user files), and check the live **Hessian cache hit/miss** status (exact, cumulative, or partial overlap).
-5. **Run & Telemetry**: Pre-flight checks highlight missing fields or incompatible options before launching. **Run Quantize** streams live progress, elapsed time, and ETA, and offers a one-click handoff to **Compare** when finished.
+4. **Calibration Set (`User` / `Presets`)**: Select a prompt preset, click **Edit Prompts →** to modify prompts (Copy-on-Write into `user/prompts/`, with Rename/Delete for user files), and check the live **Hessian cache hit/miss** status (exact, cumulative, merged multi-bundle, overlay, or partial overlap).
+5. **Run & Telemetry**: Pre-flight checks highlight missing fields or incompatible options before launching, and show a live **Estimated Time** box (auto-calibrated from local run history in `<work-dir>/timing_history.json`, updating with Hessian cache hits/misses and shown alongside VRAM/RAM on **Validate**). **Run Quantize** streams live progress, elapsed time, and ETA, and offers a one-click handoff to **Compare** when finished.
 
 ## Compare Workflow
 
@@ -43,7 +43,7 @@ Open `http://127.0.0.1:8765` in your browser. If `--comfyui` is omitted, `COMFYU
 2. **Sample Spec (`User` / `Presets`)**: Choose a model-agnostic sample preset and edit prompts/defaults in GUI or Raw JSON mode (Copy-on-Write into `user/samples/`, with Rename/Delete for user files). Control sample count via **Max samples** (`8`, `16`, `32`, `64`, or custom integer) and **Order** (`sequential`, `random`, or per-sample checkboxes in **custom** mode). Active samples are highlighted in green.
 3. **Runtime (CLIP / VAE & Sampling)**: Set CLIP, CLIP type, VAE, and optional sampling overrides (`Steps`, `CFG`, `Width`, `Height`, `Sampler`, `Scheduler` — leave blank to use Spec defaults, persisted in browser storage). When a candidate checkpoint embeds calibration metadata, CLIP/VAE auto-fill blank slots and sampling hints appear with a one-click **Apply** button. Click `?` for common CLIP/VAE recipes.
 4. **Model Loader (`Auto` / `Native only` / `Custom`)**: Defaults to **Auto**, which probes selected checkpoint headers (zero-torch, < 2 ms) to detect GGUF, FITQ, or `user/loaders/*.py` plugins and displays the resolved loader inline (emitting no `--loader` flag at all when all picked models are native). Switch to **Custom** (with one-click **Use detected**) to pass per-loader option overrides like `:dequant_dtype=float16`, or **Native only** to disable third-party loaders.
-5. **Shared Cache**: Enabled by default (`output/compare_cache`), skipping diffusion sampling and VAE decoding whenever identical checkpoints, prompts, and VAEs are already cached.
+5. **Shared Cache & Time Estimate**: Enabled by default (`output/compare_cache`), skipping diffusion sampling and VAE decoding whenever identical checkpoints, prompts, and VAEs are already cached. The Pre-flight panel shows a live cache-aware **Estimated Time** using past `s/img` measurements.
 
 ## Model Compare (Checkpoint Layer Inspector)
 
@@ -54,6 +54,16 @@ The **Model Compare** view works without `--comfyui` and without a GPU: Phase 1 
 3. **Layer comparison tree**: Prefix-grouped collapsible tree with one aligned column per model showing a color-coded format pill (`nvfp4 · blk16 · dyn`, `fp8_e4m3 · tensor · static`, `keep · bf16`, …), granularity/activation shorthand, and anomaly dots. Toolbar: **+ / −** expand & collapse all, filter (layer name or format), **2D linear only**, **diff only**, **anomalies only**, and a sort dropdown (tree order; worst-SQNR / Rel L2 / H-NMSE unlock after Phase 2).
 4. **Layer detail drawer**: Click any leaf row to see, per model: format + source, dtype/shape, granularity/group, activation scaling, flags, anomalies, every sidecar scale tensor with its stats, the full `comfy_quant` JSON, and Phase 2 metrics when available.
 5. **Deep Weight Analysis (Phase 2)**: Requires a reference + at least one candidate. Optionally pick a Hessian bundle from the calibration cache, then **Run Weight Analysis** (`compare-weights`). Live progress and a collapsible log drawer stream over SSE; on completion the per-layer SQNR / Rel L2 / Max Abs / Cosine (+ Hessian NMSE) metrics are merged into the same tree as inline badges (green ≥ 35 dB, amber ≥ 25 dB, red below), the summary cards gain mean/min SQNR and mean Rel L2 / H-NMSE, and the error-based sorts unlock. The sidebar `RUN` badge tracks the job and survives a page reload. Results are cached as JSON under `<work-dir>/inspect_cache/`.
+6. **Handoff to Model Patch**: Click **Model Patch →** on any `.safetensors` summary card to open that checkpoint directly in the **Model Patch** tab (with the Reference model pre-filled as the optional donor).
+
+## Model Patch (Zero Re-Quantization)
+
+The **Model Patch** tab works without `--comfyui` and without a GPU, wrapping `main.py patch` to modify existing safetensors checkpoints in place or into a new file without re-quantizing weights:
+
+1. **Source, Donor & Calibration Cache**: Pick a source `.safetensors` checkpoint, an optional **Donor** checkpoint (for restoring BF16 layers or mixing formats across builds), and an optional **Calibration Cache** (`[AWQ]` vs. `[Hessian]` badges clearly distinguish which caches can inject `input_scale` onto AWQ-Lite layers).
+2. **Modifiability Inspection**: Automatically classifies every layer's editable parameters (`input_scale` multiply/set/drop/inject, `comfy_quant.full_precision_matrix_mult`, `comfy_quant.linear_dtype` on `convrot_w4a4`, donor replace, drop, FP32 downcast, prefix rename) and flags weight-locked parameters (`pre_quant_scale` AWQ-Lite, `weight_scale*`, `format`, `convrot*`, `group_size`) with exact reasons. Click any layer row to open the full capability & lock breakdown.
+3. **Ordered Operations & Live Dry-Run**: Add operations via the quick bar or `+ Add Operation`, click `+` on any layer row to append its name to the active match pattern (substrings or `/regex/`), and review real-time per-layer diffs and blocked warnings before writing anything to disk.
+4. **Apply & Handoff**: Shows live **Estimated Time** in the dry-run strip and Pre-flight, surfaces time/slow-operation notices in the **Overwrite / Rename & Run** modal and in a **Save Confirmation** modal for large or conversion-heavy patches (large checkpoints, FP32 downcast, or AWQ `input_scale` injection), streams disk-to-disk progress over SSE, and offers one-click handoff to **Inspect Diff** (Model Compare) or **Compare**.
 
 ## Results & Visual A/B Viewer
 

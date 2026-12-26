@@ -11,7 +11,6 @@ import hashlib
 import math
 import sys
 import time
-from collections import Counter
 from pathlib import Path
 
 import torch
@@ -19,6 +18,16 @@ import torch
 from .. import __version__, paths, provenance
 from ..config import Config, ConfigError, calibration_settings
 from ..policy import Plan
+from ..safetensors_meta import (
+    BASE_RULES_VERSION,
+    arch_hash16,
+    cover_prompt_bundles,
+    hessian_exact_key,
+    hessian_settings_key,
+    hessian_settings_key_from_manifest,
+    hessian_settings_parts_from_dict,
+    shapes_signature16,
+)
 from ..selection import quantizable, rejected
 from ..source import Source
 from . import cumulative, inputs
@@ -159,21 +168,11 @@ def _base_targets(src: str) -> dict[str, tuple[int, ...]]:
 
 
 def _signature(shapes: dict[str, tuple[int, ...]]) -> str:
-    blob = "\n".join(
-        f"{layer}:{','.join(str(d) for d in dims)}" for layer, dims in sorted(shapes.items())
-    )
-    return hashlib.sha256(blob.encode()).hexdigest()[:16]
-
-
-# Bump when the base-set rules (`selection.rejected`) or the linear filter
-# (`hooks.linear_like`) change: the architecture hash feeds the bundle key, so
-# a change lands on new files instead of trusting an old bundle's `nonlinear`
-# list.
-BASE_RULES_VERSION = "rules-1"
+    return shapes_signature16(shapes)
 
 
 def _arch(shapes: dict[str, tuple[int, ...]]) -> str:
-    return hashlib.sha256(f"{BASE_RULES_VERSION}\n{_signature(shapes)}".encode()).hexdigest()[:16]
+    return arch_hash16(shapes, rules_version=BASE_RULES_VERSION)
 
 
 def split_targets(
@@ -220,28 +219,11 @@ def _differs(a: dict, b: dict) -> bool:
 
 def _settings_parts(identity: dict) -> list[str]:
     """Everything in the bundle key except the prompts."""
-    clip = identity.get("clip") or {}
-    parts = [
-        identity["source"]["sha256_16"],
-        identity["arch"],
-        clip.get("sha256_16") or clip.get("name") or "-",
-        clip.get("type") or "-",
-        str(identity["steps"]),
-        str(identity["resolution"]),
-        str(identity["cfg"]),
-        str(identity["seed"]),
-        identity["sampler"],
-        identity["scheduler"],
-        identity["negative"],
-    ]
-    compute_dtype = identity.get("compute_dtype")
-    if compute_dtype and compute_dtype != "auto":
-        parts.append(f"compute={compute_dtype}")
-    return parts
+    return hessian_settings_parts_from_dict(identity)
 
 
 def _key(parts: list[str], prompts_hash: str) -> str:
-    return hashlib.sha256("|".join(parts + [prompts_hash]).encode()).hexdigest()[:12]
+    return hessian_exact_key(parts, prompts_hash)
 
 
 def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]) -> dict:
@@ -266,7 +248,7 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
     })
     return {
         "key": _key(parts, prompts_hash),
-        "settings_key": hashlib.sha256("|".join(parts).encode()).hexdigest()[:12],
+        "settings_key": hessian_settings_key(parts),
         "source": source,
         "clip": clip,
         "compute_dtype": compute_dtype,
@@ -783,7 +765,8 @@ def _collect(
         comfyui = paths.comfyui_root()
     except FileNotFoundError as exc:
         raise ConfigError(str(exc)) from exc
-    from .progress import Bars, write as _write
+    from .progress import Bars
+    from .progress import write as _write
 
     log = (lambda m: None) if quiet else _write
 
@@ -1051,11 +1034,7 @@ def _sum_bundles(paths: list[Path]) -> dict[str, PackedTriangle]:
 
 def _settings_key_from_meta(meta: dict) -> str | None:
     """The prompt-free settings key a manifest implies, or None if incomplete."""
-    try:
-        parts = _settings_parts(meta)
-    except KeyError:
-        return None
-    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
+    return hessian_settings_key_from_manifest(meta)
 
 
 def _prefix_seed(
@@ -1144,41 +1123,8 @@ def _seed_candidates(
 def _cover(
     candidates: list[tuple[Path, list[str]]], run_hashes: list[str]
 ) -> tuple[list[tuple[Path, list[int]]], list[int]]:
-    """Pick bundles that together cover as many of this run's prompts as possible.
-
-    Returns ([(path, indices)], missing indices). Greedy: take the candidate
-    covering the most still-uncovered prompts whose hashes are all still
-    available, consume them, repeat. Prompts are a multiset: a prompt repeated
-    twice needs two covered copies. A bundle covering a prompt the run does
-    not ask for can never be used -- nothing subtracts a prompt back out.
-    """
-    remaining = Counter(run_hashes)
-    uncovered = list(range(len(run_hashes)))
-    pool = []
-    for path, hashes in candidates:
-        need = Counter(hashes)
-        if all(need[h] <= remaining[h] for h in need):
-            pool.append((path, hashes, need))
-    picked: list[tuple[Path, list[int]]] = []
-    while pool:
-        best = None
-        for i, (path, hashes, need) in enumerate(pool):
-            if all(need[h] <= remaining[h] for h in need):
-                if best is None or len(hashes) > len(pool[best][1]):
-                    best = i
-        if best is None:
-            break
-        path, hashes, need = pool.pop(best)
-        available = list(uncovered)
-        idxs = []
-        for h in hashes:
-            j = next(k for k, u in enumerate(available) if run_hashes[u] == h)
-            idxs.append(available.pop(j))
-        picked.append((path, sorted(idxs)))
-        for h, c in need.items():
-            remaining[h] -= c
-        uncovered = available
-    return picked, sorted(uncovered)
+    """Pick bundles that together cover as many of this run's prompts as possible."""
+    return cover_prompt_bundles(candidates, run_hashes)
 
 
 def prepare_bundle(

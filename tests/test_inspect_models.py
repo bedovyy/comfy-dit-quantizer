@@ -647,3 +647,33 @@ def test_compare_aligns_mismatched_wrapper_prefixes_and_preserves_matching(tmp_p
     assert res3["models"][0].get("stripped_prefix") is None
     assert res3["models"][1].get("stripped_prefix") is None
     assert all(L["name"].startswith("model.diffusion_model.") for L in res3["layers"])
+
+
+def test_inspect_and_compare_extract_ditquant_input_scale_mult(tmp_path):
+    """comfy_quant.ditquant.input_scale (and flat fallback) surfaces in flags and triggers compare diffs."""
+    m1 = _write(tmp_path / "m1.safetensors", {
+        "blocks.0.attn.q.weight": ("F8_E4M3", [4, 8], _e4m3(*([0x38] * 32))),
+        "blocks.0.attn.q.weight_scale": ("F32", [1], _f32([0.5])),
+        "blocks.0.attn.q.input_scale": ("F32", [1], _f32([0.1])),
+        "blocks.0.attn.q.comfy_quant": _cq({"format": "float8_e4m3fn", "ditquant": {"input_scale": 1.0}}),
+    })
+    m2 = _write(tmp_path / "m2.safetensors", {
+        "blocks.0.attn.q.weight": ("F8_E4M3", [4, 8], _e4m3(*([0x38] * 32))),
+        "blocks.0.attn.q.weight_scale": ("F32", [1], _f32([0.5])),
+        "blocks.0.attn.q.input_scale": ("F32", [1], _f32([0.12])),
+        "blocks.0.attn.q.comfy_quant": _cq({"format": "float8_e4m3fn", "ditquant": {"input_scale": 1.2}}),
+        "blocks.0.attn.k.weight": ("F8_E4M3", [4, 8], _e4m3(*([0x38] * 32))),
+        "blocks.0.attn.k.weight_scale": ("F32", [1], _f32([0.5])),
+        "blocks.0.attn.k.input_scale": ("F32", [1], _f32([0.15])),
+        "blocks.0.attn.k.comfy_quant": _cq({"format": "float8_e4m3fn", "ditquant.input_scale": 1.5}),
+    })
+    _, e1 = insp.inspect_model(m1)
+    _, e2 = insp.inspect_model(m2)
+    assert e1["blocks.0.attn.q"]["flags"]["input_scale_mult"] == pytest.approx(1.0)
+    assert e2["blocks.0.attn.q"]["flags"]["input_scale_mult"] == pytest.approx(1.2)
+    assert e2["blocks.0.attn.k"]["flags"]["input_scale_mult"] == pytest.approx(1.5)
+
+    cmp_res = insp.compare_checkpoints(str(m1), [str(m2)])
+    q_row = next(L for L in cmp_res["layers"] if L["name"] == "blocks.0.attn.q")
+    assert q_row["diff"] is True
+

@@ -126,7 +126,7 @@ fails immediately at validation.
 | `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `convrot_groupsize` | `256` | Power of 4 dividing `K`. |
 | `nvfp4` | `four_over_six` | `true` | `true` uses `E4M3_MAX_46 = 256` headroom (Four-Over-Six); `false` reproduces legacy `448`. |
 | `nvfp4` | `scale_sweep` | `true` | `true` runs the 126-candidate FP8 E4M3 Triton block-scale sweep (MSE for RTN, Local-Hessian / on-the-fly `D_jj` for PTQ); `false` reproduces legacy `amax_16 / 6 / s`. |
-| `nvfp4` / `float8_e4m3fn` / `float8_e5m2` | `input_scale` | `false` | Calibrate and store static `<layer>.input_scale` (FP32 `[1]`): `false` (dynamic runtime `amax`), `true`/`"max"` (`max_amax / format_max`), or a positive headroom multiplier (e.g. `1.25`). Reuses `meta["input_amax"]` from Hessian bundles when available, or runs a fast 0-Hessian pass. |
+| `nvfp4` / `float8_e4m3fn` / `float8_e5m2` | `input_scale` | `false` | Calibrate and store static `<layer>.input_scale` (FP32 `[1]`): `false` (dynamic runtime `amax`), `true`/`"max"` (`max_amax / format_max`), or a positive headroom multiplier (e.g. `1.25`). Reuses `meta["input_amax"]` from Hessian bundles when available, or runs a fast 0-Hessian pass, and records the multiplier under `comfy_quant.ditquant.input_scale` for inspection/patching. |
 | `nvfp4` | `awq` | `false` | `true` runs AWQ-Lite (`pre_quant_scale`) channel smoothing before weight quantization (works with both `rtn` at 0 Hessian VRAM and `ldlq`/`gptq`/`gptaq` by transforming `H' = diag(pqs) H diag(pqs)`). Tuning parameters live under `calibration.awq`. |
 
 ### Matching order

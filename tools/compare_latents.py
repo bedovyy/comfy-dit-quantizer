@@ -27,7 +27,6 @@ single-line PROGRESS / PIXELS JSON instead.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import gc
 import json
 import math
@@ -37,6 +36,7 @@ import re
 import shutil
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -50,6 +50,8 @@ import torch  # noqa: E402
 from ditquant.ptq import inputs, progress  # noqa: E402
 from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
 from ditquant.ptq.progress import Bar, Bars  # noqa: E402
+from tools import compare_cache as cc  # noqa: E402
+from tools import custom_loaders as cl  # noqa: E402
 from tools._pixel_metrics import (  # noqa: E402
     ALL_PIXEL_METRICS,
     AsyncPngWriter,
@@ -57,8 +59,6 @@ from tools._pixel_metrics import (  # noqa: E402
     build_engine_with_fallback,
     tensor_to_uint8_hwc,
 )
-from tools import compare_cache as cc  # noqa: E402
-from tools import custom_loaders as cl  # noqa: E402
 from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
 
 METRICS = ("mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outlier_pct")
@@ -298,7 +298,7 @@ def _decode(vae, latent: torch.Tensor, device) -> torch.Tensor:
     if tiled_shapes is None:
         tiled_shapes = set()
         try:
-            setattr(vae, "_ditquant_tiled_shapes", tiled_shapes)
+            vae._ditquant_tiled_shapes = tiled_shapes
         except Exception:
             pass
     with torch.inference_mode():
@@ -361,6 +361,8 @@ def perceptual_available() -> tuple[bool, str]:
     try:
         from torchmetrics.functional.image import (
             deep_image_structure_and_texture_similarity as dists,
+        )
+        from torchmetrics.functional.image import (
             learned_perceptual_image_patch_similarity as lpips,
         )
 
@@ -606,7 +608,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("orig", help="reference model")
     ap.add_argument("quant", nargs="+", help="models to compare against the reference")
     ap.add_argument("--input", required=True, metavar="FILE", help="sample spec JSON")
-    ap.add_argument("--comfyui", required=True, help="ComfyUI checkout to import")
+    ap.add_argument("--comfyui", default=None, help="ComfyUI checkout to import (default: COMFYUI_PATH)")
     ap.add_argument("--clip", metavar="FILE", help="override CLIP / text encoder filename or path")
     ap.add_argument("--clip-type", metavar="TYPE", help="override ComfyUI CLIP type (e.g. qwen_image, flux2)")
     ap.add_argument("--vae", metavar="FILE", help="override VAE filename or path")
@@ -828,7 +830,13 @@ def _write_and_print_results(
 
 
 def main(argv=None) -> int:
+    from ditquant import paths as pathsmod
+
     args = _build_parser().parse_args(argv)
+    if not args.comfyui:
+        args.comfyui = os.environ.get("COMFYUI_PATH") or None
+    if not args.comfyui and not args.cache_dir:
+        raise SystemExit("error: --comfyui or COMFYUI_PATH is required")
 
     # Checked before the first forward pass: a comparison takes minutes to an
     # hour, and discovering an unwritable target at the end wastes all of it.
@@ -923,8 +931,13 @@ def main(argv=None) -> int:
 
         def ensure_env() -> ComfyEnv:
             if _env_box[0] is None:
+                try:
+                    root = pathsmod.comfyui_root(args.comfyui)
+                except FileNotFoundError as exc:
+                    raise SystemExit(f"error: {exc}") from exc
+                args.comfyui = str(root)
                 log(f"[comfy] initializing ComfyUI ({args.comfyui})...")
-                _env_box[0] = env_stack.enter_context(ComfyEnv(args.comfyui))
+                _env_box[0] = env_stack.enter_context(ComfyEnv(root))
             return _env_box[0]
 
         positive: dict[str, object] = {}
@@ -1062,6 +1075,30 @@ def main(argv=None) -> int:
                         f"  [{name}] {len(missing)} sample(s) in {elapsed:.1f}s "
                         f"(steady {s_sec:.2f} s/img, {t_sum['steady_it_per_sec']:.2f} it/s{wu})"
                     )
+                    try:
+                        from ditquant.timing import record_compare_model
+
+                        s0 = missing[0] if missing else samples[0]
+                        vram_tot = (
+                            int(torch.cuda.get_device_properties(0).total_memory)
+                            if torch.cuda.is_available()
+                            else None
+                        )
+                        sz_b = _file_size(path)
+                        off = bool(vram_tot and sz_b and sz_b * 1.08 > vram_tot * 0.90)
+                        record_compare_model(
+                            model_name=name,
+                            model_bytes=sz_b,
+                            steady_sec_per_img=float(s_sec),
+                            steps=int(s0.get("steps") or 8),
+                            width=int(s0.get("width") or 1024),
+                            height=int(s0.get("height") or 1024),
+                            cfg=float(s0.get("cfg") if s0.get("cfg") is not None else 1.0),
+                            model_sha=model_ids.get(name),
+                            offload=off,
+                        )
+                    except Exception:
+                        pass
                 del model
                 env.unload()
                 # Incremental cache save after each model protects long sweeps.

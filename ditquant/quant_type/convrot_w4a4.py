@@ -5,7 +5,14 @@ import torch
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreConvRotW4A4Layout
 
 from ..scale import resolve
-from .base import QuantType, UnsupportedError, compute_channel_refit, convrot_matrix, register
+from .base import (
+    QuantType,
+    UnsupportedError,
+    compute_channel_refit,
+    convrot_matrix,
+    register,
+    validate_convrot_groupsize,
+)
 
 GROUP = 64
 ROT = 256
@@ -27,7 +34,7 @@ class ConvRotW4A4(QuantType):
     comfy_format = "convrot_w4a4"
     scales = frozenset({"amax", "mse", "percentile", "none"})
     algorithms = frozenset({"rtn", "gptq"})
-    option_types = {"convrot_groupsize": int}
+    option_types = {"convrot_groupsize": validate_convrot_groupsize}
     option_defaults = {"convrot_groupsize": ROT}
 
     def rotation_block_size(self, ctx):
@@ -43,9 +50,6 @@ class ConvRotW4A4(QuantType):
         # Experimental knob; 256 is the measured configuration and the value the
         # fused kernels require.
         return int(ctx.opt("convrot_groupsize", ROT))
-
-    def supports_shape(self, n, k, ctx):
-        return k % self._rot(ctx) == 0
 
     def make_scale(self, w, ctx, H: torch.Tensor | None = None):
         if ctx.scale in ("amax", "none"):

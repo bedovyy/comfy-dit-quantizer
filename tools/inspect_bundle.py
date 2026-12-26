@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import struct
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 MANIFEST_KEY = "ditquant"
 
@@ -40,12 +41,9 @@ def tensor_names(path: Path) -> list[str]:
 
 
 def _header(path: Path) -> dict:
-    try:
-        with path.open("rb") as f:
-            (length,) = struct.unpack("<Q", f.read(8))
-            return json.loads(f.read(length))
-    except Exception:
-        return {}
+    from ditquant.safetensors_meta import read_safetensors_header_safe
+
+    return read_safetensors_header_safe(path)
 
 
 def collect(bundle: Path) -> dict:

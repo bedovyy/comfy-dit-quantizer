@@ -8,7 +8,7 @@ Quantize ComfyUI diffusion transformer checkpoints into single `.safetensors` fi
 - **PTQ algorithms**: `rtn` (data-free), `gptq`, `ldlq`, and `gptaq` (sequential asymmetric calibration), plus optional per-rule `awq` (`pre_quant_scale`) and static `input_scale`.
 - **Consumer-hardware friendly**: targets 16 GB VRAM / 32 GB host RAM via streaming cold I/O, packed lower-triangle Triton SYRK, shared-input deduplication, fused Triton block kernels, and DynamicVRAM support.
 - **FP32 safe by default**: `compute_dtype: auto` keeps FP32 checkpoints/layers in FP32/FP64 while running BF16/FP16 layers with fast FP32 Cholesky and automatic FP64 fallback.
-- **Studio WebUI & evaluation suite**: GUI/Raw config and sample editors, live Safetensors Layer Tree, shared content-addressed compare cache, perceptual/tail metrics (LPIPS, patch LPIPS, DISTS, MS-SSIM, SNR), and synchronized A/B visual comparison.
+- **Studio WebUI & evaluation suite**: GUI/Raw config and sample editors, live Safetensors Layer Tree, **Model Compare** (header inspector + deep weight analysis), **Model Patch** (zero-requant `input_scale` / `comfy_quant` / layer swap & drop), auto-calibrated runtime estimates, shared compare cache, perceptual/tail metrics (LPIPS, patch LPIPS, DISTS, MS-SSIM, SNR), and synchronized A/B visual comparison.
 
 ## Requirements & Installation
 

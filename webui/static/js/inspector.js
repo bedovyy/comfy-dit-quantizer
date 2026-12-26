@@ -8,8 +8,11 @@
  * onto the same rows / summary cards when present.
  */
 import { api } from "../api.js";
-import { $, esc, fillSelectOptions, fmtBytes, hooks, state } from "./state.js";
-import { policyColor } from "./layers.js";
+import { $, esc, fillModelSelect, fmtBytes, fmtCompactNum, hooks, state } from "./state.js";
+import {
+  buildNodeTintStyle, buildPrefixTree, expandPathAncestors, findFirstLeafInTree,
+  naturalCompare, policyColor,
+} from "./layers.js";
 import { handleCancel, runWeightCompareJob } from "./jobs.js";
 
 const _openPaths = new Set();
@@ -52,14 +55,7 @@ function formatColor(fmt) {
   return policyColor(fmt);
 }
 
-function _num(v) {
-  if (v === null || v === undefined) return "–";
-  const n = Number(v);
-  if (!Number.isFinite(n)) return String(v);
-  const a = Math.abs(n);
-  if (a !== 0 && (a < 1e-3 || a >= 1e4)) return n.toExponential(2);
-  return String(Math.round(n * 1e4) / 1e4);
-}
+const _num = (v) => fmtCompactNum(v, 4);
 
 function _statLine(st) {
   if (!st) return "–";
@@ -236,24 +232,10 @@ export function renderInspectorModels() {
   const q = ($("insModelFilter").value || "").trim().toLowerCase();
   const list = q ? models.filter((m) => m.name.toLowerCase().includes(q)) : models;
   const want = ins.ref || sel.value || "";
-  fillSelectOptions(sel, list, { preserveValue: false });
-  const none = document.createElement("option");
-  none.value = "";
-  none.textContent = "(None — compare models directly)";
-  sel.insertBefore(none, sel.firstChild);
-  if (want && [...sel.options].some((o) => o.value === want)) {
-    sel.value = want;
-  } else if (want) {
-    // keep the current selection selectable even when the filter hides it
-    const orig = models.find((m) => m.path === want);
-    const o = document.createElement("option");
-    o.value = want;
-    o.textContent = orig ? orig.name : String(want).split(/[\\/]/).pop();
-    sel.insertBefore(o, none.nextSibling);
-    sel.value = want;
-  } else {
-    sel.value = "";
-  }
+  fillModelSelect(sel, list, want, {
+    emptyLabel: "(None — compare models directly)",
+    allModels: models,
+  });
   ins.ref = sel.value || "";
   if (models.length) {
     ins.candidates = ins.candidates.filter((p) => p !== ins.ref && models.some((m) => m.path === p));
@@ -475,11 +457,17 @@ function _summaryCard(m, idx, res) {
     ? `<span class="pill cyan" title="Wrapper prefix stripped to align layers across checkpoints">prefix: ${esc(m.stripped_prefix)}</span>`
     : "";
 
+  const canPatch = Boolean(m.path && !String(m.name || "").toLowerCase().endsWith(".gguf"));
+  const patchBtn = canPatch
+    ? `<button class="xs" type="button" data-ins-patch="${esc(m.path)}" title="Open in Model Patch (zero-requant edits)">Model Patch →</button>`
+    : "";
+
   return `<div class="ins-model-card${m.is_ref ? " ref" : ""}">
     <div class="ins-model-head">
       <span class="ins-model-name" title="${esc(m.path)}">${esc(m.name)}</span>
       ${m.is_ref ? '<span class="pill cyan">ref</span>' : `<span class="pill">${esc(_modelTag(m, idx, res.models))}</span>`}
       <span class="ins-model-size">${esc(fmtBytes(m.size_bytes))}</span>
+      ${patchBtn}
     </div>
     <div class="ins-bar">${segs}</div>
     <div class="ins-model-legend">${legend}</div>
@@ -503,7 +491,8 @@ function _shortEntry(e) {
   if (g === "blockwise") parts.push(e.group_size ? `blk${e.group_size}` : "blk");
   else if (g === "per-tensor") parts.push("tensor");
   else if (g === "per-channel") parts.push("chan");
-  if (e.act_quant === "static") parts.push("static");
+  const ism = e.flags && e.flags.input_scale_mult;
+  if (e.act_quant === "static") parts.push(ism ? `static ${ism}×` : "static");
   else if (e.act_quant === "dynamic") parts.push("dyn");
   if (e.format === "keep" && e.dtype) parts.push(String(e.dtype).toLowerCase());
   return parts.join(" · ");
@@ -515,6 +504,9 @@ function _cellTip(e) {
   if (e.act_quant && e.act_quant !== "none") bits.push(`act:${e.act_quant}`);
   const f = e.flags || {};
   if (f.awq_lite) bits.push("awq_lite");
+  if (f.full_precision_mm) bits.push("full_precision_mm");
+  if (f.linear_dtype) bits.push(`linear_dtype=${f.linear_dtype}`);
+  if (f.input_scale_mult) bits.push(`input_scale=${f.input_scale_mult}×`);
   if (f.has_zeros) bits.push("zeros");
   if (f.has_correction) bits.push("corr");
   if (f.structural_reject) bits.push(`reject:${f.structural_reject}`);
@@ -522,22 +514,43 @@ function _cellTip(e) {
   return bits.join(" · ");
 }
 
-function _entryCell(e, modelIdx, layerName) {
-  if (!e || e.present === false) return `<span class="ins-cell missing" title="not present">—</span>`;
+function _entrySig(e) {
+  if (!e || e.present === false) return "absent";
+  const f = e.flags || {};
+  return [
+    e.format, e.dtype, e.granularity || "", e.group_size || "", e.act_quant || "",
+    Boolean(f.awq_lite), Boolean(f.full_precision_mm), f.linear_dtype || "", f.input_scale_mult || "",
+  ].join("|");
+}
+
+function _entryCell(e, modelIdx, layerName, baseSig, rowDiff) {
+  if (!e || e.present === false) {
+    const diffCls = rowDiff && baseSig !== "absent" ? " ins-cell-diff" : "";
+    return `<span class="ins-cell missing${diffCls}" title="not present">—</span>`;
+  }
   const col = formatColor(e.format);
   const anoms = e.anomalies || [];
   const anom = anoms.length ? `<span class="ins-anom" title="${esc(anoms.join(", "))}">!</span>` : "";
   const badge = _metricBadge(metricForLayer(layerName, modelIdx));
-  return `<span class="ins-cell${anoms.length ? " has-anom" : ""}" title="${esc(_cellTip(e))}">` +
+  const isDiffCell = Boolean(rowDiff && modelIdx > 0 && _entrySig(e) !== baseSig);
+  const alpha = isDiffCell ? "24%" : "11%";
+  const bg = `color-mix(in srgb, ${col} ${alpha}, transparent)`;
+  const border = isDiffCell ? `;border-left-color:${col}` : "";
+  return `<span class="ins-cell${anoms.length ? " has-anom" : ""}${isDiffCell ? " ins-cell-diff" : ""}" ` +
+    `style="background:${bg}${border}" title="${esc(_cellTip(e))}">` +
     `<span class="ins-fmt" style="color:${col}">${esc(_shortEntry(e))}</span>${anom}${badge}</span>`;
 }
 
-function _groupCell(counts) {
+function _groupCell(counts, baseTopFmt, rowDiff, modelIdx) {
   const entries = Object.entries(counts || {}).sort((a, b) => b[1] - a[1]);
   if (!entries.length) return `<span class="ins-cell missing">—</span>`;
   const [fmt, n] = entries[0];
   const lbl = fmt === "absent" ? "absent" : _shortFmt(fmt);
-  return `<span class="ins-cell" title="${esc(entries.map(([k, v]) => `${k}: ${v}`).join(", "))}">` +
+  const tint = buildNodeTintStyle(counts, false, { colorFn: formatColor, labelFn: _shortFmt });
+  const isDiffCell = Boolean(rowDiff && modelIdx > 0 && (fmt !== baseTopFmt || entries.length > 1));
+  const border = isDiffCell ? `;border-left-color:${formatColor(fmt)}` : "";
+  return `<span class="ins-cell ins-gcell${isDiffCell ? " ins-cell-diff" : ""}" ` +
+    `style="background:${tint.bg}${border}" title="${esc(entries.map(([k, v]) => `${k}: ${v}`).join(", "))}">` +
     `<span class="ins-fmt" style="color:${formatColor(fmt)}">${esc(lbl)} ×${n}${entries.length > 1 ? " +" : ""}</span></span>`;
 }
 
@@ -554,29 +567,7 @@ function _passes(L, { linearOnly, diffOnly, anomaliesOnly, query }) {
 }
 
 function _buildTree(layers, opts) {
-  const root = { key: "", prefix: "", children: new Map(), leaf: null };
-  for (const L of layers) {
-    if (!_passes(L, opts)) continue;
-    const parts = L.name.split(".");
-    let cur = root;
-    let pref = "";
-    for (let i = 0; i < parts.length; i++) {
-      const seg = parts[i];
-      pref = pref ? `${pref}.${seg}` : seg;
-      if (!cur.children.has(seg)) cur.children.set(seg, { key: seg, prefix: pref, children: new Map(), leaf: null });
-      cur = cur.children.get(seg);
-    }
-    cur.leaf = L;
-  }
-  return root;
-}
-
-function _naturalCompare(a, b) {
-  const na = /^\d+$/.test(a);
-  const nb = /^\d+$/.test(b);
-  if (na && nb) return Number(a) - Number(b);
-  if (na !== nb) return na ? -1 : 1;
-  return a.localeCompare(b);
+  return buildPrefixTree(layers.filter((L) => _passes(L, opts)), (L) => L.name);
 }
 
 function _tally(node, nModels) {
@@ -607,32 +598,52 @@ function _tally(node, nModels) {
 function _seedOpen(tree) {
   _openPaths.clear();
   for (const ch of tree.children.values()) {
-    if (ch.children.size) {
-      _openPaths.add(ch.prefix);
-      if (ch.children.size <= 3) {
-        for (const g of ch.children.values()) if (g.children.size) _openPaths.add(g.prefix);
-      }
-    }
+    if (ch.children.size) _openPaths.add(ch.prefix);
   }
+  // Auto-expand directly to the first layer that differs across models (e.g. blocks.0).
+  const firstDiff = findFirstLeafInTree(tree, (L) => Boolean(L && L.diff));
+  if (firstDiff) {
+    expandPathAncestors(_openPaths, firstDiff.prefix);
+    return;
+  }
+  const firstAny = findFirstLeafInTree(tree, () => true);
+  if (firstAny) expandPathAncestors(_openPaths, firstAny.prefix);
 }
 
 function _groupRow(node, depth, nModels, isOpen, info) {
-  const pad = 4 + depth * 12;
-  const cells = info.perModel.map((counts) => _groupCell(counts)).join("");
+  const pad = 6 + depth * 12;
+  // Combine non-reference (or all if 1 model) format counts for group gradient & stripe, like Quantize Layer Tree.
+  const agg = {};
+  const srcCounts = info.perModel.length > 1 ? info.perModel.slice(1) : info.perModel;
+  for (const cm of srcCounts) {
+    for (const [k, v] of Object.entries(cm || {})) agg[k] = (agg[k] || 0) + v;
+  }
+  const tint = buildNodeTintStyle(agg, false, { colorFn: formatColor, labelFn: _shortFmt });
+  const baseTop = Object.entries(info.perModel[0] || {}).sort((a, b) => b[1] - a[1])[0]?.[0] || "";
+  const cells = info.perModel.map((counts, i) => _groupCell(counts, baseTop, info.diff, i)).join("");
   const badges = [];
   if (info.diff) badges.push(`<span class="ins-gdiff" title="some layers differ across models">≠</span>`);
   if (info.anom) badges.push(`<span class="ins-anom" title="some layers have anomalies">!</span>`);
-  return `<div class="lt-row group ins-row" data-ins-toggle="${esc(node.prefix)}" style="padding-left:${pad}px;--ins-n:${nModels}" title="${esc(node.prefix)}">` +
+  const stripeBg = info.diff ? (tint.stripe || "var(--warn)") : (tint.stripe || "var(--border-strong)");
+  return `<div class="lt-row group ins-row${info.diff ? " ins-diff" : ""}" data-ins-toggle="${esc(node.prefix)}" ` +
+    `style="padding-left:${pad}px;--ins-n:${nModels};background:${tint.bg || "var(--panel-alt)"}" title="${esc(node.prefix)}${tint.breakdown ? ` (${esc(tint.breakdown)})` : ""}">` +
+    `<span class="lt-stripe" style="background:${stripeBg}"></span>` +
     `<span class="ins-namecell"><span class="lt-caret">${isOpen ? "▾" : "▸"}</span><span class="lt-name">${esc(node.key)}</span></span>` +
     `<span class="ins-gcount">${info.count}${badges.join("")}</span>${cells}</div>`;
 }
 
 function _leafRow(L, depth, nModels) {
-  const pad = 6 + depth * 12;
+  const pad = 16 + depth * 12;
   const shapeStr = (L.shape || []).join("×");
-  const cells = L.per_model.map((e, i) => _entryCell(e, i, L.name)).join("");
-  return `<div class="lt-row leaf ins-row" data-ins-layer="${esc(L.name)}" style="padding-left:${pad}px;--ins-n:${nModels}" title="${esc(L.name)}">` +
-    `<span class="ins-namecell"><span class="lt-name">${esc(L.name.split(".").pop())}</span></span>` +
+  const baseSig = _entrySig(L.per_model[0]);
+  const cells = L.per_model.map((e, i) => _entryCell(e, i, L.name, baseSig, Boolean(L.diff))).join("");
+  const stripeCol = L.has_anomaly
+    ? "var(--err)"
+    : (L.diff ? "var(--warn)" : formatColor((L.per_model[nModels - 1] || L.per_model[0] || {}).format));
+  const diffDot = L.diff ? `<span class="ins-gdiff" title="differs across models">≠</span>` : "";
+  return `<div class="lt-row leaf ins-row${L.diff ? " ins-diff" : ""}" data-ins-layer="${esc(L.name)}" style="padding-left:${pad}px;--ins-n:${nModels}" title="${esc(L.name)}">` +
+    `<span class="lt-stripe" style="background:${stripeCol}"></span>` +
+    `<span class="ins-namecell"><span class="lt-name">${esc(L.name.split(".").pop())}</span>${diffDot}</span>` +
     `<span class="lt-shape ins-shape">${esc(shapeStr)}</span>${cells}</div>`;
 }
 
@@ -717,14 +728,15 @@ export function renderInspectorTree() {
         const isOpen = forceOpen || _openPaths.has(node.prefix);
         html.push(_groupRow(node, depth, nModels, isOpen, info));
         if (isOpen) {
-          const kids = [...node.children.values()].sort((a, b) => _naturalCompare(a.key, b.key));
+          if (node.leaf) html.push(_leafRow(node.leaf, depth + 1, nModels));
+          const kids = [...node.children.values()].sort((a, b) => naturalCompare(a.key, b.key));
           for (const ch of kids) emit(ch, depth + 1);
         }
       } else if (node.leaf) {
         html.push(_leafRow(node.leaf, depth, nModels));
       }
     };
-    const top = [...tree.children.values()].sort((a, b) => _naturalCompare(a.key, b.key));
+    const top = [...tree.children.values()].sort((a, b) => naturalCompare(a.key, b.key));
     for (const ch of top) emit(ch, 0);
   }
   html.unshift(_headerRow(res.models || []));
@@ -757,6 +769,9 @@ function _detailModel(m, i, L) {
   const flags = e.flags || {};
   const flagBits = [];
   if (flags.awq_lite) flagBits.push("awq_lite");
+  if (flags.full_precision_mm) flagBits.push("full_precision_mm");
+  if (flags.linear_dtype) flagBits.push(`linear_dtype=${flags.linear_dtype}`);
+  if (flags.input_scale_mult) flagBits.push(`input_scale=${flags.input_scale_mult}×`);
   if (flags.has_zeros) flagBits.push("has_zeros");
   if (flags.has_correction) flagBits.push("has_correction");
   if (flags.structural_reject) flagBits.push(`rejected: ${flags.structural_reject}`);
@@ -822,25 +837,27 @@ export function initInspector() {
   on("insExpandBtn", "click", () => {
     const res = state.inspector.result;
     if (!res || !res.layers) return;
-    for (const L of res.layers) {
-      const parts = L.name.split(".");
-      let pref = "";
-      for (let i = 0; i < parts.length - 1; i++) {
-        pref = pref ? `${pref}.${parts[i]}` : parts[i];
-        _openPaths.add(pref);
-      }
-    }
+    for (const L of res.layers) expandPathAncestors(_openPaths, L.name);
     renderInspectorTree();
   });
   on("insCollapseBtn", "click", () => {
     _openPaths.clear();
-    _openPaths.add("\0collapsed");
     renderInspectorTree();
   });
   on("insDetailClose", "click", () => {
     $("insDetailCard").classList.add("hidden");
     state.inspector.selected = null;
   });
+  const sumBox = $("insSummary");
+  if (sumBox) {
+    sumBox.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-ins-patch]");
+      if (!btn) return;
+      const srcPath = btn.dataset.insPatch || "";
+      const donorPath = state.inspector.ref && state.inspector.ref !== srcPath ? state.inspector.ref : "";
+      hooks.openInPatch(srcPath, donorPath);
+    });
+  }
   const tree = $("insTree");
   if (tree) {
     tree.addEventListener("click", (ev) => {
@@ -884,5 +901,14 @@ hooks.restoreInspectorSelection = (meta) => {
   ins.candidates = [...meta.ckpts];
   ins.resultId = meta.result_id || ins.resultId || null;
   renderInspectorModels();
+  refreshInspector();
+};
+hooks.openInInspector = (refPath, candPaths = []) => {
+  const ins = state.inspector;
+  ins.ref = refPath || "";
+  ins.candidates = (candPaths || []).filter((p) => p && p !== ins.ref);
+  ins.metrics = null;
+  renderInspectorModels();
+  hooks.showView("inspector");
   refreshInspector();
 };

@@ -22,12 +22,15 @@ export const state = {
   activePromptFile: "default-64.txt",
   promptDirty: false,
   qSelectedModel: "",
+  qHessianStatus: null,
+  qTimeEst: null,
   modelLayers: null,
   layerCache: new Map(),
   qLastBuild: null,
   qRightTab: "editor", // "editor" | "prompts" | "output"
   qCfgMode: "gui",     // "gui" | "raw"
   cmpCandidates: [],
+  cmpTimeEst: null,
   cmpCustomSelected: null, // Set<string> when selection order === "custom", else null
   cmpModelHints: null,
   cmpDetectedLoaders: null,
@@ -41,6 +44,17 @@ export const state = {
     metrics: null,    // Phase 2: {byLayer, byModel} merged weight-analysis results
     resultId: null,   // Phase 2: last compare-weights result id
     allTensors: false,
+  },
+  patch: {
+    src: "",
+    donor: "",
+    bundle: "",
+    ops: [],
+    activeOpIdx: -1,
+    info: null,       // last /api/patch/inspect response
+    plan: null,       // last /api/patch/preview response
+    selected: null,   // layer name shown in detail drawer
+    lastSaved: null,  // {src, dstPath, dstNorm}
   },
   sampleSpec: null,
   sampleDirty: false,
@@ -104,6 +118,11 @@ export const hooks = {
   inspectorMetricsReady: async () => {},
   updateInspectorUI: () => {},
   restoreInspectorSelection: () => {},
+  openInInspector: () => {},
+  updatePatchUI: () => {},
+  openInPatch: () => {},
+  refreshPatchBundles: async () => {},
+  handoffToCompare: () => {},
 };
 
 // ---------------------------------------------------------------------------
@@ -115,6 +134,14 @@ export const esc = (s) =>
 export const isNil = (v) => v === null || v === undefined || !Number.isFinite(Number(v));
 export const fix = (v, d = 2) => (isNil(v) ? "–" : Number(v).toFixed(d));
 export const sci = (v) => (isNil(v) ? "–" : Number(v).toExponential(2).replace(/e([+-])(\d)$/, "e$10$2"));
+export function fmtCompactNum(v, decimals = 4) {
+  if (isNil(v)) return "–";
+  const n = Number(v);
+  const a = Math.abs(n);
+  if (a !== 0 && (a < 1e-3 || a >= 1e4)) return n.toExponential(Math.min(3, Math.max(2, decimals - 2)));
+  const factor = 10 ** decimals;
+  return String(Math.round(n * factor) / factor);
+}
 
 export function fmtDur(sec) {
   if (isNil(sec) || sec < 0) return "–";
@@ -214,6 +241,37 @@ export function fillSelectOptions(sel, items, { keepFirst = false, preserveValue
   }
 }
 
+/**
+ * Populate a model `<select>` with a leading empty option and preserve *currentVal*
+ * even when the active search filter hides it from *filtered*.
+ */
+export function fillModelSelect(sel, filtered, currentVal, { emptyLabel = "(none)", allModels = null } = {}) {
+  const want = String(currentVal || "");
+  sel.innerHTML = "";
+  const o0 = document.createElement("option");
+  o0.value = "";
+  o0.textContent = emptyLabel;
+  sel.appendChild(o0);
+  const seen = new Set();
+  for (const m of filtered || []) {
+    seen.add(m.path);
+    const o = document.createElement("option");
+    o.value = m.path;
+    o.textContent = m.name;
+    o.title = m.path;
+    sel.appendChild(o);
+  }
+  if (want && !seen.has(want)) {
+    const known = (allModels || []).find((m) => m.path === want);
+    const o = document.createElement("option");
+    o.value = want;
+    o.textContent = known ? known.name : want.split(/[\\/]/).pop();
+    o.title = want;
+    sel.insertBefore(o, o0.nextSibling);
+  }
+  sel.value = want;
+}
+
 export function fillNamedFileSelect(sel, items, currentVal, emptyLabel = "(none)") {
   const val = String(currentVal || "").trim();
   sel.innerHTML = "";
@@ -257,10 +315,43 @@ export function renderPreflight(box, errs, warns, okText) {
   }
 }
 
+export function renderTimeEstBox(box, timing) {
+  if (!box) return;
+  if (!timing || !timing.display) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  const conf = String(timing.confidence || "rough");
+  const isSlow = Boolean(timing.slow);
+  const pillCls = isSlow ? "warn" : (conf === "calibrated" ? "ok" : "cyan");
+  const confTag = conf === "calibrated" ? "calibrated" : (conf === "partial" ? "partial hist" : "rough est");
+  const stages = (timing.stages || [])
+    .filter((s) => Number(s.mid_s || 0) >= 0.4)
+    .map((s) => `${s.label || s.name}: ${s.display}${s.detail ? ` (${s.detail})` : ""}`);
+  const cacheBit = (timing.total_pairs > 0 && timing.cache_hits !== undefined)
+    ? `<span class="pill${timing.cache_hits === timing.total_pairs ? " ok" : ""}">${timing.cache_hits}/${timing.total_pairs} cached</span>`
+    : "";
+  const slowTag = isSlow ? `<span class="pill warn" title="Estimated to take noticeable time">slow op</span>` : "";
+  const noteLines = (timing.notes || []).slice(0, 2)
+    .map((n) => `<div class="time-est-note">• ${esc(n)}</div>`)
+    .join("");
+  box.className = `time-est-box${isSlow ? " slow" : ""}`;
+  box.title = timing.source ? `Basis: ${timing.source}` : "";
+  box.innerHTML =
+    `<div class="time-est-head">` +
+      `<span class="pill ${pillCls}">⏱ Est. ${esc(timing.display)}</span>` +
+      `${slowTag}${cacheBit}` +
+      `<span class="hint">${esc(confTag)}</span>` +
+    `</div>` +
+    (stages.length ? `<div class="time-est-stages">${esc(stages.join(" · "))}</div>` : "") +
+    noteLines;
+}
+
 // ---------------------------------------------------------------------------
 // Console output helpers
 // ---------------------------------------------------------------------------
-const stickMap = { quantize: true, compare: true, "weight-compare": true };
+const stickMap = { quantize: true, compare: true, "weight-compare": true, patch: true };
 
 export function bindConsoleScroll(el, key) {
   el.addEventListener("scroll", () => {
@@ -269,7 +360,14 @@ export function bindConsoleScroll(el, key) {
 }
 
 export function appendLog(kind, text, cls = "") {
-  const box = kind === "compare" ? $("cmpConsole") : kind === "weight-compare" ? $("insConsole") : $("console");
+  const box =
+    kind === "compare"
+      ? $("cmpConsole")
+      : kind === "weight-compare"
+        ? $("insConsole")
+        : kind === "patch"
+          ? $("patchConsole")
+          : $("console");
   const div = document.createElement("div");
   let lineCls = cls;
   if (!lineCls) {

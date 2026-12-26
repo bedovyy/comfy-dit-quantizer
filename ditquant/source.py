@@ -12,20 +12,10 @@ from pathlib import Path
 import torch
 
 from .quant_type import by_format
+from .safetensors_meta import QUANT_SIDECAR_DOT_SUFFIXES
 from .streaming import ColdSafetensorsReader
 
-SIDECARS = (
-    ".weight_scale",
-    ".weight_scale_2",
-    ".weight_s_rel",
-    ".weight_s_channel",
-    ".weight_codebook",
-    ".weight_correction",
-    ".weight_zeros",
-    ".input_scale",
-    ".pre_quant_scale",
-    ".comfy_quant",
-)
+SIDECARS = QUANT_SIDECAR_DOT_SUFFIXES
 
 
 class Source:

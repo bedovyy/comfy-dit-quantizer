@@ -43,6 +43,10 @@
       <span class="nav-left"><span class="nav-icon">◎</span><span class="nav-text">Model Compare</span></span>
       <span class="nav-badge hidden" id="badgeInspector">RUN</span>
     </button>
+    <button class="nav-item" data-view="patch" id="navPatch" title="Model Patch — modify input_scale, comfy_quant runtime flags, or swap/drop layers without re-quantizing">
+      <span class="nav-left"><span class="nav-icon">✎</span><span class="nav-text">Model Patch</span></span>
+      <span class="nav-badge hidden" id="badgePatch">RUN</span>
+    </button>
     <div class="sidebar-foot">
       <div class="sidebar-status" id="sidebarStatus" title="Status: idle">
         <span class="status-dot" id="globalDot"></span>
@@ -134,6 +138,7 @@
         </section>
 
         <div class="preflight ok" id="qPreflight">Ready to run</div>
+        <div class="time-est-box hidden" id="qTimeEstBox"></div>
 
         <details class="drawer" open>
           <summary>Command preview (exact CLI argv)</summary>
@@ -579,6 +584,7 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
         </section>
 
         <div class="preflight ok" id="cmpPreflight">Ready to compare</div>
+        <div class="time-est-box hidden" id="cmpTimeEstBox"></div>
 
         <details class="drawer" open>
           <summary>Command preview (exact CLI argv)</summary>
@@ -702,7 +708,7 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
             <div class="checks">
               <label><input type="checkbox" id="insAllTensors"> include non-weight tensors (--all-tensors)</label>
             </div>
-            <div class="hint" id="insHint">Inspection reads safetensors headers only — no GPU, no torch, no ComfyUI.</div>
+            <div class="hint" id="insHint">Inspection reads safetensors / GGUF headers only — no GPU, no torch, no ComfyUI.</div>
           </section>
 
           <section class="card">
@@ -775,6 +781,138 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
               <button class="xs" id="insDetailClose" type="button" title="Close detail">✕</button>
             </div>
             <div class="ins-detail" id="insDetailBody"></div>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <!-- ==================== VIEW: MODEL PATCH ==================== -->
+    <main class="view" id="viewPatch">
+      <div class="split-layout">
+        <div class="pane-left" id="patchLeft">
+          <section class="card card-accent">
+            <div class="card-head">
+              <h2>1 · Source &amp; Inputs</h2>
+              <button class="xs" id="patchRefreshModels" type="button" title="Refresh models and calibration caches">Refresh</button>
+            </div>
+            <input id="patchModelFilter" class="filter-input" placeholder="filter safetensors models…" spellcheck="false">
+            <label class="field-lbl"><span>Source checkpoint <span class="req-star">*</span></span></label>
+            <select id="patchSrc"></select>
+
+            <label class="field-lbl"><span>Donor checkpoint (optional, for layer replace)</span></label>
+            <select id="patchDonor"></select>
+
+            <label class="field-lbl"><span>Calibration cache (optional, for input_scale inject)</span></label>
+            <select id="patchBundle"></select>
+            <div class="hint">AWQ-Lite layers with <code>pre_quant_scale</code> require an <code>[AWQ]</code> cache for <code>input_scale</code> injection.</div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>2 · Output &amp; Apply</h2>
+              <span class="pill accent" id="patchPhasePill">idle</span>
+            </div>
+            <label class="field-lbl">
+              <span>Output path (leave blank for auto)</span>
+              <span class="hint" id="patchDstHint">using auto name</span>
+            </label>
+            <input id="patchDst" placeholder="quantized/model-patched.safetensors" spellcheck="false">
+
+            <div class="preflight mt-sm" id="patchPreflight">Select a source checkpoint.</div>
+            <div class="time-est-box mt-sm hidden" id="patchTimeEstBox"></div>
+
+            <div class="btnbar mt-sm">
+              <button id="patchRunBtn" class="primary" type="button" disabled>Apply Patch</button>
+              <button id="patchCancel" class="danger" type="button" disabled>Cancel</button>
+            </div>
+
+            <div class="card done-banner mt-sm hidden" id="patchDoneBanner">
+              <div class="flex-row row-between row-wrap">
+                <span id="patchDoneText" class="text-ok">Patched</span>
+                <div class="flex-row row-tight">
+                  <button class="xs" id="patchGoInspectBtn" type="button">Inspect Diff →</button>
+                  <button class="xs primary" id="patchGoCompareBtn" type="button">Compare →</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="tel-top mt-sm">
+              <span class="proglabel" id="patchProgLabel">Waiting for patch</span>
+              <div class="tel-stats">
+                <span><strong id="patchPct">0%</strong> (<span id="patchCount">0/0</span>)</span>
+                <span>Elapsed <strong id="patchElapsed">0.0s</strong></span>
+                <span>ETA <strong id="patchEta">–</strong></span>
+              </div>
+            </div>
+            <div class="progbar"><div class="progfill" id="patchProgFill"></div></div>
+
+            <details class="drawer mt-sm">
+              <summary>Log</summary>
+              <div class="drawer-body"><div class="console" id="patchConsole"></div></div>
+            </details>
+            <details class="drawer">
+              <summary>Command preview (exact CLI argv)</summary>
+              <div class="drawer-body"><pre id="patchCmdPreview" class="cmdpreview"></pre></div>
+            </details>
+          </section>
+        </div>
+
+        <div class="splitter" data-target="patchLeft" data-key="dq_w_patch" title="Drag to resize (double-click to reset)"></div>
+
+        <div class="pane-right scrollable" id="patchRight">
+          <div class="progbar sub hidden" id="patchInspectBar"><div class="progfill indet"></div></div>
+          <section class="card" id="patchSummaryCard">
+            <div class="muted">Select a safetensors checkpoint on the left to inspect which parameters can be modified without re-quantizing.</div>
+          </section>
+
+          <section class="card card-accent" id="patchOpsCard">
+            <div class="card-head row-wrap">
+              <h2>Patch Operations (applied in order)</h2>
+              <div class="flex-row row-tight">
+                <button class="xs primary" id="patchAddOpBtn" type="button">+ Add Operation</button>
+                <button class="xs" id="patchClearOpsBtn" type="button">Clear</button>
+              </div>
+            </div>
+            <div class="patch-quickbar">
+              <span class="hint">Quick add:</span>
+              <button class="xs" type="button" data-patch-quick="input_scale_mult">× input_scale</button>
+              <button class="xs" type="button" data-patch-quick="input_scale_drop">Drop input_scale</button>
+              <button class="xs" type="button" data-patch-quick="input_scale_inject">Inject input_scale</button>
+              <button class="xs" type="button" data-patch-quick="full_precision_mm">Full-Prec MM</button>
+              <button class="xs" type="button" data-patch-quick="linear_dtype">linear_dtype</button>
+              <button class="xs" type="button" data-patch-quick="replace">Replace from Donor</button>
+              <button class="xs" type="button" data-patch-quick="drop">Drop Layers</button>
+              <button class="xs" type="button" data-patch-quick="downcast_fp32">Downcast FP32</button>
+              <button class="xs" type="button" data-patch-quick="rename_prefix">Rename Prefix</button>
+            </div>
+            <div class="patch-ops-list" id="patchOpsList"></div>
+            <div class="patch-plan-strip hidden" id="patchPlanStrip"></div>
+          </section>
+
+          <section class="card" id="patchLayersCard">
+            <div class="card-head">
+              <h2>Layer Modifiability &amp; Live Diff</h2>
+              <span class="pill cyan" id="patchLayerPill">0 layers</span>
+            </div>
+            <div class="ins-toolbar">
+              <button class="xs" id="patchExpandBtn" type="button" title="Expand all groups">+</button>
+              <button class="xs" id="patchCollapseBtn" type="button" title="Collapse all groups">−</button>
+              <input id="patchLayerFilter" class="filter-input" placeholder="filter layer or format…" spellcheck="false">
+              <label class="inline-chk"><input type="checkbox" id="patchOnlyChanged"> modified / blocked only</label>
+              <label class="inline-chk"><input type="checkbox" id="patchOnlyAwq"> AWQ-locked only</label>
+              <label class="inline-chk"><input type="checkbox" id="patchOnlyInputScale"> has input_scale</label>
+            </div>
+            <div class="lt-body patch-tree" id="patchLayerTable">
+              <div class="empty-note">Select a source checkpoint to inspect layer modifiability.</div>
+            </div>
+          </section>
+
+          <section class="card hidden" id="patchDetailCard">
+            <div class="card-head">
+              <h2 id="patchDetailTitle">Layer modifiability detail</h2>
+              <button class="xs" id="patchDetailClose" type="button" title="Close detail">✕</button>
+            </div>
+            <div class="ins-detail" id="patchDetailBody"></div>
           </section>
         </div>
       </div>
@@ -982,12 +1120,35 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
     <div class="modal-body">
       <div class="modal-warn-box" id="owMessage"></div>
       <pre class="modal-pre" id="owPath"></pre>
+      <div class="time-est-box hidden" id="owTimingBox"></div>
       <div class="modal-note hidden" id="owRenameInfo"></div>
     </div>
     <div class="modal-foot">
       <button class="sm" id="owCancel">Cancel</button>
       <button class="sm primary" id="owRename">Rename &amp; Run</button>
       <button class="sm warn-btn" id="owConfirm">Overwrite &amp; Run</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== PATCH SAVE CONFIRM MODAL ==================== -->
+<div class="modal-backdrop" id="patchConfirmModal" role="dialog" aria-modal="true" aria-labelledby="pcTitle">
+  <div class="modal warn">
+    <div class="modal-head">
+      <div class="flex-row">
+        <h3 id="pcTitle">Apply &amp; Save Patched Checkpoint</h3>
+        <span class="pill cyan" id="pcPill">save check</span>
+      </div>
+      <button class="xs" id="pcCloseX">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-warn-box" id="pcMessage"></div>
+      <pre class="modal-pre" id="pcPath"></pre>
+      <div class="time-est-box hidden" id="pcTimingBox"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="sm" id="pcCancel">Cancel</button>
+      <button class="sm primary" id="pcConfirm">Apply &amp; Save</button>
     </div>
   </div>
 </div>

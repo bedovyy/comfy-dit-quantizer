@@ -4,32 +4,29 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from .env import (
     BridgeConfig,
-    CONFIG_EXTS,
     _read_config_literals,
-    catalog_names,
     count_prompts,
+    effective_compare_cache_dir,
     effective_hessians_dir,
     effective_save_dir,
     effective_user_dir,
-    effective_compare_cache_dir,
     get_schema,
     resolve_config,
     resolve_model_path,
-    resolve_prompt_file,
     resolve_sample_spec,
     resolve_under,
     slug,
 )
+
 
 # ---------------------------------------------------------------------------
 # Lightweight config inspection (read-only UI hints; CLI stays authoritative)
@@ -792,6 +789,10 @@ def subprocess_env(cfg: BridgeConfig | None = None) -> dict[str, str]:
     env["DITQUANT_PROGRESS_JSON"] = "1"
     if cfg is not None:
         env["DITQUANT_USER_DIR"] = str(effective_user_dir(cfg))
+        work = cfg.work_dir or (cfg.repo_root / "output")
+        env["DITQUANT_WORK_DIR"] = str(work.resolve())
+        env["DITQUANT_COMPARE_CACHE_DIR"] = str(effective_compare_cache_dir(cfg))
     return env
+
 
 

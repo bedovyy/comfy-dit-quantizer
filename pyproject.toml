@@ -64,7 +64,9 @@ name = "core does not import its consumers"
 type = "layers"
 layers = [
     "ditquant.cli",
-    "(ditquant.pipeline) : (ditquant.sequential)",
+    "ditquant.pipeline",
+    "ditquant.sequential",
+    "ditquant.layer_runner",
     "ditquant.memory",
     "ditquant.policy",
     "ditquant.checkpoint",
@@ -73,7 +75,8 @@ layers = [
     "ditquant.streaming",
     "ditquant.quant_type",
     "ditquant.scale",
-    "(ditquant.selection) | (ditquant.catalog) | (ditquant.cuda_env) | (ditquant.sample_input)",
+    "(ditquant.selection) | (ditquant.catalog) | (ditquant.cuda_env) | (ditquant.sample_input) | (ditquant.timing)",
+    "ditquant.safetensors_meta",
 ]
 
 [[tool.importlinter.contracts]]

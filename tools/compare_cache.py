@@ -23,16 +23,30 @@ Design goals:
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
 import re
 import shutil
 import statistics
 import time
-from typing import Any, Iterable
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from ditquant.safetensors_meta import (
+    file_stat_sig as _file_stat_sig,
+)
+from ditquant.safetensors_meta import (
+    lookup_sha_index as _lookup_sha_index,
+)
+from ditquant.safetensors_meta import (
+    read_sha_index as _read_sha_index,
+)
+from ditquant.safetensors_meta import (
+    write_sha_index as _write_sha_index,
+)
 
 _STEP_KEY_RE = re.compile(r"^s(\d+)$")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
@@ -46,54 +60,7 @@ _SHA_INDEX_NAME = "_sha_index.json"
 def _mix_loader_id(base_sha16: str, loader: str | None) -> str:
     if not loader:
         return base_sha16
-    return hashlib.sha256(f"{base_sha16}|loader={loader}".encode("utf-8")).hexdigest()[:16]
-
-
-def _file_stat_sig(path: str | Path) -> tuple[str, int, int] | None:
-    try:
-        real = os.path.realpath(path)
-        st = os.stat(real)
-        return real, int(st.st_size), int(st.st_mtime_ns)
-    except OSError:
-        return None
-
-
-def _read_sha_index(cache_dir: Path) -> dict[str, dict[str, Any]]:
-    p = Path(cache_dir) / _SHA_INDEX_NAME
-    if not p.is_file():
-        return {}
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def _write_sha_index(cache_dir: Path, index: dict[str, dict[str, Any]]) -> None:
-    base = Path(cache_dir)
-    base.mkdir(parents=True, exist_ok=True)
-    # Trim deleted paths only if the index grows large.
-    if len(index) > 512:
-        index = {k: v for k, v in index.items() if os.path.isfile(k)}
-    p = base / _SHA_INDEX_NAME
-    tmp = base / f".{_SHA_INDEX_NAME}.tmp.{os.getpid()}"
-    try:
-        tmp.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, p)
-    except OSError:
-        pass
-
-
-def _lookup_sha_index(index: dict[str, dict[str, Any]], sig: tuple[str, int, int]) -> str | None:
-    real, size, mtime_ns = sig
-    rec = index.get(real)
-    if not isinstance(rec, dict):
-        return None
-    if rec.get("size") == size and rec.get("mtime_ns") == mtime_ns:
-        sha = str(rec.get("sha16") or "")
-        if _SHA16_RE.match(sha):
-            return sha
-    return None
+    return hashlib.sha256(f"{base_sha16}|loader={loader}".encode()).hexdigest()[:16]
 
 
 def model_cache_id(
@@ -200,7 +167,7 @@ def resolve_model_cache_ids(
 
 def legacy_model_cache_id(name: str, path: str | None = None) -> str:
     """Deterministic fallback ID for migrated runs whose checkpoint was deleted."""
-    payload = f"{name}|{path or ''}".encode("utf-8")
+    payload = f"{name}|{path or ''}".encode()
     return "legacy-" + hashlib.sha256(payload).hexdigest()[:10]
 
 
@@ -491,8 +458,8 @@ def save_cached_latents(
 def load_png_tensor(path: Path, device) -> Any:
     """Load a cached RGB PNG to `[1, 3, H, W]` `float32` in `[0, 1]` on *device*."""
     import numpy as np
-    from PIL import Image
     import torch
+    from PIL import Image
 
     with Image.open(path) as im:
         arr = np.asarray(im.convert("RGB"), dtype=np.uint8)

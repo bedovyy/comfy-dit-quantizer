@@ -2,21 +2,13 @@
 from __future__ import annotations
 
 import ast
-from collections import Counter
-from dataclasses import dataclass, field
-from functools import lru_cache
-import hashlib
 import json
 import os
-from pathlib import Path
-import re
-import shutil
-import struct
 import subprocess
 import sys
-import tempfile
 import threading
-import time
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 MODEL_DIRS_DEFAULT = ("diffusion_models", "unet")
@@ -296,6 +288,7 @@ def catalog_names(repo_root: Path) -> dict[str, Any] | None:
             ALGORITHMS,
             DTYPES,
             FORMAT_OPTION_SPECS,
+            FORMAT_SHAPE_RULES,
             POLICIES,
             SCALES,
         )
@@ -306,6 +299,7 @@ def catalog_names(repo_root: Path) -> dict[str, Any] | None:
             "scales": list(SCALES),
             "dtypes": list(DTYPES),
             "format_options": {k: list(v) for k, v in FORMAT_OPTION_SPECS.items()},
+            "format_shape_rules": {k: dict(v) for k, v in FORMAT_SHAPE_RULES.items()},
         }
     except Exception:
         return None
@@ -492,6 +486,7 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
         "format_options": {},
     }
     fmt_opts_map = cat.get("format_options") or {}
+    fmt_shape_map = cat.get("format_shape_rules") or {}
     cat_public = {k: cat[k] for k in ("policies", "algorithms", "scales", "dtypes")}
     lits = _read_config_literals(repo_root)
     cal_defaults = dict(_FALLBACK_CAL_DEFAULTS)
@@ -504,12 +499,18 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
 
     clip_types, clip_recipes = discover_comfyui_clip_info(comfyui)
     algos = list(cat_public["algorithms"])
+    base_defaults = list(lits.get("DEFAULT") or ("keep", "error"))
+    all_defaults = list(base_defaults)
+    for pol in cat_public.get("policies", []):
+        if pol not in all_defaults:
+            all_defaults.append(pol)
     return {
         "catalog": cat_public,
         "containers": ["comfy_quant", "metadata"],
-        "defaults": list(lits.get("DEFAULT") or ("keep", "error")),
+        "defaults": all_defaults,
         "special_policies": list(lits.get("SPECIAL_POLICIES") or ("keep", "drop", "error")),
         "format_options": {p: list(fmt_opts_map.get(p, [])) for p in cat_public.get("policies", [])},
+        "format_shape_rules": {p: dict(fmt_shape_map.get(p, {})) for p in cat_public.get("policies", [])},
         "clip_types": clip_types,
         "clip_recipes": clip_recipes,
         "calibrated_algorithms": [a for a in algos if a != "rtn"],

@@ -5,7 +5,7 @@
 import { api } from "../api.js";
 import {
   $, appendLog, esc, fillGroupedAssetSelect, fillNamedFileSelect, fix, hooks, isNil,
-  isUserAsset, renderPreflight, state, stripUserPrefix,
+  isUserAsset, renderPreflight, renderTimeEstBox, state, stripUserPrefix,
 } from "./state.js";
 import {
   confirmOverwrite, confirmUnsavedAction, openHessianModal, showErrorModal,
@@ -244,9 +244,16 @@ export async function flushConfigDump() {
   const name = $("config").value || "config.yaml";
   const fmt = name.toLowerCase().endsWith(".json") ? "json" : "yaml";
   try {
-    const res = await api.dumpConfig(state.cfgObj, fmt);
+    const res = await api.dumpConfig(state.cfgObj, fmt, { inspect: true, name });
     $("configText").value = res.text;
-    await inspectConfigText(name, res.text, { syncGui: false });
+    if (res.info) {
+      state.cfgInfo = res.info;
+      updatePromptCountDisplays();
+      renderConfigBadges();
+      updateQuantizeUI();
+    } else {
+      await inspectConfigText(name, res.text, { syncGui: false });
+    }
   } catch (err) {
     appendLog("quantize", `config serialize error: ${err.message}`, "err");
   }
@@ -363,8 +370,16 @@ export function effectiveQuantizeState() {
   const needsCal = isPtq || usesAwq || usesInScale;
   const effMode = String(effCal.mode || "global");
   const hasClip = Boolean(calRaw.clip && calRaw.clip.path);
+  let rawPromptCount = (info && info.prompt_count) || (state.env && state.env.default_prompt_count) || 0;
+  if (state.promptDirty && $("promptText")) {
+    rawPromptCount = countPromptLines($("promptText").value);
+  }
+  const maxP = Number(effCal.max_prompts);
+  const effPromptCount = rawPromptCount > 0
+    ? (Number.isFinite(maxP) && maxP > 0 ? Math.min(rawPromptCount, maxP) : rawPromptCount)
+    : 0;
 
-  return { raw, info, effCal, effAlgo, effScale, isPtq, isGptaq, usesAwq, usesInScale, needsCal, effMode, hasClip };
+  return { raw, info, effCal, effAlgo, effScale, isPtq, isGptaq, usesAwq, usesInScale, needsCal, effMode, hasClip, effPromptCount };
 }
 
 export function renderConfigGui() {
@@ -386,7 +401,15 @@ export function renderConfigGui() {
 
   $("cfgAlgorithm").value = s.effAlgo;
   $("cfgScale").value = s.effScale;
-  $("cfgDefault").value = String(raw.default || "keep");
+  const defSel = $("cfgDefault");
+  const wantDef = String(raw.default || "keep");
+  if (defSel && wantDef && ![...defSel.options].some((o) => o.value === wantDef)) {
+    const o = document.createElement("option");
+    o.value = wantDef;
+    o.textContent = `${wantDef} (unknown!)`;
+    defSel.appendChild(o);
+  }
+  if (defSel) defSel.value = wantDef;
   $("cfgDowncast").value = String(raw.downcast_fp32 || "");
   $("cfgContainer").value = String(raw.container || "comfy_quant");
   $("cfgScope").value = Array.isArray(raw.scope) ? raw.scope.join(", ") : "";
@@ -423,7 +446,7 @@ export function renderConfigGui() {
             return `<label><input type="checkbox" data-ropt="${esc(sp.key)}" data-rtype="bool"${checked ? " checked" : ""}> ${esc(sp.key)}</label>`;
           }
           if (sp.type === "input_scale") {
-            const selVal = cur === true ? "true" : (cur === false || cur === undefined || cur === null ? "false" : String(cur));
+            const selVal = (cur === true || cur === "max") ? "true" : (cur === false || cur === undefined || cur === null ? "false" : String(cur));
             const presets = [["false", "off"], ["true", "auto (1.0×)"], ["1.1", "1.1×"], ["1.25", "1.25×"], ["1.5", "1.5×"]];
             if (!presets.some(([v]) => v === selVal)) presets.push([selVal, `${selVal}×`]);
             return `<label>${esc(sp.key)} <select data-ropt="${esc(sp.key)}" data-rtype="input_scale">` +
@@ -491,8 +514,12 @@ export function renderConfigGui() {
             else r.options[key] = el.checked;
           } else if (rtype === "input_scale") {
             if (el.value === "false") delete r.options[key];
-            else if (el.value === "true") r.options[key] = true;
-            else r.options[key] = parseFloat(el.value);
+            else if (el.value === "true" || el.value === "max") r.options[key] = true;
+            else {
+              const parsed = parseFloat(el.value);
+              if (Number.isFinite(parsed) && parsed > 0) r.options[key] = parsed;
+              else delete r.options[key];
+            }
           } else {
             const v = el.value.trim();
             if (!v || (sp && parseInt(v, 10) === Number(sp.default))) delete r.options[key];
@@ -709,7 +736,10 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       setCal("seed", optInt("cfgSeed"), defs.seed ?? 39);
       setCal("max_prompts", optInt("cfgMaxPrompts"), null);
       setCal("max_ram_gb", optFloat("cfgMaxRamGb"), defs.max_ram_gb ?? 8);
-      setCal("negative", $("cfgNegative").value, defs.negative ?? "");
+      const negVal = $("cfgNegative").value;
+      const negDef = defs.negative ?? "";
+      if (negVal === negDef) delete cal.negative;
+      else cal.negative = negVal;
       updatePromptCountDisplays();
     }
     if (!Object.keys(cal).length) delete raw.calibration;
@@ -831,17 +861,30 @@ function scheduleQuantizePreview() {
   qPreviewTimer = setTimeout(async () => {
     const seq = ++qPreviewSeq;
     try {
-      const res = await api.previewQuantize(quantizePayload());
-      if (seq === qPreviewSeq) $("cmdpreview").textContent = (res.argv || []).join(" ");
+      const payload = quantizePayload();
+      if ($("configText").value) payload.config_text = $("configText").value;
+      if (state.qHessianStatus) payload.hessian_status = state.qHessianStatus;
+      const s = effectiveQuantizeState();
+      if (s.effPromptCount) payload.prompt_count = s.effPromptCount;
+      const res = await api.previewQuantize(payload);
+      if (seq === qPreviewSeq) {
+        $("cmdpreview").textContent = (res.argv || []).join(" ");
+        state.qTimeEst = res.timing || null;
+        renderTimeEstBox($("qTimeEstBox"), state.qTimeEst);
+      }
     } catch (err) {
-      if (seq === qPreviewSeq) $("cmdpreview").textContent = "(preview unavailable: " + err.message + ")";
+      if (seq === qPreviewSeq) {
+        $("cmdpreview").textContent = "(preview unavailable: " + err.message + ")";
+        state.qTimeEst = null;
+        renderTimeEstBox($("qTimeEstBox"), null);
+      }
     }
   }, 100);
 }
 
 let qHessSeq = 0;
 let qHessTimer = null;
-export function scheduleHessianHitCheck({ immediate = false } = {}) {
+export function scheduleHessianHitCheck({ immediate = false, silent = false } = {}) {
   const box = $("qHessHitBox");
   if (!box) return Promise.resolve();
   const s = effectiveQuantizeState();
@@ -849,6 +892,7 @@ export function scheduleHessianHitCheck({ immediate = false } = {}) {
   if (!show) {
     clearTimeout(qHessTimer);
     ++qHessSeq;
+    box.classList.remove("loading-soft");
     box.classList.add("hidden");
     return Promise.resolve();
   }
@@ -862,11 +906,13 @@ export function scheduleHessianHitCheck({ immediate = false } = {}) {
   clearTimeout(qHessTimer);
   const run = async () => {
     const seq = ++qHessSeq;
-    if (immediate || box.classList.contains("hidden") || !box.textContent.trim()) {
-      box.className = "hess-hit-box miss";
-      box.innerHTML = `<div class="hess-hit-head"><span>Checking Hessian cache…</span></div>`;
-    } else {
-      box.classList.add("loading-soft");
+    if (!silent) {
+      if (immediate || box.classList.contains("hidden") || !box.textContent.trim()) {
+        box.className = "hess-hit-box miss";
+        box.innerHTML = `<div class="hess-hit-head"><span>Checking Hessian cache…</span></div>`;
+      } else {
+        box.classList.add("loading-soft");
+      }
     }
     try {
       const payload = quantizePayload();
@@ -875,8 +921,16 @@ export function scheduleHessianHitCheck({ immediate = false } = {}) {
       const res = await api.checkHessianCache(payload);
       if (seq !== qHessSeq) return;
       renderHessianHitBox(res);
+      if (res && res.status === "hashing") {
+        qHessTimer = setTimeout(() => {
+          if (seq === qHessSeq) scheduleHessianHitCheck({ immediate: true, silent: true });
+        }, 1500);
+      }
     } catch (_) {
-      if (seq === qHessSeq) box.classList.add("hidden");
+      if (seq === qHessSeq) {
+        box.classList.remove("loading-soft");
+        box.classList.add("hidden");
+      }
     }
   };
   if (immediate) return run();
@@ -887,25 +941,43 @@ export function scheduleHessianHitCheck({ immediate = false } = {}) {
 
 function renderHessianHitBox(res) {
   const box = $("qHessHitBox");
+  if (box) box.classList.remove("loading-soft");
+  const prevStatus = state.qHessianStatus;
+  state.qHessianStatus = (res && res.status && res.status !== "none") ? res.status : null;
+  if (state.qHessianStatus !== prevStatus) scheduleQuantizePreview();
   if (!box || !res || res.status === "none") {
     if (box) box.classList.add("hidden");
     return;
   }
   const manageBtn = `<button class="xs" type="button" data-open-hess-mgr>Manage</button>`;
-  if (res.status === "exact" || res.status === "cumulative") {
-    const kind = res.status === "exact" ? "exact" : "cum";
+  if (res.status === "exact" || res.status === "cumulative" || res.status === "merged") {
+    const kind = res.status === "exact" ? "exact" : res.status === "merged" ? "merged" : "cum";
     const layerNote = res.partial_layers
       ? ` · <span class="text-warn">${res.bundle_layers}/${res.base_layers}L (partial — may rebuild if more layers needed)</span>`
       : ` · ${res.bundle_layers}L`;
+    const ovNote = res.overlay_only
+      ? ` · overlay`
+      : (res.overlay_layers ? ` · +${res.overlay_layers}L overlay (${esc(res.overlay_status || "hit")})` : "");
     box.className = "hess-hit-box hit";
     box.innerHTML =
       `<div class="hess-hit-head"><span class="text-ok">✓ Hessian Cache Hit (${kind} · ${res.covered_prompts}/${res.total_prompts}p)</span>${manageBtn}</div>` +
-      `<div class="hess-hit-sub">${esc(res.matched_file)}${layerNote}</div>`;
-  } else if (res.status === "partial") {
+      `<div class="hess-hit-sub">${esc(res.matched_file)}${layerNote}${ovNote}</div>`;
+  } else if (res.status === "hashing") {
     box.className = "hess-hit-box partial";
     box.innerHTML =
-      `<div class="hess-hit-head"><span>◑ Partial Cache (${res.covered_prompts}/${res.total_prompts}p → +${res.missing_prompts} new)</span>${manageBtn}</div>` +
-      `<div class="hess-hit-sub">Extending ${esc(res.matched_file)} (${res.bundle_layers}L)</div>`;
+      `<div class="hess-hit-head"><span>⟳ Indexing checkpoint fingerprint…</span>${manageBtn}</div>` +
+      `<div class="hess-hit-sub">Hashing large file in background (cached in _sha_index.json for future checks)</div>`;
+  } else if (res.status === "partial") {
+    const headTxt = res.overlay_miss
+      ? `◑ Base Cached · Overlay Missing (+${res.overlay_layers} extra layer(s))`
+      : `◑ Partial Cache (${res.covered_prompts}/${res.total_prompts}p → +${res.missing_prompts} new)`;
+    const subTxt = res.overlay_miss
+      ? `Base: ${esc(res.matched_file)} (${res.bundle_layers}L) · extra overlay will be calibrated`
+      : `Extending ${esc(res.matched_file)} (${res.bundle_layers}L)`;
+    box.className = "hess-hit-box partial";
+    box.innerHTML =
+      `<div class="hess-hit-head"><span>${headTxt}</span>${manageBtn}</div>` +
+      `<div class="hess-hit-sub">${subTxt}</div>`;
   } else {
     const closest = res.closest;
     const diffLine = closest
@@ -1050,7 +1122,21 @@ async function handleValidate() {
       }
       if (!isNil(est.model_gib)) html += `<div class="kpi"><span class="k">Model</span><span class="v">${fix(est.model_gib, 2)} GiB</span></div>`;
       if (!isNil(est.n_passes)) html += `<div class="kpi"><span class="k">Calib Passes</span><span class="v">${esc(est.n_passes)}</span></div>`;
+      if (res.timing && res.timing.display) {
+        const t = res.timing;
+        html += `<div class="kpi" title="${esc(t.source || "")}"><span class="k">Est Time (${esc(t.confidence || "rough")})</span><span class="v">${esc(t.display)}</span></div>`;
+      }
       html += `</div>`;
+      if (res.timing && Array.isArray(res.timing.stages) && res.timing.stages.length) {
+        const stLine = res.timing.stages
+          .filter((st) => Number(st.mid_s || 0) >= 0.4)
+          .map((st) => `${st.label || st.name} ${st.display}${st.detail ? ` (${st.detail})` : ""}`)
+          .join(" · ");
+        if (stLine) html += `<div class="muted-sm mt-sm">⏱ ${esc(stLine)}</div>`;
+        for (const tn of res.timing.notes || []) {
+          html += `<div class="pill warn mt-sm">⏱ ${esc(tn)}</div>`;
+        }
+      }
       for (const w of res.memory.warnings || []) {
         html += `<div class="pill warn mt-sm">⚠ ${esc(w)}</div>`;
       }
@@ -1097,7 +1183,7 @@ async function handleRunQuantize() {
         return;
       }
       if (checkedDst.exists) {
-        const choice = await confirmOverwrite(checkedDst);
+        const choice = await confirmOverwrite(checkedDst, { timing: state.qTimeEst });
         if (choice === "cancel") return;
         if (choice === "rename" && checkedDst.rename_normalized) {
           payload.dst = checkedDst.rename_normalized;

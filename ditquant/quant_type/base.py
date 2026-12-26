@@ -47,6 +47,34 @@ def normalize_input_scale(value: Any, where: str = "options.input_scale") -> flo
     )
 
 
+def validate_positive_int(value: Any, where: str = "option") -> int:
+    """Validate that *value* is a positive integer (rejects bool, 0, negative)."""
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise UnsupportedError(f"{where}: expected a positive integer, got {value!r}")
+    return value
+
+
+validate_positive_int.schema_type = "int"  # type: ignore[attr-defined]
+
+
+def validate_convrot_groupsize(value: Any, where: str = "options.convrot_groupsize") -> int:
+    """Validate that *value* is a power of 4 >= 4 (4, 16, 64, 256, ...)."""
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value < 4
+        or (value & (value - 1)) != 0
+        or (value.bit_length() % 2) != 1
+    ):
+        raise UnsupportedError(
+            f"{where}: expected a power of 4 >= 4 (e.g. 4, 16, 64, 256), got {value!r}"
+        )
+    return value
+
+
+validate_convrot_groupsize.schema_type = "int"  # type: ignore[attr-defined]
+
+
 @dataclass(frozen=True)
 class QuantContext:
     scale: str = "amax"
@@ -88,6 +116,8 @@ class QuantType:
                 type_name = "float"
             elif kind is normalize_input_scale:
                 type_name = "input_scale"
+            elif getattr(kind, "schema_type", None):
+                type_name = str(kind.schema_type)
             else:
                 type_name = "str"
             out.append({
@@ -144,11 +174,13 @@ class QuantType:
     def supports_shape(self, n: int, k: int, ctx: QuantContext) -> bool:
         """Whether this format's kernel can take an (n, k) weight at all.
 
-        The physical half of the selection rules: a rotation needs k to be a
-        whole number of blocks, and no configuration can make that untrue.
-        Formats that pad instead of rejecting override nothing.
+        The physical half of the selection rules: driven by the single torch-free
+        table `ditquant.catalog.FORMAT_SHAPE_RULES` so core PTQ, WebUI Hessian
+        checks, and the frontend Layer Tree always agree.
         """
-        return True
+        from ..catalog import supports_policy_shape
+
+        return supports_policy_shape(self.name, (n, k), ctx.options)
 
     # -- runtime -----------------------------------------------------------
     def make_input_scale(self, amax: float, ctx: QuantContext) -> torch.Tensor | None:

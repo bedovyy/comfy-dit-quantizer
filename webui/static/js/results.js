@@ -536,6 +536,9 @@ function renderResultsDashboard(name, res) {
         $("abModelB").value = m;
         state.ab.modelB = m;
       }
+      if ($("abSample").options.length > 0) {
+        openABCompare(state.ab.sample || $("abSample").value || null, m);
+      }
     });
   });
   $("resTablesCard").querySelectorAll("tr[data-jump-sample]").forEach((tr) => {

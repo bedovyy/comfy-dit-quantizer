@@ -120,6 +120,7 @@ def stage_hessian_block_replay(
     asymmetric error `dXXT = (X_fp - X_q)^T X_q`.
     """
     from contextlib import nullcontext
+
     from .ptq.hooks import (
         AWQCollector,
         HessianCollector,
@@ -220,6 +221,7 @@ def advance_block_calls(
     reference. Pass `orig_weights` to propagate the unquantized FP stream.
     """
     from contextlib import nullcontext
+
     from .ptq.hooks import override_linear_weights
 
     ov_ctx = (
@@ -319,7 +321,7 @@ def _quantize_stage(
     awq_stats: dict | None = None,
     capture_orig_out: dict[str, torch.Tensor] | None = None,
 ):
-    from .pipeline import _quantize, log
+    from .layer_runner import _quantize, log
     from .ptq.hooks import _free_vram, resolve_modules
 
     cal = calibration_settings(cfg)
@@ -369,7 +371,7 @@ def _quantize_stage(
             else:
                 w = s.get_on_device(key, device)
             if H is not None and layer not in H:
-                from .pipeline import _downcast
+                from .layer_runner import _downcast
 
                 log(f"  keep {layer}: never executed during sequential calibration", quiet)
                 writer.add_plain(key, _downcast(w.cpu(), cfg))
@@ -438,6 +440,7 @@ def _quantize_stage(
                 pre_quant_scale=pqs_bf16,
             )
             extra_tensors: dict[str, torch.Tensor] = {}
+            conf_extra: dict | None = None
             if pqs_bf16 is not None:
                 extra_tensors["pre_quant_scale"] = pqs_bf16
             if in_scale_mult is not None:
@@ -452,7 +455,16 @@ def _quantize_stage(
                     in_s = qtype.make_input_scale(eff_amax * in_scale_mult, ctx)
                     if in_s is not None:
                         extra_tensors["input_scale"] = in_s
-            writer.add_quantized(layer, qt, qtype, extra_tensors=extra_tensors or None)
+                        conf_extra = {
+                            "ditquant": {"input_scale": round(float(in_scale_mult), 6)}
+                        }
+            writer.add_quantized(
+                layer,
+                qt,
+                qtype,
+                extra_tensors=extra_tensors or None,
+                conf_extra=conf_extra,
+            )
             resolved[layer] = {
                 "policy": qtype.name,
                 "scale": ctx.scale,
@@ -489,7 +501,7 @@ def _quantize_stage(
 
 def _drop_nonlinear(groups, model, source, writer, cfg, quiet) -> dict[str, list]:
     """Move layers the model does not run as a linear back to plain precision."""
-    from .pipeline import _downcast, log
+    from .layer_runner import _downcast, log
     from .ptq.hooks import ModuleIndex, linear_like
 
     index = ModuleIndex(model)
@@ -534,7 +546,7 @@ def run_sequential(
     quantized weights, so its Hessian sees the activations it will really get
     rather than the clean ones. Costs one sampling run per group.
     """
-    from .pipeline import (
+    from .layer_runner import (
         _downcast,
         _finish,
         _gate,
@@ -1023,8 +1035,8 @@ def run_sequential(
                                 awq_cfg=cal["awq"],
                                 awq_out=stage_awq,
                                 fp_cap=chain["fp_cap"],
-                                on_call=lambda ci, cn, _si=si: _tick_inner(
-                                    _si * cn + ci, n_stages * cn
+                                on_call=lambda ci, cn, _si=si, _ns=n_stages: _tick_inner(
+                                    _si * cn + ci, _ns * cn
                                 ),
                             )
                             if dXXT and not any_delta and any(
@@ -1360,7 +1372,7 @@ def run_sequential(
                                     stage,
                                     model,
                                     None if si == 0 else native,
-                                    lambda: sample_block(gi),
+                                    lambda _gi=gi: sample_block(_gi),
                                     max_bytes,
                                     compute_dtype=compute_dtype,
                                     input_amax_out=stage_amax,
@@ -1422,6 +1434,39 @@ def run_sequential(
                 bars.close()
                 model = None
                 env.unload()
+                seq_elapsed = time.time() - started
+                if seq_elapsed >= 10.0 and estimate is not None:
+                    try:
+                        from . import provenance
+                        from .memory import probe_hardware
+                        from .timing import record_forward_step
+
+                        eff_pb = max(1, int(per_block) if per_block else len(prompts))
+                        steps_v = max(1, int(cal.get("steps", 30)))
+                        cfg_m = 2.0 if float(cal.get("cfg", 5.0)) > 1.0 else 1.0
+                        # Normalize by approximate sequential multiplier (~2.15 for GPTAQ replay, ~1.35 for single-stream).
+                        has_delta_any = any(
+                            "delta" in (algos.get(ctx.algorithm).needs if ctx.algorithm != "rtn" else ())
+                            for grp in groups.values()
+                            for (_, _, _, ctx, _) in grp
+                        )
+                        mult = 2.15 if has_delta_any else 1.35
+                        hw_now = probe_hardware()
+                        off = bool(
+                            hw_now.vram_total
+                            and estimate.model_bytes
+                            and estimate.model_bytes * 1.08 > hw_now.vram_total * 0.90
+                        )
+                        record_forward_step(
+                            model_bytes=estimate.model_bytes,
+                            resolution=int(cal.get("resolution", 1024)),
+                            sec_per_step=seq_elapsed / (eff_pb * steps_v * cfg_m * mult),
+                            source_sha=provenance.file_sha16(src),
+                            offload=off,
+                            phase="calib",
+                        )
+                    except Exception:
+                        pass
 
         # Source(src) is closed before writer.save(dst) so in-place dst==src works on all OSes.
         if fp32_bf16_layers and not quiet:

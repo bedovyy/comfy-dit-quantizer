@@ -134,3 +134,10 @@ def test_a_named_layer_that_is_fine_says_nothing(capsys):
 
     _warn_named_denied("blocks.0.mlp.layer1", (3072, 2048), quiet=False)
     assert capsys.readouterr().err == ""
+
+
+def test_small_n_denied_layer_still_requires_overrides_deny():
+    """A layer with shape[0] < MIN_OUT AND a DENY token must not bypass the denylist."""
+    assert quantizable(_K16(), None, DENIED, (4, 256), ("blocks.",)) == "denylist"
+    assert quantizable(_K16(), None, DENIED, (4, 256), ("adaln",)) is None
+

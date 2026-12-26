@@ -14,7 +14,15 @@ import torch
 from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
 
 from ..ptq.kernels.w4a8_fit import w4a8_fit_group_triton
-from .base import QuantType, UnsupportedError, compute_channel_refit, convrot_matrix, register
+from .base import (
+    QuantType,
+    UnsupportedError,
+    compute_channel_refit,
+    convrot_matrix,
+    register,
+    validate_convrot_groupsize,
+    validate_positive_int,
+)
 
 GROUP = 16
 ROT = 256
@@ -187,7 +195,11 @@ class _W4A8(QuantType):
     bits: int = 4
     scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
-    option_types = {"group_size": int, "convrot_groupsize": int, "symmetric": bool}
+    option_types = {
+        "group_size": validate_positive_int,
+        "convrot_groupsize": validate_convrot_groupsize,
+        "symmetric": bool,
+    }
     option_defaults = {"group_size": GROUP, "convrot_groupsize": ROT}
     option_hidden = frozenset({"symmetric"})
     freeze_needs_unrotated = False
@@ -223,9 +235,6 @@ class _W4A8(QuantType):
         if k % rot:
             raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {rot}")
         return convrot_matrix(k, rot)
-
-    def supports_shape(self, n, k, ctx):
-        return k % 16 == 0 and k % self._group(ctx) == 0 and k % self._rot(ctx) == 0
 
     def freeze(self, w, ctx, *, rotated: bool = False, H: torch.Tensor | None = None):
         """Initialize per-channel headroom scale, codebook, and FP8 E4M3 group scales.

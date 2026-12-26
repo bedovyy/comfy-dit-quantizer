@@ -31,7 +31,7 @@ export function policyColor(policy) {
   return POLICY_COLORS[policy] || "var(--lt-fallback)";
 }
 
-function shortPolicyLabel(policy) {
+export function shortPolicyLabel(policy) {
   const map = {
     int8_tensorwise: "int8",
     float8_e4m3fn: "fp8_e4m3",
@@ -139,11 +139,13 @@ function compilePlan(cfgObj) {
       return (name) => name.includes(pat);
     });
     const named = matchList.includes("") ? [] : matchList;
+    const options = (r?.options && typeof r.options === "object") ? r.options : {};
     return {
       idx,
       policy: String(r?.policy || "keep"),
       matchers,
       named,
+      options,
     };
   });
 
@@ -161,28 +163,56 @@ function overridesDeny(denyTokens, patterns) {
   return false;
 }
 
+function supportsShape(policy, shape, opts) {
+  if (!Array.isArray(shape) || shape.length !== 2) return false;
+  const k = Number(shape[1]) || 0;
+  if (k <= 0) return false;
+  const rule = state.schema && state.schema.format_shape_rules && state.schema.format_shape_rules[policy];
+  if (!rule) return true;
+  if (Array.isArray(rule.k_div)) {
+    for (const d of rule.k_div) {
+      if (d > 0 && k % d !== 0) return false;
+    }
+  }
+  const o = opts || {};
+  if (Array.isArray(rule.k_opt_div)) {
+    for (const entry of rule.k_opt_div) {
+      if (entry.when) {
+        const active = o[entry.when] !== undefined ? Boolean(o[entry.when]) : Boolean(entry.when_default ?? true);
+        if (!active) continue;
+      }
+      const raw = o[entry.key];
+      const parsed = raw !== undefined && raw !== null && raw !== "" ? Number(raw) : NaN;
+      const d = Number.isFinite(parsed) && parsed > 0 ? parsed : Number(entry.default);
+      if (d > 0 && k % d !== 0) return false;
+    }
+  }
+  return true;
+}
+
 function resolveLayer(layer, plan) {
   const name = layer.n;
   const wkey = `${name}.weight`;
   const rej = layer.r || null;
-  const inScope = !plan.scope.length || plan.scope.some((s) => name.includes(s) || wkey.includes(s));
+  const inScope = !plan.scope.length || plan.scope.some((s) => name.includes(s));
+  const inDropScope = inScope || plan.scope.some((s) => wkey.includes(s));
 
   // Mirror Plan.is_dropped: named `drop` rules apply even outside scope or on non-2D/small-N weights.
   for (const r of plan.rules) {
     const hit = r.matchers.some((fn) => fn(name) || (r.policy === "drop" && fn(wkey)));
     if (!hit) continue;
     if (r.policy === "drop") {
-      if (r.named.length || inScope) {
+      if (r.named.length || inDropScope) {
         return { policy: "drop", reason: null, ruleIdx: r.idx };
       }
       continue;
     }
-    if (inScope || (r.policy === "keep" && r.named.length)) {
+    if (inDropScope || (r.policy === "keep" && r.named.length)) {
       break;
     }
   }
 
-  if (rej === "not-2d" || rej === "small-N") {
+  if (rej === "not-2d") {
     return { policy: "excluded", reason: rej, ruleIdx: -1 };
   }
   if (!inScope) {
@@ -190,11 +220,13 @@ function resolveLayer(layer, plan) {
   }
   let chosen = null;
   let named = [];
+  let chosenOpts = {};
   let ruleIdx = -1;
   for (const r of plan.rules) {
     if (r.matchers.some((fn) => fn(name) || (r.policy === "drop" && fn(wkey)))) {
       chosen = r.policy;
       named = r.named;
+      chosenOpts = r.options || {};
       ruleIdx = r.idx;
       break;
     }
@@ -205,8 +237,12 @@ function resolveLayer(layer, plan) {
   if (chosen === "keep" || chosen === "drop" || chosen === "error") {
     return { policy: chosen, reason: null, ruleIdx };
   }
+  // Physical alignment constraint (`qtype.supports_shape`), cannot be overridden by naming.
+  if (!supportsShape(chosen, layer.s, chosenOpts)) {
+    return { policy: "excluded", reason: "shape", ruleIdx };
+  }
   // Structural defaults (`selection.quantizable`)
-  if (rej === "not-in-indexed-block") {
+  if (rej === "not-in-indexed-block" || rej === "small-N") {
     if (!named.length) return { policy: "excluded", reason: rej, ruleIdx };
     if (layer.t && layer.t.length && !overridesDeny(layer.t, named)) {
       return { policy: "excluded", reason: "denylist", ruleIdx };
@@ -221,7 +257,7 @@ function resolveLayer(layer, plan) {
 // ---------------------------------------------------------------------------
 // Tree construction & proportional gradient styling
 // ---------------------------------------------------------------------------
-function naturalCompare(a, b) {
+export function naturalCompare(a, b) {
   const na = /^\d+$/.test(a);
   const nb = /^\d+$/.test(b);
   if (na && nb) return Number(a) - Number(b);
@@ -229,16 +265,40 @@ function naturalCompare(a, b) {
   return a.localeCompare(b);
 }
 
-function buildTree(layers, plan, { quantOnly, query }) {
+/** Add every ancestor prefix of a dot-separated layer name to *openSet*. */
+export function expandPathAncestors(openSet, layerName) {
+  const parts = String(layerName || "").split(".");
+  let pref = "";
+  for (let i = 0; i < parts.length - 1; i++) {
+    pref = pref ? `${pref}.${parts[i]}` : parts[i];
+    openSet.add(pref);
+  }
+}
+
+/** Walk a prefix tree in natural order and return the first leaf matching *pred*. */
+export function findFirstLeafInTree(tree, pred) {
+  const walk = (node) => {
+    if (node.leaf && (!pred || pred(node.leaf, node))) return node;
+    const kids = [...node.children.values()].sort((a, b) => naturalCompare(a.key, b.key));
+    for (const ch of kids) {
+      const hit = walk(ch);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return walk(tree);
+}
+
+/**
+ * Build a dot-delimited prefix tree from *items*.
+ * Shared across Quantize Layer Tree, Model Compare, and Model Patch views.
+ */
+export function buildPrefixTree(items, getName, makeLeaf = (item) => item) {
   const root = { key: "", prefix: "", children: new Map(), leaf: null, counts: {} };
-  const q = (query || "").trim().toLowerCase();
-
-  for (const layer of layers) {
-    const res = resolveLayer(layer, plan);
-    if (quantOnly && (layer.r === "not-2d" || layer.r === "small-N")) continue;
-    if (q && !layer.n.toLowerCase().includes(q) && !res.policy.toLowerCase().includes(q)) continue;
-
-    const parts = layer.n.split(".");
+  for (const item of items || []) {
+    const name = String(getName(item) || "");
+    if (!name) continue;
+    const parts = name.split(".");
     let cur = root;
     let pref = "";
     for (let i = 0; i < parts.length; i++) {
@@ -249,8 +309,21 @@ function buildTree(layers, plan, { quantOnly, query }) {
       }
       cur = cur.children.get(seg);
     }
-    cur.leaf = { layer, res };
+    cur.leaf = makeLeaf(item);
   }
+  return root;
+}
+
+function buildTree(layers, plan, { quantOnly, query }) {
+  const q = (query || "").trim().toLowerCase();
+  const entries = [];
+  for (const layer of layers) {
+    const res = resolveLayer(layer, plan);
+    if (quantOnly && (layer.r === "not-2d" || (layer.r === "small-N" && res.policy === "excluded"))) continue;
+    if (q && !layer.n.toLowerCase().includes(q) && !res.policy.toLowerCase().includes(q)) continue;
+    entries.push({ layer, res });
+  }
+  const root = buildPrefixTree(entries, (e) => e.layer.n);
 
   function tally(node) {
     const counts = {};
@@ -271,22 +344,26 @@ function buildTree(layers, plan, { quantOnly, query }) {
   return root;
 }
 
-function buildNodeTintStyle(counts, isLeaf) {
+export function buildNodeTintStyle(
+  counts,
+  isLeaf,
+  { colorFn = policyColor, labelFn = shortPolicyLabel } = {}
+) {
   // Prefer quantized + keep + error entries over excluded for visual clarity
-  const allEntries = Object.entries(counts).filter(([, c]) => c > 0);
+  const allEntries = Object.entries(counts || {}).filter(([, c]) => c > 0);
   if (!allEntries.length) return { bg: "", stripe: "", breakdown: "" };
-  const active = allEntries.filter(([p]) => p !== "excluded");
+  const active = allEntries.filter(([p]) => p !== "excluded" && p !== "absent");
   const shown = active.length ? active : allEntries;
   shown.sort((a, b) => b[1] - a[1]);
   const total = shown.reduce((s, [, c]) => s + c, 0);
   const breakdown = allEntries
     .sort((a, b) => b[1] - a[1])
-    .map(([p, c]) => `${c} ${shortPolicyLabel(p)}`)
+    .map(([p, c]) => `${c} ${labelFn(p)}`)
     .join(" · ");
 
   if (shown.length === 1) {
     const [pol] = shown[0];
-    const col = policyColor(pol);
+    const col = colorFn(pol);
     const alpha = isLeaf
       ? (pol === "excluded" ? "var(--lt-excl-leaf-alpha)" : "var(--lt-leaf-alpha)")
       : (pol === "excluded" ? "var(--lt-excl-group-alpha)" : "var(--lt-group-alpha)");
@@ -305,7 +382,7 @@ function buildNodeTintStyle(counts, isLeaf) {
     const start = (100 * acc) / total;
     acc += c;
     const end = (100 * acc) / total;
-    const col = policyColor(pol);
+    const col = colorFn(pol);
     bgStops.push(`color-mix(in srgb, ${col} ${alpha}, transparent) ${start.toFixed(1)}%`);
     bgStops.push(`color-mix(in srgb, ${col} ${alpha}, transparent) ${end.toFixed(1)}%`);
     stripeStops.push(`${col} ${start.toFixed(1)}%`);
@@ -323,6 +400,9 @@ function buildNodeTintStyle(counts, isLeaf) {
 // ---------------------------------------------------------------------------
 const _openPaths = new Set();
 let _seededForModel = "";
+let _seeded = false;
+let _seededFirstQuant = "";
+let _userCollapsed = false;
 let _loadSeq = 0;
 let _onAddRule = null;
 
@@ -349,18 +429,24 @@ export function syncLayerPaneVisibility() {
   $("toggleLayersBtn").classList.toggle("active-toggle", wanted);
 }
 
+function _isQuantPolicy(pol) {
+  return Boolean(pol && pol !== "keep" && pol !== "drop" && pol !== "excluded" && pol !== "error");
+}
+
 function seedDefaultOpenPaths(tree) {
   _openPaths.clear();
-  // Open root-level containers (depth 0 & 1) so indexed blocks are immediately visible
+  // Open root-level containers (depth 0) and expand directly to the first layer quantized by the config.
   for (const ch of tree.children.values()) {
-    if (ch.children.size > 0) {
-      _openPaths.add(ch.prefix);
-      if (ch.children.size <= 3) {
-        for (const grand of ch.children.values()) {
-          if (grand.children.size > 0) _openPaths.add(grand.prefix);
-        }
-      }
-    }
+    if (ch.children.size > 0) _openPaths.add(ch.prefix);
+  }
+  const firstQuant = findFirstLeafInTree(tree, (leaf) => _isQuantPolicy(leaf?.res?.policy));
+  if (firstQuant) {
+    expandPathAncestors(_openPaths, firstQuant.prefix);
+    _seededFirstQuant = firstQuant.prefix;
+  } else {
+    _seededFirstQuant = "";
+    const firstAny = findFirstLeafInTree(tree, () => true);
+    if (firstAny) expandPathAncestors(_openPaths, firstAny.prefix);
   }
 }
 
@@ -377,6 +463,9 @@ export async function loadModelLayers(modelPath) {
     state.modelLayers = state.layerCache.get(modelPath);
     if (_seededForModel !== modelPath) {
       _seededForModel = modelPath;
+      _seeded = false;
+      _seededFirstQuant = "";
+      _userCollapsed = false;
       _openPaths.clear();
     }
     renderLayerTree();
@@ -391,6 +480,9 @@ export async function loadModelLayers(modelPath) {
     state.layerCache.set(modelPath, data);
     state.modelLayers = data;
     _seededForModel = modelPath;
+    _seeded = false;
+    _seededFirstQuant = "";
+    _userCollapsed = false;
     _openPaths.clear();
     renderLayerTree();
   } catch (err) {
@@ -419,8 +511,11 @@ export function renderLayerTree() {
   const query = ($("ltFilter").value || "").trim();
   const tree = buildTree(data.layers, plan, { quantOnly, query });
 
-  if (!_openPaths.size && !query) {
+  const firstQuantNode = findFirstLeafInTree(tree, (leaf) => _isQuantPolicy(leaf?.res?.policy));
+  const firstQuantKey = firstQuantNode ? firstQuantNode.prefix : "";
+  if (!query && (!_seeded || (!_userCollapsed && firstQuantKey && firstQuantKey !== _seededFirstQuant))) {
     seedDefaultOpenPaths(tree);
+    _seeded = true;
   }
 
   const totalShown = Object.values(tree.counts).reduce((s, c) => s + c, 0);
@@ -476,27 +571,34 @@ export function renderLayerTree() {
         `</div>`
       );
       if (isOpen) {
+        if (node.leaf) emitLeaf(node, depth + 1);
         const sorted = [...node.children.values()].sort((a, b) => naturalCompare(a.key, b.key));
         for (const ch of sorted) emitNode(ch, depth + 1);
       }
     } else if (node.leaf) {
-      const { layer, res } = node.leaf;
-      const shapeStr = (layer.s || []).join("×");
-      const polLbl = res.policy === "excluded" ? (res.reason || "skip") : shortPolicyLabel(res.policy);
-      const col = policyColor(res.policy);
-      const tip = `${layer.n} [${shapeStr} ${layer.d}] → ${res.policy}${res.reason ? ` (${res.reason})` : ""}`;
-      const leafCls = res.policy === "excluded" ? " excl" : (res.policy === "drop" ? " dropped" : "");
-      html.push(
-        `<div class="lt-row leaf${leafCls}" title="${esc(tip)}" ` +
-        `style="padding-left:${pad + 10}px;background:${tint.bg}">` +
-        `<span class="lt-stripe" style="background:${col}"></span>` +
-        `<span class="lt-name">${esc(node.key)}</span>` +
-        `<span class="lt-shape">${esc(shapeStr)}</span>` +
-        `<span class="lt-pol" style="color:${col}">${esc(polLbl)}</span>` +
-        `<button class="lt-add-btn" type="button" data-lt-add="${esc(node.prefix)}" title="Add rule matching '${esc(node.prefix)}'">+</button>` +
-        `</div>`
-      );
+      emitLeaf(node, depth);
     }
+  }
+
+  function emitLeaf(node, depth) {
+    const pad = 4 + depth * 12;
+    const { layer, res } = node.leaf;
+    const tint = buildNodeTintStyle({ [res.policy]: 1 }, true);
+    const shapeStr = (layer.s || []).join("×");
+    const polLbl = res.policy === "excluded" ? (res.reason || "skip") : shortPolicyLabel(res.policy);
+    const col = policyColor(res.policy);
+    const tip = `${layer.n} [${shapeStr} ${layer.d}] → ${res.policy}${res.reason ? ` (${res.reason})` : ""}`;
+    const leafCls = res.policy === "excluded" ? " excl" : (res.policy === "drop" ? " dropped" : "");
+    html.push(
+      `<div class="lt-row leaf${leafCls}" title="${esc(tip)}" ` +
+      `style="padding-left:${pad + 10}px;background:${tint.bg}">` +
+      `<span class="lt-stripe" style="background:${col}"></span>` +
+      `<span class="lt-name">${esc(node.key)}</span>` +
+      `<span class="lt-shape">${esc(shapeStr)}</span>` +
+      `<span class="lt-pol" style="color:${col}">${esc(polLbl)}</span>` +
+      `<button class="lt-add-btn" type="button" data-lt-add="${esc(node.prefix)}" title="Add rule matching '${esc(node.prefix)}'">+</button>` +
+      `</div>`
+    );
   }
 
   const top = [...tree.children.values()].sort((a, b) => naturalCompare(a.key, b.key));
@@ -540,24 +642,16 @@ export function initLayerTree({ onAddRule } = {}) {
   $("ltExpandBtn").addEventListener("click", () => {
     const data = state.modelLayers;
     if (!data || !data.layers) return;
+    _userCollapsed = false;
     for (const l of data.layers) {
-      const parts = l.n.split(".");
-      let pref = "";
-      for (let i = 0; i < parts.length - 1; i++) {
-        pref = pref ? `${pref}.${parts[i]}` : parts[i];
-        _openPaths.add(pref);
-      }
+      expandPathAncestors(_openPaths, l.n);
     }
     renderLayerTree();
   });
   $("ltCollapseBtn").addEventListener("click", () => {
     _openPaths.clear();
-    // Keep only top-level prefix closed so everything collapses cleanly
-    const data = state.modelLayers;
-    if (data && data.layers && data.layers.length) {
-      // Keep sentinel so renderLayerTree doesn't re-seed defaults
-      _openPaths.add("\0collapsed");
-    }
+    _userCollapsed = true;
+    _seeded = true;
     renderLayerTree();
   });
 }

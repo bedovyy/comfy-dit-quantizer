@@ -42,3 +42,12 @@ def test_resolve_dispatch(w):
 def test_resolve_rejects_unknown(w):
     with pytest.raises(ValueError):
         scale.resolve(w, "median", 127.0)
+
+
+def test_percentile_is_deterministic_on_large_tensors():
+    torch.manual_seed(7)
+    w = torch.randn(1024, 1100)  # > 1 << 20 elements triggers subsampling
+    s1 = scale.percentile(w, 127.0)
+    s2 = scale.percentile(w, 127.0)
+    assert torch.equal(s1, s2)
+
