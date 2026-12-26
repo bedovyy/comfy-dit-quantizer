@@ -51,3 +51,24 @@ def test_percentile_is_deterministic_on_large_tensors():
     s2 = scale.percentile(w, 127.0)
     assert torch.equal(s1, s2)
 
+
+def test_mse_dim_none_matches_scalar_search_and_handles_hessian(w):
+    # Plain dim=None MSE must never lose to amax
+    s_amax = scale.amax(w, 127.0, dim=None)
+    s_mse = scale.mse(w, 127.0, qd, dim=None)
+    assert float((w - qd(w, s_mse)).pow(2).mean()) <= float((w - qd(w, s_amax)).pow(2).mean()) + 1e-9
+
+    # 1-D diagonal Hessian and 2-D full Hessian paths both return finite positive scales
+    H1 = torch.linspace(0.5, 2.0, w.shape[1])
+    s_h1 = scale.mse(w, 127.0, qd, dim=None, H=H1)
+    assert torch.isfinite(s_h1) and float(s_h1) > 0
+
+    H2 = torch.eye(w.shape[1])
+    s_h2 = scale.mse(w, 127.0, qd, dim=None, H=H2)
+    s_h2_row = scale.mse(w, 127.0, qd, dim=1, H=H2)
+    assert torch.isfinite(s_h2) and torch.isfinite(s_h2_row).all()
+
+    # Non-finite quant_dequant output falls back cleanly to amax without crashing
+    s_nan = scale.mse(w, 127.0, lambda x, _s: torch.full_like(x, float("nan")), dim=None)
+    assert torch.equal(s_nan, s_amax.float())
+

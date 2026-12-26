@@ -128,7 +128,7 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
     unique_count = len(ordered) - len(aliases)
     expected = max(16, unique_count * (2 if half else 1))
 
-    with StreamingSafetensorsWriter(out, expected_tensors=expected, async_write=False) as writer:
+    with StreamingSafetensorsWriter(out, expected_tensors=expected, async_write=True) as writer:
         for layer in ordered:
             m = H.pop(layer)
             if layer in aliases:
@@ -264,6 +264,33 @@ class Bundle:
             return v
         return pack(t).float()
 
+    def read_raw_host(self, layer: str) -> tuple[torch.Tensor, torch.Tensor | None, bool] | None:
+        """Read compact raw Hessian tensor(s) from disk into Host RAM (0 VRAM, thread-safe)."""
+        if layer not in self._layers:
+            return None
+        target = self.canonical(layer)
+        v = self._reader.get_tensor(f"{target}.H")
+        scale = self._reader.get_tensor(f"{target}.H_scale") if self._scaled else None
+        return (v, scale, self._triangle)
+
+    @staticmethod
+    def unpack_raw_to_device(
+        raw: tuple[torch.Tensor, torch.Tensor | None, bool], device: torch.device | str
+    ) -> torch.Tensor:
+        """Move prefetched Host raw Hessian tensor(s) to *device* and unpack on GPU when available."""
+        v_cpu, scale_cpu, is_triangle = raw
+        dev = torch.device(device)
+        if is_triangle:
+            if triton_available(dev):
+                v_dev = v_cpu.to(dev, non_blocking=True)
+                return unpack_tril_1d_gpu(v_dev, scale_cpu)
+            t = unpack(v_cpu)
+            if scale_cpu is not None:
+                t = t * scale_cpu
+            return t.to(dev, non_blocking=True)
+        t = v_cpu * scale_cpu if scale_cpu is not None else v_cpu
+        return t.to(dev, non_blocking=True)
+
     def get_on_device(self, layer: str, device: torch.device | str) -> torch.Tensor | None:
         """Load dense FP32 `H` directly on `device`.
 
@@ -318,6 +345,19 @@ class Overlay:
             if hit is not None:
                 return hit
         return self.base.get(layer)
+
+    def read_raw_host(self, layer: str) -> tuple[torch.Tensor, torch.Tensor | None, bool] | None:
+        if self.extra is not None:
+            hit = self.extra.read_raw_host(layer)
+            if hit is not None:
+                return hit
+        return self.base.read_raw_host(layer)
+
+    @staticmethod
+    def unpack_raw_to_device(
+        raw: tuple[torch.Tensor, torch.Tensor | None, bool], device: torch.device | str
+    ) -> torch.Tensor:
+        return Bundle.unpack_raw_to_device(raw, device)
 
     def get_on_device(self, layer: str, device: torch.device | str) -> torch.Tensor | None:
         if self.extra is not None:

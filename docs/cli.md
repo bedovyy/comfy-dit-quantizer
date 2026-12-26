@@ -193,6 +193,7 @@ python main.py time-inference orig.safetensors model-Q4_K_M.gguf \
 | `DITQUANT_DISABLE_DYNAMIC_VRAM=1` | Disable `comfy-aimdo` DynamicVRAM inside `ComfyEnv` (fallback to standard ComfyUI memory loading if DynamicVRAM causes issues). |
 | `DITQUANT_DISABLE_BLOCK_CHAIN=1` | Disable auto-chained block-to-block propagation in sequential mode (re-capture per block for debugging or custom branching architectures). |
 | `DITQUANT_DISABLE_BLOCK_REPLAY=1` | Disable isolated single-block replay in sequential GPTAQ (use full-model stage passes for troubleshooting). |
+| `DITQUANT_DISABLE_PREFETCH=1` | Disable 1-slot CPU NVMe prefetching of next-layer weights and packed Hessians during CUDA quantization. |
 
 ## Exit codes
 

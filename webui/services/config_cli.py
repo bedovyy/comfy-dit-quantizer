@@ -391,10 +391,16 @@ def _config_calibration_hint(
         return False, "global", None
     algo = str(raw.get("algorithm") or "rtn")
     algos = {algo}
+    uses_act_cal = False
     for r in raw.get("rules") or []:
-        if isinstance(r, dict) and isinstance(r.get("algorithm"), str) and r["algorithm"]:
+        if not isinstance(r, dict):
+            continue
+        if isinstance(r.get("algorithm"), str) and r["algorithm"]:
             algos.add(r["algorithm"])
-    needs_hessian = any(a != "rtn" for a in algos)
+        opts = r.get("options") if isinstance(r.get("options"), dict) else {}
+        if opts.get("awq") or opts.get("input_scale") not in (None, False):
+            uses_act_cal = True
+    needs_hessian = any(a != "rtn" for a in algos) or uses_act_cal
     cal = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else {}
     mode = str(cal.get("mode") or "global")
     glob = cal.get("global") if isinstance(cal.get("global"), dict) else {}

@@ -195,3 +195,38 @@ def test_self_test_honors_quiet(capsys):
     assert capsys.readouterr().out == ""
 
 
+def test_cpu_prefetch_matches_disabled_prefetch_bit_exactly(tmp_path, write_checkpoint, monkeypatch):
+    """1-slot CPU NVMe prefetch produces bit-exact quantized weights across multiple layers + Hessian bundle."""
+    g = torch.Generator().manual_seed(23)
+    tensors = {
+        "blocks.0.mlp.layer1.weight": (torch.randn(N, K, generator=g) * 0.05).bfloat16(),
+        "blocks.0.mlp.layer2.weight": (torch.randn(N, K, generator=g) * 0.05).bfloat16(),
+        "blocks.1.mlp.layer1.weight": (torch.randn(N, K, generator=g) * 0.05).bfloat16(),
+        "blocks.1.mlp.layer2.weight": (torch.randn(N, K, generator=g) * 0.05).bfloat16(),
+        "blocks.0.adaln_modulation.1.weight": (torch.randn(8, K, generator=g) * 0.05).bfloat16(),
+    }
+    src = write_checkpoint(tensors)
+    cfg = _cfg(algorithm="ldlq")
+    identity = bundle_identity(cfg, str(src))
+    hdir = tmp_path / "hess"
+    hdir.mkdir()
+    H = {layer: torch.eye(shape[1]) * (1.0 + i * 0.1) for i, (layer, shape) in enumerate(identity["shapes"].items())}
+    save_bundle(
+        bundle_path(hdir, identity),
+        H,
+        {"source": identity["source"], "arch": identity["arch"], "layers": list(identity["shapes"])},
+    )
+
+    dst_pf = tmp_path / "with_prefetch.safetensors"
+    dst_no = tmp_path / "no_prefetch.safetensors"
+    monkeypatch.delenv("DITQUANT_DISABLE_PREFETCH", raising=False)
+    assert run(cfg, [str(src)], str(dst_pf), hessian_dir=str(hdir), quiet=True) == 0
+    monkeypatch.setenv("DITQUANT_DISABLE_PREFETCH", "1")
+    assert run(cfg, [str(src)], str(dst_no), hessian_dir=str(hdir), quiet=True) == 0
+
+    with Source(dst_pf) as a, Source(dst_no) as b:
+        assert sorted(a.keys) == sorted(b.keys)
+        for k in a.keys:
+            assert torch.equal(a.get(k), b.get(k)), f"mismatch on {k}"
+
+

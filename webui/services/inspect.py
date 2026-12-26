@@ -942,6 +942,14 @@ def delete_hessian_bundles(
             freed_bytes += sz
         except OSError as exc:
             errors.append(f"{rel}: {exc}")
+    if delete_all and base.is_dir():
+        for amax_p in base.glob("*-amax.json"):
+            try:
+                sz = int(amax_p.stat().st_size)
+                amax_p.unlink()
+                freed_bytes += sz
+            except OSError:
+                pass
     return {
         "ok": len(errors) == 0,
         "deleted": deleted,

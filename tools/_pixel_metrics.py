@@ -17,11 +17,11 @@ Key speedups over calling `torchmetrics` naively per image pair:
 """
 from __future__ import annotations
 
+import sys
+from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-import sys
-from typing import Iterable
 
 import torch
 import torch.nn.functional as F
@@ -65,6 +65,8 @@ class PixelMetricEngine:
         if "px_ssim" in want or "px_ms_ssim" in want:
             from torchmetrics.image import (
                 MultiScaleStructuralSimilarityIndexMeasure as MsSsim,
+            )
+            from torchmetrics.image import (
                 StructuralSimilarityIndexMeasure as Ssim,
             )
 
@@ -220,7 +222,7 @@ def tensor_to_uint8_hwc(pixels: torch.Tensor):
 class AsyncPngWriter:
     """Overlap Pillow PNG compression across background CPU threads so GPU never stalls."""
 
-    def __init__(self, max_workers: int = 4, compress_level: int = 1):
+    def __init__(self, max_workers: int = 4, compress_level: int = 4):
         self._pool = ThreadPoolExecutor(max_workers=max_workers)
         self._futures: list[Future] = []
         self._compress_level = compress_level

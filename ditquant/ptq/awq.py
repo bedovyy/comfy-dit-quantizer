@@ -17,8 +17,9 @@ transforming `H' = diag(pqs) @ H @ diag(pqs)` and `dXXT' = diag(pqs) @ dXXT @ di
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
+import math
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -142,18 +143,19 @@ def search_awq_pre_quant_scale(
     a_sc = stats.act_scale.to(device=device, dtype=torch.float32)
     a_am = stats.act_amax_ch.to(device=device, dtype=torch.float32)
 
-    best_loss = float("inf")
-    best_alpha = 0.0
-    best_pqs = ones
+    alphas = alpha_grid(alpha_step)
+    cands: list[torch.Tensor] = []
+    losses: list[torch.Tensor] = []
+    w_f32 = w.float()
 
-    for alpha in alpha_grid(alpha_step):
+    for alpha in alphas:
         if alpha == 0.0:
             pqs_bf16 = ones
-            w_scaled = w.float()
+            w_scaled = w_f32
         else:
             s = _candidate_scale(a_sc, w_sc, alpha)
             pqs_bf16 = (1.0 / s).to(torch.bfloat16)
-            w_scaled = w.float() / pqs_bf16.float().clamp(min=1e-6)[None, :]
+            w_scaled = w_f32 / pqs_bf16.float().clamp(min=1e-6)[None, :]
 
         qt_w = qtype.quantize(w_scaled, ctx, orig_dtype=torch.bfloat16)
         x_s = (x_dev * pqs_bf16[None, :]).contiguous()
@@ -164,13 +166,17 @@ def search_awq_pre_quant_scale(
         in_sc = (in_amax / NVFP4_DIV).clamp(min=1e-12).reshape(1)
 
         y_q = _nvfp4_w4a4_linear(x_s, in_sc, qt_w, m_orig, n_orig)
-        loss = float((y_q.float() - y_ref).pow(2).mean().item())
-        if loss < best_loss:
-            best_loss = loss
-            best_alpha = alpha
-            best_pqs = pqs_bf16
+        cands.append(pqs_bf16)
+        losses.append((y_q.float() - y_ref).pow(2).mean())
 
-    return best_pqs, best_alpha
+    stacked = torch.stack(losses)
+    safe = torch.where(torch.isfinite(stacked), stacked, torch.full_like(stacked, float("inf")))
+    best_val, best_idx = safe.min(dim=0)
+    pair = torch.stack([best_val, best_idx.to(best_val.dtype)]).tolist()
+    if math.isfinite(pair[0]):
+        i = int(pair[1])
+        return cands[i], alphas[i]
+    return ones, 0.0
 
 
 def save_awq_cache(

@@ -8,7 +8,9 @@ before any submodule, so anything it imports comes back to `config` while
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -419,17 +421,175 @@ def _with_hessian_dtype(cfg: Config, out_dtype: str) -> Config:
     return dataclasses.replace(cfg, calibration=cal)
 
 
+def input_amax_cache_path(hessian_dir: str | Path, identity: dict) -> Path:
+    """`<dir>/<model>-<exact_key>-amax.json` lightweight cache for RTN `input_scale` runs."""
+    return Path(hessian_dir) / f"{identity['source']['sha256_16']}-{identity['key']}-amax.json"
+
+
+def _manifest_matches_amax_settings(meta: dict, identity: dict) -> bool:
+    """Return True when a Hessian or `-amax.json` manifest matches this run's model & sampling."""
+    if not meta:
+        return False
+    stored_src = (meta.get("source") or {}).get("sha256_16")
+    if stored_src != identity["source"]["sha256_16"]:
+        return False
+    if meta.get("arch") != identity.get("arch"):
+        return False
+    have_clip, want_clip = meta.get("clip"), identity.get("clip")
+    if bool(have_clip) != bool(want_clip):
+        return False
+    if have_clip and want_clip and _differs(want_clip, have_clip):
+        return False
+    for key in ("steps", "resolution", "cfg", "seed", "sampler", "scheduler", "negative"):
+        if meta.get(key) != identity.get(key):
+            return False
+    return str(meta.get("compute_dtype") or "auto") == str(identity.get("compute_dtype") or "auto")
+
+
+def lookup_cached_input_amax(
+    cfg: Config,
+    src: str,
+    hessian_dir: str | Path,
+    needed_layers: dict[str, tuple[int, ...]] | set[str],
+    *,
+    identity: dict | None = None,
+) -> tuple[dict[str, float], set[str], list[str], dict]:
+    """Read cached `input_amax` from matching Hessian bundle headers or `-amax.json` (<2 ms).
+
+    Returns `(found_amax, known_unseen, source_names, identity)` without loading
+    ComfyUI or reading any Hessian tensor data.
+    """
+    needed = set(needed_layers)
+    if identity is None:
+        try:
+            comfyui = paths.comfyui_root()
+        except FileNotFoundError:
+            comfyui = None
+        shapes_map = needed_layers if isinstance(needed_layers, dict) else {}
+        identity = _identity(cfg, src, comfyui, _base_targets(src) or shapes_map)
+
+    found: dict[str, float] = {}
+    known_unseen: set[str] = set()
+    sources: list[str] = []
+
+    def _consume(meta: dict, label: str) -> None:
+        raw_amax = meta.get("input_amax")
+        added = False
+        if isinstance(raw_amax, dict):
+            for layer in needed:
+                if layer not in found and layer in raw_amax:
+                    val = float(raw_amax[layer])
+                    if math.isfinite(val) and val >= 0.0:
+                        found[layer] = val
+                        added = True
+        raw_unseen = meta.get("unseen")
+        if isinstance(raw_unseen, list):
+            for layer in raw_unseen:
+                if layer in needed and layer not in found:
+                    known_unseen.add(layer)
+                    added = True
+        if added:
+            sources.append(label)
+
+    # 1. Exact Hessian bundle header
+    exact_p = bundle_path(hessian_dir, identity)
+    if exact_p.is_file():
+        meta = read_manifest(exact_p)
+        if _manifest_matches_amax_settings(meta, identity) and meta.get("prompts") == identity["prompts"]:
+            _consume(meta, exact_p.name)
+
+    # 2. Cumulative Hessian bundle header (exact prompt-multiset match)
+    if len(found) + len(known_unseen) < len(needed):
+        cum_p = cumulative.cumulative_path(hessian_dir, identity)
+        if cum_p.is_file():
+            meta = read_manifest(cum_p)
+            cov = cumulative.covered(meta)
+            if (
+                cov is not None
+                and _manifest_matches_amax_settings(meta, identity)
+                and cumulative.missing_indices(cov, identity["prompt_hashes"]) == []
+            ):
+                _consume(meta, cum_p.name)
+
+    # 3. Lightweight `<sha>-<exact_key>-amax.json` sidecar written by previous RTN runs
+    if len(found) + len(known_unseen) < len(needed):
+        amax_p = input_amax_cache_path(hessian_dir, identity)
+        if amax_p.is_file():
+            try:
+                meta = json.loads(amax_p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                meta = {}
+            if (
+                isinstance(meta, dict)
+                and meta.get("kind") == "input_amax"
+                and _manifest_matches_amax_settings(meta, identity)
+                and meta.get("prompts") == identity["prompts"]
+            ):
+                _consume(meta, amax_p.name)
+
+    return found, known_unseen, sources, identity
+
+
+def _save_input_amax_cache(
+    path: Path,
+    cfg: Config,
+    identity: dict,
+    n_prompts: int,
+    amax: dict[str, float],
+    unseen: list[str],
+) -> None:
+    cal = calibration_settings(cfg)
+    sampling = inputs.sampling(cal)
+    record = {
+        "kind": "input_amax",
+        "version": __version__,
+        "mode": "global",
+        "source": identity["source"],
+        "arch": identity["arch"],
+        "clip": identity["clip"],
+        "prompts": identity["prompts"],
+        "prompt_hashes": identity.get("prompt_hashes"),
+        "n_prompts": n_prompts,
+        "steps": sampling["steps"],
+        "resolution": sampling["resolution"],
+        "cfg": sampling["cfg"],
+        "seed": sampling["seed"],
+        "sampler": sampling["sampler"],
+        "scheduler": sampling["scheduler"],
+        "negative": sampling["negative"],
+        "compute_dtype": str(cal.get("compute_dtype", "auto")),
+        "input_amax": {k: float(v) for k, v in sorted(amax.items())},
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    if unseen:
+        record["unseen"] = sorted(set(unseen))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(record, separators=(",", ":"), sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def calibrate_input_amax(
     cfg: Config,
     src: str,
     shapes: dict[str, tuple[int, ...]],
     *,
+    hessian_dir: str | Path | None = None,
+    identity: dict | None = None,
     quiet: bool = False,
 ) -> tuple[dict[str, float], list[str]]:
     """Collect per-layer activation amax without allocating Hessian accumulators.
 
     Used for `rtn` runs with `rules[].options.input_scale` enabled and as a fast
     fallback when reusing a cached Hessian bundle that predates `input_amax`.
+    When `hessian_dir` is provided, collects all base layers and persists a
+    lightweight `<sha>-<exact_key>-amax.json` cache for instant reuse.
     """
     if not shapes:
         return {}, []
@@ -443,11 +603,19 @@ def calibrate_input_amax(
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
 
+    cache_path: Path | None = None
+    if hessian_dir:
+        if identity is None:
+            identity = _identity(cfg, src, comfyui, _base_targets(src) or shapes)
+        cache_path = input_amax_cache_path(hessian_dir, identity)
+
+    collect_shapes = ({**_base_targets(src), **shapes} if cache_path is not None else dict(shapes))
+
     with ComfyEnv(comfyui, cal.get("folders")) as env:
         model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
         from .hooks import linear_shapes
 
-        lin_shapes, _ = linear_shapes(model, shapes)
+        lin_shapes, _ = linear_shapes(model, collect_shapes)
         if not lin_shapes:
             del model
             env.unload()
@@ -501,12 +669,20 @@ def calibrate_input_amax(
                     bars.end()
                     bars.outer()
                     bars.reset_inner()
-            amax = collector.finish(allow_unseen=True)
-            unseen = list(collector.unseen_layers)
+            all_amax = collector.finish(allow_unseen=True)
+            all_unseen = list(collector.unseen_layers)
         finally:
             bars.close()
         del model
         env.unload()
+
+    if cache_path is not None and identity is not None:
+        _save_input_amax_cache(cache_path, cfg, identity, len(prompts), all_amax, all_unseen)
+        log(f"  input_scale: cached activation amax -> {cache_path.name} ({len(all_amax)} layer(s))")
+
+    needed_set = set(shapes)
+    amax = {k: v for k, v in all_amax.items() if k in needed_set}
+    unseen = [u for u in all_unseen if u in needed_set]
     if unseen:
         log(f"  input_scale: {len(unseen)} layer(s) unseen during calibration (skipped)")
     return amax, unseen

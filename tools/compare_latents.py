@@ -327,7 +327,7 @@ def _save_pixels_png(
         return
     from PIL import Image
 
-    Image.fromarray(tensor_to_uint8_hwc(pixels)).save(path, compress_level=1)
+    Image.fromarray(tensor_to_uint8_hwc(pixels)).save(path, compress_level=4)
 
 
 def save_png(
@@ -1207,6 +1207,9 @@ def main(argv=None) -> int:
                 env = ensure_env()
                 env.unload()
                 vae = env.load_vae(vae_spec["path"])
+                # Avoid GPU -> CPU -> GPU roundtrip when pixel metrics run on GPU.
+                if pixel_device.type == "cuda" and hasattr(vae, "output_device"):
+                    vae.output_device = pixel_device
             elif needed_image_triples:
                 log("[vae] all required PNGs cached — skipping VAE load")
 

@@ -12,7 +12,8 @@ from ditquant.checkpoint import Writer
 from ditquant.ptq.calibration import _merge_input_amax
 from ditquant.ptq.hessian import Overlay, load_bundle, save_bundle
 from ditquant.ptq.hooks import HessianCollector, InputAmaxCollector
-from ditquant.quant_type import QuantContext, UnsupportedError, get as get_type
+from ditquant.quant_type import QuantContext, UnsupportedError
+from ditquant.quant_type import get as get_type
 from ditquant.source import Source
 
 
@@ -178,3 +179,112 @@ def test_writer_extra_tensors_and_source_sidecar_skip(tmp_path):
         )
         # `.input_scale` must be treated as a quant sidecar, not a plain weight
         assert list(s.weights()) == ["model.diffusion_model.blocks.0.proj.weight"]
+
+
+def test_rtn_input_scale_reuses_hessian_bundle_header_and_amax_json(tmp_path, write_checkpoint, monkeypatch):
+    """RTN + input_scale reuses input_amax from Hessian bundle headers or -amax.json without ComfyUI."""
+    from ditquant.ptq import calibration as calmod
+    from ditquant.ptq import cumulative as cummod
+    from ditquant.ptq import hessian as hmod
+
+    g = torch.Generator().manual_seed(17)
+    src = write_checkpoint(
+        {
+            "blocks.0.attn.q.weight": (torch.randn(16, 64, generator=g) * 0.05).bfloat16(),
+            "blocks.0.attn.k.weight": (torch.randn(16, 64, generator=g) * 0.05).bfloat16(),
+        }
+    )
+    prompts_file = tmp_path / "p.txt"
+    prompts_file.write_text("prompt alpha\nprompt beta\n", encoding="utf-8")
+    cfg = config.parse(
+        {
+            "algorithm": "rtn",
+            "calibration": {"prompts": str(prompts_file), "negative": ""},
+            "rules": [{"match": [""], "policy": "float8_e4m3fn", "options": {"input_scale": 1.25}}],
+        },
+        "t",
+    )
+    hdir = tmp_path / "hess"
+    hdir.mkdir()
+    monkeypatch.delenv("COMFYUI_PATH", raising=False)
+
+    # 1. Exact Hessian bundle containing input_amax -> instant header-only hit
+    ident = calmod.bundle_identity(cfg, str(src))
+    H_dummy = {"blocks.0.attn.q": torch.eye(64), "blocks.0.attn.k": torch.eye(64)}
+    exact_meta = {
+        "source": ident["source"],
+        "arch": ident["arch"],
+        "clip": ident["clip"],
+        "prompts": ident["prompts"],
+        "steps": ident["steps"],
+        "resolution": ident["resolution"],
+        "cfg": ident["cfg"],
+        "seed": ident["seed"],
+        "sampler": ident["sampler"],
+        "scheduler": ident["scheduler"],
+        "negative": ident["negative"],
+        "compute_dtype": ident["compute_dtype"],
+        "input_amax": {"blocks.0.attn.q": 12.5, "blocks.0.attn.k": 9.25},
+    }
+    exact_p = calmod.bundle_path(hdir, ident)
+    hmod.save_bundle(exact_p, dict(H_dummy), exact_meta)
+
+    found, unseen, sources, _ = calmod.lookup_cached_input_amax(
+        cfg, str(src), hdir, {"blocks.0.attn.q": (16, 64), "blocks.0.attn.k": (16, 64)}
+    )
+    assert found == {"blocks.0.attn.q": pytest.approx(12.5), "blocks.0.attn.k": pytest.approx(9.25)}
+    assert not unseen and sources == [exact_p.name]
+
+    # 2. Cumulative bundle (exact prompt multiset) also works when exact bundle is absent
+    exact_p.unlink()
+    cum_p = cummod.cumulative_path(hdir, ident)
+    cum_meta = dict(
+        exact_meta,
+        prompts=cummod.hashes_hash(ident["prompt_hashes"]),
+        prompt_hashes=ident["prompt_hashes"],
+        input_amax={"blocks.0.attn.q": 14.0},
+    )
+    hmod.save_bundle(cum_p, {"blocks.0.attn.q": torch.eye(64)}, cum_meta)
+    found_c, _, sources_c, _ = calmod.lookup_cached_input_amax(
+        cfg, str(src), hdir, {"blocks.0.attn.q": (16, 64)}
+    )
+    assert found_c == {"blocks.0.attn.q": pytest.approx(14.0)}
+    assert sources_c == [cum_p.name]
+
+    # 3. Lightweight -amax.json sidecar written by RTN runs hits cleanly on subsequent runs
+    cum_p.unlink()
+    amax_p = calmod.input_amax_cache_path(hdir, ident)
+    calmod._save_input_amax_cache(
+        amax_p, cfg, ident, 2, {"blocks.0.attn.q": 7.5, "blocks.0.attn.k": 8.0}, ["blocks.0.unused"]
+    )
+    found_j, unseen_j, sources_j, _ = calmod.lookup_cached_input_amax(
+        cfg, str(src), hdir, {"blocks.0.attn.q": (16, 64), "blocks.0.unused": (16, 64)}
+    )
+    assert found_j == {"blocks.0.attn.q": pytest.approx(7.5)}
+    assert unseen_j == {"blocks.0.unused"} and sources_j == [amax_p.name]
+
+
+def test_async_png_writer_default_compress_level_and_cuda_malloc_check(tmp_path, monkeypatch):
+    """AsyncPngWriter defaults to lossless compress_level=4 and is_cuda_malloc_async detects allocator."""
+    import numpy as np
+    from PIL import Image
+
+    from ditquant.cuda_env import is_cuda_malloc_async
+    from tools._pixel_metrics import AsyncPngWriter
+
+    writer = AsyncPngWriter()
+    assert writer._compress_level == 4
+    out_png = tmp_path / "img.png"
+    pix = torch.linspace(0.0, 1.0, 3 * 32 * 32, dtype=torch.float32).reshape(1, 3, 32, 32)
+    with writer:
+        writer.submit(pix, out_png)
+    assert out_png.is_file()
+    arr = np.asarray(Image.open(out_png))
+    expected = (pix[0].permute(1, 2, 0).mul(255.0).round().to(torch.uint8)).numpy()
+    assert np.array_equal(arr, expected)
+
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "backend:cudaMallocAsync")
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    assert is_cuda_malloc_async() is True
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+    assert is_cuda_malloc_async() is False

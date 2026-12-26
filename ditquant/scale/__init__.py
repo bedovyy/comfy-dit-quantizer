@@ -8,6 +8,8 @@ proxy objective AWQ-clip minimizes) instead of unweighted weight L2.
 """
 from __future__ import annotations
 
+import math
+
 import torch
 
 # Grid around the amax scale: 0.40..1.00 in 2.5% steps (extends below 0.50 so
@@ -80,19 +82,23 @@ def mse(
                 Hf = cand
 
     if dim is None:
-        best, best_err = base, float("inf")
+        errs = []
         for r in RATIOS:
             s = base * r
             dW = wf - quant_dequant(w, s).float()
             if d_vec is not None:
-                err = float((dW.pow(2) * d_vec).sum().item())
+                errs.append((dW.pow(2) * d_vec).sum())
             elif Hf is not None:
-                err = float(_hessian_row_errors(dW, Hf).sum().item())
+                errs.append(_hessian_row_errors(dW, Hf).sum())
             else:
-                err = float(dW.pow(2).mean().item())
-            if err < best_err:
-                best, best_err = s, err
-        return best
+                errs.append(dW.pow(2).mean())
+        stacked = torch.stack(errs)
+        safe = torch.where(torch.isfinite(stacked), stacked, torch.full_like(stacked, float("inf")))
+        best_val, best_idx = safe.min(dim=0)
+        pair = torch.stack([best_val, best_idx.to(best_val.dtype)]).tolist()
+        if math.isfinite(pair[0]):
+            return (base * RATIOS[int(pair[1])]).float()
+        return base.float()
 
     errs = []
     for r in RATIOS:
@@ -102,9 +108,7 @@ def mse(
             errs.append((dW.pow(2) * d_vec).sum(dim=dim))
         elif Hf is not None:
             e = _hessian_row_errors(dW, Hf)
-            if not bool(torch.isfinite(e).all()):
-                e = dW.pow(2).mean(dim=dim)
-            errs.append(e)
+            errs.append(torch.where(torch.isfinite(e).all(), e, dW.pow(2).mean(dim=dim)))
         else:
             errs.append(dW.pow(2).mean(dim=dim))
     idx = torch.stack(errs).argmin(0)

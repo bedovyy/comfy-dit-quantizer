@@ -1,8 +1,10 @@
 """Quantization pipeline: optional calibration, then one layer at a time."""
 from __future__ import annotations
 
+import os
 import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +99,85 @@ def _limited_formats(cfg: Config) -> list[str]:
         if qtype.block_limit(ctx) is not None:
             out.add(rule.policy)
     return sorted(out)
+
+
+class _LayerPrefetcher:
+    """Bounded 1-slot CPU NVMe prefetcher overlapping next-layer disk reads with GPU solve.
+
+    Reads only into Host RAM (0 extra VRAM): weights via `Source.get()` (disabled
+    while pass-through SHA-256 is active so file-order hashing stays intact) and
+    compact lower-triangle Hessians via `Bundle.read_raw_host()`. Always closed
+    inside `with Source(...)` so file descriptors never close while a read runs.
+    """
+
+    def __init__(
+        self,
+        source: Source,
+        hess: Any,
+        *,
+        enable_weight: bool,
+        enable_hess: bool,
+    ) -> None:
+        self._source = source
+        self._hess = hess
+        self._enable_w = enable_weight
+        self._enable_h = enable_hess and hasattr(hess, "read_raw_host")
+        self._pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="dq-prefetch")
+            if (self._enable_w or self._enable_h)
+            else None
+        )
+        self._pending_key: str | None = None
+        self._pending_fut: Future | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self._pool is not None
+
+    def _read_job(
+        self, key: str, layer: str, read_w: bool, read_h: bool
+    ) -> tuple[torch.Tensor | None, Any]:
+        w_cpu = self._source.get(key) if read_w else None
+        h_raw = self._hess.read_raw_host(layer) if read_h else None
+        return w_cpu, h_raw
+
+    def submit(self, key: str, layer: str, *, read_w: bool, read_h: bool) -> None:
+        if self._pool is None or self._pending_fut is not None:
+            return
+        rw = read_w and self._enable_w
+        rh = read_h and self._enable_h
+        if not rw and not rh:
+            return
+        self._pending_key = key
+        self._pending_fut = self._pool.submit(self._read_job, key, layer, rw, rh)
+
+    def take(self, key: str) -> tuple[torch.Tensor | None, Any]:
+        if self._pending_fut is None or self._pending_key != key:
+            return None, None
+        fut = self._pending_fut
+        self._pending_fut = None
+        self._pending_key = None
+        return fut.result()
+
+    def close(self) -> None:
+        fut = self._pending_fut
+        self._pending_fut = None
+        self._pending_key = None
+        if fut is not None:
+            try:
+                fut.result()
+            except Exception:
+                pass
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+
+    def __enter__(self) -> _LayerPrefetcher:
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        return False
 
 
 def _group_by_canonical(weights: list[str], hess: Any) -> tuple[list[str], dict[str, int]]:
@@ -468,6 +549,21 @@ def _calibrate_activation_options(
                 reused_bundle += 1
             else:
                 missing_in[layer] = shape
+
+        amax_ident: dict | None = None
+        cache_sources: list[str] = []
+        if missing_in and hessian_dir:
+            from .ptq.calibration import lookup_cached_input_amax
+
+            cached_amax, cached_unseen, cache_sources, amax_ident = lookup_cached_input_amax(
+                cfg, src, hessian_dir, missing_in
+            )
+            if cached_amax:
+                input_amax_map.update(cached_amax)
+                reused_bundle += len(cached_amax)
+            for layer in set(cached_amax) | cached_unseen:
+                missing_in.pop(layer, None)
+
         if missing_in:
             from .ptq.calibration import calibrate_input_amax
 
@@ -475,12 +571,15 @@ def _calibrate_activation_options(
                 f"input_scale: calibrating activation amax for {len(missing_in)} layer(s)",
                 quiet,
             )
-            extra_amax, _ = calibrate_input_amax(cfg, src, missing_in, quiet=quiet)
+            extra_amax, _ = calibrate_input_amax(
+                cfg, src, missing_in, hessian_dir=hessian_dir, identity=amax_ident, quiet=quiet
+            )
             input_amax_map.update(extra_amax)
         elif reused_bundle:
+            src_note = f" ({', '.join(cache_sources)})" if cache_sources else " from bundle"
             log(
                 f"input_scale: reusing calibrated activation amax for {reused_bundle} "
-                "layer(s) from bundle",
+                f"layer(s){src_note}",
                 quiet,
             )
     return awq_stats, input_amax_map
@@ -686,189 +785,271 @@ def run(
                             if _sc.get("key") is not None and _sc["key"][0] == c:
                                 _sc.clear()
 
-                        for key in ordered_keys:
-                            if plan.is_dropped(key):
-                                if key.endswith(".weight"):
-                                    done += 1
-                                    bar.step()
-                                    layer = key[: -len(".weight")]
-                                    canon = (
-                                        hess.canonical(layer)
-                                        if (hess and hasattr(hess, "canonical") and layer in hess)
-                                        else None
-                                    )
-                                    if canon is not None:
-                                        canon_seen[canon] = canon_seen.get(canon, 0) + 1
-                                        if canon_seen[canon] >= canon_counts.get(canon, 1):
-                                            _drop_canon(canon)
-                                    resolved[layer] = {"policy": "drop"}
-                                dropped.append(key)
-                                continue
-                            if not key.endswith(".weight"):
-                                writer.add_plain(key, _downcast(s.get(key), cfg))
-                                continue
-                            done += 1
-                            bar.step()
-                            layer = key[: -len(".weight")]
-                            canon = (
-                                hess.canonical(layer)
-                                if (hess and hasattr(hess, "canonical") and layer in hess)
-                                else None
-                            )
-                            has_more_sibs = False
-                            if canon is not None:
-                                canon_seen[canon] = canon_seen.get(canon, 0) + 1
-                                has_more_sibs = canon_seen[canon] < canon_counts.get(canon, 1)
-                            qtype, ctx, named = plan.resolve(layer)
-                            if layer in nonlinear or layer in unseen:
-                                reason = "not-a-linear" if layer in nonlinear else "unseen"
-                                kept[reason] = kept.get(reason, 0) + 1
-                                w_plain = s.dequantize(layer) if layer in s.conf else s.get(key)
-                                writer.add_plain(key, _downcast(w_plain, cfg))
-                                del w_plain
-                                if not has_more_sibs:
-                                    _drop_canon(canon)
-                                continue
-                            if layer in s.conf:
-                                w = s.dequantize(layer)
-                                why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
-                                if qtype is None or why:
-                                    if why:
-                                        kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
-                                    writer.add_plain(key, _downcast(w, cfg))
-                                    del w
-                                    if not has_more_sibs:
-                                        _drop_canon(canon)
+                        prefetch_disabled = os.environ.get("DITQUANT_DISABLE_PREFETCH", "").lower() in (
+                            "1", "true", "yes"
+                        )
+                        use_prefetch = device.type == "cuda" and not prefetch_disabled
+
+                        def _schedule_next_prefetch(
+                            pf: _LayerPrefetcher,
+                            start_idx: int,
+                            active_canon: str | None,
+                            _s=s,
+                            _ordered=ordered_keys,
+                        ) -> None:
+                            if not pf.enabled:
+                                return
+                            for j in range(start_idx, len(_ordered)):
+                                nk = _ordered[j]
+                                if not nk.endswith(".weight") or plan.is_dropped(nk):
                                     continue
-                                shape = tuple(w.shape)
-                                w_dtype = w.dtype
-                                w = w.to(device, non_blocking=True)
-                            else:
-                                shape = s.shape(key)
-                                w_dtype = s.dtype(key)
-                                why = (
-                                    None
-                                    if qtype is None
-                                    else _gate_meta(qtype, ctx, layer, w_dtype, shape, named)
+                                nlay = nk[: -len(".weight")]
+                                if nlay in nonlinear or nlay in unseen:
+                                    continue
+                                nqt, nctx, nnamed = plan.resolve(nlay)
+                                if nqt is None or nctx is None:
+                                    continue
+                                in_conf = nlay in _s.conf
+                                if not in_conf:
+                                    if _gate_meta(nqt, nctx, nlay, _s.dtype(nk), _s.shape(nk), nnamed):
+                                        continue
+                                ncanon = (
+                                    hess.canonical(nlay)
+                                    if (hess and hasattr(hess, "canonical") and nlay in hess)
+                                    else None
                                 )
-                                if qtype is None or why:
-                                    if why:
-                                        kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
+                                need_h_next = bool(
+                                    hess
+                                    and nlay in hess
+                                    and (metrics_mode != "off" or nctx.algorithm != "rtn")
+                                    and (ncanon is None or ncanon != active_canon)
+                                )
+                                pf.submit(nk, nlay, read_w=not in_conf, read_h=need_h_next)
+                                return
+
+                        with _LayerPrefetcher(
+                            s,
+                            hess,
+                            enable_weight=use_prefetch and not want_sha,
+                            enable_hess=use_prefetch,
+                        ) as prefetcher:
+                            for key_idx, key in enumerate(ordered_keys):
+                                if plan.is_dropped(key):
+                                    if key.endswith(".weight"):
+                                        done += 1
+                                        bar.step()
+                                        layer = key[: -len(".weight")]
+                                        canon = (
+                                            hess.canonical(layer)
+                                            if (hess and hasattr(hess, "canonical") and layer in hess)
+                                            else None
+                                        )
+                                        if canon is not None:
+                                            canon_seen[canon] = canon_seen.get(canon, 0) + 1
+                                            if canon_seen[canon] >= canon_counts.get(canon, 1):
+                                                _drop_canon(canon)
+                                        resolved[layer] = {"policy": "drop"}
+                                    dropped.append(key)
+                                    continue
+                                if not key.endswith(".weight"):
                                     writer.add_plain(key, _downcast(s.get(key), cfg))
+                                    continue
+                                done += 1
+                                bar.step()
+                                layer = key[: -len(".weight")]
+                                canon = (
+                                    hess.canonical(layer)
+                                    if (hess and hasattr(hess, "canonical") and layer in hess)
+                                    else None
+                                )
+                                has_more_sibs = False
+                                if canon is not None:
+                                    canon_seen[canon] = canon_seen.get(canon, 0) + 1
+                                    has_more_sibs = canon_seen[canon] < canon_counts.get(canon, 1)
+                                qtype, ctx, named = plan.resolve(layer)
+                                if layer in nonlinear or layer in unseen:
+                                    reason = "not-a-linear" if layer in nonlinear else "unseen"
+                                    kept[reason] = kept.get(reason, 0) + 1
+                                    w_plain = s.dequantize(layer) if layer in s.conf else s.get(key)
+                                    writer.add_plain(key, _downcast(w_plain, cfg))
+                                    del w_plain
                                     if not has_more_sibs:
                                         _drop_canon(canon)
                                     continue
-                                w = s.get_on_device(key, device)
-
-                            if named:
-                                _warn_named_denied(layer, shape, quiet)
-                            if compute_dtype == "bf16" and w_dtype == torch.float32:
-                                fp32_bf16_layers += 1
-                            bar.set_desc(layer)
-                            # Load H once per canonical sibling group onto the device and
-                            # reuse it across both `_quantize` (Cholesky) and `measure`.
-                            H_gpu = None
-                            if metrics_mode != "off" and hess and layer in hess:
-                                if canon is not None and canon == h_cache_key and h_cache_val is not None:
-                                    H_gpu = h_cache_val
+                                prefetched_w, prefetched_h = prefetcher.take(key)
+                                if layer in s.conf:
+                                    del prefetched_w
+                                    w = s.dequantize(layer)
+                                    why = None if qtype is None else _gate(qtype, ctx, layer, w, named)
+                                    if qtype is None or why:
+                                        if why:
+                                            kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
+                                        writer.add_plain(key, _downcast(w, cfg))
+                                        del w, prefetched_h
+                                        if not has_more_sibs:
+                                            _drop_canon(canon)
+                                        continue
+                                    shape = tuple(w.shape)
+                                    w_dtype = w.dtype
+                                    w = w.to(device, non_blocking=True)
                                 else:
-                                    h_cache_key = None
-                                    h_cache_val = None
-                                    if hasattr(hess, "get_on_device"):
-                                        H_gpu = hess.get_on_device(layer, device)
+                                    shape = s.shape(key)
+                                    w_dtype = s.dtype(key)
+                                    why = (
+                                        None
+                                        if qtype is None
+                                        else _gate_meta(qtype, ctx, layer, w_dtype, shape, named)
+                                    )
+                                    if qtype is None or why:
+                                        if why:
+                                            kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
+                                        w_plain = prefetched_w if prefetched_w is not None else s.get(key)
+                                        writer.add_plain(key, _downcast(w_plain, cfg))
+                                        del w_plain, prefetched_w, prefetched_h
+                                        if not has_more_sibs:
+                                            _drop_canon(canon)
+                                        continue
+                                    if prefetched_w is not None:
+                                        w = prefetched_w.to(device, non_blocking=True)
+                                        del prefetched_w
                                     else:
-                                        H_raw = hess.get(layer)
-                                        if H_raw is not None:
-                                            H_gpu = H_raw.to(device, non_blocking=True)
-                                            del H_raw
-                                    if canon is not None and has_more_sibs and H_gpu is not None:
-                                        h_cache_key = canon
-                                        h_cache_val = H_gpu
-                            in_scale_mult = qtype.input_scale_multiplier(ctx)
-                            pqs_bf16 = None
-                            layer_awq = awq_stats.pop(layer, None) if qtype.uses_awq(ctx) else None
-                            if layer_awq is not None:
-                                from .ptq.awq import search_awq_pre_quant_scale
+                                        w = s.get_on_device(key, device)
 
-                                cand_pqs, best_alpha = search_awq_pre_quant_scale(
+                                if named:
+                                    _warn_named_denied(layer, shape, quiet)
+                                if compute_dtype == "bf16" and w_dtype == torch.float32:
+                                    fp32_bf16_layers += 1
+                                bar.set_desc(layer)
+                                # Load H once per canonical sibling group onto the device and
+                                # reuse it across both `_quantize` (Cholesky) and `measure`.
+                                H_gpu = None
+                                need_h_now = (
+                                    (metrics_mode != "off" or ctx.algorithm != "rtn")
+                                    and bool(hess)
+                                    and layer in hess
+                                )
+                                if need_h_now:
+                                    if canon is not None and canon == h_cache_key and h_cache_val is not None:
+                                        H_gpu = h_cache_val
+                                    else:
+                                        h_cache_key = None
+                                        h_cache_val = None
+                                        if prefetched_h is not None and hasattr(hess, "unpack_raw_to_device"):
+                                            H_gpu = hess.unpack_raw_to_device(prefetched_h, device)
+                                        elif hasattr(hess, "get_on_device"):
+                                            H_gpu = hess.get_on_device(layer, device)
+                                        else:
+                                            H_raw = hess.get(layer)
+                                            if H_raw is not None:
+                                                H_gpu = H_raw.to(device, non_blocking=True)
+                                                del H_raw
+                                        if canon is not None and has_more_sibs and H_gpu is not None:
+                                            h_cache_key = canon
+                                            h_cache_val = H_gpu
+                                del prefetched_h
+
+                                # Overlap next layer's NVMe read (Host RAM only) with current GPU solve.
+                                _schedule_next_prefetch(
+                                    prefetcher,
+                                    key_idx + 1,
+                                    canon if has_more_sibs else None,
+                                )
+
+                                in_scale_mult = qtype.input_scale_multiplier(ctx)
+                                pqs_bf16 = None
+                                layer_awq = awq_stats.pop(layer, None) if qtype.uses_awq(ctx) else None
+                                if layer_awq is not None:
+                                    from .ptq.awq import search_awq_pre_quant_scale
+
+                                    cand_pqs, best_alpha = search_awq_pre_quant_scale(
+                                        w,
+                                        layer_awq,
+                                        qtype,
+                                        ctx,
+                                        alpha_step=float(cal["awq"]["alpha_step"]),
+                                        input_scale_mult=in_scale_mult,
+                                    )
+                                    if best_alpha > 0.0:
+                                        pqs_bf16 = cand_pqs
+                                qt = _quantize(
                                     w,
-                                    layer_awq,
                                     qtype,
                                     ctx,
-                                    alpha_step=float(cal["awq"]["alpha_step"]),
-                                    input_scale_mult=in_scale_mult,
+                                    layer,
+                                    hess,
+                                    cfg,
+                                    device,
+                                    quiet,
+                                    H_preloaded=H_gpu,
+                                    state_cache=state_cache,
+                                    canon_key=canon,
+                                    cache_state=has_more_sibs,
+                                    pre_quant_scale=pqs_bf16,
                                 )
-                                if best_alpha > 0.0:
-                                    pqs_bf16 = cand_pqs
-                            qt = _quantize(
-                                w,
-                                qtype,
-                                ctx,
-                                layer,
-                                hess,
-                                cfg,
-                                device,
-                                quiet,
-                                H_preloaded=H_gpu,
-                                state_cache=state_cache,
-                                canon_key=canon,
-                                cache_state=has_more_sibs,
-                                pre_quant_scale=pqs_bf16,
-                            )
-                            extra_tensors: dict[str, torch.Tensor] = {}
-                            conf_extra: dict | None = None
-                            if pqs_bf16 is not None:
-                                extra_tensors["pre_quant_scale"] = pqs_bf16
-                            if in_scale_mult is not None:
-                                eff_amax: float | None = None
-                                if pqs_bf16 is not None and layer_awq is not None:
-                                    eff_amax = float(
-                                        (layer_awq.act_amax_ch * pqs_bf16.cpu().float()).amax().item()
-                                    )
-                                elif layer in input_amax_map:
-                                    eff_amax = input_amax_map[layer]
-                                if eff_amax is not None:
-                                    in_s = qtype.make_input_scale(eff_amax * in_scale_mult, ctx)
-                                    if in_s is not None:
-                                        extra_tensors["input_scale"] = in_s
-                                        conf_extra = {
-                                            "ditquant": {"input_scale": round(float(in_scale_mult), 6)}
-                                        }
-                            writer.add_quantized(
-                                layer,
-                                qt,
-                                qtype,
-                                extra_tensors=extra_tensors or None,
-                                conf_extra=conf_extra,
-                            )
-                            resolved[layer] = {
-                                "policy": qtype.name,
-                                "scale": ctx.scale,
-                                "algorithm": ctx.algorithm,
-                            }
-                            if metrics_mode != "off":
-                                deq = qt.dequantize()
+                                extra_tensors: dict[str, torch.Tensor] = {}
+                                conf_extra: dict | None = None
                                 if pqs_bf16 is not None:
-                                    deq = (
-                                        deq.float()
-                                        * pqs_bf16.to(device=deq.device, dtype=torch.float32)[None, :]
-                                    ).to(w.dtype)
-                                m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
-                                rows.append((layer, m))
-                                if metrics_mode == "layer":
-                                    log(f"  {layer}: {m.row()}", quiet)
-                                del deq
-                            if not bar.enabled and not bar.json_progress and done % PROGRESS_EVERY == 0:
-                                progress(done, total, layer)
-                            del w, qt, H_gpu, pqs_bf16, layer_awq
-                            if not has_more_sibs and canon is not None:
-                                if h_cache_key == canon:
-                                    h_cache_key = None
-                                    h_cache_val = None
-                                if state_cache.get("key") is not None and state_cache["key"][0] == canon:
-                                    state_cache.clear()
-                            if device.type == "cuda" and done % 64 == 0:
-                                torch.cuda.empty_cache()
+                                    extra_tensors["pre_quant_scale"] = pqs_bf16
+                                if in_scale_mult is not None:
+                                    eff_amax: float | None = None
+                                    if pqs_bf16 is not None and layer_awq is not None:
+                                        eff_amax = float(
+                                            (layer_awq.act_amax_ch * pqs_bf16.cpu().float()).amax().item()
+                                        )
+                                    elif layer in input_amax_map:
+                                        eff_amax = input_amax_map[layer]
+                                    if eff_amax is not None:
+                                        in_s = qtype.make_input_scale(eff_amax * in_scale_mult, ctx)
+                                        if in_s is not None:
+                                            extra_tensors["input_scale"] = in_s
+                                            conf_extra = {
+                                                "ditquant": {"input_scale": round(float(in_scale_mult), 6)}
+                                            }
+                                writer.add_quantized(
+                                    layer,
+                                    qt,
+                                    qtype,
+                                    extra_tensors=extra_tensors or None,
+                                    conf_extra=conf_extra,
+                                )
+                                resolved[layer] = {
+                                    "policy": qtype.name,
+                                    "scale": ctx.scale,
+                                    "algorithm": ctx.algorithm,
+                                }
+                                if metrics_mode != "off":
+                                    deq = qt.dequantize()
+                                    if pqs_bf16 is not None:
+                                        deq = (
+                                            deq.float()
+                                            * pqs_bf16.to(device=deq.device, dtype=torch.float32)[None, :]
+                                        ).to(w.dtype)
+                                    m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
+                                    rows.append((layer, m))
+                                    if metrics_mode == "layer":
+                                        log(f"  {layer}: {m.row()}", quiet)
+                                    del deq
+                                if not bar.enabled and not bar.json_progress and done % PROGRESS_EVERY == 0:
+                                    progress(done, total, layer)
+                                del w, qt, H_gpu, pqs_bf16, layer_awq
+                                if not has_more_sibs and canon is not None:
+                                    if h_cache_key == canon:
+                                        h_cache_key = None
+                                        h_cache_val = None
+                                    if state_cache.get("key") is not None and state_cache["key"][0] == canon:
+                                        state_cache.clear()
+                                if device.type == "cuda" and done % 64 == 0:
+                                    from .cuda_env import is_cuda_malloc_async
+
+                                    if not is_cuda_malloc_async():
+                                        torch.cuda.empty_cache()
+                                    else:
+                                        try:
+                                            free_b, total_b = torch.cuda.mem_get_info(device)
+                                            if free_b < max(1 << 30, int(total_b * 0.10)):
+                                                torch.cuda.empty_cache()
+                                        except Exception:
+                                            pass
                         h_cache_key = None
                         h_cache_val = None
                         state_cache.clear()

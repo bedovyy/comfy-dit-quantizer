@@ -138,3 +138,11 @@ def configure_cuda_allocator() -> bool:
         f"{existing},backend:cudaMallocAsync" if existing else "backend:cudaMallocAsync"
     )
     return True
+
+
+def is_cuda_malloc_async() -> bool:
+    """Return True when PyTorch is configured with `backend:cudaMallocAsync`."""
+    for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        if "backend:cudaMallocAsync" in os.environ.get(key, ""):
+            return True
+    return False
