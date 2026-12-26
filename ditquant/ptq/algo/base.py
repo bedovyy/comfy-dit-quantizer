@@ -13,9 +13,9 @@ in `needs` instead of being discovered mid-loop.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import math
 import threading
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -100,6 +100,39 @@ def use_fp64_factor(weight_dtype: torch.dtype, compute_dtype: str = "auto") -> b
     return compute_dtype == "fp32" or (
         compute_dtype == "auto" and weight_dtype == torch.float32
     )
+
+
+def actorder_perm(
+    H: torch.Tensor,
+    actorder: bool | str,
+    group_size: int | None = None,
+    *,
+    descending: bool,
+) -> torch.Tensor | None:
+    """Compute column permutation for global (`True`) or group-preserving (`"group"`) actorder.
+
+    In `"group"` mode with a valid *group_size* dividing `K`, columns are first
+    ordered by scale-group importance (`sum(diag(H))` per group) and then by
+    `diag(H)` within each group. Every contiguous `group_size`-wide slice of the
+    permuted matrix belongs to one original group, so `fit_group` remains active
+    and writes refitted scales directly to the original group slots via
+    `perm._group_order`. Ungrouped formats (`group_size is None`) fall back to
+    standard global actorder.
+    """
+    if not actorder:
+        return None
+    diag = torch.diagonal(H)
+    k = diag.numel()
+    if actorder == "group" and group_size is not None and group_size > 1 and k % group_size == 0:
+        ng = k // group_size
+        diag_g = diag.reshape(ng, group_size)
+        g_order = torch.argsort(diag_g.sum(dim=1), descending=descending)
+        inner = torch.argsort(diag_g[g_order], dim=1, descending=descending)
+        perm = (g_order[:, None] * group_size + inner).reshape(-1)
+        perm._group_order = g_order.tolist()
+        perm._group_size = int(group_size)
+        return perm
+    return torch.argsort(diag, descending=descending)
 
 
 def factor_hessian_input(

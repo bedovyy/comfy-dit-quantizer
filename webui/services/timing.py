@@ -168,7 +168,7 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         needs_hessian=needs_hess,
         has_nvfp4=has_nvfp4,
         actorder=bool(
-            flags.get("actorder") in (True, "true")
+            flags.get("actorder") in (True, "true", "group")
             or (flags.get("actorder") in (None, "") and eff_cal.get("actorder"))
         ),
         scale=eff_scale,

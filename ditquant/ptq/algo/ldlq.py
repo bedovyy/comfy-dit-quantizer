@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import torch
 
-from .base import Algorithm, _damped_cholesky, use_fp64_factor
 from ..kernels.ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format
+from .base import Algorithm, _damped_cholesky, actorder_perm, use_fp64_factor
 
 
 def _unit_lower(H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False):
@@ -41,6 +41,8 @@ def _loop(
     qtype,
     grid,
     block: int = 128,
+    *,
+    group_order: list[int] | None = None,
 ) -> torch.Tensor:
     """Blocked QuIP LDLQ loop: quantize last column first, feed (W - hatW) back.
 
@@ -57,10 +59,12 @@ def _loop(
         diag = diag.to(device=W.device, dtype=torch.float32)
     otfg = (
         qtype.on_the_fly_group_size(grid)
-        if (index is None and hasattr(qtype, "on_the_fly_group_size"))
+        if ((index is None or group_order is not None) and hasattr(qtype, "on_the_fly_group_size"))
         else None
     )
     if otfg is not None and (otfg <= 0 or n % otfg != 0):
+        otfg = None
+    if otfg is not None and group_order is not None and len(group_order) * otfg != n:
         otfg = None
 
     if otfg is not None:
@@ -85,8 +89,9 @@ def _loop(
             for g_end in range(m, 0, -otfg):
                 g_off = max(0, g_end - otfg)
                 g_idx = (i0 + g_off) // otfg
+                orig_g = group_order[g_idx] if group_order is not None else g_idx
                 cw = d_col[i0 + g_off : i0 + g_end] if d_col is not None else None
-                qtype.fit_group(T1[:, g_off:g_end], grid, g_idx, col_weight=cw)
+                qtype.fit_group(T1[:, g_off:g_end], grid, orig_g, col_weight=cw)
                 if desc is not None:
                     if desc.get("kind") == "w4a8" and "s_rel" in grid:
                         desc["s_rel"] = grid["s_rel"]
@@ -106,13 +111,13 @@ def _loop(
                         Q1=Qg,
                         Err1=Eg,
                         U1=Lug,
-                        i0=i0 + g_off,
+                        i0=orig_g * otfg,
                     )
                     Q1[:, g_off:g_end] = Qg
                     E1[:, g_off:g_end] = Eg
                 else:
                     for j in range(g_end - 1, g_off - 1, -1):
-                        q = qtype.quantize_block(T1[:, j], grid, i0 + j)
+                        q = qtype.quantize_block(T1[:, j], grid, orig_g * otfg + (j - g_off))
                         Q1[:, j] = q
                         err = W1[:, j] - q
                         E1[:, j] = err
@@ -189,13 +194,15 @@ class LDLQ(Algorithm):
         *,
         block: int = 128,
         damp: float = 0.01,
-        actorder: bool = False,
+        actorder: bool | str = False,
+        actorder_group: int | None = None,
         compute_dtype: str = "auto",
         weight_dtype: torch.dtype | None = None,
     ):
         self.block = block
         self.damp = damp
         self.actorder = actorder
+        self.actorder_group = actorder_group
         self.compute_dtype = compute_dtype
         self.weight_dtype = weight_dtype
 
@@ -203,13 +210,10 @@ class LDLQ(Algorithm):
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
-        perm = None
-        if self.actorder:
-            # The loop walks last-to-first, so the heaviest columns go last in
-            # the permuted order and are quantized first: their rounding error
-            # is what spreads, onto the columns that matter less. (Descending
-            # here puts the least important column first and is backwards.)
-            perm = torch.argsort(torch.diagonal(H), descending=False)
+        # The loop walks last-to-first, so the heaviest columns/groups go last in
+        # the permuted order and are quantized first.
+        perm = actorder_perm(H, self.actorder, self.actorder_group, descending=False)
+        if perm is not None:
             H = H[perm][:, perm]
         fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         Lu = _unit_lower(H, self.damp, force_fp64=fp64)
@@ -227,9 +231,10 @@ class LDLQ(Algorithm):
         if diag is not None:
             Lu._ldlq_diag = diag
         if perm is not None:
+            g_order = getattr(perm, "_group_order", None)
             index = perm.to(W.device)
             W = W[:, index]
-            Q = _loop(W, Lu, index, qtype, grid, block=self.block)
+            Q = _loop(W, Lu, index, qtype, grid, block=self.block, group_order=g_order)
             out = torch.empty_like(Q)
             out[:, index] = Q
             Q = out

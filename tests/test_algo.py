@@ -271,3 +271,85 @@ def test_ldlq_actorder_puts_the_heaviest_column_last_in_the_permuted_order():
     H = torch.diag(torch.arange(1, k + 1, dtype=torch.float32))
     _, perm = LDLQ(actorder=True).prepare(w, H, None)
     assert torch.equal(perm, torch.arange(k)), "actorder must be ascending for the reverse loop"
+
+
+def test_group_actorder_preserves_groups_and_runs_fit_group_on_original_slots():
+    """actorder='group' keeps every G-wide group contiguous and writes fit_group to original slots."""
+    from ditquant.ptq.algo.gptaq import GPTAQ
+    from ditquant.ptq.algo.gptq import GPTQ
+    from ditquant.ptq.algo.ldlq import LDLQ
+
+    torch.manual_seed(11)
+    N, K, G = 16, 64, 16
+    w = torch.randn(N, K) * 0.2
+    # Give groups distinct diag(H) sums so group order is non-trivial: group 2 heaviest, group 0 lightest
+    diag_vals = torch.cat([
+        torch.linspace(1.0, 2.0, G),
+        torch.linspace(5.0, 6.0, G),
+        torch.linspace(20.0, 25.0, G),
+        torch.linspace(10.0, 12.0, G),
+    ])
+    X = torch.randn(128, K) * diag_vals.sqrt()
+    H = (X.T @ X) / 128.0
+    dXXT = torch.randn(K, K) * 0.01
+
+    class _GroupedDummy:
+        def on_the_fly_group_size(self, grid):
+            return G
+
+        def fit_group(self, w_group, grid, g, col_weight=None):
+            grid["fitted"].append(int(g))
+            grid["block_scale"][:, g] = w_group.abs().amax(dim=-1).clamp_min(1e-6) / 7.0
+
+        def quantize_block(self, col, grid, col_idx):
+            g = col_idx // G
+            s = grid["block_scale"][:, g]
+            return (col / s).round().clamp(-7, 7) * s
+
+    for name, alg in [
+        ("ldlq", LDLQ(block=32, actorder="group", actorder_group=G)),
+        ("gptq", GPTQ(block=32, actorder="group", actorder_group=G)),
+        ("gptaq", GPTAQ(block=32, actorder="group", actorder_group=G, alpha=0.25)),
+    ]:
+        extra = {"dXXT": dXXT, "grid_step": 0.05} if name == "gptaq" else None
+        st = alg.prepare(w, H, extra)
+        perm = st[1]
+        assert perm is not None and getattr(perm, "_group_order", None) is not None
+        g_order = perm._group_order
+        # Every contiguous G-wide slice in perm belongs to the single original group g_order[p]
+        for p_idx, orig_g in enumerate(g_order):
+            grp_cols = perm[p_idx * G : (p_idx + 1) * G]
+            assert torch.all(grp_cols // G == orig_g)
+        if name == "ldlq":
+            assert g_order[-1] == 2 and g_order[0] == 0  # ascending -> heaviest group last (quantized first)
+        else:
+            assert g_order[0] == 2 and g_order[-1] == 0  # descending -> heaviest group first
+
+        grid = {"block_scale": torch.ones(N, K // G), "fitted": []}
+        q = alg.run(w, grid, _GroupedDummy(), st)
+        assert set(grid["fitted"]) == set(range(K // G)), f"{name} did not refit all original groups"
+        # Every output column must lie exactly on the grid scale stored at its ORIGINAL group slot!
+        for j in range(K):
+            orig_g = j // G
+            s = grid["block_scale"][:, orig_g]
+            re_q = (q[:, j] / s).round().clamp(-7, 7) * s
+            assert torch.allclose(q[:, j], re_q, atol=1e-5), f"{name} col {j} off original group scale"
+
+    # Ungrouped format (actorder_group=None) falls back cleanly to global actorder
+    _, perm_fb = LDLQ(actorder="group", actorder_group=None).prepare(w, H, None)
+    assert getattr(perm_fb, "_group_order", None) is None
+    assert torch.equal(perm_fb, torch.argsort(torch.diagonal(H), descending=False))
+
+
+def test_actorder_group_size_matches_on_the_fly_fit_group_formats():
+    """Only formats with active on-the-fly fit_group constrain actorder='group'; MXFP8 falls back to global."""
+    from ditquant.quant_type import get as get_type
+    from ditquant.quant_type.base import QuantContext
+
+    assert get_type("nvfp4").actorder_group_size(QuantContext()) == 16
+    assert get_type("nvfp4").actorder_group_size(QuantContext(options={"scale_sweep": False})) is None
+    assert get_type("asym_w4a8_int8").actorder_group_size(QuantContext()) == 16
+    assert get_type("asym_w4a8_int8").actorder_group_size(QuantContext(options={"group_size": 32})) == 32
+    assert get_type("w6a8_int8").actorder_group_size(QuantContext()) == 16
+    for name in ("mxfp8", "int8_tensorwise", "float8_e4m3fn", "float8_e5m2", "convrot_w4a4"):
+        assert get_type(name).actorder_group_size(QuantContext()) is None, name

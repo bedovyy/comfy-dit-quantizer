@@ -208,6 +208,9 @@ class _W4A8(QuantType):
     def _group(self, ctx):
         return int(ctx.opt("group_size", GROUP))
 
+    def actorder_group_size(self, ctx):
+        return self._group(ctx)
+
     def _rot(self, ctx):
         return int(ctx.opt("convrot_groupsize", ROT))
 

@@ -148,7 +148,7 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
     resolved runtime value (per_block: null -> the prompt count actually used)
     is what a rerun needs, not the "auto" that was written.
     """
-    from .config import calibration_settings
+    from .config import calibration_settings, normalize_actorder
 
     cal = dict(calibration_settings(cfg))
     if calibration:
@@ -164,7 +164,7 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                 "settings": {
                     "scale": cfg.scale,
                     "algorithm": cfg.algorithm,
-                    "actorder": bool(cal.get("actorder")),
+                    "actorder": normalize_actorder(cal.get("actorder", False)),
                     "attention": attention(),
                     "rules": [
                         {

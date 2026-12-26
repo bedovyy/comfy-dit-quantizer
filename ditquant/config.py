@@ -62,6 +62,18 @@ CALIBRATION_KEYS = {
 CALIBRATION_MODES = ("sequential", "global")
 COMPUTE_DTYPES = ("auto", "fp32", "bf16")
 REFIT_CHANNEL_MODES = ("ls", "energy", "unit_gain")
+ACTORDER_MODES = ("group",)
+
+
+def normalize_actorder(value) -> bool | str:
+    """Resolve `calibration.ptq.actorder` to `False`, `True`, or `'group'`."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value in ACTORDER_MODES:
+        return value
+    raise ConfigError(
+        f"calibration.ptq.actorder: expected false, true, or 'group', got {value!r}"
+    )
 
 
 def normalize_refit_channel(value) -> str | None:
@@ -346,10 +358,11 @@ def _check_calibration(cal) -> None:
         raise ConfigError(
             f"calibration.ptq.block: expected an integer >= 1, got {block_sz!r}"
         )
-    for key in ("rtn_frozen", "actorder", "carry"):
+    for key in ("rtn_frozen", "carry"):
         val = ptq.get(key, CALIBRATION_DEFAULTS[key])
         if not isinstance(val, bool):
             raise ConfigError(f"calibration.ptq.{key}: expected true or false")
+    normalize_actorder(ptq.get("actorder", CALIBRATION_DEFAULTS["actorder"]))
     normalize_refit_channel(ptq.get("refit_channel", CALIBRATION_DEFAULTS["refit_channel"]))
     alpha = gptaq.get("alpha", CALIBRATION_DEFAULTS["alpha"])
     if (

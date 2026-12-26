@@ -78,7 +78,7 @@ calibration:
   # (3) PTQ algorithms (gptq / ldlq / gptaq; rtn_frozen is for RTN comparison)
   ptq:
     damp: 0.01                  # float >= 0 — Hessian diagonal damping
-    actorder: false             # false (default) | true (--actorder / --no-actorder)
+    actorder: false             # false (default) | true (global) | "group" (group-preserving + fit)
     block: 128                  # int >= 1 — column block width
     carry: true                 # true (exact GPTQ) | false (block-local)
     refit_channel: false        # false | true ("ls") | "ls" | "energy" | "unit_gain"
@@ -139,7 +139,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 | Key | Default | Meaning |
 |---|---|---|
 | `ptq.damp` | `0.01` | Relative diagonal damping added to `H` (raised 10× on Cholesky failure). |
-| `ptq.actorder` | `false` | Hessian-ordered columns (`--actorder` / `--no-actorder`). Measure per model before enabling. |
+| `ptq.actorder` | `false` | Column order: `false` (sequential), `true` (global Hessian-ordered), or `"group"` (sorts scale groups while keeping on-the-fly `fit_group` active for NVFP4/W4A8; falls back to global on formats without `fit_group` such as MXFP8, INT8, or FP8). CLI: `--actorder`, `--no-actorder`, `--actorder-group`. |
 | `ptq.block` | `128` | Column block size for GPTQ/GPTAQ feedback. |
 | `ptq.carry` | `true` | Carry error across blocks (exact GPTQ). `false` runs block-local feedback capped at group size. |
 | `ptq.refit_channel` | `false` | Optional post-quantization per-channel scale refit (`false`, `true`/`"ls"`, `"energy"`, `"unit_gain"`). |

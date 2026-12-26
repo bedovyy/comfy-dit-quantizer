@@ -1,7 +1,7 @@
 """Sequential calibration: block grouping and layer resolution."""
 import torch
 
-from ditquant.config import Config, ConfigError
+from ditquant.config import Config, ConfigError, Rule
 from ditquant.pipeline import _block_key, validate_plan
 from ditquant.ptq.hooks import ModuleIndex, linear_like, resolve_modules
 
@@ -248,6 +248,27 @@ def test_validate_plan_refuses_actorder_with_carry_off_on_a_grouped_format():
                          calibration={"mode": "global", "ptq": {"actorder": True, "carry": False}}))
     validate_plan(Config(default="int8_tensorwise", algorithm="gptq",
                          calibration={"mode": "global", "ptq": {"actorder": True, "carry": False}}))
+    # actorder='group' preserves scale groups for fit_group formats (safe with carry:false),
+    # while formats that fall back to global order (mxfp8, nvfp4 without scale_sweep) are rejected.
+    grp_cal = {"mode": "global", "ptq": {"actorder": "group", "carry": False}}
+    validate_plan(Config(default="asym_w4a8_int8", algorithm="gptq", calibration=grp_cal))
+    validate_plan(Config(default="nvfp4", algorithm="gptq", calibration=grp_cal))
+    for bad_group_cfg in (
+        Config(default="mxfp8", algorithm="gptq", calibration=grp_cal),
+        Config(
+            rules=[Rule(("",), "nvfp4", options={"scale_sweep": False})],
+            algorithm="gptq",
+            calibration=grp_cal,
+        ),
+    ):
+        try:
+            validate_plan(bad_group_cfg)
+        except ConfigError as exc:
+            assert "actorder" in str(exc)
+        else:
+            raise AssertionError(
+                f"global fallback actorder='group' + carry:false accepted: {bad_group_cfg}"
+            )
 
 
 def test_the_block_cap_only_applies_when_carry_is_off():

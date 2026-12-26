@@ -104,9 +104,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--actorder",
-        action=argparse.BooleanOptionalAction,
+        dest="actorder",
+        action="store_const",
+        const=True,
         default=None,
-        help="Hessian-ordered columns (overrides calibration.ptq.actorder)",
+        help="global Hessian-ordered columns (overrides calibration.ptq.actorder)",
+    )
+    p.add_argument(
+        "--no-actorder",
+        dest="actorder",
+        action="store_const",
+        const=False,
+        help="disable actorder (overrides calibration.ptq.actorder)",
+    )
+    p.add_argument(
+        "--actorder-group",
+        dest="actorder",
+        action="store_const",
+        const="group",
+        help="group-preserving Hessian order: sorts scale groups while keeping on-the-fly fit_group active",
     )
     p.add_argument("--prompts", metavar="FILE",
                    help="calibration prompts, one per line (overrides calibration.prompts)")

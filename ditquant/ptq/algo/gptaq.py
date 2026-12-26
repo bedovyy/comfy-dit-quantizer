@@ -30,7 +30,7 @@ import os
 
 import torch
 
-from .base import Algorithm, hessian_factor, no_tf32, use_fp64_factor
+from .base import Algorithm, actorder_perm, hessian_factor, no_tf32, use_fp64_factor
 from .gptq import _loop as _gptq_loop
 
 # Per-build counters for the two decisions that sit between alpha and the
@@ -174,7 +174,8 @@ class GPTAQ(Algorithm):
         alpha: float = 0.25,
         trust: bool = True,
         carry: bool = True,
-        actorder: bool = False,
+        actorder: bool | str = False,
+        actorder_group: int | None = None,
         max_rel_shift: float = DEFAULT_MAX_REL_SHIFT,
         compute_dtype: str = "auto",
         weight_dtype: torch.dtype | None = None,
@@ -185,6 +186,7 @@ class GPTAQ(Algorithm):
         self.trust = trust
         self.carry = carry
         self.actorder = actorder
+        self.actorder_group = actorder_group
         self.max_rel_shift = max_rel_shift
         self.compute_dtype = compute_dtype
         self.weight_dtype = weight_dtype
@@ -198,30 +200,29 @@ class GPTAQ(Algorithm):
         dXXT = extra["dXXT"]
         if dXXT is not None and dXXT.shape != (k, k):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
-        perm = None
-        H_work = H
-        if self.actorder:
-            perm = torch.argsort(torch.diagonal(H), descending=True)
-            H_work = H[perm][:, perm]
+        perm = actorder_perm(H, self.actorder, self.actorder_group, descending=True)
+        H_work = H[perm][:, perm] if perm is not None else H
         use_double = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         U = hessian_factor(H_work, self.damp, force_fp64=use_double)
         return U, perm, H, dXXT, use_double, extra.get("grid_step")
 
-    def _run_branch(self, W_in, U, perm, qtype, grid):
+    def _run_branch(self, W_in, U, perm, qtype, grid, group_order=None):
         if perm is None:
             return _gptq_loop(W_in, U, qtype, grid, self.block, self.carry)
-        permuted = _gptq_loop(W_in, U, qtype, grid, self.block, self.carry, perm)
+        idx = perm.to(W_in.device)
+        permuted = _gptq_loop(W_in, U, qtype, grid, self.block, self.carry, idx, group_order=group_order)
         full = torch.empty_like(permuted)
-        full[:, perm] = permuted
+        full[:, idx] = permuted
         return full
 
     def run(self, w, grid, qtype, state):
         U, perm, H, dXXT, use_double, grid_step = state
+        g_order = getattr(perm, "_group_order", None) if perm is not None else None
         base = w.detach().float()
         if self.alpha == 0.0 or dXXT is None or not bool(dXXT.abs().any()):
             STATS["skipped"] += 1
-            W_in = base[:, perm].clone() if perm is not None else base.clone()
-            return self._run_branch(W_in, U, perm, qtype, grid).to(w.dtype)
+            W_in = base[:, perm.to(base.device)].clone() if perm is not None else base.clone()
+            return self._run_branch(W_in, U, perm, qtype, grid, group_order=g_order).to(w.dtype)
 
         if perm is not None:
             idx = perm.to(base.device)
@@ -248,15 +249,15 @@ class GPTAQ(Algorithm):
             STATS["capped"] += 1
 
         on_the_fly = (
-            perm is None
+            (perm is None or g_order is not None)
             and hasattr(qtype, "on_the_fly_group_size")
             and qtype.on_the_fly_group_size(grid) is not None
         )
         grid_plain = _clone_grid(grid) if on_the_fly else grid
         grid_fixed = _clone_grid(grid) if on_the_fly else grid
 
-        plain = self._run_branch(base_work, U, perm, qtype, grid_plain)
-        fixed = self._run_branch(shifted, U, perm, qtype, grid_fixed)
+        plain = self._run_branch(base_work, U, perm, qtype, grid_plain, group_order=g_order)
+        fixed = self._run_branch(shifted, U, perm, qtype, grid_fixed, group_order=g_order)
 
         plain_obj = objective(w, plain, H, dXXT)
         fixed_obj = objective(w, fixed, H, dXXT)

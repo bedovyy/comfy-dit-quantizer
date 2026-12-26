@@ -123,6 +123,8 @@ def test_calibration_booleans_are_checked():
             parse({"calibration": {"ptq": {key: "yes"}}}, "t")
     with pytest.raises(ConfigError, match="trust"):
         parse({"calibration": {"gptaq": {"trust": "yes"}}}, "t")
+    cfg = parse({"calibration": {"ptq": {"actorder": "group"}}}, "t")
+    assert calibration_settings(cfg)["actorder"] == "group"
 
 
 def test_unknown_policy():

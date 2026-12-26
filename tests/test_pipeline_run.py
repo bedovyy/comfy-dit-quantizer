@@ -230,3 +230,42 @@ def test_cpu_prefetch_matches_disabled_prefetch_bit_exactly(tmp_path, write_chec
             assert torch.equal(a.get(k), b.get(k)), f"mismatch on {k}"
 
 
+def test_group_actorder_end_to_end_nvfp4_and_w4a8(tmp_path, write_checkpoint):
+    """actorder='group' runs end-to-end on GPU for NVFP4 and W4A8 with aligned fitted scales and provenance."""
+    g = torch.Generator().manual_seed(31)
+    src = write_checkpoint(
+        {
+            "blocks.0.mlp.layer1.weight": (torch.randn(N, K, generator=g) * 0.05).bfloat16(),
+            "blocks.0.adaln_modulation.1.weight": (torch.randn(8, K, generator=g) * 0.05).bfloat16(),
+        }
+    )
+    # Correlated Hessian with uneven group importance
+    X = torch.randn(512, K, generator=g) * torch.linspace(0.5, 4.0, K)
+    H_mat = (X.T @ X) / 512.0
+    for pol in ("nvfp4", "asym_w4a8_int8"):
+        cfg = parse(
+            {
+                "algorithm": "ldlq",
+                "calibration": {"ptq": {"actorder": "group"}},
+                "rules": [{"match": ["mlp"], "policy": pol}],
+            },
+            "t",
+        )
+        identity = bundle_identity(cfg, str(src))
+        hdir = tmp_path / f"hess_{pol}"
+        hdir.mkdir()
+        save_bundle(
+            bundle_path(hdir, identity),
+            {layer: H_mat.clone() for layer in identity["shapes"]},
+            {"source": identity["source"], "arch": identity["arch"], "layers": list(identity["shapes"])},
+        )
+        dst = tmp_path / f"out_{pol}.safetensors"
+        assert run(cfg, [str(src)], str(dst), hessian_dir=str(hdir), quiet=True) == 0
+        with Source(dst) as s:
+            assert s.conf["blocks.0.mlp.layer1"]["format"] == pol
+            dq = s.dequantize("blocks.0.mlp.layer1").float()
+            assert torch.isfinite(dq).all()
+            payload = json.loads(s.meta["ditquant"])
+            assert payload["settings"]["actorder"] == "group"
+
+

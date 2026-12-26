@@ -16,7 +16,13 @@ from typing import Any
 import torch
 
 from . import provenance
-from .config import Config, ConfigError, calibration_settings, normalize_refit_channel
+from .config import (
+    Config,
+    ConfigError,
+    calibration_settings,
+    normalize_actorder,
+    normalize_refit_channel,
+)
 from .memory import format_peak
 from .metrics import summary
 from .quant_type import QuantContext, QuantType
@@ -113,12 +119,15 @@ def _quantize(
             w_work = w_work.float()
 
         block = algorithm_block(cfg, qtype, ctx)
+        ao_mode = normalize_actorder(cal.get("actorder", False))
+        ao_group = qtype.actorder_group_size(ctx) if ao_mode == "group" else None
         algorithm = algo.get(
             ctx.algorithm,
             damp=float(cal.get("damp", 0.01)),
             block=block,
             carry=bool(cal.get("carry", True)),
-            actorder=bool(cal.get("actorder", False)),
+            actorder=ao_mode,
+            actorder_group=ao_group,
             alpha=float(cal.get("alpha", 0.25)),
             trust=bool(cal.get("trust", True)),
             compute_dtype=compute_dtype,
@@ -164,7 +173,7 @@ def _quantize(
                 dxxt_key,
                 ctx.algorithm,
                 float(getattr(algorithm, "damp", 0.01)),
-                bool(getattr(algorithm, "actorder", False)),
+                (getattr(algorithm, "actorder", False), getattr(algorithm, "actorder_group", None)),
                 use_fp64_factor(orig_dtype, compute_dtype),
                 rot_sig,
                 bool(cache_diag16_only),

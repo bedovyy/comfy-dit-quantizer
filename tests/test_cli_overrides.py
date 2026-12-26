@@ -41,6 +41,11 @@ def test_flags_override_the_preset(tmp_path):
     assert cfg.calibration["ptq"]["actorder"] is True
     assert "actorder" not in cfg.calibration
 
+    cfg_g = _load(tmp_path, "--actorder-group")
+    assert cfg_g.calibration["ptq"]["actorder"] == "group"
+    cfg_no = _load(tmp_path, "--no-actorder")
+    assert cfg_no.calibration["ptq"]["actorder"] is False
+
 
 def test_flags_extend_the_preset_without_erasing_it(tmp_path):
     cfg = _load(tmp_path, "--prompts", "calib-nl.txt", "--mode", "sequential",

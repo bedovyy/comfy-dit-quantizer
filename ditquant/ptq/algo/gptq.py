@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import torch
 
-from .base import Algorithm, hessian_factor, use_fp64_factor
 from ..kernels.ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format
+from .base import Algorithm, actorder_perm, hessian_factor, use_fp64_factor
 
 
 def _loop(
@@ -20,15 +20,19 @@ def _loop(
     block: int,
     carry: bool,
     index: torch.Tensor | list[int] | None = None,
+    *,
+    group_order: list[int] | None = None,
 ) -> torch.Tensor:
     k = W.shape[1]
     U = U.to(device=W.device, dtype=W.dtype)
     otfg = (
         qtype.on_the_fly_group_size(grid)
-        if (index is None and hasattr(qtype, "on_the_fly_group_size"))
+        if ((index is None or group_order is not None) and hasattr(qtype, "on_the_fly_group_size"))
         else None
     )
     if otfg is not None and (otfg <= 0 or k % otfg != 0):
+        otfg = None
+    if otfg is not None and group_order is not None and len(group_order) * otfg != k:
         otfg = None
 
     if otfg is not None:
@@ -53,10 +57,11 @@ def _loop(
             for g_off in range(0, m, otfg):
                 g_end = min(g_off + otfg, m)
                 g_idx = (i0 + g_off) // otfg
+                orig_g = group_order[g_idx] if group_order is not None else g_idx
                 qtype.fit_group(
                     W1[:, g_off:g_end],
                     grid,
-                    g_idx,
+                    orig_g,
                     col_weight=d_col[i0 + g_off : i0 + g_end],
                 )
                 if desc is not None:
@@ -68,13 +73,13 @@ def _loop(
                     Wg = W1[:, g_off:g_end].contiguous()
                     Eg = torch.empty_like(Wg)
                     Ug = U1[g_off:g_end, g_off:g_end].contiguous()
-                    launch_ptq_block(desc, mode=0, W1=Wg, Err1=Eg, U1=Ug, i0=i0 + g_off)
+                    launch_ptq_block(desc, mode=0, W1=Wg, Err1=Eg, U1=Ug, i0=orig_g * otfg)
                     W1[:, g_off:g_end] = Wg
                     Err1[:, g_off:g_end] = Eg
                 else:
                     for j in range(g_off, g_end):
                         col = W1[:, j]
-                        q = qtype.quantize_block(col, grid, i0 + j)
+                        q = qtype.quantize_block(col, grid, orig_g * otfg + (j - g_off))
                         err = (col - q) / U1_diag[j]
                         Err1[:, j] = err
                         if j + 1 < g_end:
@@ -151,7 +156,8 @@ class GPTQ(Algorithm):
         block: int = 128,
         damp: float = 0.01,
         carry: bool = True,
-        actorder: bool = False,
+        actorder: bool | str = False,
+        actorder_group: int | None = None,
         compute_dtype: str = "auto",
         weight_dtype: torch.dtype | None = None,
     ):
@@ -159,6 +165,7 @@ class GPTQ(Algorithm):
         self.damp = damp
         self.carry = carry
         self.actorder = actorder
+        self.actorder_group = actorder_group
         self.compute_dtype = compute_dtype
         self.weight_dtype = weight_dtype
 
@@ -166,13 +173,8 @@ class GPTQ(Algorithm):
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
-        perm = None
-        if self.actorder:
-            # Quantize the columns the calibration actually uses most first: the
-            # error a column inherits from its predecessors grows along the loop,
-            # so the heaviest directions should arrive early. llm-compressor has
-            # this on by default; GPTQModel keeps it off.
-            perm = torch.argsort(torch.diagonal(H), descending=True)
+        perm = actorder_perm(H, self.actorder, self.actorder_group, descending=True)
+        if perm is not None:
             H = H[perm][:, perm]
         fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         return hessian_factor(H, self.damp, force_fp64=fp64), perm
@@ -183,9 +185,11 @@ class GPTQ(Algorithm):
         if perm is None:
             out = _loop(W, U, qtype, grid, self.block, self.carry)
             return out.to(w.dtype)
-        permuted = _loop(W[:, perm].clone(), U, qtype, grid, self.block, self.carry, perm)
+        g_order = getattr(perm, "_group_order", None)
+        idx = perm.to(W.device)
+        permuted = _loop(W[:, idx].clone(), U, qtype, grid, self.block, self.carry, idx, group_order=g_order)
         full = torch.empty_like(permuted)
-        full[:, perm] = permuted
+        full[:, idx] = permuted
         return full.to(w.dtype)
 
 

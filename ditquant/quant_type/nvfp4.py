@@ -141,6 +141,9 @@ class NVFP4(QuantType):
     def _scale_sweep(self, ctx) -> bool:
         return bool(ctx.opt("scale_sweep", True))
 
+    def actorder_group_size(self, ctx) -> int | None:
+        return BLOCK if self._scale_sweep(ctx) else None
+
     def _maxval(self, ctx) -> float:
         return (F8_MAX_46 if self._four_over_six(ctx) else F8_MAX) * F4_MAX
 

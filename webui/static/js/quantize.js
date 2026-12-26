@@ -568,7 +568,7 @@ export function renderConfigGui() {
     $("cfgHessianDtype").value = s.effCal.hessian_dtype || "fp16";
     $("cfgGroups").value = s.effCal.groups ?? "";
     $("cfgPerBlock").value = s.effCal.per_block ?? "";
-    $("cfgActorder").value = String(Boolean(s.effCal.actorder));
+    $("cfgActorder").value = s.effCal.actorder === "group" ? "group" : String(Boolean(s.effCal.actorder));
     $("cfgDamp").value = s.effCal.damp ?? "";
     $("cfgRefit").value = s.effCal.refit_channel === true ? "ls" : String(s.effCal.refit_channel || "false");
     $("cfgBlock").value = s.effCal.block ?? "";
@@ -696,7 +696,10 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       }
 
       if (s.isPtq) {
-        setSub("ptq", "actorder", $("cfgActorder").value === "true", Boolean(defs.actorder));
+        const aoRaw = $("cfgActorder").value;
+        const aoVal = aoRaw === "group" ? "group" : aoRaw === "true";
+        const aoDef = defs.actorder === "group" ? "group" : Boolean(defs.actorder);
+        setSub("ptq", "actorder", aoVal, aoDef);
         const damp = $("cfgDamp").value.trim();
         setSub("ptq", "damp", damp ? parseFloat(damp) : defs.damp, defs.damp ?? 0.01);
         const refit = $("cfgRefit").value;

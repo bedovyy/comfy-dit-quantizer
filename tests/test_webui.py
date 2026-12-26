@@ -146,6 +146,23 @@ def test_bridge_flag_scoping_by_mode_and_tristate_actorder():
     assert "--hessian-dir" not in s and "--hessian-dtype" not in s and "--calibration-groups" not in s
     assert "--no-actorder" in s
 
+    # Group-preserving actorder mode emits --actorder-group and validates cleanly in inspect_config_text
+    gg = br.build_flag_args({"mode": "global", "actorder": "group"})
+    assert "--actorder-group" in gg and "--actorder" not in gg
+    info = br.inspect_config_text(
+        REPO,
+        "algorithm: ldlq\ncalibration:\n  ptq: {actorder: group}\nrules:\n  - {match: [''], policy: nvfp4}\n",
+        ".yaml",
+    )
+    assert info["ok"] and not info["schema_errors"]
+    assert info["calibration_effective"]["actorder"] == "group"
+    bad_info = br.inspect_config_text(
+        REPO,
+        "algorithm: ldlq\ncalibration:\n  ptq: {actorder: bogus}\nrules:\n  - {match: [''], policy: nvfp4}\n",
+        ".yaml",
+    )
+    assert any("actorder" in e for e in bad_info["schema_errors"])
+
 
 def test_bridge_compare_preview_and_progress_normalization(tmp_path):
     br = _bridge()

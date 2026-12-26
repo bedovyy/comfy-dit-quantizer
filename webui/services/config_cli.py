@@ -169,6 +169,12 @@ def inspect_config_text(
     glob = cal_raw.get("global") if isinstance(cal_raw.get("global"), dict) else {}
     seq = cal_raw.get("sequential") if isinstance(cal_raw.get("sequential"), dict) else {}
     ptq = cal_raw.get("ptq") if isinstance(cal_raw.get("ptq"), dict) else {}
+    if "actorder" in ptq:
+        ao_val = ptq["actorder"]
+        if not (isinstance(ao_val, bool) or ao_val == "group"):
+            schema_errors.append(
+                f"calibration.ptq.actorder: expected false, true, or 'group', got {ao_val!r}"
+            )
     gptaq = cal_raw.get("gptaq") if isinstance(cal_raw.get("gptaq"), dict) else {}
     awq = cal_raw.get("awq") if isinstance(cal_raw.get("awq"), dict) else {}
 
@@ -263,9 +269,11 @@ def build_flag_args(flags: dict | None) -> list[str]:
         if pb not in (None, "", False):
             argv += ["--per-block", str(pb)]
 
-    # Tri-state boolean override for --actorder / --no-actorder
+    # Tri-state/mode override for --actorder / --no-actorder / --actorder-group
     ao = f.get("actorder")
-    if ao is True or ao == "true":
+    if ao == "group":
+        argv.append("--actorder-group")
+    elif ao is True or ao == "true":
         argv.append("--actorder")
     elif ao is False or ao == "false":
         argv.append("--no-actorder")

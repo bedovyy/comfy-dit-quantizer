@@ -171,6 +171,15 @@ class QuantType:
         """Whether this rule requests AWQ-Lite (`pre_quant_scale`) smoothing."""
         return bool(self.supports_awq and ctx.opt("awq", False))
 
+    def actorder_group_size(self, ctx: QuantContext) -> int | None:
+        """Scale-group width preserved under `actorder: group`, or None to fall back to global order.
+
+        Only formats with on-the-fly `fit_group` override this (NVFP4 with
+        `scale_sweep`, W3A8-W6A8). Formats without `fit_group` (including MXFP8)
+        return None so `actorder: "group"` retains unconstrained global ordering.
+        """
+        return None
+
     def supports_shape(self, n: int, k: int, ctx: QuantContext) -> bool:
         """Whether this format's kernel can take an (n, k) weight at all.
 

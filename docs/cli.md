@@ -60,7 +60,7 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--prompts FILE` | Calibration prompt file (one prompt per line; default `prompts/default-64.txt`). |
 | `--calib-steps N` | Sampling steps used during calibration. |
 | `--calib-resolution N` | Calibration resolution in pixels. |
-| `--actorder / --no-actorder` | Hessian-ordered columns (overrides `calibration.ptq.actorder`). |
+| `--actorder / --no-actorder / --actorder-group` | Column order (`true` global, `false` sequential, `group` group-preserving with on-the-fly `fit_group`; overrides `calibration.ptq.actorder`). |
 | `--comfyui DIR` | ComfyUI checkout path for this run (overrides `COMFYUI_PATH`). |
 
 `--mode sequential` cannot be combined with `--calibrate-only` or `--hessian-dir`. Merging multiple sharded `SRC...` checkpoints is supported for data-free RTN only (calibrated runs and activation options require a single checkpoint). Format-specific switches (`four_over_six`, `scale_sweep`, `convrot`, `input_scale`, `awq`) live under `rules[].options` — see [config.md](config.md#per-format-options).

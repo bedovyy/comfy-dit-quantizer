@@ -73,11 +73,15 @@ def needs_hessian(cfg: Config) -> bool:
     return any(r.algorithm not in (None, "rtn") for r in cfg.rules)
 
 
-def _limited_formats(cfg: Config) -> list[str]:
+def _limited_formats(cfg: Config, *, group_mode: bool = False) -> list[str]:
     """Policies a block-local (carry off) loop has to cap, among the rules in use.
 
     Only `gptq` and `gptaq` take `block`/`carry`: rtn has no loop and ldlq has
     no block to cap, so `actorder` with `carry: false` is harmless for them.
+    When `group_mode=True` (`actorder: "group"`), formats whose
+    `actorder_group_size(ctx)` preserves scale groups stay inside one group per
+    block and are safe; formats that fall back to global order (`None`) still
+    mix scale groups and are flagged.
     """
     from .quant_type import UnsupportedError
     from .quant_type import get as get_type
@@ -96,7 +100,9 @@ def _limited_formats(cfg: Config) -> list[str]:
             qtype = get_type(rule.policy)
         except UnsupportedError:
             continue
-        if qtype.block_limit(ctx) is not None:
+        if qtype.block_limit(ctx) is not None and not (
+            group_mode and qtype.actorder_group_size(ctx) is not None
+        ):
             out.add(rule.policy)
     return sorted(out)
 
@@ -318,8 +324,9 @@ def validate_plan(
                 "block and never reuses a bundle; drop calibration.global.hessian_dir "
                 "or use mode: global"
             )
-    if not cal.get("carry", True) and cal.get("actorder", False):
-        limited = _limited_formats(cfg)
+    ao_mode = cal.get("actorder", False)
+    if not cal.get("carry", True) and ao_mode:
+        limited = _limited_formats(cfg, group_mode=(ao_mode == "group"))
         if limited:
             raise ConfigError(
                 f"calibration.actorder with carry: false on {', '.join(limited)}: the "
