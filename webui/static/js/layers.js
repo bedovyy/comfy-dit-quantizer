@@ -31,6 +31,35 @@ export function policyColor(policy) {
   return POLICY_COLORS[policy] || "var(--lt-fallback)";
 }
 
+export function layerParamCount(layer) {
+  const s = layer && (layer.logical_shape || layer.s || layer.raw_shape || layer.shape);
+  if (!Array.isArray(s) || !s.length) return 1;
+  let prod = 1;
+  for (const d of s) {
+    const v = Number(d);
+    if (!Number.isFinite(v) || v <= 0) return 1;
+    prod *= v;
+  }
+  return prod;
+}
+
+export function fmtParams(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return "0";
+  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)}K`;
+  return String(Math.round(v));
+}
+
+export function fmtPct(v, total) {
+  if (!total || v <= 0) return "0%";
+  const pct = (100 * v) / total;
+  if (pct < 0.1) return "<0.1%";
+  if (pct >= 99.95) return "100%";
+  return `${pct.toFixed(1)}%`;
+}
+
 export function shortPolicyLabel(policy) {
   const map = {
     int8_tensorwise: "int8",
@@ -327,18 +356,25 @@ function buildTree(layers, plan, { quantOnly, query }) {
 
   function tally(node) {
     const counts = {};
+    const weights = {};
     if (node.leaf) {
       const p = node.leaf.res.policy;
+      const sz = layerParamCount(node.leaf.layer);
       counts[p] = (counts[p] || 0) + 1;
+      weights[p] = (weights[p] || 0) + sz;
     }
     for (const ch of node.children.values()) {
       const sub = tally(ch);
-      for (const [k, v] of Object.entries(sub)) {
+      for (const [k, v] of Object.entries(sub.counts)) {
         counts[k] = (counts[k] || 0) + v;
+      }
+      for (const [k, v] of Object.entries(sub.weights)) {
+        weights[k] = (weights[k] || 0) + v;
       }
     }
     node.counts = counts;
-    return counts;
+    node.weights = weights;
+    return { counts, weights };
   }
   tally(root);
   return root;
@@ -347,7 +383,7 @@ function buildTree(layers, plan, { quantOnly, query }) {
 export function buildNodeTintStyle(
   counts,
   isLeaf,
-  { colorFn = policyColor, labelFn = shortPolicyLabel } = {}
+  { colorFn = policyColor, labelFn = shortPolicyLabel, formatEntry = null } = {}
 ) {
   // Prefer quantized + keep + error entries over excluded for visual clarity
   const allEntries = Object.entries(counts || {}).filter(([, c]) => c > 0);
@@ -356,9 +392,10 @@ export function buildNodeTintStyle(
   const shown = active.length ? active : allEntries;
   shown.sort((a, b) => b[1] - a[1]);
   const total = shown.reduce((s, [, c]) => s + c, 0);
+  const allTotal = allEntries.reduce((s, [, c]) => s + c, 0);
   const breakdown = allEntries
     .sort((a, b) => b[1] - a[1])
-    .map(([p, c]) => `${c} ${labelFn(p)}`)
+    .map(([p, c]) => (formatEntry ? formatEntry(p, c, allTotal) : `${c} ${labelFn(p)}`))
     .join(" · ");
 
   if (shown.length === 1) {
@@ -519,24 +556,32 @@ export function renderLayerTree() {
   }
 
   const totalShown = Object.values(tree.counts).reduce((s, c) => s + c, 0);
+  const totalParams = Object.values(tree.weights || {}).reduce((s, w) => s + w, 0);
   const dropCount = tree.counts.drop || 0;
   const quantCount = Object.entries(tree.counts)
     .filter(([p]) => p !== "keep" && p !== "drop" && p !== "excluded" && p !== "error")
     .reduce((s, [, c]) => s + c, 0);
+  const quantParams = Object.entries(tree.weights || {})
+    .filter(([p]) => p !== "keep" && p !== "drop" && p !== "excluded" && p !== "error")
+    .reduce((s, [, w]) => s + w, 0);
   $("ltSummaryPill").textContent = dropCount
     ? `${quantCount}/${totalShown} quant · ${dropCount} drop`
     : `${quantCount}/${totalShown} quant`;
-  $("ltSummaryPill").title = `${data.name} (${fmtBytes(data.size_bytes)}) · ${data.weight_count} weight tensors`;
+  $("ltSummaryPill").title =
+    `${data.name} (${fmtBytes(data.size_bytes)}) · ${data.weight_count} weight tensors · ` +
+    `${fmtPct(quantParams, totalParams)} quantized (${fmtParams(quantParams)}/${fmtParams(totalParams)} params)`;
 
-  const legendEntries = Object.entries(tree.counts)
-    .filter(([, c]) => c > 0)
+  const legendEntries = Object.entries(tree.weights || {})
+    .filter(([, w]) => w > 0)
     .sort((a, b) => b[1] - a[1]);
   legend.innerHTML = legendEntries
-    .map(([pol, cnt]) => {
+    .map(([pol, w]) => {
+      const cnt = tree.counts[pol] || 0;
+      const pctStr = fmtPct(w, totalParams);
       const col = policyColor(pol);
-      return `<span class="lt-leg-chip" title="${esc(pol)}: ${cnt} layer(s)">` +
+      return `<span class="lt-leg-chip" title="${esc(pol)}: ${pctStr} · ${fmtParams(w)} params (${cnt} layer${cnt === 1 ? "" : "s"})">` +
         `<span class="lt-dot" style="background:${col}"></span>` +
-        `<span>${esc(shortPolicyLabel(pol))} ${cnt}</span></span>`;
+        `<span>${esc(shortPolicyLabel(pol))} ${pctStr}</span></span>`;
     })
     .join("");
 
@@ -550,16 +595,20 @@ export function renderLayerTree() {
 
   function emitNode(node, depth) {
     const isGroup = node.children.size > 0;
-    const total = Object.values(node.counts).reduce((s, c) => s + c, 0);
-    const tint = buildNodeTintStyle(node.counts, !isGroup);
+    const nodeParams = Object.values(node.weights || {}).reduce((s, w) => s + w, 0);
+    const tint = buildNodeTintStyle(node.weights, !isGroup, {
+      formatEntry: (p, w, allTot) =>
+        `${fmtPct(w, allTot)} ${shortPolicyLabel(p)} (${fmtParams(w)}, ${node.counts[p] || 0})`,
+    });
     const pad = 4 + depth * 12;
 
     if (isGroup) {
       const isOpen = forceOpen || _openPaths.has(node.prefix);
-      const activePols = Object.keys(node.counts).filter((p) => p !== "excluded");
+      const activePols = Object.keys(node.weights || {}).filter((p) => p !== "excluded" && (node.weights[p] || 0) > 0);
+      const sizeStr = fmtParams(nodeParams);
       const badgeText = activePols.length === 1
-        ? `${shortPolicyLabel(activePols[0])} · ${total}`
-        : (activePols.length > 1 ? `mixed · ${total}` : `${total}`);
+        ? `${shortPolicyLabel(activePols[0])} · ${sizeStr}`
+        : (activePols.length > 1 ? `mixed · ${sizeStr}` : sizeStr);
       html.push(
         `<div class="lt-row group" data-lt-toggle="${esc(node.prefix)}" title="${esc(node.prefix)} (${esc(tint.breakdown)})" ` +
         `style="padding-left:${pad}px;background:${tint.bg}">` +

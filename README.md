@@ -31,7 +31,7 @@ export COMFYUI_PATH=/path/to/ComfyUI
 ```powershell
 # Windows (PowerShell / ComfyUI Portable)
 $env:COMFYUI_PATH = "C:\path\to\ComfyUI"
-C:\path\to\ComfyUI_windows_portable\python_embeded\python.exe main.py webui --port 8765
+C:\path\to\ComfyUI_windows_portable\python_embeded\python.exe main.py webui --port 8239
 ```
 
 ## Quick Start
@@ -48,7 +48,7 @@ python main.py quantize configs/all-int8-convrot-ldlq.yaml model.safetensors out
 python main.py quantize configs/anima-int8.yaml --validate-only
 
 # 4. Launch the local Studio WebUI
-python main.py webui --port 8765 --comfyui "$COMFYUI_PATH"
+python main.py webui --port 8239 --comfyui "$COMFYUI_PATH"
 
 # 5. Evaluate quantized checkpoints against the BF16 reference
 python main.py compare model.safetensors rtn.safetensors ldlq.safetensors \

@@ -10,7 +10,8 @@ import { api } from "../api.js";
 import { $, esc, fillModelSelect, fmtBytes, fmtCompactNum, hooks, renderPreflight, renderTimeEstBox, state } from "./state.js";
 import {
   buildNodeTintStyle, buildPrefixTree, expandPathAncestors, findFirstLeafInTree,
-  naturalCompare, policyColor, shortPolicyLabel, splitMatchPatterns,
+  fmtParams, fmtPct, layerParamCount, naturalCompare, policyColor, shortPolicyLabel,
+  splitMatchPatterns,
 } from "./layers.js";
 import { confirmOverwrite, confirmPatchSave, showErrorModal } from "./modals.js";
 import { handleCancel, runPatchJob } from "./jobs.js";
@@ -517,13 +518,16 @@ const _buildPatchTree = (rows) => buildPrefixTree(rows, (L) => L.name);
 
 function _tallyPatchNode(node, diffs) {
   if (node._tally) return node._tally;
-  const info = { count: 0, counts: {}, awq: 0, modified: 0, replaced: 0, dropped: 0, blocked: 0 };
+  const info = { count: 0, params: 0, counts: {}, weights: {}, awq: 0, modified: 0, replaced: 0, dropped: 0, blocked: 0 };
   if (node.leaf) {
     const L = node.leaf;
     const d = diffs.get(L.name);
     const fmt = (d && d.status === "replaced" && d.after) ? d.after.format : L.format;
+    const sz = layerParamCount(L);
     info.count = 1;
+    info.params = sz;
     info.counts[fmt] = 1;
+    info.weights[fmt] = sz;
     if (L.has_pre_quant_scale) info.awq = 1;
     if (d) {
       if (d.status === "modified") info.modified = 1;
@@ -536,12 +540,14 @@ function _tallyPatchNode(node, diffs) {
   for (const ch of node.children.values()) {
     const sub = _tallyPatchNode(ch, diffs);
     info.count += sub.count;
+    info.params += sub.params;
     info.awq += sub.awq;
     info.modified += sub.modified;
     info.replaced += sub.replaced;
     info.dropped += sub.dropped;
     info.blocked += sub.blocked;
     for (const [k, v] of Object.entries(sub.counts)) info.counts[k] = (info.counts[k] || 0) + v;
+    for (const [k, v] of Object.entries(sub.weights)) info.weights[k] = (info.weights[k] || 0) + v;
   }
   node._tally = info;
   return info;
@@ -568,11 +574,14 @@ function _patchHeaderRow() {
 
 function _patchGroupRow(node, depth, isOpen, info) {
   const pad = 6 + depth * 12;
-  const tint = buildNodeTintStyle(info.counts, false);
-  const topFmts = Object.entries(info.counts).sort((a, b) => b[1] - a[1]);
+  const tint = buildNodeTintStyle(info.weights, false, {
+    formatEntry: (p, w, allTot) =>
+      `${fmtPct(w, allTot)} ${shortPolicyLabel(p)} (${fmtParams(w)}, ${info.counts[p] || 0})`,
+  });
+  const topFmts = Object.entries(info.weights).sort((a, b) => b[1] - a[1]);
   const fmtStr = topFmts.length === 1
-    ? `${shortPolicyLabel(topFmts[0][0])} ×${topFmts[0][1]}`
-    : (topFmts.length > 1 ? `mixed (${topFmts.slice(0, 2).map(([k, v]) => `${shortPolicyLabel(k)} ${v}`).join(", ")}${topFmts.length > 2 ? "…" : ""})` : "–");
+    ? `${shortPolicyLabel(topFmts[0][0])} ×${info.counts[topFmts[0][0]] || info.count}`
+    : (topFmts.length > 1 ? `mixed (${topFmts.slice(0, 2).map(([k, w]) => `${shortPolicyLabel(k)} ${fmtPct(w, info.params)}`).join(", ")}${topFmts.length > 2 ? "…" : ""})` : "–");
   const badges = [];
   if (info.awq) badges.push(`<span class="pill violet">AWQ ×${info.awq}</span>`);
   if (info.modified) badges.push(`<span class="pill ok">mod ${info.modified}</span>`);
@@ -588,7 +597,7 @@ function _patchGroupRow(node, depth, isOpen, info) {
       `<button class="lt-add-btn" type="button" data-patch-add-match="${esc(node.prefix)}" title="Add group '${esc(node.prefix)}' to active op match">+</button>` +
     `</span>` +
     `<span class="muted-sm truncate">${esc(fmtStr)}</span>` +
-    `<span class="ins-gcount">${info.count}</span>` +
+    `<span class="ins-gcount" title="${info.count} layer${info.count === 1 ? "" : "s"}">${esc(fmtParams(info.params))}</span>` +
     `<span class="muted-sm">–</span>` +
     `<span class="muted-sm">–</span>` +
     `<span class="patch-badges">${badges.join("") || '<span class="muted-sm">–</span>'}</span>` +

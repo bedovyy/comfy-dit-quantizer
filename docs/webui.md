@@ -5,16 +5,16 @@ The WebUI is a dependency-free local HTTP/SSE frontend over `main.py` (`quantize
 ## Launching
 
 ```bash
-python main.py webui --port 8765 --comfyui /path/to/ComfyUI
+python main.py webui --port 8239 --comfyui /path/to/ComfyUI
 # Alias: `python main.py server ...`
 ```
 
-Open `http://127.0.0.1:8765` in your browser. If `--comfyui` is omitted, `COMFYUI_PATH` is used automatically. Without a ComfyUI path, the UI runs in **RTN-only mode** (calibration and Compare are disabled).
+Open `http://127.0.0.1:8239` in your browser. If `--comfyui` is omitted, `COMFYUI_PATH` is used automatically. Without a ComfyUI path, the UI runs in **RTN-only mode** (calibration and Compare are disabled).
 
 | Option | Default | Description |
 |---|---|---|
 | `--host` | `127.0.0.1` | Bind address |
-| `--port` | `8765` | HTTP port |
+| `--port` | `8239` | HTTP port |
 | `--comfyui DIR` | `$COMFYUI_PATH` | ComfyUI checkout root (overrides `COMFYUI_PATH` if both are set) |
 | `--models-dir DIR` | auto from ComfyUI | Root folder for diffusion checkpoints (falls back to `./models`) |
 | `--user-dir DIR` | `$DITQUANT_USER_DIR` or `<repo>/user` | User-owned `configs/`, `prompts/`, and `samples/` (Git-ignored; WebUI saves here) |

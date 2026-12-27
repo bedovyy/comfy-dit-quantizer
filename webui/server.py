@@ -980,7 +980,7 @@ def main(argv: list[str] | None = None) -> int:
     global CFG, MODEL_DIRS, CLIP_DIRS
     ap = argparse.ArgumentParser(description="Local WebUI for the comfy-dit-quantizer CLI")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default localhost)")
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=8239)
     ap.add_argument(
         "--comfyui",
         type=Path,
