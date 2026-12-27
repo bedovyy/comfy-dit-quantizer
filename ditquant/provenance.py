@@ -183,6 +183,11 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                     "vae": _file((cal.get("vae") or {}).get("path")),
                     "steps": cal.get("steps"),
                     "resolution": cal.get("resolution"),
+                    **(
+                        {"aspect_ratios": cal.get("aspect_ratios")}
+                        if cal.get("aspect_ratios") not in (None, ["1:1"])
+                        else {}
+                    ),
                     "cfg": cal.get("cfg"),
                     "sampler": cal.get("sampler"),
                     "scheduler": cal.get("scheduler"),

@@ -126,8 +126,22 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         if hdir.is_dir() and any(hdir.glob(f"{src_sha}-*-awq.safetensors")):
             awq_cached = True
 
+    from ditquant.safetensors_meta import (
+        effective_resolution_stats,
+        parse_aspect_ratios_arg,
+        parse_resolutions_arg,
+    )
+
     steps = int(flags.get("calib_steps") or eff_cal.get("steps") or 30)
-    res = int(flags.get("calib_resolution") or eff_cal.get("resolution") or 1024)
+    raw_res = flags.get("calib_resolution") or eff_cal.get("resolution") or 1024
+    raw_ratios = flags.get("calib_ratios") or eff_cal.get("aspect_ratios")
+    try:
+        res_val = parse_resolutions_arg(raw_res) if isinstance(raw_res, str) else raw_res
+        rat_val = parse_aspect_ratios_arg(raw_ratios) if isinstance(raw_ratios, str) else raw_ratios
+        _max_res, res, res_buckets = effective_resolution_stats(res_val, rat_val)
+    except ValueError:
+        res = 1024
+        res_buckets = [(1024, 1024)]
     cfg_val = float(eff_cal.get("cfg") if eff_cal.get("cfg") is not None else 5.0)
     n_prompts = int(payload.get("prompt_count") or info.get("prompt_count") or 64)
     per_block_raw = flags.get("per_block") or eff_cal.get("per_block")
@@ -159,6 +173,7 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         steps=steps,
         cfg_val=cfg_val,
         resolution=res,
+        resolution_buckets=res_buckets,
         hessian_cached=hess_cached,
         awq_cached=awq_cached,
         in_amax_cached=hess_cached,

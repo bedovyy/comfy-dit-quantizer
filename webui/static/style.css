@@ -17,7 +17,7 @@
   --accent: #4c9aff;
   --accent-strong: #2684ff;
   --accent-soft: rgba(76, 154, 255, 0.14);
-  --ok: #34d399;
+  --ok: #39c5bb;
   --ok-soft: rgba(52, 211, 153, 0.13);
   --warn: #f59e0b;
   --warn-soft: rgba(245, 158, 11, 0.14);
@@ -1046,6 +1046,41 @@ button.active-toggle { background: var(--accent-soft); border-color: var(--accen
   margin: 2px 0;
   font: 11px/1.4 var(--mono);
   color: var(--text);
+}
+.ratio-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.ratio-lbl {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.ratio-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ratio-chip {
+  padding: 2px 7px;
+  font: 11px var(--mono);
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--input);
+  color: var(--muted);
+  cursor: pointer;
+}
+.ratio-chip.active {
+  border-color: var(--cyan);
+  background: var(--cyan-soft);
+  color: var(--cyan);
+  font-weight: 600;
+}
+.ratio-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 .sample-card-head { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
 .sample-card-head input { max-width: 170px; font-weight: 600; }

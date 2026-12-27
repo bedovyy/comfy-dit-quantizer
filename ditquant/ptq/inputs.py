@@ -89,10 +89,15 @@ def sampling(cal: dict) -> dict:
     apart and the bundle key cannot name settings a run did not use.
     """
     from ..config import CALIBRATION_DEFAULTS as D
+    from ..safetensors_meta import normalize_aspect_ratios, normalize_resolutions
 
+    res_list = normalize_resolutions(cal.get("resolution", D["resolution"]))
+    res_val: int | list[int] = res_list[0] if len(res_list) == 1 else res_list
+    ratios = normalize_aspect_ratios(cal.get("aspect_ratios", D["aspect_ratios"]))
     return {
         "steps": int(cal.get("steps", D["steps"])),
-        "resolution": int(cal.get("resolution", D["resolution"])),
+        "resolution": res_val,
+        "aspect_ratios": ratios,
         "cfg": float(cal.get("cfg", D["cfg"])),
         "sampler": str(cal.get("sampler", D["sampler"])),
         "scheduler": str(cal.get("scheduler", D["scheduler"])),

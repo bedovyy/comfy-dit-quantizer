@@ -281,7 +281,12 @@ function renderHessianList() {
     if (f.n_prompts) parts.push(`${f.n_prompts}p`);
     if (f.steps) parts.push(`${f.steps}s`);
     if (f.cfg !== null && f.cfg !== undefined) parts.push(`cfg ${f.cfg}`);
-    if (f.resolution) parts.push(`${f.resolution}px`);
+    if (f.resolution) {
+      const rStr = Array.isArray(f.resolution) ? f.resolution.join(",") : String(f.resolution);
+      const rats = Array.isArray(f.aspect_ratios) && f.aspect_ratios.length && !(f.aspect_ratios.length === 1 && f.aspect_ratios[0] === "1:1")
+        ? ` (${f.aspect_ratios.join(",")})` : "";
+      parts.push(`${rStr}px${rats}`);
+    }
     if (f.dtype) parts.push(f.dtype);
     if (f.layers) parts.push(`${f.layers}L`);
     if (f.mtime) parts.push(f.mtime);

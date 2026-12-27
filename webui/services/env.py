@@ -23,6 +23,7 @@ _FALLBACK_CAL_DEFAULTS: dict[str, Any] = {
     "cfg": 5.0,
     "steps": 30,
     "resolution": 1024,
+    "aspect_ratios": ["1:1"],
     "sampler": "euler",
     "scheduler": "simple",
     "negative": "worst quality, blurry, jittery, artifacts, distorted",
@@ -461,7 +462,8 @@ def read_model_hints(cfg: BridgeConfig, model_values: list[str]) -> dict[str, An
                 pass
         if cal.get("resolution") is not None:
             try:
-                res = int(cal["resolution"])
+                raw_r = cal["resolution"]
+                res = int(raw_r[0]) if isinstance(raw_r, list) and raw_r else int(raw_r)
                 sampling["width"] = res
                 sampling["height"] = res
             except (TypeError, ValueError):
@@ -520,6 +522,7 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
         "calibrated_algorithms": [a for a in algos if a != "rtn"],
         "sequential_only_algorithms": ["gptaq"] if "gptaq" in algos else [],
         "calibration_modes": list(lits.get("CALIBRATION_MODES") or ("global", "sequential")),
+        "aspect_ratio_presets": ["1:1", "2:3", "3:2", "4:3", "3:4", "16:9", "9:16"],
         "compute_dtypes": list(lits.get("COMPUTE_DTYPES") or ("auto", "fp32", "bf16")),
         "hessian_dtypes": ["fp16", "fp32"],
         "metrics_modes": ["summary", "layer", "off"],

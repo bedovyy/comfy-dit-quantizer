@@ -651,14 +651,30 @@ def run_sequential(
                 log(f"  dropped: {len(dropped)} tensor(s)", quiet)
             order = sorted(groups)
             total = sum(len(g) for g in groups.values())
+            from .safetensors_meta import (
+                bucket_counts,
+                bucket_for_prompt,
+                format_resolution_display,
+                resolution_buckets,
+            )
+
+            buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
+            res_disp = format_resolution_display(
+                sampling["resolution"], sampling.get("aspect_ratios")
+            )
             log(
                 f"sequential: {total} layers in {len(order)} groups, "
                 f"{per_block} prompt(s) x {sampling['steps']} step(s) at "
-                f"{sampling['resolution']}px each, cfg {sampling['cfg']}, "
+                f"{res_disp} each, cfg {sampling['cfg']}, "
                 f"seed {sampling['seed']}, "
                 f"{sampling['sampler']}/{sampling['scheduler']}",
                 quiet,
             )
+            if len(buckets) > 1 or (len(buckets) == 1 and buckets[0][0] != buckets[0][1]):
+                b_sum = ", ".join(
+                    f"{w}x{h} ({c})" for (w, h), c in bucket_counts(buckets, len(prompts))
+                )
+                log(f"  buckets ({len(buckets)}): {b_sum}", quiet)
 
             # DynamicVRAM works safely for standard checkpoints (BF16/FP16/FP32) via
             # `install_quantized_weight`, which replaces `module.weight` instead of
@@ -706,10 +722,9 @@ def run_sequential(
                 def sample_block(gi: int) -> None:
                     start = (gi * per_block) % len(prompts)
                     for n in range(per_block):
-                        latent = inputs.empty_latent(model, sampling["resolution"])
-                        positive = (
-                            positives[(start + n) % len(prompts)] if positives is not None else None
-                        )
+                        pidx = (start + n) % len(prompts)
+                        latent = inputs.empty_latent(model, bucket_for_prompt(buckets, pidx))
+                        positive = positives[pidx] if positives is not None else None
                         bars.begin()
                         inputs.sample(
                             model,
@@ -1504,9 +1519,14 @@ def run_sequential(
                             and estimate.model_bytes
                             and estimate.model_bytes * 1.08 > hw_now.vram_total * 0.90
                         )
+                        from .safetensors_meta import effective_resolution_stats
+
+                        _, mean_res, _ = effective_resolution_stats(
+                            cal.get("resolution", 1024), cal.get("aspect_ratios")
+                        )
                         record_forward_step(
                             model_bytes=estimate.model_bytes,
-                            resolution=int(cal.get("resolution", 1024)),
+                            resolution=mean_res,
                             sec_per_step=seq_elapsed / (eff_pb * steps_v * cfg_m * mult),
                             source_sha=provenance.file_sha16(src),
                             offload=off,

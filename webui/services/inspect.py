@@ -216,18 +216,30 @@ def _hessian_settings_parts(
     arch: str,
     clip_rec: dict | None,
     steps: int,
-    resolution: int,
+    resolution: int | list[int] | str,
     cfg_val: float,
     seed: int,
     sampler: str,
     scheduler: str,
     negative: str,
     compute_dtype: str,
+    aspect_ratios: list[str] | str | None = None,
 ) -> list[str]:
     from ditquant.safetensors_meta import hessian_settings_parts
 
     return hessian_settings_parts(
-        source_sha, arch, clip_rec, steps, resolution, cfg_val, seed, sampler, scheduler, negative, compute_dtype
+        source_sha,
+        arch,
+        clip_rec,
+        steps,
+        resolution,
+        cfg_val,
+        seed,
+        sampler,
+        scheduler,
+        negative,
+        compute_dtype,
+        aspect_ratios=aspect_ratios,
     )
 
 
@@ -734,8 +746,26 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
             "closest": None,
         }
 
+    from ditquant.safetensors_meta import (
+        canonical_resolution_key,
+        format_resolution_display,
+        parse_aspect_ratios_arg,
+        parse_resolutions_arg,
+    )
+
     steps = int(flags.get("calib_steps") or eff_cal.get("steps") or 30)
-    resolution = int(flags.get("calib_resolution") or eff_cal.get("resolution") or 1024)
+    raw_res = flags.get("calib_resolution") or eff_cal.get("resolution") or 1024
+    raw_ratios = flags.get("calib_ratios") or eff_cal.get("aspect_ratios")
+    try:
+        resolution = parse_resolutions_arg(raw_res) if isinstance(raw_res, str) else raw_res
+        aspect_ratios = parse_aspect_ratios_arg(raw_ratios) if isinstance(raw_ratios, str) else raw_ratios
+        want_res_key = canonical_resolution_key(resolution, aspect_ratios)
+        want_res_disp = format_resolution_display(resolution, aspect_ratios)
+    except ValueError:
+        resolution = 1024
+        aspect_ratios = None
+        want_res_key = "1024"
+        want_res_disp = "1024px"
     cfg_val = float(eff_cal.get("cfg") if eff_cal.get("cfg") is not None else 5.0)
     seed = int(eff_cal.get("seed") if eff_cal.get("seed") is not None else 39)
     sampler = str(eff_cal.get("sampler") or "euler")
@@ -744,7 +774,18 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     compute_dtype = str(flags.get("compute_dtype") or eff_cal.get("compute_dtype") or "auto")
 
     parts = hessian_settings_parts(
-        source_sha, arch, clip_rec, steps, resolution, cfg_val, seed, sampler, scheduler, negative, compute_dtype
+        source_sha,
+        arch,
+        clip_rec,
+        steps,
+        resolution,
+        cfg_val,
+        seed,
+        sampler,
+        scheduler,
+        negative,
+        compute_dtype,
+        aspect_ratios=aspect_ratios,
     )
     settings_key = hessian_settings_key(parts)
     exact_key = hessian_exact_key(parts, prompts_hash)
@@ -816,8 +857,15 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
                 diffs.append(f"steps: cache {m['steps']} vs {steps}")
             if m.get("cfg") is not None and float(m["cfg"]) != cfg_val:
                 diffs.append(f"cfg: cache {m['cfg']} vs {cfg_val}")
-            if m.get("resolution") is not None and int(m["resolution"]) != resolution:
-                diffs.append(f"res: cache {m['resolution']} vs {resolution}")
+            if m.get("resolution") is not None:
+                try:
+                    cache_rk = canonical_resolution_key(m.get("resolution"), m.get("aspect_ratios"))
+                    cache_rd = format_resolution_display(m.get("resolution"), m.get("aspect_ratios"))
+                except ValueError:
+                    cache_rk = str(m.get("resolution"))
+                    cache_rd = f"{m.get('resolution')}px"
+                if cache_rk != want_res_key:
+                    diffs.append(f"res: cache {cache_rd} vs {want_res_disp}")
             if m.get("sampler") and str(m["sampler"]) != sampler:
                 diffs.append(f"sampler: cache {m['sampler']} vs {sampler}")
             if m.get("scheduler") and str(m["scheduler"]) != scheduler:
@@ -896,6 +944,7 @@ def list_hessian_bundles(cfg: BridgeConfig) -> dict[str, Any]:
                 "steps": m.get("steps"),
                 "cfg": m.get("cfg"),
                 "resolution": m.get("resolution"),
+                "aspect_ratios": m.get("aspect_ratios"),
                 "sampler": str(m.get("sampler") or ""),
                 "dtype": str(m.get("dtype") or ""),
                 "layers": len(layers) if layers else None,

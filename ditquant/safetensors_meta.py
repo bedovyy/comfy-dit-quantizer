@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import struct
@@ -309,28 +310,232 @@ def arch_hash16(
     return hashlib.sha256(f"{rules_version}\n{shapes_signature16(base_shapes)}".encode()).hexdigest()[:16]
 
 
+DEFAULT_ASPECT_RATIO = "1:1"
+STANDARD_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "4:3", "3:4", "16:9", "9:16")
+_RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$")
+
+
+def _fmt_ratio_num(v: float) -> str:
+    return str(int(v)) if v == int(v) else f"{v:g}"
+
+
+def normalize_resolutions(value: Any) -> list[int]:
+    """Normalize `calibration.resolution` (int >= 16 or list of ints >= 16) to a deduplicated list."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < 16:
+            raise ValueError(f"calibration.resolution: expected an integer >= 16, got {value!r}")
+        return [int(value)]
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise ValueError("calibration.resolution: expected a non-empty list of integers >= 16")
+        out: list[int] = []
+        seen: set[int] = set()
+        for item in value:
+            if not isinstance(item, int) or isinstance(item, bool) or item < 16:
+                raise ValueError(
+                    f"calibration.resolution: expected integers >= 16, got {item!r} in {value!r}"
+                )
+            v = int(item)
+            if v not in seen:
+                seen.add(v)
+                out.append(v)
+        return out
+    raise ValueError(
+        f"calibration.resolution: expected an integer >= 16 or list of integers, got {value!r}"
+    )
+
+
+def parse_resolutions_arg(text: str) -> int | list[int]:
+    """Parse CLI/UI resolution text (`'1024'` or `'1024,1536'`) into int or list[int]."""
+    parts = [p.strip() for p in str(text or "").split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"calibration.resolution: expected an integer >= 16, got {text!r}")
+    vals: list[int] = []
+    for p in parts:
+        try:
+            v = int(p)
+        except ValueError as exc:
+            raise ValueError(
+                f"calibration.resolution: expected integer(s) >= 16, got {text!r}"
+            ) from exc
+        vals.append(v)
+    norm = normalize_resolutions(vals)
+    return norm[0] if len(norm) == 1 else norm
+
+
+def normalize_aspect_ratios(value: Any) -> list[str]:
+    """Normalize `calibration.aspect_ratios` (None, string, or list of 'W:H') to canonical strings."""
+    if value is None:
+        return [DEFAULT_ASPECT_RATIO]
+    items: list[Any]
+    if isinstance(value, str):
+        items = [p.strip() for p in value.split(",") if p.strip()]
+        if not items:
+            return [DEFAULT_ASPECT_RATIO]
+    elif isinstance(value, (list, tuple)):
+        if not value:
+            return [DEFAULT_ASPECT_RATIO]
+        items = list(value)
+    else:
+        raise ValueError(
+            f"calibration.aspect_ratios: expected a list of 'W:H' strings (e.g. ['1:1', '2:3']), got {value!r}"
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        if not isinstance(raw, str):
+            raise ValueError(
+                f"calibration.aspect_ratios: expected 'W:H' string, got {raw!r}"
+            )
+        m = _RATIO_RE.match(raw)
+        if not m:
+            raise ValueError(
+                f"calibration.aspect_ratios: invalid ratio {raw!r} (expected 'W:H' like '1:1', '2:3', '3:2')"
+            )
+        a, b = float(m.group(1)), float(m.group(2))
+        if not (math.isfinite(a) and math.isfinite(b) and a > 0.0 and b > 0.0):
+            raise ValueError(f"calibration.aspect_ratios: ratio values must be > 0, got {raw!r}")
+        canon = DEFAULT_ASPECT_RATIO if a == b else f"{_fmt_ratio_num(a)}:{_fmt_ratio_num(b)}"
+        if canon not in seen:
+            seen.add(canon)
+            out.append(canon)
+    return out or [DEFAULT_ASPECT_RATIO]
+
+
+def parse_aspect_ratios_arg(text: str) -> list[str]:
+    """Parse CLI/UI aspect ratio text (`'1:1,2:3,3:2'`) into canonical list[str]."""
+    return normalize_aspect_ratios(str(text or ""))
+
+
+def resolution_buckets(
+    resolution: Any,
+    aspect_ratios: Any = None,
+) -> list[tuple[int, int]]:
+    """Expand `(resolution, aspect_ratios)` into deduplicated `(width, height)` pixel buckets.
+
+    Square `1:1` preserves exact `(R, R)`. Non-square ratios preserve area `R^2`
+    rounded to 64px alignment (16px for synthetic resolutions < 128).
+    """
+    res_list = normalize_resolutions(resolution)
+    rat_list = normalize_aspect_ratios(aspect_ratios)
+    buckets: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for r in res_list:
+        step = 64 if r >= 128 else 16
+        for ratio in rat_list:
+            m = _RATIO_RE.match(ratio)
+            assert m is not None
+            a, b = float(m.group(1)), float(m.group(2))
+            if a == b:
+                wh = (r, r)
+            else:
+                scale = math.sqrt(a / b)
+                w = max(step, int(round((r * scale) / step)) * step)
+                h = max(step, int(round((r / scale) / step)) * step)
+                wh = (w, h)
+            if wh not in seen:
+                seen.add(wh)
+                buckets.append(wh)
+    return buckets
+
+
+def bucket_for_prompt(buckets: list[tuple[int, int]], index: int) -> tuple[int, int]:
+    """Deterministic prefix-invariant bucket assignment for prompt `index`.
+
+    Uses rotated round-robin `(index + index // B) % B` so every prefix
+    (8 / 16 / 32 / 64) is evenly balanced across buckets, cumulative cache
+    extensions preserve earlier prompt sizes, and 8-category prompt presets
+    never lock onto a subset of buckets.
+    """
+    b = len(buckets)
+    if b <= 1:
+        return buckets[0]
+    return buckets[(index + (index // b)) % b]
+
+
+def bucket_counts(
+    buckets: list[tuple[int, int]],
+    n_prompts: int,
+    *,
+    indices: list[int] | None = None,
+) -> list[tuple[tuple[int, int], int]]:
+    """Count how many prompts land in each `(w, h)` bucket (preserving bucket order)."""
+    counts: dict[tuple[int, int], int] = {wh: 0 for wh in buckets}
+    idxs = indices if indices is not None else list(range(max(0, int(n_prompts))))
+    for idx in idxs:
+        wh = bucket_for_prompt(buckets, idx)
+        counts[wh] = counts.get(wh, 0) + 1
+    return [(wh, counts[wh]) for wh in buckets if counts[wh] > 0]
+
+
+def canonical_resolution_key(resolution: Any, aspect_ratios: Any = None) -> str:
+    """Stable cache-key token for `(resolution, aspect_ratios)`.
+
+    Single square resolution (`1024`, `['1:1']`) returns `'1024'` for 100%
+    backward compatibility with existing Hessian / AWQ / input_amax caches.
+    """
+    res_list = normalize_resolutions(resolution)
+    rat_list = normalize_aspect_ratios(aspect_ratios)
+    if len(res_list) == 1 and rat_list == [DEFAULT_ASPECT_RATIO]:
+        return str(res_list[0])
+    res_s = ",".join(str(r) for r in res_list)
+    rat_s = ",".join(rat_list)
+    return f"{res_s}@{rat_s}"
+
+
+def format_resolution_display(resolution: Any, aspect_ratios: Any = None) -> str:
+    """Human-readable summary string for logs and UI."""
+    res_list = normalize_resolutions(resolution)
+    rat_list = normalize_aspect_ratios(aspect_ratios)
+    res_s = ",".join(str(r) for r in res_list)
+    if rat_list == [DEFAULT_ASPECT_RATIO]:
+        return f"{res_s}px"
+    return f"{res_s}px ({', '.join(rat_list)})"
+
+
+def effective_resolution_stats(
+    resolution: Any,
+    aspect_ratios: Any = None,
+) -> tuple[int, int, list[tuple[int, int]]]:
+    """Return `(max_eff_res, mean_eff_res, buckets)` for memory and timing estimators."""
+    buckets = resolution_buckets(resolution, aspect_ratios)
+    areas = [w * h for w, h in buckets]
+    max_eff = max(16, int(round(math.sqrt(max(areas)))))
+    mean_eff = max(16, int(round(math.sqrt(sum(areas) / len(areas)))))
+    return max_eff, mean_eff, buckets
+
+
 def hessian_settings_parts(
     source_sha: str,
     arch: str,
     clip_rec: dict[str, Any] | None,
     steps: int,
-    resolution: int,
+    resolution: int | list[int] | str,
     cfg_val: float,
     seed: int,
     sampler: str,
     scheduler: str,
     negative: str,
     compute_dtype: str = "auto",
+    aspect_ratios: list[str] | str | None = None,
 ) -> list[str]:
     """Canonical prompt-free Hessian settings tuple shared by core PTQ and WebUI."""
     clip = clip_rec or {}
+    res_key = (
+        resolution
+        if isinstance(resolution, str) and "@" in resolution
+        else canonical_resolution_key(
+            parse_resolutions_arg(resolution) if isinstance(resolution, str) else resolution,
+            aspect_ratios,
+        )
+    )
     parts = [
         str(source_sha),
         str(arch),
         str(clip.get("sha256_16") or clip.get("name") or "-"),
         str(clip.get("type") or "-"),
         str(int(steps)),
-        str(int(resolution)),
+        res_key,
         str(float(cfg_val)),
         str(int(seed)),
         str(sampler),
@@ -354,13 +559,14 @@ def hessian_settings_parts_from_dict(record: dict[str, Any]) -> list[str]:
         record["arch"],
         clip if isinstance(clip, dict) else None,
         int(record["steps"]),
-        int(record["resolution"]),
+        record["resolution"],
         float(record["cfg"]),
         int(record["seed"]),
         str(record["sampler"]),
         str(record["scheduler"]),
         str(record.get("negative", "") or ""),
         str(record.get("compute_dtype") or "auto"),
+        aspect_ratios=record.get("aspect_ratios"),
     )
 
 

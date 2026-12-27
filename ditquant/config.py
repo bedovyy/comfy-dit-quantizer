@@ -47,6 +47,7 @@ CALIBRATION_KEYS = {
     "cfg",
     "steps",
     "resolution",
+    "aspect_ratios",
     "sampler",
     "scheduler",
     "negative",
@@ -114,6 +115,7 @@ CALIBRATION_DEFAULTS = {
     "cfg": 5.0,
     "steps": 30,
     "resolution": 1024,
+    "aspect_ratios": ["1:1"],
     "sampler": "euler",
     "scheduler": "simple",
     "negative": "worst quality, blurry, jittery, artifacts, distorted",
@@ -314,11 +316,18 @@ def _check_calibration(cal) -> None:
     steps = cal.get("steps", CALIBRATION_DEFAULTS["steps"])
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
         raise ConfigError(f"calibration.steps: expected an integer >= 1, got {steps!r}")
+    from .safetensors_meta import normalize_aspect_ratios, normalize_resolutions
+
     resolution = cal.get("resolution", CALIBRATION_DEFAULTS["resolution"])
-    if not isinstance(resolution, int) or isinstance(resolution, bool) or resolution < 16:
-        raise ConfigError(
-            f"calibration.resolution: expected an integer >= 16, got {resolution!r}"
-        )
+    try:
+        normalize_resolutions(resolution)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+    aspect_ratios = cal.get("aspect_ratios", CALIBRATION_DEFAULTS["aspect_ratios"])
+    try:
+        normalize_aspect_ratios(aspect_ratios)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
     guidance = cal.get("cfg", CALIBRATION_DEFAULTS["cfg"])
     if isinstance(guidance, bool) or not isinstance(guidance, (int, float)) or guidance < 0:
         raise ConfigError(f"calibration.cfg: expected a number >= 0, got {guidance!r}")

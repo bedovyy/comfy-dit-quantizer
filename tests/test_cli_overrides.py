@@ -2,6 +2,7 @@
 import pytest
 
 from ditquant import cli
+from ditquant.config import ConfigError
 
 
 def _load(tmp_path, *extra):
@@ -45,6 +46,15 @@ def test_flags_override_the_preset(tmp_path):
     assert cfg_g.calibration["ptq"]["actorder"] == "group"
     cfg_no = _load(tmp_path, "--no-actorder")
     assert cfg_no.calibration["ptq"]["actorder"] is False
+
+    cfg_multi = _load(tmp_path, "--calib-resolution", "1024,1536", "--calib-ratios", "1:1,2:3,3:2")
+    assert cfg_multi.calibration["resolution"] == [1024, 1536]
+    assert cfg_multi.calibration["aspect_ratios"] == ["1:1", "2:3", "3:2"]
+
+    with pytest.raises(ConfigError, match="resolution"):
+        _load(tmp_path, "--calib-resolution", "1024,abc")
+    with pytest.raises(ConfigError, match="aspect_ratios"):
+        _load(tmp_path, "--calib-ratios", "notaratio")
 
 
 def test_flags_extend_the_preset_without_erasing_it(tmp_path):

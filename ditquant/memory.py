@@ -485,7 +485,12 @@ def estimate_memory(
         dynamic = bool(hooksmod._dynamic_vram())
     except Exception:
         dynamic = False
-    resolution = int(cal.get("resolution", 1024))
+    from .safetensors_meta import effective_resolution_stats, format_resolution_display
+
+    raw_res = cal.get("resolution", 1024)
+    raw_ratios = cal.get("aspect_ratios")
+    resolution, mean_res, _buckets = effective_resolution_stats(raw_res, raw_ratios)
+    res_disp = format_resolution_display(raw_res, raw_ratios)
     margin = _activation_margin(resolution)
     base_layers = {
         layer: shape
@@ -545,7 +550,7 @@ def estimate_memory(
         notes.append(
             "weights assumed resident in VRAM (DynamicVRAM is not active before ComfyUI loads)"
         )
-    notes.append(f"activation margin {margin / GIB:.1f} GiB at {resolution} px")
+    notes.append(f"activation margin {margin / GIB:.1f} GiB at {res_disp}")
 
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     has_fp32_cal = any(layers[layer][1] == "F32" for layer in calibrated)
@@ -616,7 +621,7 @@ def estimate_memory(
                     per_block = None
             if per_block:
                 steps = int(cal.get("steps", 30))
-                tokens = max(1, (resolution // 16) ** 2)
+                tokens = max(1, (mean_res // 16) ** 2)
                 # NativeCapture keeps native dtype (2 B for BF16/FP16, 4 B for FP32).
                 elem_bytes = 4 if has_fp32_cal else 2
                 cap_est = int(per_block) * steps * tokens * elem_bytes * max(group_k.values(), default=0)
@@ -884,6 +889,11 @@ def estimate_time(
             cfg, srcs[0], eff_hdir, awq_targets, in_targets
         )
 
+    from .safetensors_meta import effective_resolution_stats
+
+    _max_res, mean_res, res_buckets = effective_resolution_stats(
+        cal.get("resolution", 1024), cal.get("aspect_ratios")
+    )
     eff_pb = per_block if per_block is not None else cal.get("per_block")
     gptaq_overflow = False
     if eff_mode == "sequential" and eff_algo == "gptaq" and calibrated_layers:
@@ -893,8 +903,7 @@ def estimate_time(
             group_k[gk] = group_k.get(gk, 0) + shape[-1]
         pb_val = int(eff_pb) if eff_pb else n_prompts
         steps_v = int(cal.get("steps", 30))
-        res_v = int(cal.get("resolution", 1024))
-        tokens = max(1, (res_v // 16) ** 2)
+        tokens = max(1, (mean_res // 16) ** 2)
         elem_b = 4 if hstats["has_fp32"] else 2
         cap_est = pb_val * steps_v * tokens * elem_b * max(group_k.values(), default=0)
         gptaq_overflow = cap_est > int(float(cal.get("max_ram_gb", 8)) * GIB)
@@ -921,7 +930,8 @@ def estimate_time(
         per_block=int(eff_pb) if eff_pb else None,
         steps=int(cal.get("steps", 30)),
         cfg_val=float(cal.get("cfg", 5.0)),
-        resolution=int(cal.get("resolution", 1024)),
+        resolution=mean_res,
+        resolution_buckets=res_buckets,
         clip_bytes=_clip_bytes(cfg),
         hessian_cached=cached,
         awq_cached=awq_cached,

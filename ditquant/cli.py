@@ -132,8 +132,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="ComfyUI CLIP type for calibration, e.g. qwen_image, flux2 (overrides calibration.clip.type)")
     p.add_argument("--calib-steps", type=int, metavar="N",
                    help="calibration sampling steps")
-    p.add_argument("--calib-resolution", type=int, metavar="N",
-                   help="calibration resolution in px")
+    p.add_argument("--calib-resolution", type=str, metavar="N[,N...]",
+                   help="calibration resolution(s) in px, e.g. 1024 or 1024,1536")
+    p.add_argument("--calib-ratios", type=str, metavar="W:H[,W:H...]",
+                   help="calibration aspect ratios, e.g. 1:1,2:3,3:2 (default: 1:1)")
     p.add_argument("--comfyui", metavar="DIR",
                    help="ComfyUI checkout for this run (default: $COMFYUI_PATH)")
     p.add_argument(
@@ -181,7 +183,21 @@ def _calibration_overrides(cfg, args):
     if args.calib_steps is not None:
         cal["steps"] = args.calib_steps
     if args.calib_resolution is not None:
-        cal["resolution"] = args.calib_resolution
+        from .config import ConfigError
+        from .safetensors_meta import parse_resolutions_arg
+
+        try:
+            cal["resolution"] = parse_resolutions_arg(args.calib_resolution)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+    if getattr(args, "calib_ratios", None) is not None:
+        from .config import ConfigError
+        from .safetensors_meta import parse_aspect_ratios_arg
+
+        try:
+            cal["aspect_ratios"] = parse_aspect_ratios_arg(args.calib_ratios)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
     if args.prompts:
         cal["prompts"] = args.prompts
     if args.clip or args.clip_type:

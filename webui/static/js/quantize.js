@@ -197,6 +197,157 @@ function scheduleInspect() {
   );
 }
 
+const DEFAULT_RATIO_PRESETS = ["1:1", "2:3", "3:2", "4:3", "3:4", "16:9", "9:16"];
+
+function parseResolutionInput(raw) {
+  if (Array.isArray(raw)) {
+    const out = [];
+    for (const x of raw) {
+      const n = Number(x);
+      if (!Number.isInteger(n) || n < 16) return null;
+      if (!out.includes(n)) out.push(n);
+    }
+    return out.length ? out : null;
+  }
+  const s = String(raw ?? "").trim();
+  if (!s) return [1024];
+  const parts = s.split(",").map((p) => p.trim()).filter(Boolean);
+  if (!parts.length) return [1024];
+  const out = [];
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    const n = Number.parseInt(p, 10);
+    if (n < 16) return null;
+    if (!out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+function normalizeRatiosClient(raw) {
+  const arr = Array.isArray(raw) ? raw : (typeof raw === "string" ? raw.split(",") : []);
+  const out = [];
+  for (const item of arr) {
+    const t = String(item || "").trim();
+    const m = /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/.exec(t);
+    if (!m) continue;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (!(a > 0 && b > 0)) continue;
+    const canon = a === b ? "1:1" : `${Number.isInteger(a) ? a : a}:${Number.isInteger(b) ? b : b}`;
+    if (!out.includes(canon)) out.push(canon);
+  }
+  return out.length ? out : ["1:1"];
+}
+
+function computeClientBuckets(resList, ratios) {
+  const buckets = [];
+  const seen = new Set();
+  for (const r of resList) {
+    const step = r >= 128 ? 64 : 16;
+    for (const ratio of ratios) {
+      const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(ratio);
+      if (!m) continue;
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      let w = r;
+      let h = r;
+      if (a !== b) {
+        const sc = Math.sqrt(a / b);
+        w = Math.max(step, Math.round((r * sc) / step) * step);
+        h = Math.max(step, Math.round((r / sc) / step) * step);
+      }
+      const key = `${w}x${h}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        buckets.push([w, h]);
+      }
+    }
+  }
+  return buckets.length ? buckets : [[1024, 1024]];
+}
+
+function formatResSummary(resVal, ratiosVal) {
+  const resList = parseResolutionInput(resVal) || [1024];
+  const ratios = normalizeRatiosClient(ratiosVal);
+  const rStr = resList.join(",");
+  if (ratios.length === 1 && ratios[0] === "1:1") return `${rStr}px`;
+  return `${rStr}px (${ratios.join(", ")})`;
+}
+
+function renderRatioChipsAndPreview(s) {
+  const box = $("cfgRatioChips");
+  const prev = $("cfgBucketPreview");
+  if (!box) return;
+  const auto = $("calibAuto") ? $("calibAuto").checked : true;
+  const presets = (state.schema && state.schema.aspect_ratio_presets) || DEFAULT_RATIO_PRESETS;
+  const active = normalizeRatiosClient(s.effCal && s.effCal.aspect_ratios);
+  const allRatios = [...presets];
+  for (const r of active) {
+    if (!allRatios.includes(r)) allRatios.push(r);
+  }
+  box.innerHTML = allRatios.map((r) => {
+    const on = active.includes(r);
+    return `<button type="button" class="ratio-chip${on ? " active" : ""}" data-ratio="${esc(r)}"${auto ? " disabled" : ""}>${esc(r)}</button>`;
+  }).join("");
+  box.querySelectorAll(".ratio-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if ($("calibAuto").checked) return;
+      const r = btn.dataset.ratio;
+      const cur = normalizeRatiosClient(effectiveQuantizeState().effCal.aspect_ratios);
+      let next;
+      if (cur.includes(r)) {
+        if (cur.length <= 1) return; // keep at least one ratio active
+        next = cur.filter((x) => x !== r);
+      } else {
+        next = [...cur, r];
+      }
+      // Order standard presets first for clean YAML
+      next.sort((a, b) => {
+        const ia = allRatios.indexOf(a);
+        const ib = allRatios.indexOf(b);
+        return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+      });
+      if (!state.cfgObj) return;
+      if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") state.cfgObj.calibration = {};
+      if (next.length === 1 && next[0] === "1:1") delete state.cfgObj.calibration.aspect_ratios;
+      else state.cfgObj.calibration.aspect_ratios = next;
+      if (!Object.keys(state.cfgObj.calibration).length) delete state.cfgObj.calibration;
+      commitCfgGuiChange({ rerenderGui: false });
+      updatePromptCountDisplays();
+      renderRatioChipsAndPreview(effectiveQuantizeState());
+    });
+  });
+
+  if (prev) {
+    const resList = parseResolutionInput(s.effCal && s.effCal.resolution);
+    if (!resList) {
+      prev.textContent = "invalid resolution (enter int >= 16, e.g. 1024 or 1024, 1536)";
+      return;
+    }
+    const buckets = computeClientBuckets(resList, active);
+    if (buckets.length === 1 && buckets[0][0] === buckets[0][1]) {
+      prev.textContent = "";
+      return;
+    }
+    const nP = s.effPromptCount || 0;
+    if (nP > 0) {
+      const counts = new Map(buckets.map(([w, h]) => [`${w}x${h}`, 0]));
+      const b = buckets.length;
+      for (let i = 0; i < nP; i++) {
+        const [w, h] = buckets[(i + Math.floor(i / b)) % b];
+        const k = `${w}x${h}`;
+        counts.set(k, (counts.get(k) || 0) + 1);
+      }
+      const parts = buckets
+        .map(([w, h]) => `${w}×${h} (${counts.get(`${w}x${h}`) || 0})`)
+        .filter((x) => !x.endsWith("(0)"));
+      prev.textContent = `${buckets.length} buckets (${nP}p): ${parts.join(", ")}`;
+    } else {
+      prev.textContent = `${buckets.length} buckets: ${buckets.map(([w, h]) => `${w}×${h}`).join(", ")}`;
+    }
+  }
+}
+
 function updatePromptCountDisplays() {
   const s = effectiveQuantizeState();
   const pCount = (s.info && s.info.prompt_count) || (state.env && state.env.default_prompt_count);
@@ -214,7 +365,8 @@ function updatePromptCountDisplays() {
   const sumEl = $("cfgSamplingSummary");
   if (sumEl && s.effCal) {
     const pStr = pCount ? (maxP ? ` · ${pCount} prompts (max ${maxP})` : ` · ${pCount} prompts`) : "";
-    sumEl.textContent = `${s.effCal.steps} steps · ${s.effCal.resolution}px · cfg ${s.effCal.cfg}${pStr}`;
+    const resStr = formatResSummary(s.effCal.resolution, s.effCal.aspect_ratios);
+    sumEl.textContent = `${s.effCal.steps} steps · ${resStr} · cfg ${s.effCal.cfg}${pStr}`;
   }
 }
 
@@ -960,7 +1112,8 @@ export function renderConfigGui() {
     $("cfgAwqCalls").value = (s.effCal.awq && s.effCal.awq.max_calls) ?? "";
 
     $("cfgSteps").value = s.effCal.steps ?? "";
-    $("cfgRes").value = s.effCal.resolution ?? "";
+    const resRaw = s.effCal.resolution;
+    $("cfgRes").value = Array.isArray(resRaw) ? resRaw.join(", ") : (resRaw ?? "");
     $("cfgCfg").value = s.effCal.cfg ?? "";
     $("cfgSampler").value = s.effCal.sampler || "";
     $("cfgScheduler").value = s.effCal.scheduler || "";
@@ -969,6 +1122,7 @@ export function renderConfigGui() {
     $("cfgMaxRamGb").value = s.effCal.max_ram_gb ?? "";
     $("cfgNegative").value = s.effCal.negative ?? "";
     updatePromptCountDisplays();
+    renderRatioChipsAndPreview(s);
 
     for (const id of [
       "cfgCalMode", "cfgComputeDtype", "cfgHessianDir", "cfgHessianDtype", "cfgGroups",
@@ -1118,7 +1272,17 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       const optInt = (id) => { const v = $(id).value.trim(); return v ? parseInt(v, 10) : null; };
       const optFloat = (id) => { const v = $(id).value.trim(); return v ? parseFloat(v) : null; };
       setCal("steps", optInt("cfgSteps"), defs.steps ?? 30);
-      setCal("resolution", optInt("cfgRes"), defs.resolution ?? 1024);
+      const resStr = $("cfgRes").value.trim();
+      const resArr = resStr ? parseResolutionInput(resStr) : null;
+      if (!resStr) {
+        delete cal.resolution;
+      } else if (resArr) {
+        const resVal = resArr.length === 1 ? resArr[0] : resArr;
+        if (resVal === (defs.resolution ?? 1024)) delete cal.resolution;
+        else cal.resolution = resVal;
+      } else {
+        cal.resolution = resStr; // let schema inspection flag invalid value
+      }
       setCal("cfg", optFloat("cfgCfg"), defs.cfg ?? 5.0);
       setCal("sampler", $("cfgSampler").value.trim() || defs.sampler, defs.sampler || "euler");
       setCal("scheduler", $("cfgScheduler").value.trim() || defs.scheduler, defs.scheduler || "simple");
@@ -1130,6 +1294,7 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       if (negVal === negDef) delete cal.negative;
       else cal.negative = negVal;
       updatePromptCountDisplays();
+      renderRatioChipsAndPreview(effectiveQuantizeState());
     }
     if (!Object.keys(cal).length) delete raw.calibration;
   }

@@ -112,7 +112,8 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 | `cfg` | `5.0` | CFG scale; values `> 1` double step evaluations. Set `1.0` for distilled/turbo models. |
 | `negative` | built-in default | Unconditional prompt (ignored at `cfg: 1.0`). |
 | `steps` | `30` | Sampling steps during calibration. |
-| `resolution` | `1024` | Calibration resolution in pixels. |
+| `resolution` | `1024` | Calibration resolution in pixels: single integer (e.g. `1024`) or list (e.g. `[1024, 1536]`) paired with `aspect_ratios`. |
+| `aspect_ratios` | `["1:1"]` | Aspect ratio bucket list (`"W:H"`, e.g. `["1:1", "2:3", "3:2"]`). Combined with `resolution` into 64px-aligned area-preserving buckets distributed evenly across prompts. |
 | `sampler` | `euler` | ComfyUI sampler name. |
 | `scheduler` | `simple` | ComfyUI scheduler name. |
 | `seed` | `39` | Noise seed used per prompt (included in bundle key). |

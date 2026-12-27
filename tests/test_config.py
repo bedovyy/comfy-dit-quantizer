@@ -127,6 +127,77 @@ def test_calibration_booleans_are_checked():
     assert calibration_settings(cfg)["actorder"] == "group"
 
 
+def test_multi_resolution_and_aspect_ratios_validation_and_bucketing():
+    from ditquant.safetensors_meta import (
+        bucket_counts,
+        bucket_for_prompt,
+        canonical_resolution_key,
+        effective_resolution_stats,
+        hessian_settings_key,
+        hessian_settings_parts,
+        resolution_buckets,
+    )
+
+    # Valid single & multi-res configs
+    cfg_single = parse({"calibration": {"resolution": 1024}}, "t")
+    assert calibration_settings(cfg_single)["resolution"] == 1024
+    assert calibration_settings(cfg_single)["aspect_ratios"] == ["1:1"]
+
+    cfg_multi = parse(
+        {"calibration": {"resolution": [1024, 1536], "aspect_ratios": ["1:1", "2:3", "3:2"]}},
+        "t",
+    )
+    cal = calibration_settings(cfg_multi)
+    assert cal["resolution"] == [1024, 1536]
+    assert cal["aspect_ratios"] == ["1:1", "2:3", "3:2"]
+
+    # Reject invalid resolutions & aspect ratios
+    for bad in ([], [1024, 8], [True], "1024"):
+        with pytest.raises(ConfigError, match="resolution"):
+            parse({"calibration": {"resolution": bad}}, "t")
+    for bad_r in (["bad"], ["0:1"], ["2:0"], [123]):
+        with pytest.raises(ConfigError, match="aspect_ratios"):
+            parse({"calibration": {"aspect_ratios": bad_r}}, "t")
+
+    # Bucket dimensions are area-preserving and 64px aligned; 1:1 is exact
+    buckets = resolution_buckets([1024, 1536], ["1:1", "2:3", "3:2"])
+    assert buckets == [
+        (1024, 1024),
+        (832, 1280),
+        (1280, 832),
+        (1536, 1536),
+        (1280, 1856),
+        (1856, 1280),
+    ]
+    assert resolution_buckets(32, ["1:1"]) == [(32, 32)]
+
+    # Rotated round-robin balances 32 prompts across 6 buckets to +-1 and stays prefix-invariant
+    c32 = dict(bucket_counts(buckets, 32))
+    assert sum(c32.values()) == 32
+    assert min(c32.values()) == 5 and max(c32.values()) == 6
+    seq16 = [bucket_for_prompt(buckets, i) for i in range(16)]
+    seq32 = [bucket_for_prompt(buckets, i) for i in range(32)]
+    assert seq32[:16] == seq16
+
+    # Single square resolution keeps exact legacy cache key token ("1024")
+    assert canonical_resolution_key(1024) == "1024"
+    assert canonical_resolution_key([1024], ["1:1"]) == "1024"
+    assert canonical_resolution_key([1024, 1536], ["1:1", "2:3", "3:2"]) == "1024,1536@1:1,2:3,3:2"
+
+    p_legacy = hessian_settings_parts("sha", "arch", None, 8, 1024, 1.0, 39, "euler", "simple", "")
+    p_list1 = hessian_settings_parts(
+        "sha", "arch", None, 8, [1024], 1.0, 39, "euler", "simple", "", aspect_ratios=["1:1"]
+    )
+    p_multi = hessian_settings_parts(
+        "sha", "arch", None, 8, [1024, 1536], 1.0, 39, "euler", "simple", "", aspect_ratios=["1:1", "2:3", "3:2"]
+    )
+    assert hessian_settings_key(p_legacy) == hessian_settings_key(p_list1)
+    assert hessian_settings_key(p_legacy) != hessian_settings_key(p_multi)
+
+    max_eff, mean_eff, _ = effective_resolution_stats([1024, 1536], ["1:1", "2:3", "3:2"])
+    assert max_eff >= 1536 and 1200 < mean_eff < 1400
+
+
 def test_unknown_policy():
     with pytest.raises(ConfigError, match="nvfp5"):
         parse({"rules": [{"match": ["a"], "policy": "nvfp5"}]}, "t")

@@ -699,9 +699,14 @@ def run(
                 passes = max(1, int(est.n_passes or 1))
                 hw_now = probe_hardware()
                 off = bool(hw_now.vram_total and est.model_bytes and est.model_bytes * 1.08 > hw_now.vram_total * 0.90)
+                from .safetensors_meta import effective_resolution_stats
+
+                _, mean_res, _ = effective_resolution_stats(
+                    cal.get("resolution", 1024), cal.get("aspect_ratios")
+                )
                 record_forward_step(
                     model_bytes=est.model_bytes,
-                    resolution=int(cal.get("resolution", 1024)),
+                    resolution=mean_res,
                     sec_per_step=cal_elapsed / (n_p * steps_v * cfg_m * passes),
                     source_sha=provenance.file_sha16(srcs[0]),
                     offload=off,
@@ -739,9 +744,14 @@ def run(
             cfg_m = 2.0 if float(cal.get("cfg", 5.0)) > 1.0 else 1.0
             hw_now = probe_hardware()
             off = bool(hw_now.vram_total and est.model_bytes and est.model_bytes * 1.08 > hw_now.vram_total * 0.90)
+            from .safetensors_meta import effective_resolution_stats
+
+            _, mean_res, _ = effective_resolution_stats(
+                cal.get("resolution", 1024), cal.get("aspect_ratios")
+            )
             record_forward_step(
                 model_bytes=est.model_bytes,
-                resolution=int(cal.get("resolution", 1024)),
+                resolution=mean_res,
                 sec_per_step=act_elapsed / (n_p * steps_v * cfg_m),
                 source_sha=provenance.file_sha16(srcs[0]),
                 offload=off,

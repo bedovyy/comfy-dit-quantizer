@@ -169,6 +169,20 @@ def inspect_config_text(
     glob = cal_raw.get("global") if isinstance(cal_raw.get("global"), dict) else {}
     seq = cal_raw.get("sequential") if isinstance(cal_raw.get("sequential"), dict) else {}
     ptq = cal_raw.get("ptq") if isinstance(cal_raw.get("ptq"), dict) else {}
+    if "resolution" in cal_raw:
+        from ditquant.safetensors_meta import normalize_resolutions
+
+        try:
+            normalize_resolutions(cal_raw["resolution"])
+        except ValueError as exc:
+            schema_errors.append(str(exc))
+    if "aspect_ratios" in cal_raw:
+        from ditquant.safetensors_meta import normalize_aspect_ratios
+
+        try:
+            normalize_aspect_ratios(cal_raw["aspect_ratios"])
+        except ValueError as exc:
+            schema_errors.append(str(exc))
     if "actorder" in ptq:
         ao_val = ptq["actorder"]
         if not (isinstance(ao_val, bool) or ao_val == "group"):
@@ -251,6 +265,7 @@ def build_flag_args(flags: dict | None) -> list[str]:
         ("prompts", "--prompts"),
         ("calib_steps", "--calib-steps"),
         ("calib_resolution", "--calib-resolution"),
+        ("calib_ratios", "--calib-ratios"),
         ("metrics", "--metrics"),
     )
     for key, opt in simple:

@@ -156,6 +156,26 @@ def test_bridge_flag_scoping_by_mode_and_tristate_actorder(tmp_path):
     )
     assert info["ok"] and not info["schema_errors"]
     assert info["calibration_effective"]["actorder"] == "group"
+
+    # Multi-resolution + aspect_ratios schema inspection & CLI flag emission
+    mr = br.build_flag_args({"mode": "global", "calib_resolution": "1024,1536", "calib_ratios": "1:1,2:3,3:2"})
+    assert "--calib-resolution" in mr and "1024,1536" in mr
+    assert "--calib-ratios" in mr and "1:1,2:3,3:2" in mr
+    mr_info = br.inspect_config_text(
+        REPO,
+        "algorithm: ldlq\ncalibration:\n  resolution: [1024, 1536]\n  aspect_ratios: ['1:1', '2:3', '3:2']\nrules:\n  - {match: [''], policy: nvfp4}\n",
+        ".yaml",
+    )
+    assert mr_info["ok"] and not mr_info["schema_errors"]
+    assert mr_info["calibration_effective"]["resolution"] == [1024, 1536]
+    assert mr_info["calibration_effective"]["aspect_ratios"] == ["1:1", "2:3", "3:2"]
+    bad_mr = br.inspect_config_text(
+        REPO,
+        "algorithm: ldlq\ncalibration:\n  resolution: [1024, 8]\n  aspect_ratios: ['bad']\nrules:\n  - {match: [''], policy: nvfp4}\n",
+        ".yaml",
+    )
+    assert any("resolution" in e for e in bad_mr["schema_errors"])
+    assert any("aspect_ratios" in e for e in bad_mr["schema_errors"])
     bad_info = br.inspect_config_text(
         REPO,
         "algorithm: ldlq\ncalibration:\n  ptq: {actorder: bogus}\nrules:\n  - {match: [''], policy: nvfp4}\n",

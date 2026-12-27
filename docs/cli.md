@@ -59,7 +59,8 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `-g, --calibration-groups N` | Split global calibration into `N` passes (default: auto). |
 | `--prompts FILE` | Calibration prompt file (one prompt per line; default `prompts/default-64.txt`). |
 | `--calib-steps N` | Sampling steps used during calibration. |
-| `--calib-resolution N` | Calibration resolution in pixels. |
+| `--calib-resolution N[,N...]` | Calibration resolution(s) in pixels (e.g. `1024` or `1024,1536`). |
+| `--calib-ratios W:H[,W:H...]` | Calibration aspect ratio buckets (e.g. `1:1,2:3,3:2`; default `1:1`). |
 | `--actorder / --no-actorder / --actorder-group` | Column order (`true` global, `false` sequential, `group` group-preserving with on-the-fly `fit_group`; overrides `calibration.ptq.actorder`). |
 | `--comfyui DIR` | ComfyUI checkout path for this run (overrides `COMFYUI_PATH`). |
 

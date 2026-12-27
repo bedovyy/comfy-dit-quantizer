@@ -586,6 +586,7 @@ def estimate_quantize_time(
     steps: int = 30,
     cfg_val: float = 5.0,
     resolution: int = 1024,
+    resolution_buckets: list[tuple[int, int]] | None = None,
     clip_bytes: int = 0,
     hessian_cached: bool = False,
     awq_cached: bool = False,
@@ -609,7 +610,10 @@ def estimate_quantize_time(
     """Estimate end-to-end runtime for `quantize` (calibration + AWQ + solver + I/O)."""
     hist = load_history(history_path)
     gfac = gpu_speed_factor(gpu_name, vram_total_bytes)
-    rf = resolution_factor(resolution)
+    if resolution_buckets:
+        rf = sum(resolution_factor(w, h) for w, h in resolution_buckets) / len(resolution_buckets)
+    else:
+        rf = resolution_factor(resolution)
     cfg_mult = 2.0 if float(cfg_val) > 1.0 else 1.0
     if total_params <= 0 and model_bytes > 0:
         total_params = max(1, model_bytes // 2)

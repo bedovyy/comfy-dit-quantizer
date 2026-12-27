@@ -22,12 +22,18 @@ from ..config import Config, ConfigError, calibration_settings
 from ..policy import Plan
 from ..safetensors_meta import (
     BASE_RULES_VERSION,
+    DEFAULT_ASPECT_RATIO,
     arch_hash16,
+    bucket_counts,
+    bucket_for_prompt,
+    canonical_resolution_key,
     cover_prompt_bundles,
+    format_resolution_display,
     hessian_exact_key,
     hessian_settings_key,
     hessian_settings_key_from_manifest,
     hessian_settings_parts_from_dict,
+    resolution_buckets,
     shapes_signature16,
 )
 from ..selection import quantizable, rejected
@@ -372,7 +378,7 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
             f"the config names {want_clip.get('name')!r}"
         )
 
-    for key in ("steps", "resolution", "cfg", "seed", "sampler", "scheduler", "negative", "prompts"):
+    for key in ("steps", "cfg", "seed", "sampler", "scheduler", "negative", "prompts"):
         if key == "prompts" and covered is not None:
             # A cumulative bundle's `prompts` hashes its prompt_hashes list;
             # the subset check above is what decides prompt coverage.
@@ -380,6 +386,11 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         have, want = meta.get(key), identity.get(key)
         if have is not None and want is not None and have != want:
             odd.append(f"measured with {key}={have}, this run uses {want}")
+    if meta.get("resolution") is not None and identity.get("resolution") is not None:
+        have_rk = canonical_resolution_key(meta.get("resolution"), meta.get("aspect_ratios"))
+        want_rk = canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
+        if have_rk != want_rk:
+            odd.append(f"measured with resolution={have_rk}, this run uses {want_rk}")
 
     if not quiet:
         for note in odd:
@@ -440,9 +451,15 @@ def _manifest_matches_amax_settings(meta: dict, identity: dict) -> bool:
         return False
     if have_clip and want_clip and _differs(want_clip, have_clip):
         return False
-    for key in ("steps", "resolution", "cfg", "seed", "sampler", "scheduler", "negative"):
+    for key in ("steps", "cfg", "seed", "sampler", "scheduler", "negative"):
         if meta.get(key) != identity.get(key):
             return False
+    if (
+        meta.get("resolution") is None
+        or canonical_resolution_key(meta.get("resolution"), meta.get("aspect_ratios"))
+        != canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
+    ):
+        return False
     return str(meta.get("compute_dtype") or "auto") == str(identity.get("compute_dtype") or "auto")
 
 
@@ -552,6 +569,7 @@ def _save_input_amax_cache(
         "n_prompts": n_prompts,
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
+        **({"aspect_ratios": sampling["aspect_ratios"]} if sampling.get("aspect_ratios") != [DEFAULT_ASPECT_RATIO] else {}),
         "cfg": sampling["cfg"],
         "seed": sampling["seed"],
         "sampler": sampling["sampler"],
@@ -646,11 +664,12 @@ def calibrate_input_amax(
         collector.attach(model)
         from .progress import Bars
 
+        buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
         bars = Bars(len(prompts), sampling["steps"], desc="input_scale")
         try:
             with torch.inference_mode():
                 for n in range(len(prompts)):
-                    latent = inputs.empty_latent(model, sampling["resolution"])
+                    latent = inputs.empty_latent(model, bucket_for_prompt(buckets, n))
                     positive = positives[n] if positives is not None else None
                     bars.begin()
                     inputs.sample(
@@ -719,6 +738,7 @@ def _awq_manifest(
         "n_prompts": n_prompts,
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
+        **({"aspect_ratios": sampling["aspect_ratios"]} if sampling.get("aspect_ratios") != [DEFAULT_ASPECT_RATIO] else {}),
         "cfg": sampling["cfg"],
         "seed": sampling["seed"],
         "sampler": sampling["sampler"],
@@ -757,7 +777,6 @@ def verify_awq_cache(
         return False
     for key in (
         "steps",
-        "resolution",
         "cfg",
         "seed",
         "sampler",
@@ -768,6 +787,12 @@ def verify_awq_cache(
     ):
         if meta.get(key) != identity.get(key):
             return False
+    if (
+        meta.get("resolution") is None
+        or canonical_resolution_key(meta.get("resolution"), meta.get("aspect_ratios"))
+        != canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
+    ):
+        return False
     m_awq = meta.get("awq") if isinstance(meta.get("awq"), dict) else {}
     if (
         m_awq.get("tokens_per_step") != int(awq_cfg["tokens_per_step"])
@@ -866,11 +891,12 @@ def calibrate_awq(
         collector.attach(model)
         from .progress import Bars
 
+        buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
         bars = Bars(len(prompts), sampling["steps"], desc="awq")
         try:
             with torch.inference_mode():
                 for n in range(len(prompts)):
-                    latent = inputs.empty_latent(model, sampling["resolution"])
+                    latent = inputs.empty_latent(model, bucket_for_prompt(buckets, n))
                     positive = positives[n] if positives is not None else None
                     bars.begin()
                     inputs.sample(
@@ -925,6 +951,7 @@ def _collect(
     groups: int | None = None,
     extra: bool = False,
     prompts: list[str] | None = None,
+    prompt_indices: list[int] | None = None,
     awq_shapes: dict[str, tuple[int, ...]] | None = None,
     awq_out: dict[str, object] | None = None,
     awq_unseen_out: list[str] | None = None,
@@ -950,11 +977,17 @@ def _collect(
     max_bytes = int(float(cal.get("max_ram_gb", 8)) * 2**30)
     if prompts is None:
         prompts = inputs.calibration_prompts(cal)
+    indices = list(prompt_indices) if prompt_indices is not None else list(range(len(prompts)))
+    buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
+    res_disp = format_resolution_display(sampling["resolution"], sampling.get("aspect_ratios"))
     log(
         f"  sampling: cfg {sampling['cfg']}, {sampling['steps']} step(s), "
         f"{sampling['sampler']}/{sampling['scheduler']} at "
-        f"{sampling['resolution']}px, seed {sampling['seed']}, {len(prompts)} prompt(s)"
+        f"{res_disp}, seed {sampling['seed']}, {len(prompts)} prompt(s)"
     )
+    if len(buckets) > 1 or (len(buckets) == 1 and buckets[0][0] != buckets[0][1]):
+        b_summary = ", ".join(f"{w}x{h} ({c})" for (w, h), c in bucket_counts(buckets, len(prompts), indices=indices))
+        log(f"  buckets ({len(buckets)}): {b_summary}")
 
     H: dict[str, PackedTriangle] = {}
     compute_dtype = str(cal.get("compute_dtype", "auto"))
@@ -1038,7 +1071,7 @@ def _collect(
                     compact_col = 0
                     try:
                         for n in range(len(prompts)):
-                            latent = inputs.empty_latent(model, sampling["resolution"])
+                            latent = inputs.empty_latent(model, bucket_for_prompt(buckets, indices[n]))
                             positive = positives[n] if positives is not None else None
                             bars.begin()
                             inputs.sample(
@@ -1143,6 +1176,7 @@ def _manifest(
         "n_prompts": n_prompts,
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
+        **({"aspect_ratios": sampling["aspect_ratios"]} if sampling.get("aspect_ratios") != [DEFAULT_ASPECT_RATIO] else {}),
         "cfg": sampling["cfg"],
         "seed": sampling["seed"],
         "sampler": sampling["sampler"],
@@ -1436,6 +1470,9 @@ def prepare_bundle(
                 piggyback_shapes = {**shapes, **awq_shapes}
                 piggyback_buf = {}
         collect_kw: dict[str, object] = {}
+        sampling_cfg = inputs.sampling(cal)
+        if len(resolution_buckets(sampling_cfg["resolution"], sampling_cfg.get("aspect_ratios"))) > 1:
+            collect_kw["prompt_indices"] = missing
         if piggyback_shapes:
             collect_kw["awq_shapes"] = piggyback_shapes
             collect_kw["awq_out"] = piggyback_buf
