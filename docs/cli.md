@@ -7,7 +7,7 @@ All workflows go through the unified entry point `python main.py <command>` (als
 | Command | Aliases | Purpose |
 |---|---|---|
 | `quantize` | — | Quantize (or calibrate only) a ComfyUI diffusion model |
-| `webui` | `server` | Launch the local Studio WebUI server (see [webui.md](webui.md)) |
+| `webui` | `server` | Launch the local WebUI server (see [webui.md](webui.md)) |
 | `compare` | `compare-latents` | Compare latent and pixel quality across checkpoints |
 | `compare-weights` | — | Weight-space SQNR / Rel L2 / Max Abs / Cosine (+ optional Hessian NMSE) across checkpoints |
 | `inspect-models` | — | Zero-torch checkpoint layer inspector & multi-model metadata compare |
@@ -80,6 +80,27 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--dump-paths` | Print all model paths ComfyUI resolves (including `extra_model_paths.yaml`) as JSON. |
 | `-t, --test` | Smoke-test every policy in the config on a synthetic tensor. |
 | `--version` | Print version without importing PyTorch. |
+
+## `compare`
+
+```text
+python main.py compare ORIG QUANT [QUANT...] --input SAMPLES.json [options]
+```
+
+Evaluate one or more quantized checkpoints against a reference checkpoint (`ORIG`). Pass RTN first among `QUANT...` so the paired head-to-head table measures gains over RTN. See [evaluation.md](evaluation.md) for metric interpretation and cache details.
+
+| Option | Meaning |
+|---|---|
+| `--input FILE` | Sample spec JSON (e.g. `samples/dit-natural-64.json`, required). |
+| `--comfyui DIR` | ComfyUI checkout path (default: `COMFYUI_PATH`). |
+| `--clip FILE` / `--clip-type TYPE` / `--vae FILE` | Override CLIP / CLIP type / VAE (omittable when recorded in quantized checkpoint metadata). |
+| `--pixels {none,final,all}` | Compute decoded pixel metrics (`psnr`, `ms_ssim`, `lpips`, `dists`, `patch_lp`). Prefer `final`. |
+| `--cache-dir DIR` / `--no-cache` | Reuse content-addressed per-model latents and PNGs; `--no-cache` forces fresh sampling. |
+| `--images DIR` | Save decoded PNGs to `DIR` (or pass `cache` with `--cache-dir`). |
+| `--json FILE` / `--force` | Write the full comparison report JSON (`--force` overwrites an existing file). |
+| `--max-samples N` / `--sample-order {sequential,random}` / `--samples NAMES` | Select a subset of samples from the spec. |
+| `--steps N` / `--cfg F` / `--width PX` / `--height PX` / `--size PX` / `--sampler S` / `--scheduler S` / `--seed N` | Override sampling parameters without editing `samples/*.json`. |
+| `--loader SPEC` | Opt-in third-party custom-node loader (`auto`, `NodeDir`, `NodeDir:Class`, or plugin `.py`; see [Custom loaders](#custom-loaders-compare-check-load-time-inference)). |
 
 ## `inspect-models`
 
