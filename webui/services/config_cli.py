@@ -640,6 +640,9 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
             if key == "sample_order" and str(val) in ("sequential", "custom"):
                 continue
             argv += [opt, str(val)]
+    attn = str(payload.get("attention") or "").strip().lower()
+    if attn in ("sdpa", "flash", "ck", "sage"):
+        argv += ["--attention", attn]
     loader_mode = str(payload.get("loader_mode") or "").strip().lower()
     raw_loaders = payload.get("loaders")
     if loader_mode == "native":

@@ -68,6 +68,14 @@ def main(argv=None) -> int:
     ap.add_argument("--warmup", type=int, default=1, help="untimed runs first (default 1)")
     add_sampling_overrides(ap)
     cl.add_loader_args(ap)
+    ap.add_argument(
+        "--attention",
+        choices=("default", "sdpa", "flash", "ck", "sage"),
+        default="default",
+        help="ComfyUI attention backend: default/sdpa (PyTorch SDPA), "
+             "ck (--use-ck-attention, comfy_kitchen INT8), "
+             "flash (--use-flash-attention), sage (--use-sage-attention)",
+    )
     args = ap.parse_args(argv)
 
     try:
@@ -101,7 +109,23 @@ def main(argv=None) -> int:
         clip_spec["type"] = args.clip_type
 
     rows = []
-    with ComfyEnv(comfyui_root) as env:
+    attn_name: str | None = None
+    try:
+        env_ctx = ComfyEnv(comfyui_root, attention=args.attention)
+        env = env_ctx.__enter__()
+    except (RuntimeError, ValueError) as exc:
+        raise SystemExit(f"error: {exc}") from exc
+    try:
+        attn_name = env.attention_backend
+        if attn_name:
+            if args.attention not in ("default", "sdpa") or attn_name != "pytorch":
+                print(
+                    f"[attention] non-default ComfyUI attention backend active: {attn_name} "
+                    f"(--attention {args.attention})",
+                    flush=True,
+                )
+            else:
+                print(f"[comfy] attention backend: {attn_name}", flush=True)
         positive = negative = None
         if clip_spec.get("path"):
             clip = env.load_clip(clip_spec["path"], clip_spec.get("type", "stable_diffusion"))
@@ -139,9 +163,13 @@ def main(argv=None) -> int:
                 env.unload()
         finally:
             bars.close()
+    finally:
+        env_ctx.__exit__(None, None, None)
 
     base = rows[0][1]
     print()
+    if attn_name and (args.attention not in ("default", "sdpa") or attn_name != "pytorch"):
+        print(f"attention: {attn_name} (non-default: --attention {args.attention})")
     print(f"{'model':34s} {'median':>8s} {'min':>8s} {'max':>8s} {'speedup':>8s} {'it/s':>7s}")
     print("-" * 78)
     for name, med, lo, hi in rows:

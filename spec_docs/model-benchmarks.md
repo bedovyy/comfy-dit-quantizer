@@ -138,6 +138,48 @@ Isolates the three valid NVFP4 block-scaling modes (`scale_sweep: false` legacy 
 
 - **Takeaway**: On RTN, the 126-candidate `scale_sweep` accounts for the bulk of the gain (`+0.78 dB / -0.0425 LPIPS / 58/64 DISTS` for `+0.5s`), while `four_over_six` improves `p10` (`+0.35 dB`), `MS-SSIM min` (`+0.122`), and `PatchLP` at `0s` extra cost. Under calibrated PTQ (`LDLQ 32p`), `four_over_six`'s `256 → 448` (`1.75×`) top-end headroom becomes decisive: without it, `sweep (448)` clips post-feedback overshoots (`SNR min 0.76`, `LPIPS max 0.696`), whereas **`scale_sweep: true + four_over_six: true`** wins every mean and perceptual metric (`+0.41 dB` over legacy, `+0.13 dB / -0.0064 LPIPS` over `sweep 448`, `42–43/64` wins) at identical speed.
 
+### 1E. Attention Backend Comparison — SDPA vs FlashAttention vs CK INT8 Attention (`dit-natural-64[:16]`, N=16)
+
+Compares ComfyUI's stock default (`attention_pytorch` / PyTorch 2.15 SDPA) against `--attention flash` (`flash_attn 2.8.4`) and `--attention ck` (`comfy_kitchen.int8_attention` / `--use-ck-attention`) across BF16, INT8 ConvRot (LDLQ 64p), and NVFP4 (LDLQ 64p + AWQ + `input_scale` + `actorder: group`) on `anima-turbo-v1.2b` (8 steps, `cfg=1.0`, `1024×1024`, RTX 5090).
+
+#### Inference speed (median of 5 after 2 warmups, 8 steps, 1024 px)
+
+| Model | SDPA (`pytorch`, default) | Flash (`flash_attn 2.8.4`) | CK INT8 (`comfy_kitchen`) |
+|---|---:|---:|---:|
+| `bf16` | 0.982s (8.15 it/s) | 0.981s (1.00×) | **0.888s (1.11×)** |
+| `int8` (`int8_tensorwise`) | **0.648s (12.35 it/s)** | **0.648s (1.00×)** | 0.681s (0.95×) |
+| `nvfp4` (`4/6 + sweep + awq + inscale`) | 0.746s (10.73 it/s) | **0.742s (1.01×)** | 0.779s (0.96×) |
+
+#### Fidelity & attention drift (N=16, `--pixels final`)
+
+| Comparison | Final SNR (min) | PSNR | MS-SSIM | LPIPS | PatchLP | DISTS |
+|---|---:|---:|---:|---:|---:|---:|
+| `bf16 (flash)` vs `bf16 (sdpa)` *(attention drift only)* | 25.43 dB (9.85) | 30.48 | 0.9742 | 0.0335 | 0.1434 | 0.0164 |
+| `bf16 (ck)` vs `bf16 (sdpa)` *(attention drift only)* | 19.20 dB (6.25) | 26.03 | 0.9385 | 0.0738 | 0.2147 | 0.0344 |
+| `int8 (sdpa)` vs `bf16 (sdpa)` | **20.66 dB** (**10.33**) | **27.03** | **0.9597** | **0.0498** | **0.1800** | **0.0259** |
+| `int8 (flash)` vs `bf16 (flash)` / vs `bf16 (sdpa)` | 20.13 / 19.83 dB | 26.77 / 26.54 | 0.9522 / 0.9527 | 0.0590 / 0.0570 | 0.1961 / 0.2068 | 0.0300 / 0.0290 |
+| `int8 (ck)` vs `bf16 (ck)` / vs `bf16 (sdpa)` | 19.34 / 17.88 dB | 25.85 / 24.78 | 0.9486 / 0.9438 | 0.0630 / 0.0676 | 0.1872 / 0.2203 | 0.0311 / 0.0378 |
+| `nvfp4 (sdpa)` vs `bf16 (sdpa)` | 9.66 dB (6.35) | 17.75 | 0.7955 | 0.2302 | 0.4889 | 0.1092 |
+| `nvfp4 (flash)` vs `bf16 (flash)` / vs `bf16 (sdpa)` | 9.72 / 9.71 dB | 17.81 / 17.81 | 0.7999 / 0.7977 | 0.2281 / 0.2318 | 0.4804 / 0.4777 | 0.1089 / 0.1098 |
+| `nvfp4 (ck)` vs `bf16 (ck)` / vs `bf16 (sdpa)` | 9.65 / 9.69 dB (`min 2.86`) | 17.69 / 17.84 | 0.7726 / 0.7793 | 0.2510 / 0.2448 | 0.4715 / 0.4783 | 0.1153 / 0.1145 |
+
+- **Why SDPA stays default**: PyTorch 2.15 CUDA SDPA matches `flash_attn 2.8.4` in speed across all three tested architectures (`0.99×–1.01×` on Anima 3.9 GiB, Moss Image 9.7 GiB, and Krea2 Turbo 25 GiB, plus `19.47s` vs `19.22s` on 8p×8s Anima calibration), avoids ComfyUI `attention_flash` masked-attention warning spam, and preserves bit-level cache/Hessian parity (`flash` drifts BF16 by `14.2–25.4 dB` and moves calibration Hessians by up to `0.81%`).
+
+#### Cross-architecture spot check — Krea2 Turbo & Moss Image (`dit-natural-64[:8]`, N=8, 1024 px)
+
+Measured via `main.py compare --attention {sdpa,flash,ck} --max-samples 8 --pixels final` (steady median of 7 samples after warmup 1):
+
+| Model (size · steps / CFG) | Format | SDPA (default) | Flash (`2.8.4`) | CK INT8 (`comfy_kitchen`) | `CK` vs `BF16 SDPA` (SNR / LPIPS / DISTS) |
+|---|---|---:|---:|---:|---|
+| **Krea2 Turbo** (25 GiB · 8s / 1.0) | BF16 | 5.49s | 5.54s (0.99×) | 5.33s (1.03×) | 11.31 dB (min 1.03) / 0.1829 / 0.0545 |
+| | INT8 ConvRot | 2.82s | 2.83s (1.00×) | **2.60s (1.09×)** | 11.33 dB / 0.1486 / 0.0490 *(SDPA: 10.95 / 0.1624)* |
+| | NVFP4 LDLQ | 2.18s | 2.17s (1.00×) | **1.93s (1.13×)** | 6.19 dB / 0.2821 / 0.0856 *(SDPA: 6.08 / 0.2917)* |
+| **Moss Image** (9.7 GiB · 30s / 5.0) | BF16 | 18.93s | 18.89s (1.00×) | **17.77s (1.07×)** | 15.31 dB (min 10.83) / 0.0300 / 0.0184 |
+| | INT8 LDLQ | 9.09s | 9.02s (1.01×) | **8.00s (1.14×)** | 12.87 dB / 0.0462 / 0.0262 *(SDPA: 13.81 / 0.0422)* |
+| | NVFP4 LDLQ+IS | 7.55s | 7.48s (1.01×) | **6.45s (1.17×)** | 5.71 dB / 0.1744 / 0.0851 *(SDPA: 5.62 / 0.1743)* |
+
+- **CK INT8 Attention trade-off**: On small models like Anima 1.2B (3.9 GiB) at 1024 px, per-call Q/K/V quantization overhead makes quantized INT8/NVFP4 4–5% slower (`0.95–0.96×`), while BF16 speeds up `1.11×` at `19.20 dB / LPIPS 0.0738` drift. On larger DiTs where linear quantization shrinks GEMM time so attention dominates, CK INT8 delivers clear speedups — **1.09–1.13× on Krea2 Turbo** and **1.14–1.17× on Moss Image** (saving `1.10 s/img` on Moss NVFP4 with essentially zero extra LPIPS/DISTS loss over SDPA: `0.1744` vs `0.1743`). Distilled 8-step models (Krea2 Turbo) show higher worst-case tail variance under CK (`BF16 ck vs sdpa` min SNR `1.03 dB`), whereas 30-step CFG models (Moss Image) stay tightly aligned (`BF16 ck vs sdpa` LPIPS `0.0300`, min SNR `10.83 dB`).
+
 ---
 
 ## 2. Anima Aesthetic v1.1 — Short-Step & CFG Calibration Study (`cfg=5.0`, `steps=30`)

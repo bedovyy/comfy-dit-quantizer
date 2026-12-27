@@ -100,6 +100,7 @@ Evaluate one or more quantized checkpoints against a reference checkpoint (`ORIG
 | `--json FILE` / `--force` | Write the full comparison report JSON (`--force` overwrites an existing file). |
 | `--max-samples N` / `--sample-order {sequential,random}` / `--samples NAMES` | Select a subset of samples from the spec. |
 | `--steps N` / `--cfg F` / `--width PX` / `--height PX` / `--size PX` / `--sampler S` / `--scheduler S` / `--seed N` | Override sampling parameters without editing `samples/*.json`. |
+| `--attention {default,sdpa,flash,ck,sage}` | Select ComfyUI attention backend (`default`/`sdpa`: PyTorch SDPA; `ck`: `--use-ck-attention` INT8; `flash`: `--use-flash-attention`; `sage`: `--use-sage-attention`). Non-default backends isolate `--cache-dir` keys automatically. Also supported on `time-inference`. |
 | `--loader SPEC` | Opt-in third-party custom-node loader (`auto`, `NodeDir`, `NodeDir:Class`, or plugin `.py`; see [Custom loaders](#custom-loaders-compare-check-load-time-inference)). |
 
 ## `inspect-models`

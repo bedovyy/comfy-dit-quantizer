@@ -48,6 +48,30 @@ def test_compare_cache_key_scheduler_compat():
     assert sample_cache_key(base) != sample_cache_key({**base, "scheduler": "beta"})
 
 
+def test_compare_cache_key_attention_isolation_and_cli_parsing():
+    from tools.compare_cache import normalize_attention_key, sample_cache_key
+
+    base = {"prompt": "p", "negative": "", "seed": 0, "steps": 8, "cfg": 1.0, "sampler": "euler", "width": 512, "height": 512}
+    # Default / sdpa / pytorch must remain 100% compatible with existing SDPA caches
+    k_default = sample_cache_key(base)
+    assert sample_cache_key(base, attention="default") == k_default
+    assert sample_cache_key(base, attention="sdpa") == k_default
+    assert sample_cache_key(base, attention="pytorch") == k_default
+    # Non-default backends isolate into distinct cache keys; ck aliases match
+    k_ck = sample_cache_key(base, attention="ck")
+    k_flash = sample_cache_key(base, attention="flash")
+    k_sage = sample_cache_key(base, attention="sage")
+    assert len({k_default, k_ck, k_flash, k_sage}) == 4
+    assert sample_cache_key(base, attention="ck_int8") == k_ck
+    assert normalize_attention_key("comfy_kitchen_int8") == "ck"
+
+    # CLI parser accepts --attention choices cleanly
+    parsed = cl._build_parser().parse_args(["orig.st", "q.st", "--input", "s.json", "--attention", "ck"])
+    assert parsed.attention == "ck"
+    parsed_def = cl._build_parser().parse_args(["orig.st", "q.st", "--input", "s.json"])
+    assert parsed_def.attention == "default"
+
+
 def test_a_leaking_prompt_set_is_reported(tmp_path, capsys):
     calib = tmp_path / "calib.txt"
     calib.write_text("# a comment\nshared prompt\nother prompt\n", encoding="utf-8")
@@ -485,3 +509,52 @@ def test_compare_cache_persistent_sha_index_hits_and_invalidates(tmp_path, monke
     ids3 = cc.resolve_model_cache_ids(cache_dir, [("orig", str(m1))])
     assert ids3["orig"] != ids1["orig"]
     assert ids3["orig"] == prov.file_sha16(m1)
+
+
+def test_compare_non_default_attention_logs_clearly_even_on_cache_hit(tmp_path, monkeypatch, capsys):
+    """Non-default --attention must announce itself in startup logs and summary output."""
+    torch = pytest.importorskip("torch")
+    from tools import compare_cache as cc
+    from tools import compare_latents as cl
+
+    cache_dir = tmp_path / "compare_cache"
+    orig_p = tmp_path / "orig.safetensors"
+    cand_p = tmp_path / "cand.safetensors"
+    orig_p.write_bytes(b"orig-ckpt-attn")
+    cand_p.write_bytes(b"cand-ckpt-attn")
+
+    sample = {
+        "name": "s0", "prompt": "cat", "negative": "",
+        "seed": 1, "steps": 1, "cfg": 1.0, "sampler": "euler", "scheduler": "simple",
+        "width": 64, "height": 64,
+    }
+    spec_p = tmp_path / "spec.json"
+    spec_p.write_text(json.dumps({"samples": [sample]}), encoding="utf-8")
+
+    skey_ck = cc.sample_cache_key(sample, {}, attention="ck")
+    id_orig = cc.model_cache_id(orig_p)
+    id_cand = cc.model_cache_id(cand_p)
+    cc.save_cached_latents(cache_dir, id_orig, skey_ck, {1: torch.ones(1, 4, 8, 8)})
+    cc.save_cached_latents(cache_dir, id_cand, skey_ck, {1: torch.full((1, 4, 8, 8), 1.05)})
+
+    def _forbid_comfy(*a, **kw):
+        raise AssertionError("ComfyEnv should not be loaded on 100% cache hit")
+
+    monkeypatch.setattr(cl, "ComfyEnv", _forbid_comfy)
+    out_json = tmp_path / "run_ck.json"
+    rc = cl.main([
+        str(orig_p), str(cand_p),
+        "--input", str(spec_p),
+        "--comfyui", str(tmp_path / "unused_comfy"),
+        "--cache-dir", str(cache_dir),
+        "--attention", "ck",
+        "--json", str(out_json),
+    ])
+    assert rc == 0
+    captured = capsys.readouterr()
+    combined = captured.out + "\n" + captured.err
+    assert "[attention] non-default attention backend selected: --attention ck" in combined
+    assert "[attention] non-default attention backend: ck_int8" in combined
+    assert "attn=ck_int8" in captured.out
+    res = json.loads(out_json.read_text(encoding="utf-8"))
+    assert res["attention"] == "ck_int8"

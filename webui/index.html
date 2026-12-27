@@ -524,6 +524,15 @@
               <div><label class="field-lbl"><span>Sampler</span></label><input id="cmpSampler" placeholder="spec (euler)" spellcheck="false"></div>
               <div><label class="field-lbl"><span>Scheduler</span></label><input id="cmpScheduler" placeholder="spec (simple)" spellcheck="false"></div>
             </div>
+            <div class="mt-sm">
+              <label class="field-lbl"><span>Attention backend</span></label>
+              <select id="cmpAttention">
+                <option value="default" selected>Default (PyTorch SDPA)</option>
+                <option value="ck">CK INT8 (--use-ck-attention)</option>
+                <option value="flash">Flash Attention (--use-flash-attention)</option>
+                <option value="sage">Sage Attention (--use-sage-attention)</option>
+              </select>
+            </div>
           </div>
 
           <div class="subblock mt-sm">

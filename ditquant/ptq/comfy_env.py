@@ -132,6 +132,32 @@ def install_quantized_weight(model, module, deq: torch.Tensor) -> None:
     old_w.data.copy_(deq.to(device=old_w.device, dtype=old_w.dtype))
 
 
+ATTENTION_CHOICES = ("default", "sdpa", "flash", "ck", "sage")
+_ATTENTION_ALIASES = {
+    "": "default",
+    "default": "default",
+    "sdpa": "sdpa",
+    "pytorch": "sdpa",
+    "flash": "flash",
+    "ck": "ck",
+    "ck_int8": "ck",
+    "comfy_kitchen_int8": "ck",
+    "sage": "sage",
+}
+
+
+def normalize_attention(value: str | None) -> str:
+    """Normalize an attention selector to one of `ATTENTION_CHOICES`."""
+    if value is None:
+        return "default"
+    key = str(value).strip().lower()
+    if key in _ATTENTION_ALIASES:
+        return _ATTENTION_ALIASES[key]
+    raise ValueError(
+        f"unknown attention backend {value!r} (expected one of {', '.join(ATTENTION_CHOICES)})"
+    )
+
+
 class ComfyEnv:
     def __init__(
         self,
@@ -140,6 +166,7 @@ class ComfyEnv:
         dynamic: bool = True,
         *,
         require_weight_update: bool = False,
+        attention: str | None = None,
     ):
         self.path = Path(path).resolve()
         # Folder names come from the config so a box that files its models
@@ -147,14 +174,81 @@ class ComfyEnv:
         self.folders = paths.folder_map(folders)
         self.dynamic = bool(dynamic and not _dynamic_vram_disabled())
         self.require_weight_update = require_weight_update
+        self.attention = normalize_attention(attention)
         if not (self.path / "comfy" / "sd.py").is_file():
             raise FileNotFoundError(f"{self.path} does not look like a ComfyUI checkout")
+
+    def _configure_attention(self) -> None:
+        """Apply explicit ComfyUI attention CLI flags before `comfy.ldm.modules.attention` loads."""
+        if self.attention == "default":
+            return
+        if self.attention == "flash":
+            try:
+                import flash_attn  # noqa: F401
+            except Exception as exc:
+                raise RuntimeError(
+                    "attention='flash' requested, but flash_attn is not installed in this Python environment"
+                ) from exc
+        elif self.attention == "ck":
+            try:
+                import comfy_kitchen
+
+                avail = bool(
+                    getattr(comfy_kitchen, "int8_attention_is_available", lambda: False)()
+                )
+            except Exception:
+                avail = False
+            if not avail:
+                raise RuntimeError(
+                    "attention='ck' requested, but comfy_kitchen INT8 attention is unavailable on this machine"
+                )
+        elif self.attention == "sage":
+            try:
+                import sageattention  # noqa: F401
+            except Exception as exc:
+                raise RuntimeError(
+                    "attention='sage' requested, but sageattention is not installed in this Python environment"
+                ) from exc
+
+        existing = sys.modules.get("comfy.ldm.modules.attention")
+        if existing is not None:
+            from .. import provenance as provmod
+
+            active = provmod.attention()
+            want_map = {"sdpa": "pytorch", "flash": "flash", "ck": "ck_int8", "sage": "sage"}
+            if active != want_map.get(self.attention):
+                raise RuntimeError(
+                    f"ComfyUI attention is already initialized as {active!r}; "
+                    f"cannot switch to {self.attention!r} in the same process"
+                )
+            return
+
+        import comfy.cli_args as cli_args
+
+        args = cli_args.args
+        args.use_pytorch_cross_attention = self.attention == "sdpa"
+        args.use_flash_attention = self.attention == "flash"
+        args.use_ck_attention = self.attention == "ck"
+        args.use_sage_attention = self.attention == "sage"
+
+    @property
+    def attention_backend(self) -> str | None:
+        """Return the active ComfyUI attention backend name (e.g. 'pytorch', 'flash', 'ck_int8')."""
+        from .. import provenance as provmod
+
+        if "comfy.ldm.modules.attention" not in sys.modules:
+            try:
+                __import__("comfy.ldm.modules.attention")
+            except Exception:
+                return None
+        return provmod.attention()
 
     def __enter__(self):
         sys.path.insert(0, str(self.path))
         import comfy.options
 
         comfy.options.args_parsing = False
+        self._configure_attention()
         # comfy-aimdo is initialized before any comfy module is imported: its
         # submodules (host_buffer, model_vbar, ...) capture `control.lib` at
         # import time, and comfy.model_management imports them on load. This is

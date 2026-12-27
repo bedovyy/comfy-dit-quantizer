@@ -312,7 +312,7 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
             "scheduler": str(payload.get("scheduler") or s.get("scheduler") or def_sched),
         }
         norm_samples.append(ns)
-        sample_keys.append(cc.sample_cache_key(ns, clip_spec))
+        sample_keys.append(cc.sample_cache_key(ns, clip_spec, attention=payload.get("attention")))
 
     cache_dir = effective_compare_cache_dir(cfg)
     use_cache = not bool(payload.get("no_cache"))

@@ -2749,6 +2749,72 @@ def test_schema_exposes_format_shape_rules_and_csrf_post_guard(tmp_path):
         httpd.server_close()
 
 
+def test_compare_attention_argv_and_cache_timing(tmp_path):
+    """WebUI compare argv emits --attention for non-default backends and isolates cache timing hits."""
+    from tools import compare_cache as cc
+
+    br = _bridge()
+    models_dir = tmp_path / "models"
+    diff_dir = models_dir / "diffusion_models"
+    diff_dir.mkdir(parents=True)
+    m1 = diff_dir / "ref.safetensors"
+    m2 = diff_dir / "cand.safetensors"
+    m1.write_bytes(b"ref-bytes")
+    m2.write_bytes(b"cand-bytes")
+    ccache = tmp_path / "compare_cache"
+    ccache.mkdir()
+    user_dir = tmp_path / "user"
+    (user_dir / "samples").mkdir(parents=True)
+    spec_text = json.dumps({
+        "steps": 8, "width": 512, "height": 512, "cfg": 1.0, "sampler": "euler",
+        "samples": [{"name": "s0", "prompt": "a red fox", "seed": 0}],
+    })
+    spec_p = user_dir / "samples" / "spec.json"
+    spec_p.write_text(spec_text, encoding="utf-8")
+
+    cfg_b = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        results_dir=tmp_path / "res",
+        user_dir=user_dir,
+        compare_cache_dir=ccache,
+        comfyui=tmp_path / "ComfyUI",
+    )
+
+    # default omits --attention; ck / flash emit --attention <backend>
+    argv_def = br.preview_compare_argv(cfg_b, {"models": [str(m1), str(m2)], "input": "user/samples/spec.json"})
+    assert "--attention" not in argv_def
+    argv_ck = br.preview_compare_argv(
+        cfg_b, {"models": [str(m1), str(m2)], "input": "user/samples/spec.json", "attention": "ck"}
+    )
+    assert "--attention" in argv_ck and argv_ck[argv_ck.index("--attention") + 1] == "ck"
+
+    # Populate SDPA cache entry -> default hits 2/2, ck hits 0/2
+    id1 = cc.model_cache_id(m1, cache_dir=ccache)
+    id2 = cc.model_cache_id(m2, cache_dir=ccache)
+    clip_spec = {"path": "qwen.safetensors", "type": "qwen_image"}
+    skey_sdpa = cc.sample_cache_key(
+        {"prompt": "a red fox", "negative": "", "seed": 0, "steps": 8, "cfg": 1.0, "sampler": "euler", "width": 512, "height": 512},
+        clip_spec,
+    )
+    for mid in (id1, id2):
+        p = ccache / mid / "latents" / f"{skey_sdpa}.safetensors"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"stub")
+
+    est_sdpa = br.estimate_compare_preview(
+        cfg_b,
+        {"models": [str(m1), str(m2)], "input": "user/samples/spec.json", "clip": "qwen.safetensors", "clip_type": "qwen_image"},
+    )
+    est_ck = br.estimate_compare_preview(
+        cfg_b,
+        {"models": [str(m1), str(m2)], "input": "user/samples/spec.json", "clip": "qwen.safetensors", "clip_type": "qwen_image", "attention": "ck"},
+    )
+    assert est_sdpa is not None and est_sdpa["cache_hits"] == 2
+    assert est_ck is not None and est_ck["cache_hits"] == 0
+
+
+
 
 
 

@@ -181,11 +181,28 @@ def clip_cache_identity(clip_spec: dict | None) -> tuple[str, str]:
     return clip_name, clip_type
 
 
-def sample_cache_key(sample: dict, clip_spec: dict | None = None) -> str:
-    """12-hex-char SHA-256 of sampling parameters + prompt + CLIP identity.
+def normalize_attention_key(attention: str | None) -> str | None:
+    """Normalize an attention option for cache keying (`None` for default/SDPA)."""
+    if not attention:
+        return None
+    val = str(attention).strip().lower()
+    if val in ("default", "sdpa", "pytorch"):
+        return None
+    if val in ("ck", "ck_int8", "comfy_kitchen_int8"):
+        return "ck"
+    return val
+
+
+def sample_cache_key(
+    sample: dict,
+    clip_spec: dict | None = None,
+    *,
+    attention: str | None = None,
+) -> str:
+    """12-hex-char SHA-256 of sampling parameters + prompt + CLIP + attention identity.
 
     Intentionally excludes `sample["name"]`: renaming a prompt entry without
-    changing its text, seed, steps, cfg, sampler, resolution, or CLIP still hits.
+    changing its text, seed, steps, cfg, sampler, resolution, CLIP, or attention still hits.
     """
     clip_name, clip_type = clip_cache_identity(clip_spec)
     sched = str(sample.get("scheduler") or "simple")
@@ -201,9 +218,12 @@ def sample_cache_key(sample: dict, clip_spec: dict | None = None) -> str:
         "clip": clip_name,
         "clip_type": clip_type,
     }
-    # Omit default "simple" to keep 100% cache compatibility with existing entries.
+    # Omit default "simple" and default SDPA attention to keep 100% cache compatibility.
     if sched and sched != "simple":
         canonical["scheduler"] = sched
+    attn_key = normalize_attention_key(attention)
+    if attn_key:
+        canonical["attention"] = attn_key
     blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:12]
 

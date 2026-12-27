@@ -337,6 +337,9 @@ function renderResultsDashboard(name, res) {
     `<span class="pill accent">ref: ${esc(refName || "?")}</span>`,
     `<span class="pill">${(res.samples || []).length} samples</span>`,
   ];
+  if (res.attention && !["default", "sdpa", "pytorch"].includes(res.attention)) {
+    pills.push(`<span class="pill cyan" title="ComfyUI attention backend used during sampling">attn: ${esc(res.attention)}</span>`);
+  }
   if (res.created) pills.push(`<span class="pill">${esc(res.created)}</span>`);
   if (refSec) {
     const itsStr = refIts ? ` · ${fix(refIts, 1)} it/s` : "";

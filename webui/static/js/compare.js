@@ -36,6 +36,7 @@ function saveRuntimeSelection() {
       height: $("cmpHeight").value.trim(),
       sampler: $("cmpSampler").value.trim(),
       scheduler: $("cmpScheduler").value.trim(),
+      attention: $("cmpAttention").value || "default",
       loader_mode: $("cmpLoaderMode").value || "auto",
       loaders: $("cmpLoaders").value.trim(),
     }));
@@ -59,6 +60,9 @@ export function restoreSavedCompareRuntime() {
   }
   if (!$("cmpVaePath").value && saved.vae && vaeNames.has(saved.vae)) {
     $("cmpVaePath").value = saved.vae;
+  }
+  if (saved.attention && ["default", "sdpa", "ck", "flash", "sage"].includes(saved.attention)) {
+    $("cmpAttention").value = saved.attention === "sdpa" ? "default" : saved.attention;
   }
   if (saved.loader_mode && ["auto", "native", "custom"].includes(saved.loader_mode)) {
     $("cmpLoaderMode").value = saved.loader_mode;
@@ -771,6 +775,8 @@ function comparePayload() {
     const v = $(elId).value.trim();
     if (v) p[key] = v;
   }
+  const attn = $("cmpAttention").value || "default";
+  if (attn && attn !== "default") p.attention = attn;
   const loaderMode = $("cmpLoaderMode").value || "auto";
   p.loader_mode = loaderMode;
   if (loaderMode === "auto") {
@@ -1087,14 +1093,14 @@ export function initCompare() {
   for (const id of [
     "cmpClipPath", "cmpClipType", "cmpVaePath",
     "cmpSteps", "cmpWidth", "cmpHeight", "cmpCfg", "cmpSampler", "cmpScheduler",
-    "cmpLoaderMode", "cmpLoaders",
+    "cmpAttention", "cmpLoaderMode", "cmpLoaders",
   ]) {
     const persist = () => {
       saveRuntimeSelection();
       updateCompareUI();
     };
     $(id).addEventListener("change", persist);
-    if (!id.startsWith("cmpClip") && id !== "cmpVaePath" && id !== "cmpLoaderMode") $(id).addEventListener("input", persist);
+    if (!id.startsWith("cmpClip") && id !== "cmpVaePath" && id !== "cmpLoaderMode" && id !== "cmpAttention") $(id).addEventListener("input", persist);
   }
   for (const id of [
     "cmpPixels", "cmpImages", "cmpImagesSteps",

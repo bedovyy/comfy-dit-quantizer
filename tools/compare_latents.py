@@ -687,6 +687,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="legacy single-file latent cache; reuse sampled tensors when the file exists",
     )
     cl.add_loader_args(ap)
+    ap.add_argument(
+        "--attention",
+        choices=("default", "sdpa", "flash", "ck", "sage"),
+        default="default",
+        help="ComfyUI attention backend: default/sdpa (PyTorch SDPA), "
+             "ck (--use-ck-attention, comfy_kitchen INT8), "
+             "flash (--use-flash-attention), sage (--use-sage-attention)",
+    )
     ap.add_argument("-q", "--quiet", action="store_true")
     return ap
 
@@ -777,11 +785,13 @@ def _write_and_print_results(
     cache_dir: Path | None,
     cache_refs: set[str],
     log,
+    attention_backend: str | None = None,
 ) -> None:
     result = {
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "comfyui": str(args.comfyui),
         "reference": ref,
+        **({"attention": attention_backend} if attention_backend else {}),
         "models": [
             {
                 "name": n,
@@ -829,11 +839,19 @@ def _write_and_print_results(
         dest.write_text(json.dumps(_sanitize_json(result), indent=2, allow_nan=False), encoding="utf-8")
         log(f"results: {dest}")
 
-    print_table(summary, f"{ref} (final step {last})")
-    print_table(trajectory, f"{ref} (trajectory mean over every step)")
+    non_default_attn = (
+        attention_backend
+        if attention_backend and attention_backend not in ("pytorch", "default", "sdpa")
+        else None
+    )
+    attn_suffix = f", attn={non_default_attn}" if non_default_attn else ""
+    if non_default_attn:
+        print(f"\n[attention] non-default attention backend: {non_default_attn}")
+    print_table(summary, f"{ref} (final step {last}{attn_suffix})")
+    print_table(trajectory, f"{ref} (trajectory mean over every step{attn_suffix})")
     if pixel_summary:
         label = "final step" if args.pixels == "final" else "mean over every step"
-        print_pixel_table(pixel_summary, pixel_keys, f"{ref} (pixels, {label})")
+        print_pixel_table(pixel_summary, pixel_keys, f"{ref} (pixels, {label}{attn_suffix})")
     print_pairwise(pairwise)
     if len(samples) < 32:
         print(
@@ -869,6 +887,11 @@ def main(argv=None) -> int:
         use_cache_read, images_in_cache, images_steps, need_all_steps,
     ) = _resolve_run_inputs(args)
     log = (lambda *a: None) if args.quiet else progress.write
+    if args.attention not in ("default", "sdpa"):
+        log(
+            f"[attention] non-default attention backend selected: --attention {args.attention} "
+            "(cache keys isolated from default/sdpa)"
+        )
 
     loader_ids: dict[str, str] = {}
     if loader_registry is not None:
@@ -900,7 +923,9 @@ def main(argv=None) -> int:
             cache_dir, models, loader_ids=loader_ids, log=log
         )
         for s in samples:
-            sample_keys[s["name"]] = cc.sample_cache_key(s, clip_spec)
+            sample_keys[s["name"]] = cc.sample_cache_key(
+                s, clip_spec, attention=args.attention
+            )
 
     captured: dict[tuple[str, str], dict[int, torch.Tensor]] = {}
     if args.latents and Path(args.latents).is_file():
@@ -951,8 +976,23 @@ def main(argv=None) -> int:
                 except FileNotFoundError as exc:
                     raise SystemExit(f"error: {exc}") from exc
                 args.comfyui = str(root)
-                log(f"[comfy] initializing ComfyUI ({args.comfyui})...")
-                _env_box[0] = env_stack.enter_context(ComfyEnv(root))
+                attn_note = f", attention={args.attention}" if args.attention != "default" else ""
+                log(f"[comfy] initializing ComfyUI ({args.comfyui}{attn_note})...")
+                try:
+                    _env_box[0] = env_stack.enter_context(
+                        ComfyEnv(root, attention=args.attention)
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    raise SystemExit(f"error: {exc}") from exc
+                actual_attn = _env_box[0].attention_backend
+                if actual_attn:
+                    if args.attention not in ("default", "sdpa") or actual_attn != "pytorch":
+                        log(
+                            f"[comfy] attention backend: {actual_attn} "
+                            f"(non-default: --attention {args.attention})"
+                        )
+                    else:
+                        log(f"[comfy] attention backend: {actual_attn}")
             return _env_box[0]
 
         positive: dict[str, object] = {}
@@ -1368,6 +1408,12 @@ def main(argv=None) -> int:
             if _env_box[0] is not None:
                 _env_box[0].unload()
 
+        active_attention: str | None = None
+        if _env_box[0] is not None:
+            active_attention = _env_box[0].attention_backend
+        elif args.attention != "default":
+            active_attention = {"ck": "ck_int8", "sdpa": "pytorch"}.get(args.attention, args.attention)
+
     # Keep model meta.json fresh even when only PNGs were added for cached models.
     if cache_dir is not None:
         for name, path in models:
@@ -1386,6 +1432,7 @@ def main(argv=None) -> int:
         rows, final_rows, identical, summary, trajectory, last, sampling_sec, timing,
         pixel_keys, pixel_rows, pixel_summary, images, images_in_cache, cache_dir,
         cache_refs, log,
+        attention_backend=active_attention,
     )
     return 0
 
