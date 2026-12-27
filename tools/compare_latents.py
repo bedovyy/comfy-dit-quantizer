@@ -58,6 +58,7 @@ from tools._pixel_metrics import (  # noqa: E402
     AsyncPngWriter,
     PixelMetricEngine,
     build_engine_with_fallback,
+    save_png_atomic,
     tensor_to_uint8_hwc,
 )
 from tools.sampling import add_sampling_overrides, apply_overrides  # noqa: E402
@@ -330,9 +331,7 @@ def _save_pixels_png(
     if writer is not None:
         writer.submit(pixels, path)
         return
-    from PIL import Image
-
-    Image.fromarray(tensor_to_uint8_hwc(pixels)).save(path, compress_level=4)
+    save_png_atomic(tensor_to_uint8_hwc(pixels), path, compress_level=4)
 
 
 def save_png(
@@ -1066,7 +1065,8 @@ def main(argv=None) -> int:
                 log(f"[{name}] {path}")
                 model = cl.load_model(env, path, loader_registry, is_ref=(m_idx == 0), log=log)
                 new_records: list[tuple[str, float, int, bool]] = []
-                new_meta_timings: dict[str, dict] = {}
+                model_stem = Path(path).stem
+                model_size_bytes = _file_size(path)
                 m_t0 = time.perf_counter()
                 for idx, s in enumerate(missing):
                     if use_cuda_sync:
@@ -1091,12 +1091,23 @@ def main(argv=None) -> int:
                             cache_dir, mid, skey, lat_dict, keep_all_steps=need_all_steps
                         )
                         cache_refs.add(rel_lat)
-                        new_meta_timings[skey] = {
-                            "name": s["name"],
-                            "sec": round(dt, 3),
-                            "warmup": is_warmup,
-                            "steps": int(s["steps"]),
-                        }
+                        # Persist timing incrementally per sample (<1 ms atomic replace) so
+                        # cancelled runs keep both latent files and accurate speed metadata.
+                        cc.update_model_meta(
+                            cache_dir,
+                            mid,
+                            name=model_stem,
+                            size_bytes=model_size_bytes,
+                            loader=loader_ids.get(name),
+                            sample_timings={
+                                skey: {
+                                    "name": s["name"],
+                                    "sec": round(dt, 3),
+                                    "warmup": is_warmup,
+                                    "steps": int(s["steps"]),
+                                }
+                            },
+                        )
                     bars.end()
                     bars.outer()
                     done += 1
@@ -1106,15 +1117,6 @@ def main(argv=None) -> int:
                             "sample": s["name"], "seconds": round(dt, 2),
                         }), flush=True)
                 elapsed = time.perf_counter() - m_t0
-                if cache_dir is not None:
-                    cc.update_model_meta(
-                        cache_dir,
-                        model_ids[name],
-                        name=Path(path).stem,
-                        size_bytes=_file_size(path),
-                        loader=loader_ids.get(name),
-                        sample_timings=new_meta_timings,
-                    )
                 t_sum, s_sec = cc.build_timing_summary(
                     cached_records + new_records, cached=False
                 )
@@ -1210,7 +1212,7 @@ def main(argv=None) -> int:
             if not use_cache_read or cache_dir is None:
                 return False
             cpath, _ = _cache_img_info(model_name, sample_name, step)
-            return cpath is not None and cpath.is_file()
+            return cpath is not None and cc.is_valid_png_file(cpath)
 
         # Plan pixel pairs & image exports first so we can skip loading the VAE
         # entirely when every required PNG is already present in compare_cache.
@@ -1250,12 +1252,27 @@ def main(argv=None) -> int:
                         export_image_triples.append((name, sname, step))
                         needed_image_triples.add((name, sname, step))
 
-        vae = None
+        vae_box: list[object | None] = [None]
         # Decode where the weights are. `env.device()` answers for ComfyUI's
         # model management, which can report cpu while everything it loaded sits
         # on the GPU -- decoding through that path quietly ran the whole pixel
         # pass on the CPU, eight times slower.
         pixel_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+
+        def ensure_vae():
+            if vae_box[0] is None:
+                # Free what the sampler left behind (clip included) before the VAE
+                # goes on the card: the untiled decoder is a 30 GB customer at
+                # 1024 px on flux2.
+                env = ensure_env()
+                env.unload()
+                loaded_vae = env.load_vae(vae_spec["path"])
+                # Avoid GPU -> CPU -> GPU roundtrip when pixel metrics run on GPU.
+                if pixel_device.type == "cuda" and hasattr(loaded_vae, "output_device"):
+                    loaded_vae.output_device = pixel_device
+                vae_box[0] = loaded_vae
+            return vae_box[0]
+
         if args.pixels != "none" or args.images:
             cached_png_hits = sum(
                 1 for (m, sn, st) in needed_image_triples if _has_cached_png(m, sn, st)
@@ -1264,15 +1281,7 @@ def main(argv=None) -> int:
             if cached_png_hits:
                 log(f"[images] PNG cache hit: {cached_png_hits}/{len(needed_image_triples)}")
             if missing_pngs > 0:
-                # Free what the sampler left behind (clip included) before the VAE
-                # goes on the card: the untiled decoder is a 30 GB customer at
-                # 1024 px on flux2.
-                env = ensure_env()
-                env.unload()
-                vae = env.load_vae(vae_spec["path"])
-                # Avoid GPU -> CPU -> GPU roundtrip when pixel metrics run on GPU.
-                if pixel_device.type == "cuda" and hasattr(vae, "output_device"):
-                    vae.output_device = pixel_device
+                ensure_vae()
             elif needed_image_triples:
                 log("[vae] all required PNGs cached — skipping VAE load")
 
@@ -1288,17 +1297,26 @@ def main(argv=None) -> int:
             save_to_out: bool,
         ) -> torch.Tensor:
             cpath, crel = _cache_img_info(model_name, sample_name, step)
-            if use_cache_read and cpath is not None and cpath.is_file():
-                if crel:
-                    cache_refs.add(crel)
-                saved_cache_pngs.add((model_name, sample_name, step))
-                if save_to_out and images_out is not None and (model_name, sample_name, step) not in saved_out_pngs:
-                    fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}.png"
-                    shutil.copy2(cpath, images_out / fn)
-                    saved_out_pngs.add((model_name, sample_name, step))
-                return cc.load_png_tensor(cpath, pixel_device)
+            if use_cache_read and cpath is not None and cc.is_valid_png_file(cpath):
+                try:
+                    pix_cached = cc.load_png_tensor(cpath, pixel_device)
+                except Exception:
+                    # Corrupted PNG payload despite intact header/IEND: drop and re-decode.
+                    try:
+                        cpath.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                else:
+                    if crel:
+                        cache_refs.add(crel)
+                    saved_cache_pngs.add((model_name, sample_name, step))
+                    if save_to_out and images_out is not None and (model_name, sample_name, step) not in saved_out_pngs:
+                        fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}.png"
+                        shutil.copy2(cpath, images_out / fn)
+                        saved_out_pngs.add((model_name, sample_name, step))
+                    return pix_cached
 
-            pix = decode_pixels(vae, latent, pixel_device)
+            pix = decode_pixels(ensure_vae(), latent, pixel_device)
             if cpath is not None and (model_name, sample_name, step) not in saved_cache_pngs:
                 cpath.parent.mkdir(parents=True, exist_ok=True)
                 _save_pixels_png(pix, cpath, writer=png_writer)
@@ -1365,7 +1383,7 @@ def main(argv=None) -> int:
                         files.append(crel)
                         cache_refs.add(crel)
                         if (name, sname, step) not in saved_cache_pngs:
-                            if use_cache_read and cpath is not None and cpath.is_file():
+                            if use_cache_read and cpath is not None and cc.is_valid_png_file(cpath):
                                 saved_cache_pngs.add((name, sname, step))
                             else:
                                 img_plan.append((name, sname, step, captured[(name, sname)][step]))
@@ -1373,7 +1391,7 @@ def main(argv=None) -> int:
                         fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
                         files.append(fn)
                         if (name, sname, step) not in saved_out_pngs:
-                            if use_cache_read and cpath is not None and cpath.is_file():
+                            if use_cache_read and cpath is not None and cc.is_valid_png_file(cpath):
                                 shutil.copy2(cpath, images_out / fn)
                                 saved_out_pngs.add((name, sname, step))
                                 if crel:
@@ -1385,7 +1403,7 @@ def main(argv=None) -> int:
                     try:
                         for name, sname, step, lat in img_plan:
                             ibar.set_desc(f"{name}/{sname} s{step}")
-                            pix = _decode(vae, lat, pixel_device)
+                            pix = _decode(ensure_vae(), lat, pixel_device)
                             cpath, crel = _cache_img_info(name, sname, step)
                             if cpath is not None and (name, sname, step) not in saved_cache_pngs:
                                 cpath.parent.mkdir(parents=True, exist_ok=True)
@@ -1403,8 +1421,8 @@ def main(argv=None) -> int:
         finally:
             if png_writer is not None:
                 png_writer.close()
-        if vae is not None:
-            del vae
+        if vae_box[0] is not None:
+            vae_box[0] = None
             if _env_box[0] is not None:
                 _env_box[0].unload()
 

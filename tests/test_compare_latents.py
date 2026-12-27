@@ -558,3 +558,239 @@ def test_compare_non_default_attention_logs_clearly_even_on_cache_hit(tmp_path, 
     assert "attn=ck_int8" in captured.out
     res = json.loads(out_json.read_text(encoding="utf-8"))
     assert res["attention"] == "ck_int8"
+
+
+def test_atomic_png_write_corrupt_detection_and_stale_tmp_sweep(tmp_path):
+    """Atomic PNG writes leave no temp files; truncated PNGs are rejected; stale tmps prune cleanly."""
+    import os
+    import time
+
+    import numpy as np
+    from tools import compare_cache as cc
+    from tools._pixel_metrics import AsyncPngWriter, save_png_atomic
+
+    arr = np.full((32, 32, 3), 128, dtype=np.uint8)
+    p1 = tmp_path / "a.png"
+    save_png_atomic(arr, p1)
+    assert cc.is_valid_png_file(p1)
+    assert list(tmp_path.glob(".*.tmp.*")) == []
+
+    p2 = tmp_path / "b.png"
+    with AsyncPngWriter(max_workers=2) as w:
+        w.submit(torch.full((1, 3, 32, 32), 0.5), p2)
+    assert cc.is_valid_png_file(p2)
+    assert list(tmp_path.glob(".*.tmp.*")) == []
+
+    # 0-byte, non-PNG, and mid-write truncated PNG must fail validation
+    empty = tmp_path / "empty.png"
+    empty.write_bytes(b"")
+    assert not cc.is_valid_png_file(empty)
+
+    garbage = tmp_path / "garbage.png"
+    garbage.write_bytes(b"not a png file at all " * 5)
+    assert not cc.is_valid_png_file(garbage)
+
+    raw = p1.read_bytes()
+    trunc = tmp_path / "trunc.png"
+    trunc.write_bytes(raw[: len(raw) // 2])
+    assert not cc.is_valid_png_file(trunc)
+
+    # Prune sweeps stale .*.tmp.* (>1h old) but leaves fresh active .*.tmp.* intact
+    cache_dir = tmp_path / "cache"
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    mdir = cache_dir / "0123456789abcdef"
+    (mdir / "images").mkdir(parents=True)
+    stale_tmp = mdir / "images" / ".foo.png.tmp.999.1"
+    fresh_tmp = mdir / "images" / ".bar.png.tmp.999.2"
+    stale_tmp.write_bytes(b"stale")
+    fresh_tmp.write_bytes(b"fresh")
+    old_ts = time.time() - 7200.0
+    os.utime(stale_tmp, (old_ts, old_ts))
+
+    cc.delete_compare_cache(results_dir, cache_dir, prune_unused=True)
+    assert not stale_tmp.exists()
+    assert fresh_tmp.exists()
+
+
+def test_compare_corrupt_cached_png_redecodes_and_heals_cache(tmp_path, monkeypatch):
+    """A truncated cached PNG must trigger VAE decode, self-heal on disk, and not crash PIL."""
+    from PIL import Image
+    from tools import compare_cache as cc
+    from tools import compare_latents as cl
+
+    cache_dir = tmp_path / "compare_cache"
+    orig_p = tmp_path / "orig.safetensors"
+    cand_p = tmp_path / "cand.safetensors"
+    orig_p.write_bytes(b"orig-corrupt-png")
+    cand_p.write_bytes(b"cand-corrupt-png")
+
+    sample = {
+        "name": "s0", "prompt": "a dog", "negative": "",
+        "seed": 1, "steps": 1, "cfg": 1.0, "sampler": "euler", "scheduler": "simple",
+        "width": 64, "height": 64,
+    }
+    vae_spec = {"path": "fake_vae.safetensors"}
+    spec_p = tmp_path / "spec.json"
+    spec_p.write_text(json.dumps({"vae": vae_spec, "samples": [sample]}), encoding="utf-8")
+
+    skey = cc.sample_cache_key(sample, {})
+    vid = cc.vae_cache_id(vae_spec)
+    id_orig = cc.model_cache_id(orig_p)
+    id_cand = cc.model_cache_id(cand_p)
+    cc.save_cached_latents(cache_dir, id_orig, skey, {1: torch.ones(1, 4, 8, 8)})
+    cc.save_cached_latents(cache_dir, id_cand, skey, {1: torch.full((1, 4, 8, 8), 1.05)})
+
+    # Valid PNG for orig, truncated/corrupt PNG for cand
+    p_orig = cache_dir / cc.image_rel_path(id_orig, vid, skey, 1)
+    p_cand = cache_dir / cc.image_rel_path(id_cand, vid, skey, 1)
+    p_orig.parent.mkdir(parents=True, exist_ok=True)
+    p_cand.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (100, 120, 140)).save(p_orig)
+    p_cand.write_bytes(p_orig.read_bytes()[:40])  # truncated before IEND
+    assert cc.is_valid_png_file(p_orig)
+    assert not cc.is_valid_png_file(p_cand)
+
+    decoded_calls: list[int] = []
+
+    class _FakeVAE:
+        def decode(self, lat):
+            decoded_calls.append(1)
+            return torch.full((1, 64, 64, 3), 0.45, dtype=torch.float32)
+
+    class _FakeEnv:
+        attention_backend = "pytorch"
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def unload(self):
+            pass
+
+        def load_vae(self, path):
+            return _FakeVAE()
+
+    comfy_dir = tmp_path / "comfy"
+    comfy_dir.mkdir()
+    monkeypatch.setattr(cl, "ComfyEnv", _FakeEnv)
+    monkeypatch.setattr(
+        cl,
+        "_build_pixel_metrics_with_fallback",
+        lambda keys, dev: (["px_psnr", "px_cos"], cl.build_pixel_metrics(["px_psnr", "px_cos"], "cpu")),
+    )
+
+    out_json = tmp_path / "healed.json"
+    rc = cl.main([
+        str(orig_p), str(cand_p),
+        "--input", str(spec_p),
+        "--comfyui", str(comfy_dir),
+        "--cache-dir", str(cache_dir),
+        "--pixels", "final",
+        "--images", "cache",
+        "--json", str(out_json),
+        "-q",
+    ])
+    assert rc == 0
+    assert len(decoded_calls) == 1  # only the corrupt cand PNG was re-decoded
+    assert cc.is_valid_png_file(p_cand)  # self-healed atomically on disk
+    res = json.loads(out_json.read_text(encoding="utf-8"))
+    assert len(res["pixel_summary"]) == 1 and res["pixel_summary"][0]["px_psnr"] > 10.0
+
+
+def test_compare_incremental_meta_timings_survive_mid_model_cancel(tmp_path, monkeypatch):
+    """Per-sample meta.json writes preserve timing records if cancelled mid-model."""
+    import time
+
+    from tools import compare_cache as cc
+    from tools import compare_latents as cl
+
+    cache_dir = tmp_path / "compare_cache"
+    orig_p = tmp_path / "orig.safetensors"
+    cand_p = tmp_path / "cand.safetensors"
+    orig_p.write_bytes(b"orig-inc-meta")
+    cand_p.write_bytes(b"cand-inc-meta")
+
+    s0 = {
+        "name": "s0", "prompt": "p0", "negative": "",
+        "seed": 1, "steps": 2, "cfg": 1.0, "sampler": "euler", "scheduler": "simple",
+        "width": 64, "height": 64,
+    }
+    s1 = {**s0, "name": "s1", "prompt": "p1", "seed": 2}
+    spec_p = tmp_path / "spec.json"
+    spec_p.write_text(json.dumps({"samples": [s0, s1]}), encoding="utf-8")
+
+    class _FakeEnv:
+        attention_backend = "pytorch"
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def unload(self):
+            pass
+
+        def load_diffusion_model(self, path, loader=None):
+            return {"path": str(path)}
+
+    call_log: list[str] = []
+    fail_on_second = [True]
+
+    def _fake_run_sample(model, pos, neg, s, bars):
+        call_log.append(f"{Path(model['path']).stem}:{s['name']}")
+        if fail_on_second[0] and s["name"] == "s1":
+            raise KeyboardInterrupt("simulated cancel mid-model")
+        time.sleep(0.005)
+        val = 1.0 if "orig" in model["path"] else 1.05
+        return {1: torch.full((1, 4, 8, 8), val), 2: torch.full((1, 4, 8, 8), val)}
+
+    comfy_dir = tmp_path / "comfy"
+    comfy_dir.mkdir()
+    monkeypatch.setattr(cl, "ComfyEnv", _FakeEnv)
+    monkeypatch.setattr(cl, "run_sample", _fake_run_sample)
+
+    # First run: cancelled during orig's s1 after s0 completed
+    with pytest.raises(KeyboardInterrupt):
+        cl.main([
+            str(orig_p), str(cand_p),
+            "--input", str(spec_p),
+            "--comfyui", str(comfy_dir),
+            "--cache-dir", str(cache_dir),
+            "-q",
+        ])
+
+    id_orig = cc.model_cache_id(orig_p)
+    skey0 = cc.sample_cache_key(s0, {})
+    meta_after_cancel = cc.read_model_meta(cache_dir, id_orig)
+    assert skey0 in meta_after_cancel.get("samples", {})
+    assert meta_after_cancel["samples"][skey0]["name"] == "s0"
+    assert meta_after_cancel["samples"][skey0]["warmup"] is True
+
+    # Second run resumes: orig:s0 must be skipped via cache, and timing combines s0 + s1
+    call_log.clear()
+    fail_on_second[0] = False
+    out_json = tmp_path / "resumed.json"
+    rc = cl.main([
+        str(orig_p), str(cand_p),
+        "--input", str(spec_p),
+        "--comfyui", str(comfy_dir),
+        "--cache-dir", str(cache_dir),
+        "--json", str(out_json),
+        "-q",
+    ])
+    assert rc == 0
+    assert "orig:s0" not in call_log
+    assert call_log == ["orig:s1", "cand:s0", "cand:s1"]
+    res = json.loads(out_json.read_text(encoding="utf-8"))
+    assert res["timing"]["orig"]["n_samples"] == 2
+    assert set(res["timing"]["orig"]["per_sample"].keys()) == {"s0", "s1"}

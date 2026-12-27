@@ -475,6 +475,30 @@ def save_cached_latents(
     return rel, dest
 
 
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_PNG_IEND = b"IEND\xae\x42\x60\x82"
+
+
+def is_valid_png_file(path: Path) -> bool:
+    """Fast structural PNG check (signature + IEND trailer) without decoding pixels.
+
+    Catches 0-byte or mid-write truncated PNG files left behind by interrupted
+    runs in a few microseconds while keeping this module stdlib-only.
+    """
+    try:
+        st = path.stat()
+        if not path.is_file() or st.st_size < 33:
+            return False
+        with path.open("rb") as f:
+            if f.read(8) != _PNG_SIG:
+                return False
+            tail_len = min(st.st_size, 64)
+            f.seek(-tail_len, os.SEEK_END)
+            return _PNG_IEND in f.read(tail_len)
+    except OSError:
+        return False
+
+
 def load_png_tensor(path: Path, device) -> Any:
     """Load a cached RGB PNG to `[1, 3, H, W]` `float32` in `[0, 1]` on *device*."""
     import numpy as np
@@ -774,6 +798,7 @@ def delete_compare_cache(
 
     if prune_unused and base.is_dir():
         _, file_to_runs, _ = collect_results_refs(results_dir)
+        stale_cutoff = time.time() - 3600.0
         for entry in sorted(base.iterdir(), key=lambda p: p.name):
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
@@ -796,6 +821,23 @@ def delete_compare_cache(
                         touched_dirs.add(entry)
                     except OSError as exc:
                         errors.append(f"{rel}: {exc}")
+                # Sweep stale interrupted temp files (> 1h old) so empty dirs can clean up.
+                for tmpf in sub.glob(".*.tmp.*"):
+                    try:
+                        st = tmpf.stat()
+                        if tmpf.is_file() and st.st_mtime < stale_cutoff:
+                            tmpf.unlink()
+                            freed_bytes += int(st.st_size)
+                    except OSError:
+                        pass
+            for tmpf in entry.glob(".*.tmp.*"):
+                try:
+                    st = tmpf.stat()
+                    if tmpf.is_file() and st.st_mtime < stale_cutoff:
+                        tmpf.unlink()
+                        freed_bytes += int(st.st_size)
+                except OSError:
+                    pass
             # Also sweep stale empty model dirs with leftover meta.json
             touched_dirs.add(entry)
 

@@ -17,7 +17,9 @@ Key speedups over calling `torchmetrics` naively per image pair:
 """
 from __future__ import annotations
 
+import os
 import sys
+import threading
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -219,6 +221,28 @@ def tensor_to_uint8_hwc(pixels: torch.Tensor):
     return t.mul(255.0).round().to(torch.uint8).cpu().numpy()
 
 
+def save_png_atomic(array, path: Path, *, compress_level: int = 4) -> None:
+    """Write an RGB uint8 HWC array to *path* via temp file + atomic `os.replace`.
+
+    Prevents zero-byte or truncated PNGs from remaining in the cache if the
+    process is interrupted (SIGTERM / SIGKILL) mid-compression.
+    """
+    from PIL import Image
+
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        Image.fromarray(array).save(tmp, format="PNG", compress_level=compress_level)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 class AsyncPngWriter:
     """Overlap Pillow PNG compression across background CPU threads so GPU never stalls."""
 
@@ -229,9 +253,7 @@ class AsyncPngWriter:
 
     @staticmethod
     def _write(array, path: Path, compress_level: int) -> None:
-        from PIL import Image
-
-        Image.fromarray(array).save(path, compress_level=compress_level)
+        save_png_atomic(array, path, compress_level=compress_level)
 
     def submit(self, pixels: torch.Tensor, path: Path) -> None:
         array = tensor_to_uint8_hwc(pixels)
