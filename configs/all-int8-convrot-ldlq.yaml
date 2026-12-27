@@ -4,7 +4,10 @@ rules:
   - {match: [""], policy: "int8_tensorwise"}
 calibration:
   mode: global
+  max_prompts: 32
   cfg: 1.0
   steps: 8
   resolution: 1024
   max_ram_gb: 16
+  ptq:
+    actorder: true

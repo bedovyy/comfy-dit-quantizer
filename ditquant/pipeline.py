@@ -622,9 +622,13 @@ def run(
 
     cal = calibration_settings(cfg)
     mode = mode or str(cal["mode"])
+    raw_seq = (cfg.calibration or {}).get("sequential") if isinstance(cfg.calibration, dict) else None
+    explicit_pb = per_block is not None or (
+        isinstance(raw_seq, dict) and raw_seq.get("per_block") is not None
+    )
     per_block = per_block if per_block is not None else cal["per_block"]
     hessian_dir = hessian_dir or cal.get("hessian_dir")
-    if mode == "global" and per_block is not None:
+    if mode == "global" and explicit_pb:
         log(
             "  note: calibration.sequential.per_block does not apply to "
             "mode: global; one pass runs every prompt",
@@ -698,7 +702,7 @@ def run(
                 from .timing import record_forward_step
 
                 n_p = max(1, len(inputsmod.calibration_prompts(cal)))
-                steps_v = max(1, int(cal.get("steps", 30)))
+                steps_v = max(1, int(cal.get("steps", 8)))
                 cfg_m = 2.0 if float(cal.get("cfg", 5.0)) > 1.0 else 1.0
                 passes = max(1, int(est.n_passes or 1))
                 hw_now = probe_hardware()
@@ -744,7 +748,7 @@ def run(
             from .timing import record_forward_step
 
             n_p = max(1, len(inputsmod.calibration_prompts(cal)))
-            steps_v = max(1, int(cal.get("steps", 30)))
+            steps_v = max(1, int(cal.get("steps", 8)))
             cfg_m = 2.0 if float(cal.get("cfg", 5.0)) > 1.0 else 1.0
             hw_now = probe_hardware()
             off = bool(hw_now.vram_total and est.model_bytes and est.model_bytes * 1.08 > hw_now.vram_total * 0.90)

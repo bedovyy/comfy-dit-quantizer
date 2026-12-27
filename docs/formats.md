@@ -10,7 +10,7 @@ A policy name is both the quantizer selector and the `comfy_quant` format string
 | `mxfp8` | 8/8 | `amax`, `none` | `rtn`, `gptq` family | FP8 E4M3 with per-32 E8M0 power-of-2 block scales (Blackwell native). Best with `global` `ldlq` + `actorder: true`. |
 | `float8_e4m3fn` | 8/8 | `amax`, `mse`, `percentile` | `rtn`, `gptq` family | FP8 with 3 mantissa bits; supports `options.input_scale`. |
 | `float8_e5m2` | 8/8 | `amax`, `mse`, `percentile` | `rtn`, `gptq` family | FP8 with 2 mantissa bits (wider range, lower precision); supports `options.input_scale`. |
-| `nvfp4` | 4/4 | `amax`, `mse`, `percentile` | `rtn`, `gptq` family | FP4 E2M1 with per-16 FP8 scales (Blackwell native). Defaults to Four-Over-Six + 126-candidate FP8 Triton sweep. Supports `options.input_scale` and `options.awq`. |
+| `nvfp4` | 4/4 | `amax`, `none` | `rtn`, `gptq` family | FP4 E2M1 with per-16 FP8 scales (Blackwell native). Defaults to 126-candidate FP8 Triton sweep + Four-Over-Six. Supports `options.input_scale` and `options.awq`. |
 | `convrot_w4a4` | 4/4 | `amax`, `mse`, `percentile`, `none` | `rtn`, `gptq` family | Rotated 4-bit weights/activations on the INT8 compute path (works on non-Blackwell GPUs). Use `scale: mse`. |
 | `w6a8_int8` | 6/8 | `amax`, `none` | `rtn`, `gptq` family | Uniform 6-bit weights (-31..31, no codebook), INT8 activations. |
 | `w5a8_int8` | 5/8 | `amax`, `none` | `rtn`, `gptq` family | Uniform 5-bit weights (-15..15, no codebook), INT8 activations. |
@@ -21,7 +21,7 @@ A policy name is both the quantizer selector and the `comfy_quant` format string
 
 ## Format highlights
 
-- **`nvfp4`**: Packs directly into stock `TensorCoreNVFP4Layout`. Defaults to `four_over_six: true` (`E4M3_MAX_46=256`) and `scale_sweep: true` (126-candidate FP8 E4M3 Triton sweep). Optional per-rule `options.input_scale` removes runtime `abs+amax` (+4–12% faster inference), and `options.awq: true` adds AWQ-Lite (`pre_quant_scale`) channel smoothing. Set `four_over_six: false, scale_sweep: false` to reproduce legacy naive scaling.
+- **`nvfp4`**: Packs directly into stock `TensorCoreNVFP4Layout`. Uses `scale: amax` (or `none`; per-16 FP8 block scales perform blockwise clipping internally). Defaults to `scale_sweep: true` (126-candidate FP8 E4M3 Triton sweep) and `four_over_six: true` (`E4M3_MAX_46=256`; requires `scale_sweep: true` and falls back to `448` when `scale_sweep: false`). Optional per-rule `options.input_scale` removes runtime `abs+amax` (+4–12% faster inference), and `options.awq: true` adds AWQ-Lite (`pre_quant_scale`) channel smoothing. Set `scale_sweep: false` to reproduce legacy naive scaling.
 - **`mxfp8`**: Uses RCEIL E8M0 block scales matching `comfy_kitchen` and packs directly from FP32 without an intermediate BF16/FP16 round-trip. Use `configs/all-mxfp8-ldlq.yaml` (`global` `ldlq` + `actorder: true`) for best quality.
 - **`convrot_w4a4`**: Use `scale: mse` rather than `amax` — it substantially reduces 4-bit error under both `rtn` and `ldlq`/`gptq`.
 - **`w5a8_int8` / `w6a8_int8`**: Store no codebook in the checkpoint; the kernel decodes uniform codes directly (`q - 2^(bits-1)`).
@@ -49,7 +49,7 @@ Median denoising time on `anima-turbo-v1.2b` (RTX 5090, 8 steps, 1024 px, `pytho
 | `convrot_w4a4` (`scale: mse`) | 1.44 GiB | **1.35×** |
 | `nvfp4` (`4/6 + sweep` + `input_scale`) | 1.54 GiB | **1.21×** (Anima `1024 cfg=1`) · **1.93×–1.97×** (`cfg=5`) · **2.20×** (`flux-2-klein-4b`) |
 
-Full quality and speed tables across Anima, Anima-Turbo, Flux 2 Klein 4B, and Krea2 are in [spec_docs/benchmarks.md](../spec_docs/benchmarks.md).
+Full 64-sample RTN vs PTQ tables live in [spec_docs/model-benchmarks.md](../spec_docs/model-benchmarks.md) (historical speed and ablation studies in [spec_docs/benchmarks.md](../spec_docs/benchmarks.md)).
 
 ## Per-layer micro-benchmark (size, fidelity, latency)
 
@@ -77,8 +77,8 @@ Notes:
 
 ## Choosing a format
 
-- **Best overall quality & speed (8-bit)**: `int8_tensorwise` (or `mxfp8` with `global` `ldlq` + `actorder: true` on Blackwell).
-- **Near-INT8 quality, smaller file**: `w6a8_int8`.
-- **Best 4-bit on non-Blackwell GPUs**: `asym_w4a8_int8` (higher quality) or `convrot_w4a4` with `scale: mse` (smallest).
-- **Fastest 4-bit on Blackwell (RTX 50xx)**: `nvfp4` with `options.input_scale: true` (add `options.awq: true` for extra quality on sensitive models).
+- **Best overall quality & speed (8-bit)**: `int8_tensorwise` (or `mxfp8` on Blackwell) — pair with `global` `ldlq` + `ptq.actorder: true` (16–32 prompts).
+- **Near-INT8 quality, smaller file**: `w6a8_int8` (supports `ptq.actorder: group` to preserve on-the-fly `fit_group`).
+- **Best 4-bit on non-Blackwell GPUs**: `asym_w4a8_int8` with `ptq.actorder: group` (higher quality) or `convrot_w4a4` with `scale: mse` (smallest).
+- **Fastest 4-bit on Blackwell (RTX 50xx)**: `nvfp4` with `global` `ldlq`, `ptq.actorder: group` (keeps per-16 `fit_group` active and outperforms both `false` and `gptq`), and `options.input_scale: true` (add `options.awq: true` for extra quality on sensitive models).
 - **Exclude sensitive layers**: use `policy: keep` in a rule placed above broader rules.

@@ -782,7 +782,7 @@ def test_bridge_short_run_id_layers_and_hessian_check_http(tmp_path):
         )
         with urlopen(req_chk) as r:
             cdata = json.loads(r.read().decode("utf-8"))
-        assert cdata["status"] == "miss" and cdata["base_layers"] == 1 and cdata["total_prompts"] == 64
+        assert cdata["status"] == "miss" and cdata["base_layers"] == 1 and cdata["total_prompts"] == 32
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -2386,7 +2386,7 @@ def test_hessian_cache_check_disjoint_merge_and_overlay(tmp_path):
     arch = arch_hash16(base_shapes)
     extras_sig = shapes_signature16(extra_shapes)
 
-    parts = hessian_settings_parts(src_sha, arch, None, 30, 1024, 5.0, 39, "euler", "simple", "", "auto")
+    parts = hessian_settings_parts(src_sha, arch, None, 8, 1024, 5.0, 39, "euler", "simple", "", "auto")
     skey = hessian_settings_key(parts)
     ekey = hessian_exact_key(parts, prompts_hash16(prompts))
 
@@ -2395,7 +2395,7 @@ def test_hessian_cache_check_disjoint_merge_and_overlay(tmp_path):
             "source": {"name": ckpt.name, "bytes": ckpt.stat().st_size, "sha256_16": src_sha},
             "arch": arch,
             "clip": None,
-            "steps": 30,
+            "steps": 8,
             "resolution": 1024,
             "cfg": 5.0,
             "seed": 39,
@@ -2536,7 +2536,7 @@ def test_hessian_cache_target_rules_parity_and_overlay_only(tmp_path):
     arch = arch_hash16(base_shapes)
     extras_sig = shapes_signature16(extra_shapes)
 
-    parts = hessian_settings_parts(src_sha, arch, None, 30, 1024, 5.0, 39, "euler", "simple", "", "auto")
+    parts = hessian_settings_parts(src_sha, arch, None, 8, 1024, 5.0, 39, "euler", "simple", "", "auto")
     ekey = hessian_exact_key(parts, prompts_hash16(prompts))
 
     def _meta(layers: list[str], extras: str | None = None) -> dict:
@@ -2544,7 +2544,7 @@ def test_hessian_cache_target_rules_parity_and_overlay_only(tmp_path):
             "source": {"name": ckpt.name, "bytes": ckpt.stat().st_size, "sha256_16": src_sha},
             "arch": arch,
             "clip": None,
-            "steps": 30,
+            "steps": 8,
             "resolution": 1024,
             "cfg": 5.0,
             "seed": 39,

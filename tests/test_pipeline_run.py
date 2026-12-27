@@ -46,7 +46,7 @@ def test_rtn_run_writes_a_loadable_checkpoint(tmp_path, write_checkpoint):
         assert torch.isfinite(s.dequantize("blocks.0.mlp.layer1").float()).all()
         payload = json.loads(s.meta["ditquant"])
         assert payload["settings"]["algorithm"] == "rtn"
-        assert payload["calibration"]["steps"] == 30
+        assert payload["calibration"]["steps"] == 8
 
 
 def test_fail_under_returns_exit_code_3(tmp_path, write_checkpoint):

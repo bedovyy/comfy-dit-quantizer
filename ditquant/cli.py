@@ -81,8 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--per-block",
         type=int,
         metavar="N",
-        help="prompts per block in sequential mode (calibration.sequential.per_block; default: "
-             "all prompts in the resolved prompt file, auto)",
+        help="prompts per block in sequential mode (calibration.sequential.per_block; default: 4; "
+             "set null in config for all prompts in the resolved prompt file)",
     )
     p.add_argument(
         "--hessian-dtype",

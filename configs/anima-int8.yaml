@@ -17,4 +17,4 @@ calibration:
   resolution: 1024
   max_ram_gb: 16
   ptq:
-    actorder: false
+    actorder: true

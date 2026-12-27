@@ -583,7 +583,7 @@ def estimate_quantize_time(
     n_blocks: int = 1,
     n_prompts: int = 64,
     per_block: int | None = None,
-    steps: int = 30,
+    steps: int = 8,
     cfg_val: float = 5.0,
     resolution: int = 1024,
     resolution_buckets: list[tuple[int, int]] | None = None,

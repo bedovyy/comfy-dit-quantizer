@@ -18,13 +18,23 @@ export COMFYUI_PATH=/opt/ComfyUI          # Windows: set COMFYUI_PATH=C:\ComfyUI
 
 ## Calibration modes
 
-| Mode | What it does | Typical time (RTX 5090, 1024 px) | When to use |
+| Mode | What it does | Typical time (RTX 5090, `anima-turbo-1.2b`, 1024 px, 8 steps) | When to use |
 |---|---|---|---|
-| `rtn` | No Hessian pass (weight scales only) | ~6 s (`anima-turbo-1.2b`) | Fastest build or baseline |
-| `global` *(default)* | One pass over the clean model; supports reusable bundles | ~28–34 s cal + ~10–12 s quantize (`anima-turbo-1.2b`, 16–32p × 4s) | Default for `ldlq` / `gptq` and format sweeps |
-| `sequential` | Block-by-block pass over already-quantized blocks | ~63 s (`flux-2-klein-4b`, `per_block: 1`, 4 steps) | Required for `gptaq`; helpful when block drift matters |
+| `rtn` | No Hessian pass (weight scales only) | ~6–7 s | Fastest build or baseline |
+| `global` *(default)* | One pass over the clean model; supports reusable bundles | ~76–92 s cold (32p) · **16–30 s cached** | Default for `ldlq` / `gptq` and format sweeps |
+| `sequential` | Block-by-block pass over already-quantized blocks (`per_block: 4` default) | ~38–55 s (`ldlq`), ~125–152 s (`gptaq`) | Required for `gptaq`; lower VRAM (~1.8–2.2 GiB vs 4.9 GiB) |
 
-Full quality and performance tables live in [spec_docs/benchmarks.md](../spec_docs/benchmarks.md).
+## Recommended starting recipes
+
+| Goal | Starting recipe | Notes |
+|---|---|---|
+| **8-bit balanced** (`int8_tensorwise`, `mxfp8`) | `algorithm: ldlq`, `mode: global`, `16–32` prompts, `ptq.actorder: true` | Mean quality saturates by 16p; 32p tightens worst-case tails and win-rate. |
+| **4-bit balanced** (`nvfp4`, `asym_w4a8_int8`) | `algorithm: ldlq`, `mode: global`, `32` prompts, `ptq.actorder: group` | Captures ~97% of 64p SNR gain in ~63% of the time; `group` keeps on-the-fly `fit_group` active. |
+| **4-bit max tail stability** | Same as above with `64` prompts | Extra time mainly improves worst-case outliers (`LPIPS max`, `SNR min`). |
+| **High-step CFG models** (`steps: 20–50`, `cfg > 1`) | Keep native `cfg`, use `steps: 8–15` (fast: `4–8`) | `steps: 4–8` captures ~75–85% of full 30-step gain in 3–4× less time. Do not drop `cfg` to `1.0` to save time — cutting `steps` at native `cfg` is strictly better at the same budget. |
+| **Tight VRAM / `gptaq`** | `mode: sequential`, `sequential.per_block: 4` | Fits under default `max_ram_gb: 8` at `steps: 8` with auto-chained block propagation. |
+
+Full 64-sample quality and cold/cached timing tables live in [spec_docs/model-benchmarks.md](../spec_docs/model-benchmarks.md) (historical ablations in [spec_docs/benchmarks.md](../spec_docs/benchmarks.md)).
 
 ## Algorithm × mode compatibility
 
@@ -49,7 +59,7 @@ calibration:
   mode: global                  # global (default) | sequential
   prompts: null                 # null (prompts/default-64.txt) | path to text file (1 prompt/line)
   max_prompts: null             # null (whole file) | int >= 1
-  steps: 30                     # int >= 1 — sampling steps
+  steps: 8                      # int >= 1 — sampling steps (use 8-15 even for 30-step CFG models)
   resolution: 1024              # int >= 16 — calibration resolution in px
   cfg: 5.0                      # float >= 0 — set 1.0 for distilled/turbo models
   sampler: euler                # ComfyUI sampler name
@@ -73,7 +83,7 @@ calibration:
 
   # (2) mode: sequential only (block-by-block calibration)
   sequential:
-    per_block: null             # null (all prompts, auto) | int >= 1 (--per-block)
+    per_block: 4                # int >= 1 (default: 4) | null (all prompts) (--per-block)
 
   # (3) PTQ algorithms (gptq / ldlq / gptaq; rtn_frozen is for RTN comparison)
   ptq:
@@ -111,7 +121,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 | `max_prompts` | whole file | Use only the first `N` prompts from the file. |
 | `cfg` | `5.0` | CFG scale; values `> 1` double step evaluations. Set `1.0` for distilled/turbo models. |
 | `negative` | built-in default | Unconditional prompt (ignored at `cfg: 1.0`). |
-| `steps` | `30` | Sampling steps during calibration. |
+| `steps` | `8` | Sampling steps during calibration (8–15 is usually sufficient even for 20–50 step CFG models). |
 | `resolution` | `1024` | Calibration resolution in pixels: single integer (e.g. `1024`) or list (e.g. `[1024, 1536]`) paired with `aspect_ratios`. |
 | `aspect_ratios` | `["1:1"]` | Aspect ratio bucket list (`"W:H"`, e.g. `["1:1", "2:3", "3:2"]`). Combined with `resolution` into 64px-aligned area-preserving buckets distributed evenly across prompts. |
 | `sampler` | `euler` | ComfyUI sampler name. |
@@ -133,7 +143,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `sequential.per_block` | all prompts | Prompts per block (`--per-block`). Auto-chained block propagation runs one full-model pass per contiguous block chain (reusing single-stream `Q` for GPTQ/LDLQ and dual-stream `FP+Q` for GPTAQ). |
+| `sequential.per_block` | `4` | Prompts per block (`--per-block`; pass `null` in YAML for all prompts). Auto-chained block propagation runs one full-model pass per contiguous block chain (reusing single-stream `Q` for GPTQ/LDLQ and dual-stream `FP+Q` for GPTAQ). |
 
 ### `calibration.ptq`
 

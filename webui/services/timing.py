@@ -141,11 +141,11 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         parse_resolutions_arg,
     )
 
-    steps_raw = _pick(flags.get("calib_steps"), eff_cal.get("steps"), default=30)
+    steps_raw = _pick(flags.get("calib_steps"), eff_cal.get("steps"), default=8)
     try:
         steps = max(1, int(steps_raw))
     except (ValueError, TypeError):
-        steps = 30
+        steps = 8
     raw_res = _pick(flags.get("calib_resolution"), eff_cal.get("resolution"), default=1024)
     raw_ratios = _pick(flags.get("calib_ratios"), eff_cal.get("aspect_ratios"))
     try:

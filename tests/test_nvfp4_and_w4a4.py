@@ -145,3 +145,37 @@ def test_convrot_w4a4_mse_beats_amax_on_rtn_and_ldlq():
     q_amax_ldlq = _quantize(w.cuda(), qt, QuantContext(scale="amax", algorithm="ldlq"), "L", {"L": H}, cfg, "cuda", True).dequantize().float().cpu()
     q_mse_ldlq = _quantize(w.cuda(), qt, QuantContext(scale="mse", algorithm="ldlq"), "L", {"L": H}, cfg, "cuda", True).dequantize().float().cpu()
     assert _hrel(w, q_mse_ldlq, H) < _hrel(w, q_amax_ldlq, H)
+
+
+def test_nvfp4_scales_and_four_over_six_requires_scale_sweep():
+    """nvfp4 restricts scale to amax/none and falls back to 448 when scale_sweep is False."""
+    from ditquant.config import parse
+    from ditquant.quant_type.base import UnsupportedError
+    from ditquant.quant_type.nvfp4 import F4_MAX, F8_MAX, F8_MAX_46
+
+    qt = get_type("nvfp4")
+    assert qt.scales == frozenset({"amax", "none"})
+
+    # Fail-fast rejection of mse / percentile at check() and config.parse()
+    for bad in ("mse", "percentile"):
+        with pytest.raises(UnsupportedError, match="unavailable"):
+            qt.check(QuantContext(scale=bad))
+        with pytest.raises(UnsupportedError, match="unavailable"):
+            parse({"scale": bad, "rules": [{"match": [""], "policy": "nvfp4"}]}, "t")
+
+    # Both amax and none succeed and compute the identical global scale
+    w = torch.randn(16, 32, generator=torch.Generator().manual_seed(7))
+    ctx_amax = QuantContext(scale="amax")
+    ctx_none = QuantContext(scale="none")
+    qt.check(ctx_amax)
+    qt.check(ctx_none)
+    assert torch.equal(qt.make_scale(w, ctx_amax), qt.make_scale(w, ctx_none))
+
+    # four_over_six=True only lowers maxval to 256*6 when scale_sweep=True
+    assert qt._maxval(QuantContext(options={"scale_sweep": True, "four_over_six": True})) == F8_MAX_46 * F4_MAX
+    assert qt._maxval(QuantContext(options={"scale_sweep": True, "four_over_six": False})) == F8_MAX * F4_MAX
+    assert qt._maxval(QuantContext(options={"scale_sweep": False, "four_over_six": True})) == F8_MAX * F4_MAX
+    assert qt._maxval(QuantContext(options={"scale_sweep": False})) == F8_MAX * F4_MAX
+    assert qt.freeze_needs_hessian(QuantContext(options={"scale_sweep": True})) is True
+    assert qt.freeze_needs_hessian(QuantContext(options={"scale_sweep": False})) is False
+

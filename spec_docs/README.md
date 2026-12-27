@@ -25,7 +25,8 @@ Internal design decisions, low-level architecture specs, benchmark archives, and
 
 | Path | Description |
 |---|---|
-| `benchmarks.md` | Reproducible speed, memory, and multi-metric quality tables (tagged by commit) |
+| `model-benchmarks.md` | Current commit-tagged 64-sample RTN vs Global / Sequential / GPTAQ trade-off tables per model |
+| `benchmarks.md` | Engineering ablations & historical optimization proof (tagged by commit) |
 | `benchmarks/configs/` | Archived configs used to produce the benchmark tables |
 | `benchmarks/data/` | Archived calibration/eval data manifest |
 | `benchmarks/results/` | Raw JSON evaluation outputs |

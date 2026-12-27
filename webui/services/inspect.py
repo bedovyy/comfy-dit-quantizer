@@ -767,7 +767,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         parse_resolutions_arg,
     )
 
-    steps = int(flags.get("calib_steps") or eff_cal.get("steps") or 30)
+    steps = int(flags.get("calib_steps") or eff_cal.get("steps") or 8)
     raw_res = flags.get("calib_resolution") or eff_cal.get("resolution") or 1024
     raw_ratios = flags.get("calib_ratios") or eff_cal.get("aspect_ratios")
     try:

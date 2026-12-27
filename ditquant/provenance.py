@@ -198,7 +198,14 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                     "negative": cal.get("negative"),
                     "mode": cal.get("mode"),
                     "groups": cal.get("groups"),
-                    "per_block": cal.get("per_block"),
+                    "per_block": (
+                        cal.get("per_block")
+                        if (
+                            cal.get("mode") == "sequential"
+                            or (calibration and "per_block" in calibration)
+                        )
+                        else None
+                    ),
                     "damp": cal.get("damp"),
                     "block": cal.get("block"),
                     "carry": cal.get("carry"),

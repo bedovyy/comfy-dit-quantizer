@@ -1609,7 +1609,7 @@ def run_sequential(
                         from .timing import record_forward_step
 
                         eff_pb = max(1, int(per_block) if per_block else len(prompts))
-                        steps_v = max(1, int(cal.get("steps", 30)))
+                        steps_v = max(1, int(cal.get("steps", 8)))
                         cfg_m = 2.0 if float(cal.get("cfg", 5.0)) > 1.0 else 1.0
                         # Normalize by approximate sequential multiplier (~2.15 for GPTAQ replay, ~1.35 for single-stream).
                         has_delta_any = any(

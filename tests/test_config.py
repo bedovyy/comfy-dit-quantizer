@@ -36,8 +36,10 @@ def test_clip_type_is_not_a_calibration_key():
 def test_calibration_mode_defaults_to_global():
     cfg = parse({"calibration": {"steps": 4}}, "t")
     assert calibration_settings(cfg)["mode"] == "global"
-    # None means "auto": all prompts in the resolved prompt file.
-    assert calibration_settings(cfg)["per_block"] is None
+    assert calibration_settings(cfg)["per_block"] == 4
+    # Explicit null means "all prompts in the resolved prompt file".
+    cfg_all = parse({"calibration": {"sequential": {"per_block": None}}}, "t")
+    assert calibration_settings(cfg_all)["per_block"] is None
 
 
 def test_calibration_mode_is_checked():
@@ -68,7 +70,9 @@ def test_the_sampling_defaults_are_the_run_settings():
     """A Hessian describes the settings the model is used with."""
     cal = calibration_settings(parse({}, "t"))
     assert cal["cfg"] == 5.0
-    assert cal["steps"] == 30
+    assert cal["steps"] == 8
+    assert cal["per_block"] == 4
+    assert cal["max_prompts"] is None
     assert cal["resolution"] == 1024
     assert cal["sampler"] == "euler"
     assert cal["scheduler"] == "simple"

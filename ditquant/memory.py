@@ -620,7 +620,7 @@ def estimate_memory(
                 except Exception:
                     per_block = None
             if per_block:
-                steps = int(cal.get("steps", 30))
+                steps = int(cal.get("steps", 8))
                 tokens = max(1, (mean_res // 16) ** 2)
                 # NativeCapture keeps native dtype (2 B for BF16/FP16, 4 B for FP32).
                 elem_bytes = 4 if has_fp32_cal else 2
@@ -902,7 +902,7 @@ def estimate_time(
             gk = _block_key(layer)
             group_k[gk] = group_k.get(gk, 0) + shape[-1]
         pb_val = int(eff_pb) if eff_pb else n_prompts
-        steps_v = int(cal.get("steps", 30))
+        steps_v = int(cal.get("steps", 8))
         tokens = max(1, (mean_res // 16) ** 2)
         elem_b = 4 if hstats["has_fp32"] else 2
         cap_est = pb_val * steps_v * tokens * elem_b * max(group_k.values(), default=0)
@@ -928,7 +928,7 @@ def estimate_time(
         n_blocks=hstats["n_blocks"],
         n_prompts=n_prompts,
         per_block=int(eff_pb) if eff_pb else None,
-        steps=int(cal.get("steps", 30)),
+        steps=int(cal.get("steps", 8)),
         cfg_val=float(cal.get("cfg", 5.0)),
         resolution=mean_res,
         resolution_buckets=res_buckets,

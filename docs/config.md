@@ -69,8 +69,8 @@ rules:                          # ordered list; first match wins
     #   #   group_size: 16            # int (16 recommended for fast CUDA kernel)
     #   #   convrot_groupsize: 256    # power of 4 dividing K
     #   # nvfp4:
-    #   #   four_over_six: true       # true (E4M3_MAX_46=256) | false (legacy 448)
-    #   #   scale_sweep: true         # true (126-candidate FP8 Triton sweep) | false
+    #   #   scale_sweep: true         # true (126-candidate FP8 Triton sweep) | false (legacy)
+    #   #   four_over_six: true       # true (E4M3_MAX_46=256, requires scale_sweep: true) | false (448)
     #   #   input_scale: false        # false | true | "max" | positive float (e.g. 1.25)
     #   #   awq: false                # false | true (AWQ-Lite pre_quant_scale smoothing)
     #   # float8_e4m3fn / float8_e5m2:
@@ -124,8 +124,8 @@ fails immediately at validation.
 | `convrot_w4a4` | `convrot_groupsize` | `256` | Power of 4 dividing `K` (`quant_group_size` stays `64`). |
 | `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `group_size` | `16` | Group width (`16` hits the fast W4A8 decode GEMV kernel). |
 | `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `convrot_groupsize` | `256` | Power of 4 dividing `K`. |
-| `nvfp4` | `four_over_six` | `true` | `true` uses `E4M3_MAX_46 = 256` headroom (Four-Over-Six); `false` reproduces legacy `448`. |
-| `nvfp4` | `scale_sweep` | `true` | `true` runs the 126-candidate FP8 E4M3 Triton block-scale sweep (MSE for RTN, Local-Hessian / on-the-fly `D_jj` for PTQ); `false` reproduces legacy `amax_16 / 6 / s`. |
+| `nvfp4` | `scale_sweep` | `true` | `true` runs the 126-candidate FP8 E4M3 Triton block-scale sweep (MSE for RTN, Local-Hessian / on-the-fly `D_jj` for PTQ); `false` reproduces legacy `amax_16 / 6 / s` (and forces `four_over_six` off to `448`). |
+| `nvfp4` | `four_over_six` | `true` | `true` uses `E4M3_MAX_46 = 256` headroom (Four-Over-Six, active only when `scale_sweep: true`); `false` uses standard `448`. |
 | `nvfp4` / `float8_e4m3fn` / `float8_e5m2` | `input_scale` | `false` | Calibrate and store static `<layer>.input_scale` (FP32 `[1]`): `false` (dynamic runtime `amax`), `true`/`"max"` (`max_amax / format_max`), or a positive headroom multiplier (e.g. `1.25`). Reuses `meta["input_amax"]` from Hessian bundles when available, or runs a fast 0-Hessian pass, and records the multiplier under `comfy_quant.ditquant.input_scale` for inspection/patching. |
 | `nvfp4` | `awq` | `false` | `true` runs AWQ-Lite (`pre_quant_scale`) channel smoothing before weight quantization (works with both `rtn` at 0 Hessian VRAM and `ldlq`/`gptq`/`gptaq` by transforming `H' = diag(pqs) H diag(pqs)`). Tuning parameters live under `calibration.awq`. |
 
@@ -284,7 +284,7 @@ calibration:
     path: qwen_image_vae.safetensors
   prompts: prompts/danbooru-64.txt
   cfg: 5.0
-  steps: 30
+  steps: 8
   resolution: 1024
   sampler: euler
   scheduler: simple
@@ -307,9 +307,9 @@ the calibration inputs (prompt file name, CLIP type, steps, resolution, cfg,
 sampler, scheduler, negative prompt, mode, per_block, damp, block, carry,
 refit_channel, trust, hessian_dtype, compute_dtype, alpha). It is enough to
 reproduce a build without recording where the machine kept its files.
-`per_block` in that record is the integer actually used: with `per_block`
-omitted (`null`, auto) the sequential run writes the resolved prompt count N,
-not `null`.
+`per_block` in that record is `null` for global builds and the integer actually
+used for sequential builds (default `4`; explicit `per_block: null` writes the
+resolved prompt count N, not `null`).
 
 `attention` is worth watching when two builds of one config disagree. ComfyUI
 picks its kernel when it imports, and the choice is not numerically neutral:

@@ -11,14 +11,14 @@ hottest block can select E2M1 max=4 at 1.5× scale = 384 <= 448) and sweeps all
   or `1/U_jj^2` for GPTQ) right before quantizing it (when `actorder` is off).
 
 Produces 100% stock `TensorCoreNVFP4Layout` checkpoints with zero ComfyUI /
-`comfy_kitchen` runtime changes. Set rule options `four_over_six: false` and
-`scale_sweep: false` to reproduce the legacy naive `amax_16 / 6 / s` baseline.
+`comfy_kitchen` runtime changes. Set rule option `scale_sweep: false` to
+reproduce the legacy naive `amax_16 / 6 / s` baseline (`four_over_six`
+automatically falls back to standard `448` scaling when `scale_sweep` is off).
 """
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
-from comfy_kitchen import dequantize_nvfp4, quantize_nvfp4
 from comfy_kitchen.float_utils import (
     F4_E2M1_MAX,
     F8_E4M3_MAX,
@@ -35,7 +35,7 @@ from ..ptq.kernels.nvfp4_sweep import (
     nvfp4_sweep_hessian,
     nvfp4_sweep_mse,
 )
-from ..scale import resolve
+from ..scale import amax as amax_scale
 from .base import QuantType, UnsupportedError, normalize_input_scale, register
 
 F8_MAX = 448.0
@@ -49,11 +49,6 @@ BLOCK = 16
 _E2M1 = torch.tensor(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
 )
-
-
-def _pad(w: torch.Tensor) -> tuple[torch.Tensor, int]:
-    pad = (-w.shape[1]) % BLOCK
-    return (F.pad(w, (0, pad)) if pad else w), pad
 
 
 def _padded(w: torch.Tensor) -> tuple[torch.Tensor, int, int]:
@@ -116,18 +111,22 @@ def _e2m1_deq(x: torch.Tensor) -> torch.Tensor:
 class NVFP4(QuantType):
     name = "nvfp4"
     comfy_format = "nvfp4"
+    # Per-16 FP8 block scales perform blockwise clipping internally (126-candidate
+    # sweep across 16,384x normal dynamic range); global scale uses amax / maxval
+    # so 4/6 + PTQ overshoot headroom stays intact (matching mxfp8 and w*a8_int8).
+    scales = frozenset({"amax", "none"})
     algorithms = frozenset({"rtn", "gptq"})
     supports_input_scale = True
     supports_awq = True
     option_types = {
-        "four_over_six": bool,
         "scale_sweep": bool,
+        "four_over_six": bool,
         "input_scale": normalize_input_scale,
         "awq": bool,
     }
     option_defaults = {
-        "four_over_six": True,
         "scale_sweep": True,
+        "four_over_six": True,
         "input_scale": False,
         "awq": False,
     }
@@ -145,7 +144,10 @@ class NVFP4(QuantType):
         return BLOCK if self._scale_sweep(ctx) else None
 
     def _maxval(self, ctx) -> float:
-        return (F8_MAX_46 if self._four_over_six(ctx) else F8_MAX) * F4_MAX
+        # Four-Over-Six (256 headroom) requires the block-scale sweep to test /4
+        # vs /6 candidates; with scale_sweep=False fall back to standard 448.
+        use_46 = self._four_over_six(ctx) and self._scale_sweep(ctx)
+        return (F8_MAX_46 if use_46 else F8_MAX) * F4_MAX
 
     def make_input_scale(self, amax: float, ctx) -> torch.Tensor | None:
         if amax <= 0.0:
@@ -153,31 +155,18 @@ class NVFP4(QuantType):
         # ComfyUI's quantize_nvfp4 divides activation blocks by F8_MAX * F4_MAX (448 * 6 = 2688).
         return torch.tensor([float(amax) / (F8_MAX * F4_MAX)], dtype=torch.float32)
 
-    def _qd(self, w, scale):
-        wp, pad = _pad(w)
-        q, block_scale = quantize_nvfp4(wp, scale, pad_16x=bool(pad))
-        out = dequantize_nvfp4(q, scale, block_scale, w.dtype)
-        return out[:, : w.shape[1]] if pad else out
-
     def make_scale(self, w, ctx, H: torch.Tensor | None = None):
-        return resolve(w, ctx.scale, self._maxval(ctx), self._qd, H=H)
+        # Both "amax" and "none" derive the global tensor scale from amax / maxval.
+        return amax_scale(w, self._maxval(ctx))
 
     def freeze_needs_hessian(self, ctx) -> bool:
-        return self._scale_sweep(ctx) or ctx.scale == "mse"
+        return self._scale_sweep(ctx)
 
     def freeze(self, w, ctx, *, rotated: bool = False, H: torch.Tensor | None = None):
         """Tensor scale and per-16 FP8 block scales (126-candidate MSE / Local-Hessian sweep)."""
         sweep = self._scale_sweep(ctx)
         H_blocks = extract_diag_blocks(H, BLOCK) if (H is not None and sweep) else None
-        h_for_scale = None
-        if ctx.scale == "mse" and H is not None:
-            if H.ndim == 3:
-                h_for_scale = H.diagonal(dim1=1, dim2=2).reshape(-1)[: w.shape[1]]
-            elif H.ndim == 2:
-                h_for_scale = H.diagonal().clamp_min(1e-12)
-            elif H.ndim == 1:
-                h_for_scale = H
-        s = self.make_scale(w, ctx, H=h_for_scale).float()
+        s = self.make_scale(w, ctx).float()
         bs = _block_scales(w, s, scale_sweep=sweep, H_blocks=H_blocks)
         total = (s * bs[: w.shape[0]].float()).contiguous()
         inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal()).contiguous()

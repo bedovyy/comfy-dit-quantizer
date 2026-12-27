@@ -1,5 +1,9 @@
 # Benchmarks
 
+> **Looking for current end-to-end RTN vs Global / Sequential / GPTAQ trade-off tables?**
+> See **[model-benchmarks.md](model-benchmarks.md)** for the structured, commit-tagged 64-sample benchmark suite (cold calibration + quantization wall-clock timings, prompt-count scaling, `per_block` scaling, and short-step CFG studies).
+> This file retains historical pre-optimization baselines and low-level engineering ablations (optimization passes, FITQ comparison, MXFP8/AWQ-Lite/4-over-6 studies, and Auto-Chain validation).
+
 Every number here is meant to be reproducible: the commit that produced it, the
 prompt files (with hashes), the eval spec, the config, the command line, the
 raw metric JSON and the per-block stage log are in this repository
@@ -205,97 +209,11 @@ are those of the test machine). They are kept as documentation evidence, not
 as user-facing tools. Raw metric JSONs and the per-block stage logs are under
 `benchmarks/results/`.
 
-### Cheap calibration: global at steps 4, cumulative 8/16/32 prompts (2026-12-20)
+### Cheap calibration: global at steps 4, cumulative 8/16/32 prompts (2026-12-20, superseded)
 
-Model `anima-turbo-v1.2b.safetensors` (sha256_16 `15e47432107d9786`); eval
-`anima-eval32.json` (32 samples, 8 steps, cfg 1.0, 1024 px, `--pixels final`).
-Calibration: `mode: global`, `cfg: 1.0`, `steps: 4` (half the native 8),
-1024 px, clip `qwen_3_06b_base.safetensors` (`qwen_image`), prompts = the first
-8 / 16 / 32 of the shipped 64-prompt default set, cumulative `fp32` bundle in
-`--hessian-dir` (8 → 16 → 32 samples only the new prompts: 8 prompts x 4 steps
-≈ 25–40 s per extension including the bundle rewrite; 32 prompts ≈ 1.5–2.5 min
-in total). Selection: catch-all `int8_tensorwise` (280 layers) or
-`nvfp4`; damp 0.01, block 128, carry on, trust on, alpha 1.0, `actorder` off
-unless marked. Also measured: a steps=8 (native) control on the first 8/16
-prompts, and a sequential `per_block: 1`, steps=4 pair.
-Raw metric JSONs: `benchmarks/results/cheap-*.json`; builds, logs and the
-per-layer metric JSONs are in `/ai/ditquant/cheap/` on the test machine.
+> **Superseded by [model-benchmarks.md](model-benchmarks.md).** That pre-optimization (commit `≤ 13063fc`) Anima Turbo 8p/16p/32p scaling table predated ConvRot INT8, NVFP4 4/6 + `input_scale` + AWQ-Lite, `actorder: group`, Auto-Chain sequential, and the optimization passes (`499d7fd`–`40eef68`). See [model-benchmarks.md](model-benchmarks.md#1-anima-turbo-v12b-cfg10-steps8) for current 64-sample cold timings and quality tables, and [model-benchmarks.md](model-benchmarks.md#2-anima-aesthetic-v11--short-step--cfg-calibration-study-cfg50-steps30) for current short-step calibration results.
 
-int8_tensorwise, global, steps=4 — latent SNR / px_psnr / ssim / lpips:
-
-| arm | 8 prompts | 16 prompts | 32 prompts |
-|---|---|---|---|
-| RTN | 14.71 / 20.62 / 0.8716 / 0.1083 | (same) | (same) |
-| GPTQ | 15.87 / 21.65 / 0.8835 / 0.0979 | 16.12 / 21.99 / 0.8909 / 0.0911 | 16.41 / 22.04 / 0.8929 / 0.0882 |
-| LDLQ | 15.75 / 21.64 / 0.8835 / 0.0974 | 15.55 / 21.42 / 0.8821 / 0.0982 | 16.44 / 22.08 / 0.8977 / 0.0816 |
-| LDLQ + actorder | 15.34 / 21.14 / 0.8784 / 0.1009 | 15.54 / 21.42 / 0.8766 / 0.1053 | 16.43 / 22.14 / 0.8927 / 0.0877 |
-
-Steps=8 control (native steps), same eval, int8_tensorwise:
-
-| arm | 8 prompts | 16 prompts |
-|---|---|---|
-| GPTQ | 15.80 / 21.43 / 0.8828 / 0.0977 | 16.67 / 22.30 / 0.8936 / 0.0860 |
-| LDLQ | 16.99 / 22.55 / 0.8971 / 0.0813 | 15.89 / 21.73 / 0.8848 / 0.0946 |
-
-Sequential, `per_block: 1`, steps=4, int8_tensorwise (28 block passes x 1
-prompt x 4 steps ≈ the NFE of 28 prompts):
-
-| arm | SNR / px_psnr / ssim / lpips |
-|---|---|
-| GPTQ | 15.81 / 21.72 / 0.8849 / 0.0954 |
-| LDLQ | 15.93 / 21.73 / 0.8767 / 0.1011 |
-
-nvfp4, global steps=4 (after the frozen-block-scale fix):
-
-| arm | SNR / px_psnr / ssim / lpips |
-|---|---|
-| RTN | 6.85 / 13.98 / 0.6654 / 0.3578 |
-| LDLQ, 16p | 7.32 / 14.36 / 0.6820 / 0.3347 |
-| LDLQ, 32p | 8.25 / 15.15 / 0.7100 / 0.2935 |
-| LDLQ + actorder, 32p | 7.88 / 14.82 / 0.7007 / 0.3069 |
-
-Build cost (wall seconds on the 5090, one run each; a few ran next to an eval,
-so they are upper bounds):
-
-| build | seconds | what it did |
-|---|---|---|
-| int8 RTN / nvfp4 RTN | 7 / 8 | quantize only |
-| int8 global 8p (steps 4) | 133 | calibrate 8 prompts + quantize |
-| int8 global 16p (steps 4) | 141 | extend cumulative 8 → 16 + quantize |
-| int8 global 32p (steps 4) | 172 | extend cumulative 16 → 32 + quantize |
-| int8 global, cumulative reuse (16p/32p, any algorithm) | 93–135 | quantize only |
-| int8 global 8p (steps 8) | 166 | calibrate 8 prompts at 8 steps + quantize |
-| int8 global 16p (steps 8, extend) | 197 | extend cumulative 8 → 16 at 8 steps + quantize |
-| int8 sequential `per_block: 1`, steps 4 | 122 (GPTQ) / 104 (LDLQ) | 28 block passes |
-| nvfp4 LDLQ 32p / 16p | 274 / 314 | quantize only / 16p exact bundle; ran next to an eval |
-| eval (32 samples x 8 steps + pixels) | ~12 min for 4 models, ~33 min for 11 | sampling ~0.7 s/sample; pixel decode dominates |
-
-What it says:
-
-1. **Cheap global wins at every size.** Even 8 prompts at steps 4 is +1.0–1.2 dB
-   over RTN (15.75–15.87 vs 14.71); 32 prompts is +1.7 dB (16.41–16.44),
-   matching the 64-prompt, 8-step global arm (16.17, `04-ptq.md`) and above
-   the sequential 8-step baseline (15.46). Cost: 32 prompts x 4 steps ≈ 1.5–2.5 min
-   of sampling plus one quantize pass (~2 min); the cumulative bundle is then reused by
-   every algorithm, format and option without sampling again.
-2. **LDLQ `actorder` does not help end to end.** 8 prompts 15.34 vs 15.75 dB
-   (worse), 16 and 32 prompts within 0.02 dB. The permutation direction bug is
-   fixed, the option stays off, and the old 16.15 vs 16.57 row is invalid (it
-   was measured reversed).
-3. **nvfp4's fixed block scales carry to images.** LDLQ beats RTN by +1.4 dB
-   (8.25 vs 6.85) at 32 prompts; the matrix H-rel improvement (8.93% vs 9.51%,
-   `08`) shows up end to end. It still trails int8 by ~8 dB.
-4. **Sequential `per_block: 1` at steps 4 is below the cheap global arms**
-   (15.81 / 15.93 vs 16.12–16.44 at 16–32 prompts) at similar NFE, and every
-   build pays its own sampling pass. The cheap recipe is `mode: global`,
-   `steps: 4`, 16–32 prompts with a cumulative fp32 bundle.
-5. **Steps 8 vs steps 4 is within noise** (16p: 16.67 / 15.89 vs 16.12 / 15.55;
-   8p: 15.80 / 16.99 vs 15.87 / 15.75) on one 32-sample run per arm; steps 4
-   halves the calibration cost.
-6. Caveats: one run per arm, 32 eval samples, no confidence interval. Arm-to-arm
-   spread is about ±0.5 dB; only the RTN gap (~+1 dB) is larger than that.
-
-During these runs `hessian.pack/unpack` intermittently raised
+Engineering provenance note from that run: `hessian.pack/unpack` intermittently raised
 `IndexError: index … out of bounds` on the 8192² layers (torch 2.15): indexing
 with a (8192, 8192) bool mask occasionally produced garbage indices. The mask
 was replaced with a flat int64 `tril_indices` index (256 MB cached per k,

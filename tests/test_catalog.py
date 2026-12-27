@@ -128,6 +128,7 @@ def test_format_capabilities_match_quant_types():
     for name in catalog.POLICIES:
         qt = get(name)
         ctx = QuantContext()
+        assert set(catalog.FORMAT_CAPABILITIES[name]["scales"]) == set(qt.scales), name
         assert catalog.policy_fit_group_size(name, ctx.options) == qt.actorder_group_size(ctx), name
         assert catalog.policy_block_limit(name, ctx.options) == qt.block_limit(ctx), name
         has_refit = type(qt).refit_channel is not QuantType.refit_channel
@@ -207,3 +208,23 @@ def test_analyze_config_fallbacks_covers_feature_overlaps():
         "rtn_frozen_ignored",
         "gptaq_alpha_zero",
     }
+
+    # 7. nvfp4 scale_sweep=False + explicit four_over_six=True -> fallback to 448;
+    #    scale_sweep=False alone silently falls back to legacy 448 without noisy warning.
+    fb_46 = catalog.analyze_config_fallbacks(
+        {
+            "algorithm": "rtn",
+            "rules": [{"match": [""], "policy": "nvfp4", "options": {"scale_sweep": False, "four_over_six": True}}],
+        },
+        {},
+    )
+    assert [x["code"] for x in fb_46] == ["nvfp4_four_over_six_requires_sweep"]
+    assert "448" in fb_46[0]["fallback"]
+    fb_46_quiet = catalog.analyze_config_fallbacks(
+        {
+            "algorithm": "rtn",
+            "rules": [{"match": [""], "policy": "nvfp4", "options": {"scale_sweep": False}}],
+        },
+        {},
+    )
+    assert fb_46_quiet == []

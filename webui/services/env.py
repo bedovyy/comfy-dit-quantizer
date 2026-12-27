@@ -19,9 +19,9 @@ CONFIG_EXTS = (".json", ".yaml", ".yml")
 # Fallback calibration defaults used only if `ditquant/config.py` cannot be read.
 _FALLBACK_CAL_DEFAULTS: dict[str, Any] = {
     "mode": "global",
-    "per_block": None,
+    "per_block": 4,
     "cfg": 5.0,
-    "steps": 30,
+    "steps": 8,
     "resolution": 1024,
     "aspect_ratios": ["1:1"],
     "sampler": "euler",

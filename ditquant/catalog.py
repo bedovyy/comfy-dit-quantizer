@@ -45,8 +45,8 @@ FORMAT_OPTION_SPECS: dict[str, list[dict[str, object]]] = {
         {"key": "convrot_groupsize", "type": "int", "default": 256},
     ],
     "nvfp4": [
-        {"key": "four_over_six", "type": "bool", "default": True},
         {"key": "scale_sweep", "type": "bool", "default": True},
+        {"key": "four_over_six", "type": "bool", "default": True},
         {"key": "input_scale", "type": "input_scale", "default": False},
         {"key": "awq", "type": "bool", "default": False},
     ],
@@ -173,40 +173,67 @@ def supports_policy_shape(
 #: exported to the WebUI via `/api/schema` so CLI and GUI stay in lockstep.
 #:
 #: Keys per policy:
+#:   - `scales`: list[str] of supported scale methods (`QuantType.scales`)
 #:   - `fit_group`: None | {"size": int, "when": opt_key, "when_default": bool} | {"opt": opt_key, "default": int}
 #:   - `refit_channel`: bool | {"when": opt_key, "when_default": bool}
 #:   - `block_limit`: None | int | {"opt": opt_key, "default": int}
 FORMAT_CAPABILITIES: dict[str, dict[str, object]] = {
-    "float8_e4m3fn": {"fit_group": None, "refit_channel": False, "block_limit": None},
-    "float8_e5m2": {"fit_group": None, "refit_channel": False, "block_limit": None},
+    "float8_e4m3fn": {
+        "scales": ["amax", "mse", "percentile"],
+        "fit_group": None,
+        "refit_channel": False,
+        "block_limit": None,
+    },
+    "float8_e5m2": {
+        "scales": ["amax", "mse", "percentile"],
+        "fit_group": None,
+        "refit_channel": False,
+        "block_limit": None,
+    },
     "int8_tensorwise": {
+        "scales": ["amax", "mse", "percentile"],
         "fit_group": None,
         "refit_channel": {"when": "per_channel", "when_default": True},
         "block_limit": None,
     },
-    "convrot_w4a4": {"fit_group": None, "refit_channel": True, "block_limit": None},
-    "mxfp8": {"fit_group": None, "refit_channel": False, "block_limit": 32},
+    "convrot_w4a4": {
+        "scales": ["amax", "mse", "percentile", "none"],
+        "fit_group": None,
+        "refit_channel": True,
+        "block_limit": None,
+    },
+    "mxfp8": {
+        "scales": ["amax", "none"],
+        "fit_group": None,
+        "refit_channel": False,
+        "block_limit": 32,
+    },
     "nvfp4": {
+        "scales": ["amax", "none"],
         "fit_group": {"size": 16, "when": "scale_sweep", "when_default": True},
         "refit_channel": False,
         "block_limit": 16,
     },
     "w3a8_int8": {
+        "scales": ["amax", "none"],
         "fit_group": {"opt": "group_size", "default": 16},
         "refit_channel": True,
         "block_limit": {"opt": "group_size", "default": 16},
     },
     "asym_w4a8_int8": {
+        "scales": ["amax", "none"],
         "fit_group": {"opt": "group_size", "default": 16},
         "refit_channel": True,
         "block_limit": {"opt": "group_size", "default": 16},
     },
     "w5a8_int8": {
+        "scales": ["amax", "none"],
         "fit_group": {"opt": "group_size", "default": 16},
         "refit_channel": True,
         "block_limit": {"opt": "group_size", "default": 16},
     },
     "w6a8_int8": {
+        "scales": ["amax", "none"],
         "fit_group": {"opt": "group_size", "default": 16},
         "refit_channel": True,
         "block_limit": {"opt": "group_size", "default": 16},
@@ -334,6 +361,30 @@ def analyze_config_fallbacks(
             "fallback": "ignored (convrot: false)",
             "policies": ["int8_tensorwise"],
             "message": f"rule {lbl} (int8_tensorwise): convrot_groupsize is ignored while convrot=false",
+        })
+
+    # 1b. Per-rule option overlap: nvfp4 four_over_six=true requires scale_sweep=true
+    ignored_46_rules: list[int] = []
+    for e in entries:
+        if e["policy"] != "nvfp4" or e["idx"] is None:
+            continue
+        opts = e["options"]
+        assert isinstance(opts, dict)
+        if opts.get("scale_sweep") is False and opts.get("four_over_six") is True:
+            ignored_46_rules.append(int(e["idx"]))
+    if ignored_46_rules:
+        lbl = ", ".join(f"#{i + 1}" for i in ignored_46_rules)
+        advisories.append({
+            "code": "nvfp4_four_over_six_requires_sweep",
+            "field": "rule_opt",
+            "rule_indices": ignored_46_rules,
+            "scope": "all" if len(ignored_46_rules) == len(entries) else "partial",
+            "fallback": "fallback: four_over_six=false (448)",
+            "policies": ["nvfp4"],
+            "message": (
+                f"rule {lbl} (nvfp4): four_over_six=true requires scale_sweep=true "
+                "-> fallback: four_over_six=false (448)"
+            ),
         })
 
     cal = eff_cal if isinstance(eff_cal, dict) else {}

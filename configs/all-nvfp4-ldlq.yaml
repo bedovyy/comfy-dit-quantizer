@@ -1,0 +1,17 @@
+scale: amax
+algorithm: ldlq
+rules:
+  - match: [""]
+    policy: nvfp4
+    options:
+      input_scale: true
+      # awq: true  # Helps separate-projection models (e.g. Anima); optional on fused-QKV/MLP models
+calibration:
+  mode: global
+  max_prompts: 32
+  cfg: 1.0
+  steps: 8
+  resolution: 1024
+  max_ram_gb: 16
+  ptq:
+    actorder: group

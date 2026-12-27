@@ -1,0 +1,190 @@
+# Model Quantization Benchmarks (RTN vs Global vs Sequential vs GPTAQ)
+
+Structured, reproducible end-to-end quantization benchmarks measuring **RTN vs calibrated PTQ quality** and **cold end-to-end wall-clock cost** (calibration + quantization + file write) across algorithms, prompt counts, modes, and sampling-step budgets.
+
+Each model section records its exact **test date, commit ID, hardware/software environment, model SHA-16, and prompt/eval hashes** so new models can be appended over time without invalidating earlier snapshots. For historical pre-optimization studies and low-level engineering ablations (optimization passes, FITQ comparison, MXFP8 micro-benchmarks, AWQ-Lite/4-over-6, Auto-Chain vs No-Chain), see [benchmarks.md](benchmarks.md).
+
+---
+
+## General Takeaways (Architecture-Agnostic Guide)
+
+Synthesized from 64-sample paired evaluations across 4-bit (`nvfp4`), 8-bit (`int8_tensorwise`), distilled (`cfg=1, steps=8`), and non-distilled (`cfg=5, steps=30`) DiT checkpoints:
+
+| Scenario / Goal | Recommended Recipe | Why |
+|---|---|---|
+| **Default balanced (8-bit: `int8_tensorwise`, `mxfp8`)** | `algorithm: ldlq`, `mode: global`, `16–32` prompts, `actorder: true` | 8-bit mean quality saturates by 16p (`+2.28 dB`, `-25%` LPIPS over RTN); 32p tightens worst-case tails and win-rate (`53/64`), and cached Hessian bundles cut rebuilds by **4.7×**. |
+| **Default balanced (4-bit: `nvfp4`)** | `algorithm: ldlq`, `mode: global`, `32` prompts, `actorder: group`, `options: {input_scale: true, awq: true}`\* | Clear speed/quality inflection point: captures **97% of 64p's SNR gain** (`+2.14 dB`, `-0.085` LPIPS, `62/64` DISTS wins over RTN) in 63% of 64p's cold time, with **3.1× faster** cached rebuilds. *(\*Keep `awq` opt-in for models with huge fused QKV/MLP layers like FLUX.2 Klein where `input_scale` alone can match mean metrics — see [benchmarks.md](benchmarks.md).)* |
+| **Maximum tail stability (4-bit)** | `algorithm: ldlq`, `mode: global`, `64` prompts, `actorder: group` | Modest mean lift over 32p (`+0.06 dB`, `-0.006` LPIPS), but strongly improves worst-case outliers (`LPIPS max 0.617 → 0.452`, `SNR min 1.69 → 4.11 dB`). |
+| **Non-turbo high-step models (`steps=20–50`, `cfg>1`)** | Keep native `cfg`, shorten calibration `steps` to **`8–15`** (fast: `4–8`) | `steps=4–8` captures **75–85%** of full 30-step gain in **3–4.4× less time**; `steps=15` captures **97%** in **1.8× less time**. Never drop `cfg` to `1.0` on a `cfg>1` model to save time — halving `steps` at native `cfg` costs the same wall-clock time and beats `cfg=1.0` by `+0.31 dB / -0.008 LPIPS`. |
+| **Algorithm choice** | Prefer **`ldlq`** over **`gptq`**; **`actorder: group`** over `false` | On identical 32p bundles, `ldlq + actorder: group` is both **faster** (`29.7s` vs `36.3s` GPTQ / `35.3s` `actorder=false`) and **higher quality** across every metric. |
+| **When to use `sequential` / `gptaq`** | Tight VRAM (`≤ 2.2 GiB` vs `4.9 GiB` Global on 2B) or very large models where multi-pass Global is impractical | At matched `per_block`, `gptaq` (`alpha=0.25`) edges out `seq ldlq`, **but** on 2B models `global ldlq 32p` still beats both `seq ldlq pb=16` and `seq gptaq pb=8` in quality while running faster and saving a reusable Hessian cache. |
+| **Calibration prompt domain** | `prompts/default-64.txt` is a safe universal default | Matching domain prompts (e.g. `danbooru-64.txt` for anime tag models) yields a modest in-domain gain (`+0.15 dB / -0.007 LPIPS`) at the expense of out-of-domain natural prompts (`-1.07 dB`); `default-64.txt` generalizes well to both domains and preserves identical algorithm rankings. |
+
+---
+
+## Methodology
+
+- **Cold total time**: Every `Global` run uses a fresh, empty `--hessian-dir` so `Cold Wall` measures the true first-run end-to-end wall-clock time (**CLI startup + calibration + Hessian/AWQ save + quantization + checkpoint write**). `Cal` is the Hessian (+ piggybacked AWQ) collection phase reported by CLI; `Quant` is the solve + pack + async write phase.
+- **Cached reuse**: `Global` bundles are saved on disk once and reused across formats, algorithms, and options. Cached-reuse wall time is measured separately on the exact 32p bundle.
+- **Peak memory**: Extracted directly from `--metrics-json` (`memory.peak.vram_alloc`, `vram_reserved`, `ram_peak`).
+- **Evaluation**: `main.py compare` with `--pixels final` against the unquantized BF16 reference on **all 64 unseen prompts** (`8 categories × 8 rounds`). `vs RTN` columns report paired head-to-head prompt win-rates (`wins/64`) against the uncalibrated `RTN` baseline on the same prompts and seeds.
+
+---
+
+## 1. Anima Turbo v1.2b (`cfg=1.0`, `steps=8`)
+
+### Environment & Metadata
+
+| Field | Value |
+|---|---|
+| **Date / Commit** | `2026-12-27` · commit `955dd0e` |
+| **Hardware** | NVIDIA GeForce RTX 5090 (32 GiB VRAM) · Intel Core i5-12600K · 62.6 GiB RAM |
+| **Software** | Linux 7.0.0 · Python 3.12.3 · PyTorch `2.15.0+cu132` (CUDA 13.2) · Triton `3.9.0` · `comfy-kitchen 0.2.45` · `safetensors 0.8.0` · ComfyUI `v0.50.0-12-g42fcf290e` |
+| **Model** | `anima-turbo-v1.2b.safetensors` (`15e47432107d9786`, 3.90 GiB BF16 · 28 blocks, 280 quantized layers, `adaln_modulation` protected by default denylist) |
+| **CLIP / VAE** | `qwen_3_06b_base.safetensors` (`cd2a512003e2f9f3`, `qwen_image`) · `qwen_image_vae.safetensors` (`a70580f0213e6796`) |
+| **Calibration** | `prompts/default-64.txt` (`b628ada0fe71d5d7`), `steps: 8`, `cfg: 1.0`, `1024×1024`, `max_ram_gb: 16` (+ `prompts/danbooru-64.txt` `51332c5ac65ec9ca` cross-check) |
+| **Evaluation** | `samples/dit-natural-64.json` (`bf8db675338d91c3`, 64 samples) and `samples/anima-danbooru-64.json` (`8ed3303cd5c7424e`, 64 samples), `steps=8`, `cfg=1.0`, `1024×1024`, `--pixels final` |
+
+### 1A. NVFP4 — RTN vs Global vs Sequential vs GPTAQ (`dit-natural-64`, N=64)
+
+- **Checkpoint size**: `3.90 GiB → 1.54 GiB` (**2.53× smaller**).
+- **Calibrated options**: `options: {input_scale: true, awq: true}`, `actorder: group` (unless noted). `RTN` is uncalibrated pure NVFP4 (4/6 + FP8 sweep).
+- **Bundle reuse**: The 32p Hessian + AWQ cache (`4.28 GiB` on disk) drops subsequent builds from **`92.2s` → `29.7s`** (**3.1× faster**, `2.54 GiB` VRAM / `4.00 GiB` RAM).
+
+| Variant | Cold Wall (Cal + Quant) | Peak VRAM (alloc / res) | Peak RAM | Final SNR (p10 / min) | PSNR | MS-SSIM (min) | LPIPS (max) | PatchLP | DISTS | vs RTN (SNR / LPIPS / DISTS) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `nvfp4-rtn` *(baseline)* | **6.9s** (0 + 4.7s) | 0.43 / 0.47 GiB | 1.39 GiB | 7.54 dB (4.77 / 1.04) | 16.12 | 0.7072 (0.4982) | 0.3391 (0.5728) | 0.5758 | 0.1721 | baseline |
+| `nvfp4-rtn + input_scale + awq` (32p) | 53.3s | 0.67 / 1.75 GiB | 6.39 GiB | 8.12 dB (5.63 / 1.04) | 16.30 | 0.7274 (0.3893) | 0.3179 (0.6202) | 0.5705 | 0.1569 | 42/64 · 42/64 · 44/64 |
+| `global ldlq 8p` | 54.1s (21.8 + 29.9s) | 4.92 / 7.22 GiB | 8.99 GiB | 9.11 dB (5.10 / 2.37) | 17.10 | 0.7612 (0.4969) | 0.2761 (0.5356) | 0.5305 | 0.1295 | 50/64 · 54/64 · 58/64 |
+| `global ldlq 16p` | 65.6s (34.6 + 28.6s) | 4.92 / 7.28 GiB | 9.01 GiB | 9.18 dB (4.26 / 0.11) | 17.21 | 0.7591 (0.3334) | 0.2752 (0.6960) | 0.5211 | 0.1287 | 50/64 · 54/64 · 58/64 |
+| **`global ldlq 32p`** | **92.2s** (61.6 + 28.3s) · *29.7s cached* | 4.92 / 7.19 GiB | 9.04 GiB | **9.68 dB** (5.58 / 1.69) | **17.58** | **0.7790** (0.4196) | **0.2539** (0.6174) | **0.5032** | **0.1222** | **51/64 · 57/64 · 62/64** |
+| **`global ldlq 64p`** | **147.0s** (115.8 + 28.8s) | 4.92 / 7.25 GiB | 9.07 GiB | **9.74 dB** (5.66 / **4.11**) | **17.60** | **0.7847** (**0.5299**) | **0.2480** (**0.4516**) | **0.4917** | **0.1188** | **55/64 · 56/64 · 63/64** |
+| `global gptq 32p` *(32p cache)* | *36.3s cached* (~98s cold) | 2.54 / 2.75 GiB | 4.15 GiB | 9.40 dB (6.02 / 0.72) | 17.35 | 0.7714 (0.3517) | 0.2645 (0.7330) | 0.5052 | 0.1275 | 49/64 · 52/64 · 59/64 |
+| `global ldlq 32p (actorder=false)` *(32p cache)* | *35.3s cached* (~97s cold) | 2.29 / 2.44 GiB | 3.91 GiB | 9.45 dB (6.17 / 1.45) | 17.40 | 0.7704 (0.4175) | 0.2628 (0.6259) | 0.5003 | 0.1252 | 50/64 · 54/64 · 62/64 |
+| `seq ldlq pb=4` *(auto-chain)* | 55.3s | **1.79 / 2.03 GiB** | 7.38 GiB | 8.94 dB (5.14 / 1.97) | 16.97 | 0.7521 (0.4505) | 0.2818 (0.6014) | 0.5234 | 0.1308 | 45/64 · 50/64 · 60/64 |
+| `seq ldlq pb=8` *(auto-chain)* | 75.8s | **1.79 / 2.09 GiB** | 8.52 GiB | 9.12 dB (5.05 / 1.27) | 17.12 | 0.7623 (0.3994) | 0.2703 (0.6551) | 0.5196 | 0.1279 | 48/64 · 54/64 · 62/64 |
+| `seq ldlq pb=16` *(auto-chain)* | 115.5s | **1.79 / 2.12 GiB** | 10.16 GiB | 9.53 dB (5.86 / 0.15) | 17.45 | 0.7727 (0.3405) | 0.2613 (0.7500) | 0.5106 | 0.1234 | 53/64 · 54/64 · 62/64 |
+| `seq gptaq pb=4` (`α=0.25`, dual-chain) | 151.8s | 2.16 / 2.38 GiB | 8.82 GiB | 9.03 dB (5.19 / 2.75) | 17.00 | 0.7598 (0.5016) | 0.2777 (0.5389) | 0.5342 | 0.1309 | 46/64 · 50/64 · 63/64 |
+| `seq gptaq pb=8` (`α=0.25`, dual-chain) | 250.7s | 2.16 / 2.41 GiB | 10.18 GiB | 9.20 dB (4.38 / 0.83) | 17.24 | 0.7594 (0.3734) | 0.2741 (0.7018) | 0.5247 | 0.1275 | 49/64 · 54/64 · 62/64 |
+| `global ldlq 32p` *(cal: `danbooru-64`)* | 93.0s (62.2 + 28.4s) | 4.92 / 7.16 GiB | 9.05 GiB | 8.61 dB (4.34 / 2.40) | 16.80 | 0.7423 (0.4237) | 0.2947 (0.5430) | 0.5420 | 0.1387 | 44/64 · 49/64 · 56/64 |
+
+*GPTAQ guard telemetry: `pb=4` accepted 221/221 (trust-capped 30/221 = 14%); `pb=8` accepted 221/221 (trust-capped 28/221 = 13%).*
+
+### 1B. NVFP4 Domain Cross-Check (`anima-danbooru-64`, N=64)
+
+Evaluating the exact same 14 checkpoints on `samples/anima-danbooru-64.json` (64 anime tag prompts) confirms two points:
+1. **Algorithm and sample-count rankings are domain-invariant**: `Global LDLQ 64p ≥ 32p > ao=0 / GPTQ ≥ Seq LDLQ pb=16 > Global 16p ≥ Seq GPTAQ pb=8 ≥ Global 8p ≥ Seq pb=4 > RTN`.
+2. **`default-64.txt` vs `danbooru-64.txt` trade-off**:
+
+| Calibration Prompts (`global ldlq 32p`) | Eval: `dit-natural-64` (SNR / LPIPS / DISTS) | Eval: `anima-danbooru-64` (SNR / LPIPS / DISTS) |
+|---|---|---|
+| `prompts/default-64.txt` (natural language) | **9.68 dB / 0.2539 / 0.1222** | 7.61 dB / 0.3009 / 0.1170 (`58/64` DISTS vs RTN) |
+| `prompts/danbooru-64.txt` (anime tags) | 8.61 dB / 0.2947 / 0.1387 (`-1.07 dB`) | **7.76 dB / 0.2937 / 0.1148** (`+0.15 dB`, `59/64` DISTS) |
+
+Full 14-arm table on `samples/anima-danbooru-64.json` (N=64):
+
+| Variant | Final SNR (p10 / min) | PSNR | MS-SSIM (min) | LPIPS (max) | PatchLP | DISTS | vs RTN (SNR / LPIPS / DISTS) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `nvfp4-rtn` *(baseline)* | 6.72 dB (4.30 / 1.47) | 14.53 | 0.6549 (0.3258) | 0.3434 (0.5809) | 0.6101 | 0.1525 | baseline |
+| `nvfp4-rtn + input_scale + awq` (32p) | 6.53 dB (3.60 / 1.56) | 14.20 | 0.6408 (0.3393) | 0.3545 (0.6000) | 0.6252 | 0.1456 | 36/64 · 36/64 · 37/64 |
+| `global ldlq 8p` | 7.28 dB (3.28 / 1.18) | 15.06 | 0.6797 (0.3570) | 0.3187 (0.6088) | 0.6023 | 0.1242 | 41/64 · 40/64 · 54/64 |
+| `global ldlq 16p` | 7.40 dB (3.74 / 2.07) | 15.09 | 0.6837 (0.3549) | 0.3112 (0.5937) | 0.5875 | 0.1223 | 41/64 · 44/64 · 57/64 |
+| **`global ldlq 32p`** *(cal: `default-64`)* | **7.61 dB** (3.70 / 1.87) | 15.20 | 0.6926 (0.3385) | 0.3009 (0.6070) | 0.5787 | 0.1170 | **49/64 · 48/64 · 58/64** |
+| **`global ldlq 64p`** *(cal: `default-64`)* | **7.65 dB** (3.87 / 1.92) | 15.22 | 0.6937 (0.3652) | **0.2981** (0.5787) | **0.5729** | 0.1173 | 46/64 · 47/64 · 58/64 |
+| `global gptq 32p` | 7.50 dB (4.31 / 1.88) | 15.25 | 0.6888 (0.3471) | 0.3077 (0.6027) | 0.5959 | 0.1242 | 47/64 · 48/64 · 54/64 |
+| `global ldlq 32p (actorder=false)` | 7.59 dB (3.87 / 1.69) | 15.27 | 0.6931 (0.3384) | 0.3014 (0.6155) | 0.5792 | 0.1180 | 41/64 · 42/64 · 57/64 |
+| `seq ldlq pb=4` | 7.27 dB (4.29 / 2.34) | 14.93 | 0.6784 (0.3949) | 0.3147 (0.5361) | 0.5849 | 0.1225 | 41/64 · 42/64 · 55/64 |
+| `seq ldlq pb=8` | 7.32 dB (3.92 / 1.96) | 15.04 | 0.6805 (0.3615) | 0.3147 (0.6017) | 0.5925 | 0.1264 | 39/64 · 39/64 · 56/64 |
+| `seq ldlq pb=16` | 7.42 dB (3.74 / 1.85) | 15.19 | 0.6819 (0.3577) | 0.3126 (0.5575) | 0.5870 | 0.1191 | 44/64 · 42/64 · 57/64 |
+| `seq gptaq pb=4` (`α=0.25`) | 7.33 dB (4.15 / 1.83) | 15.06 | 0.6819 (0.3989) | 0.3118 (0.5572) | 0.5909 | 0.1174 | 39/64 · 38/64 · 59/64 |
+| `seq gptaq pb=8` (`α=0.25`) | 7.40 dB (3.35 / 1.40) | 15.08 | 0.6780 (0.3510) | 0.3115 (0.5979) | 0.5824 | 0.1223 | 42/64 · 42/64 · 56/64 |
+| **`global ldlq 32p`** *(cal: `danbooru-64`)* | **7.76 dB** (4.05 / 1.25) | **15.38** | **0.6988** (0.3439) | **0.2937** (0.6180) | 0.5801 | **0.1148** | 45/64 · 47/64 · **59/64** |
+
+### 1C. INT8 ConvRot 256 — 8-Bit Control (`dit-natural-64`, N=64)
+
+- **Checkpoint size**: `3.90 GiB → 2.26 GiB` (**1.73× smaller**).
+- **Inference speed (steady, 8 steps)**: BF16 `0.988 s/img` → INT8 **`0.656 s/img`** (**1.51× faster**).
+- **Bundle reuse**: Reusing the `2.30 GiB` 32p Hessian bundle drops build time from **`75.8s` → `16.2s`** (**4.7× faster**, `2.53 GiB` VRAM / `1.78 GiB` RAM).
+
+| Variant (`int8_tensorwise`, `actorder=true`) | Cold Wall (Cal + Quant) | Peak VRAM (alloc / res) | Peak RAM | Final SNR (p10 / min) | PSNR | MS-SSIM (min) | LPIPS (max) | PatchLP | DISTS | vs RTN (SNR / LPIPS / DISTS) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `int8-rtn` *(baseline)* | **6.4s** (0 + 4.3s) | 0.33 / 0.38 GiB | 1.22 GiB | 18.00 dB (12.40 / 8.74) | 24.60 | 0.9403 (0.7760) | 0.0743 (0.2539) | 0.2365 | 0.0409 | baseline |
+| `global ldlq 16p` | 52.5s (32.4 + 17.8s) | 4.92 / 7.03 GiB | 4.62 GiB | **20.28 dB** (**14.34** / 6.85) | **26.31** | **0.9556** (0.7235) | **0.0556** (0.3207) | 0.1908 | **0.0318** | 48/64 · 48/64 · 46/64 |
+| **`global ldlq 32p`** | **75.8s** (58.8 + 14.6s) · *16.2s cached* | 4.92 / 7.09 GiB | 4.62 GiB | 20.24 dB (12.75 / 8.38) | 26.04 | 0.9528 (0.7823) | 0.0578 (0.2459) | **0.1880** | 0.0323 | **52/64 · 53/64 · 47/64** |
+| `seq ldlq pb=4` *(auto-chain)* | 38.4s | **1.78 / 1.91 GiB** | 7.19 GiB | 19.05 dB (13.38 / 9.99) | 25.38 | 0.9515 (0.8390) | 0.0620 (0.1914) | 0.2160 | 0.0339 | 43/64 · 42/64 · 44/64 |
+| `seq gptaq pb=4` (`α=0.25`, dual-chain) | 125.5s | 2.15 / 2.34 GiB | 8.46 GiB | 19.30 dB (12.50 / **11.08**) | 25.42 | 0.9522 (0.8262) | 0.0607 (**0.1803**) | 0.2046 | 0.0356 | 42/64 · 43/64 · 46/64 |
+
+*GPTAQ guard telemetry: accepted 221/221 (trust-capped 82/221 = 37%).*
+
+### 1D. NVFP4 `scale_sweep` & `four_over_six` Ablation (`dit-natural-64`, N=64)
+
+Isolates the three valid NVFP4 block-scaling modes (`scale_sweep: false` legacy `448`, `scale_sweep: true + four_over_six: false` `448`, and `scale_sweep: true + four_over_six: true` `256` default) on both uncalibrated RTN and calibrated Global LDLQ 32p (`options: {input_scale: true, awq: true}`, `actorder: group`, sharing one 32p Hessian+AWQ bundle; `scale_sweep: false` falls back to `actorder: true` since on-the-fly `fit_group` requires `scale_sweep`). Measured on the same RTX 5090 environment after the NVFP4 `scale_sweep`/`four_over_six` gate update.
+
+#### RTN (zero calibration, paired wins vs `legacy`)
+
+| Variant | Wall | Weight SQNR | Final SNR (p10 / min) | PSNR | MS-SSIM (min) | LPIPS (max) | PatchLP | DISTS | vs Legacy (SNR / LPIPS / DISTS) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `scale_sweep: false` *(legacy 448)* | 6.4s | 20.47 dB | 6.74 dB (3.05 / 1.35) | 15.34 | 0.6737 (0.3952) | 0.3804 (0.5886) | 0.6140 | 0.1967 | baseline |
+| `scale_sweep: true, four_over_six: false` *(448)* | 7.0s | **21.79 dB** | 7.52 dB (4.42 / 1.28) | 16.00 | 0.7007 (0.3761) | **0.3379** (**0.5659**) | 0.5812 | **0.1671** | 45/64 · 47/64 · **58/64** |
+| **`scale_sweep: true, four_over_six: true`** *(256, default)* | **6.9s** | **21.79 dB** | **7.54 dB** (**4.77** / 1.04) | **16.12** | **0.7072** (**0.4982**) | 0.3391 (0.5728) | **0.5758** | 0.1721 | **46/64 · 49/64** · 54/64 |
+
+#### Global LDLQ 32p (`input_scale + awq`, `actorder: group`, paired wins vs `legacy`)
+
+| Variant | Build (Cal + Quant) | Weight SQNR | Final SNR (p10 / min) | PSNR | MS-SSIM (min) | LPIPS (max) | PatchLP | DISTS | vs Legacy (SNR / LPIPS / DISTS) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `scale_sweep: false` *(legacy 448)* | 82.6s (61.4 + 18.8s) | 16.64 dB | 9.27 dB (5.37 / **1.84**) | 17.13 | 0.7642 (**0.4288**) | 0.2711 (0.6284) | 0.5283 | 0.1284 | baseline |
+| `scale_sweep: true, four_over_six: false` *(448)* | *36.5s cached* (~98s cold) | 18.44 dB | 9.55 dB (5.44 / 0.76) | 17.41 | 0.7700 (0.3770) | 0.2604 (0.6964) | 0.5069 | 0.1241 | 36/64 · 34/64 · 37/64 |
+| **`scale_sweep: true, four_over_six: true`** *(256, default)* | *36.1s cached* (~98s cold) | **18.46 dB** | **9.68 dB** (**5.58** / 1.69) | **17.58** | **0.7788** (0.4193) | **0.2540** (**0.6175**) | **0.5032** | **0.1221** | **42/64 · 42/64 · 43/64** |
+
+- **Takeaway**: On RTN, the 126-candidate `scale_sweep` accounts for the bulk of the gain (`+0.78 dB / -0.0425 LPIPS / 58/64 DISTS` for `+0.5s`), while `four_over_six` improves `p10` (`+0.35 dB`), `MS-SSIM min` (`+0.122`), and `PatchLP` at `0s` extra cost. Under calibrated PTQ (`LDLQ 32p`), `four_over_six`'s `256 → 448` (`1.75×`) top-end headroom becomes decisive: without it, `sweep (448)` clips post-feedback overshoots (`SNR min 0.76`, `LPIPS max 0.696`), whereas **`scale_sweep: true + four_over_six: true`** wins every mean and perceptual metric (`+0.41 dB` over legacy, `+0.13 dB / -0.0064 LPIPS` over `sweep 448`, `42–43/64` wins) at identical speed.
+
+---
+
+## 2. Anima Aesthetic v1.1 — Short-Step & CFG Calibration Study (`cfg=5.0`, `steps=30`)
+
+Tests whether a standard non-distilled CFG model (`cfg=5.0`, `steps=30`) can be calibrated with fewer steps (or `cfg=1.0`) without paying the full 30-step × 2-CFG-pass cost.
+
+### Environment & Metadata
+
+| Field | Value |
+|---|---|
+| **Date / Commit** | `2026-12-27` · commit `955dd0e` |
+| **Hardware / Software** | Same RTX 5090 / PyTorch `2.15.0+cu132` / ComfyUI `v0.50.0-12-g42fcf290e` environment as Section 1 |
+| **Model** | `anima-aesthetic-v1.1.safetensors` (`3c1868387a3a1ff5`, 3.90 GiB BF16 · 28 blocks, 280 quantized layers) |
+| **Calibration** | `prompts/default-64.txt` (`b628ada0fe71d5d7`), `nvfp4` (`options: {input_scale: true, awq: true}`), `Global LDLQ 32p`, `actorder: group`, `1024×1024`, `max_ram_gb: 16` |
+| **Evaluation** | `samples/dit-natural-64.json` (`bf8db675338d91c3`, 64 samples), **native `steps=30`, `cfg=5.0`**, `1024×1024`, `--pixels final` |
+
+### Results (NVFP4, N=64, Evaluated at Native `steps=30, cfg=5.0`)
+
+- **Inference speed (steady, 30 steps, CFG 5.0)**: BF16 `7.004 s/img` → NVFP4 **`3.82 s/img`** (**1.83× faster**).
+
+| Variant (`Global LDLQ 32p`, `actorder=group`) | Cold Wall (Cal + Quant) | Speedup vs `steps=30` | Peak VRAM (alloc / res) | Peak RAM | Final SNR (p10 / min) | PSNR | MS-SSIM (min) | LPIPS (max) | PatchLP | DISTS | vs RTN (SNR / LPIPS / DISTS) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `nvfp4-rtn` *(baseline)* | **7.6s** (0 + 5.4s) | — | 0.43 / 0.47 GiB | 1.39 GiB | 6.63 dB (3.66 / 2.50) | 15.09 | 0.6053 (0.2383) | 0.4432 (0.7500) | 0.6913 | 0.2277 | baseline |
+| **`steps=4, cfg=5.0`** | **92.8s** (59.3 + 31.1s) | **4.4× faster** | 5.12 / 7.56 GiB | 8.84 GiB | 8.38 dB (4.83 / 2.74) | 16.32 | 0.6714 (0.2703) | 0.3773 (0.7484) | 0.6180 | 0.1973 | **57/64 · 56/64** · 57/64 |
+| **`steps=8, cfg=5.0`** | **140.4s** (108.2 + 29.8s) | **2.9× faster** | 5.12 / 7.66 GiB | 9.01 GiB | 8.28 dB (5.14 / 2.41) | 16.30 | 0.6686 (0.2487) | 0.3771 (0.7511) | 0.6177 | 0.1935 | 51/64 · 53/64 · **61/64** |
+| **`steps=15, cfg=5.0`** | **225.4s** (194.0 + 29.0s) | **1.8× faster** | 5.12 / 7.69 GiB | 9.35 GiB | **8.62 dB** (**5.53** / **2.91**) | 16.57 | 0.6810 (0.2729) | 0.3680 (0.7930) | 0.5964 | 0.1975 | 55/64 · 54/64 · 57/64 |
+| `steps=30, cfg=5.0` *(native)* | 409.8s (378.5 + 28.9s) | 1.0× | 5.12 / 7.75 GiB | 9.40 GiB | **8.69 dB** (5.16 / 2.25) | **16.64** | **0.6824** (**0.4111**) | **0.3549** (**0.6036**) | **0.5819** | **0.1849** | 51/64 · 54/64 · **61/64** |
+| `steps=8, cfg=1.0` *(CFG dropped)* | 94.5s (62.5 + 29.6s) | 4.3× faster | 4.92 / 7.53 GiB | 9.04 GiB | 8.07 dB (5.61 / 2.32) | 16.14 | 0.6684 (0.4082) | 0.3852 (0.6054) | 0.6070 | 0.2008 | 54/64 · 53/64 · 55/64 |
+
+### Key Takeaways from Section 2
+
+1. **Short-step calibration works**: On a 30-step CFG=5 model, `steps=4` (`92.8s`) already delivers **85% of the full 30-step SNR gain** (`+1.75` vs `+2.06 dB`) and **75% of the LPIPS gain** (`-0.0659` vs `-0.0883`) at **4.4× lower wall-clock time**; `steps=15` (`225.4s`) reaches **97% of native 30-step SNR** (`8.62` vs `8.69 dB`) in nearly half the time. Full `steps=30` (`409.8s`) still earns the best final perceptual tail (`LPIPS max 0.604`, `MS-SSIM min 0.411`, `DISTS 0.1849`), making `8–15` steps the practical default and `30` steps an overnight/final-release option.
+2. **Keep native CFG instead of dropping to `cfg=1.0`**: `steps=4, cfg=5.0` (`92.8s`) and `steps=8, cfg=1.0` (`94.5s`) execute the exact same number of model forward passes (8 NFE/prompt), yet keeping `cfg=5.0` outperforms `cfg=1.0` across SNR (`+0.31 dB`), PSNR (`+0.18`), LPIPS (`-0.0079`), and DISTS (`-0.0035`) because the Hessian captures both conditional and unconditional activation distributions.
+
+---
+
+## Template for Future Model Additions
+
+Copy this block when benchmarking additional architectures (e.g. FLUX.2, Z-Image, Krea2, Moss):
+
+```markdown
+## N. <Model Name> (`cfg=<C>`, `steps=<S>`)
+
+| Field | Value |
+|---|---|
+| **Date / Commit** | `YYYY-MM-DD` · commit `<short-sha>` |
+| **Hardware / Software** | `<GPU>`, `<CPU>`, `<RAM>`, PyTorch / Triton / `comfy-kitchen` / ComfyUI versions |
+| **Model** | `<filename>` (`<sha256_16>`, `<size>` GiB · `<blocks>` / `<layers>`) |
+| **Calibration / Eval** | `<prompts>` (`<sha16>`), `<eval spec>` (`<sha16>`, N=64, `--pixels final`) |
+```

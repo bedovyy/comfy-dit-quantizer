@@ -4,6 +4,7 @@ rules:
   - {match: [""], policy: "mxfp8"}
 calibration:
   mode: global
+  max_prompts: 32
   cfg: 1.0
   steps: 4
   resolution: 1024

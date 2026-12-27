@@ -254,11 +254,7 @@
 
             <section class="card card-cyan hidden" id="qCfgCalibCard">
               <div class="card-head">
-                <label class="inline-chk strong">
-                  <input type="checkbox" id="calibAuto" checked>
-                  <strong>Calibration: Auto (use defaults)</strong>
-                </label>
-                <span class="pill cyan" id="calibAutoBadge">read-only defaults</span>
+                <h2>Calibration</h2>
               </div>
 
               <div class="grid3">
@@ -303,7 +299,7 @@
                 <div class="grid2">
                   <div>
                     <label class="field-lbl"><span>Prompts per block</span><span class="hint">sequential</span></label>
-                    <input id="cfgPerBlock" type="number" min="1" placeholder="auto (all)">
+                    <input id="cfgPerBlock" type="number" min="1" placeholder="4">
                   </div>
                 </div>
               </div>
@@ -363,7 +359,7 @@
                 <summary>Sampling &amp; Prompts <span class="hint" id="cfgSamplingSummary"></span></summary>
                 <div class="drawer-body">
                   <div class="grid5">
-                    <div><label class="field-lbl"><span>Steps</span></label><input id="cfgSteps" type="number" min="1" placeholder="30"></div>
+                    <div><label class="field-lbl"><span>Steps</span></label><input id="cfgSteps" type="number" min="1" placeholder="8"></div>
                     <div><label class="field-lbl" title="Single px (e.g. 1024) or comma-separated list (e.g. 1024, 1536)"><span>Resolution</span></label><input id="cfgRes" placeholder="1024 or 1024, 1536" spellcheck="false"></div>
                     <div><label class="field-lbl"><span>CFG</span></label><input id="cfgCfg" type="number" min="0" step="0.5" placeholder="5.0"></div>
                     <div><label class="field-lbl"><span>Sampler</span></label><input id="cfgSampler" placeholder="euler" spellcheck="false"></div>
