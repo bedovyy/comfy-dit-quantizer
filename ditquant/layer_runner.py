@@ -158,7 +158,12 @@ def _quantize(
             needs_h_freeze
             and ctx.scale == "mse"
             and qtype.name != "nvfp4"
-            and ctx.algorithm in ("ldlq", "gptq")
+            and ctx.algorithm in ("ldlq", "gptq", "gptaq")
+        )
+        freeze_h_sig = (
+            "diag16"
+            if cache_diag16_only
+            else ("diag" if (needs_h_freeze and not use_state_diag_mse) else "none")
         )
         dxxt_raw = extra.get("dXXT") if extra else None
         dxxt_key = (
@@ -186,7 +191,7 @@ def _quantize(
                 (getattr(algorithm, "actorder", False), getattr(algorithm, "actorder_group", None)),
                 use_fp64_factor(orig_dtype, compute_dtype),
                 rot_sig,
-                bool(cache_diag16_only),
+                freeze_h_sig,
             )
 
         def _state_diag_weights(algo_name: str, st, target_device) -> torch.Tensor | None:
@@ -196,8 +201,8 @@ def _quantize(
                 if diag is None:
                     return None
                 d = diag.to(device=target_device, dtype=torch.float32).pow(2).clamp_min(1e-12)
-            elif algo_name == "gptq":
-                u, perm = st
+            elif algo_name in ("gptq", "gptaq"):
+                u, perm = st[0], st[1]
                 d = u.diagonal().to(device=target_device, dtype=torch.float32).clamp_min(1e-8).pow(-2)
             else:
                 return None
@@ -262,6 +267,8 @@ def _quantize(
                 grid = qtype.freeze(w_in, ctx, **freeze_kw)
             else:
                 grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
+            if ctx.algorithm == "gptaq" and extra and extra.get("dXXT") is not None:
+                state = (*state[:5], qtype.grid_step(grid))
         else:
             freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
             if qtype.freeze_needs_unrotated:
@@ -289,15 +296,39 @@ def _quantize(
                 or (torch.is_tensor(grid) and grid.ndim >= 1 and grid.numel() == w_work.shape[0])
             )
             if can_refit:
-                got = qtype.refit_channel(w_work, wq, H, mode=refit_mode)
+                dxxt_eff = (
+                    state[3]
+                    if (ctx.algorithm == "gptaq" and isinstance(state, tuple) and len(state) >= 4)
+                    else None
+                )
+                eff_refit_mode = refit_mode
+                if dxxt_eff is not None and eff_refit_mode in ("energy", "unit_gain"):
+                    from .ptq.algo.base import report_runtime_fallback
+
+                    report_runtime_fallback(
+                        "gptaq_refit_mode",
+                        f"ptq.refit_channel={eff_refit_mode} under gptaq -> fallback: ls",
+                        layer=layer,
+                    )
+                    eff_refit_mode = "ls"
+                got = qtype.refit_channel(w_work, wq, H, mode=eff_refit_mode, dXXT=dxxt_eff)
                 if got is not None:
-                    # The stored per-channel scale carries the gain, so the codes that
-                    # get packed are unchanged — only their dequantisation moves.
-                    wq, mul = got
-                    if isinstance(grid, dict) and "s_channel" in grid:
-                        grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
-                    elif torch.is_tensor(grid) and grid.ndim >= 1 and grid.numel() == mul.numel():
-                        grid = grid * mul.reshape(grid.shape).to(grid.dtype)
+                    wq_refit, mul = got
+                    accept_refit = True
+                    if dxxt_eff is not None:
+                        from .ptq.algo.gptaq import objective as gptaq_objective
+
+                        accept_refit = gptaq_objective(w_work, wq_refit, H, dxxt_eff) < gptaq_objective(
+                            w_work, wq, H, dxxt_eff
+                        )
+                    if accept_refit:
+                        # The stored per-channel scale carries the gain, so the codes that
+                        # get packed are unchanged — only their dequantisation moves.
+                        wq = wq_refit
+                        if isinstance(grid, dict) and "s_channel" in grid:
+                            grid = {**grid, "s_channel": grid["s_channel"] * mul.to(grid["s_channel"].dtype)}
+                        elif torch.is_tensor(grid) and grid.ndim >= 1 and grid.numel() == mul.numel():
+                            grid = grid * mul.reshape(grid.shape).to(grid.dtype)
         return qtype.quantize(wq, ctx, scale=grid, prepared=True, orig_dtype=orig_dtype)
 
 
@@ -396,10 +427,14 @@ def _finish(
         # The per-layer table is what a keep-list gets derived from, so it has to
         # survive the run in a form another program can read; the memory block
         # puts the measured peak next to the estimate it came from.
+        from .safetensors_meta import sanitize_json
+
         payload = {"layers": [{"layer": n, **asdict(m)} for n, m in rows]}
         if memory is not None:
             payload["memory"] = memory
-        Path(metrics_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        Path(metrics_json).write_text(
+            json.dumps(sanitize_json(payload), indent=2, allow_nan=False), encoding="utf-8"
+        )
         log(f"layer metrics: {metrics_json}", quiet)
 
     code = 0

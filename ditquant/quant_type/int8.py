@@ -25,7 +25,10 @@ MAXV = 127.0
 
 
 def _qd(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    return (w / s).round().clamp_(-128, 127).float() * s
+    zero = s == 0
+    s_safe = torch.where(zero, torch.ones_like(s), s)
+    q = (w / s_safe).round().clamp_(-128, 127).float() * s
+    return torch.where(zero, torch.zeros_like(q), q)
 
 
 def _flat(scale: torch.Tensor) -> torch.Tensor:
@@ -76,7 +79,11 @@ class Int8Tensorwise(QuantType):
         )
 
     def _local(self, w, s, ctx, orig_dtype=None) -> QuantizedTensor:
-        q = (w.float() / s.float()).round().clamp_(-128, 127).to(torch.int8)
+        sf = s.float()
+        zero = sf == 0
+        s_safe = torch.where(zero, torch.ones_like(sf), sf)
+        q = (w.float() / s_safe).round().clamp_(-128, 127)
+        q = torch.where(zero, torch.zeros_like(q), q).to(torch.int8)
         return QuantizedTensor(q, "TensorWiseINT8Layout", self._params(w, s, ctx, orig_dtype=orig_dtype))
 
     @classmethod
@@ -127,9 +134,9 @@ class Int8Tensorwise(QuantType):
     def quantize_block(self, w, scale, col=None):
         return _qd(w, _flat(scale))
 
-    def refit_channel(self, w, wq, H, *, mode: str = "ls"):
+    def refit_channel(self, w, wq, H, *, mode: str = "ls", dXXT: torch.Tensor | None = None):
         """Per-output-row rescale under `H` (applied by pipeline when scale is rowwise)."""
-        return compute_channel_refit(w, wq, H, mode=mode)
+        return compute_channel_refit(w, wq, H, mode=mode, dXXT=dXXT)
 
     def comfy_conf(self, qt):
         p = getattr(qt, "_params", None)

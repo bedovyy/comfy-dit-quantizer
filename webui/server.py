@@ -143,9 +143,15 @@ class Handler(BaseHTTPRequestHandler):
         elif rem > 65536:
             self.close_connection = True
 
+    @staticmethod
+    def _sanitize_json(obj):
+        from ditquant.safetensors_meta import sanitize_json
+
+        return sanitize_json(obj)
+
     def _json(self, obj, status: int = 200) -> None:
         self._drain_unread_body()
-        body = json.dumps(obj).encode("utf-8")
+        body = json.dumps(self._sanitize_json(obj), allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))

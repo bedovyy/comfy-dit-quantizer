@@ -44,10 +44,16 @@ cost 5 dB (documented in `04-ptq.md`). Differences:
 
 ## GPTAQ — arXiv:2504.02692
 
-The paper minimises `‖ŴX̃ − WX‖²` instead of `‖ŴX̃ − WX̃‖²`. The extra term is
-linear in the error and lands in the column loop as one more matrix,
-`P = α · ((ΔXXᵀ L) ⊙ M_U) Lᵀ` with `L Lᵀ = H⁻¹`, applied as
-`W[:, j:] += W[:, j] · P[j, j:]`.
+The paper minimises `‖ŴX̃ − WX‖²` instead of `‖ŴX̃ − WX̃‖²`. The current
+implementation (`ditquant/ptq/algo/gptaq.py`) uses exact target-shifted
+asymmetric PTQ: shifting the quantization target once up front to
+`W* = W + α · (W · dXXT) H⁻¹` (using the same Cholesky factor `U` with
+`UᵀU = (H + λI)⁻¹`, capped by per-row trust region, default `α = 0.25`) and
+running the standard GPTQ/Triton column loop on `W*`, guarded against the
+unshifted GPTQ branch by `objective(w, fixed, H, dXXT) < objective(w, plain, H, dXXT)`.
+(An earlier revision folded `P = α · ((ΔXXᵀ L) ⊙ M_U) Lᵀ` into the column loop
+directly; the target-shifted form is algebraically equivalent to the paper's
+minimum without an extra `O(K²)` inner-loop term.)
 
 | # | Paper | Here | Why |
 |---|---|---|---|

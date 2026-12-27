@@ -338,9 +338,9 @@ class _W4A8(QuantType):
         spacing = float(c.diff().abs().mean()) if c.numel() > 1 else float(c.abs().mean())
         return spacing * float(s_rel.float().abs().mean()) * float(s_ch.float().abs().mean())
 
-    def refit_channel(self, w, wq, H, *, mode: str = "ls"):
+    def refit_channel(self, w, wq, H, *, mode: str = "ls", dXXT: torch.Tensor | None = None):
         """Per-output-row rescale under the calibration Gram, absorbed into FP32 `s_channel`."""
-        return compute_channel_refit(w, wq, H, mode=mode)
+        return compute_channel_refit(w, wq, H, mode=mode, dXXT=dXXT)
 
     def quantize_block(self, w, grid, col=None):
         if col is None:
@@ -356,7 +356,9 @@ class _W4A8(QuantType):
         s_ch = grid["s_channel"]
         inv_s_ch = grid.get("_inv_s_channel")
         if inv_s_ch is None:
-            scaled = w.float() / s_ch
+            s_f = s_ch.float()
+            s_safe = torch.where(s_f == 0, torch.ones_like(s_f), s_f)
+            scaled = torch.where(s_f == 0, torch.zeros_like(w, dtype=torch.float32), w.float() / s_safe)
         else:
             scaled = w.float() * inv_s_ch
         code = (scaled.unsqueeze(1) - levels).abs().argmin(1)

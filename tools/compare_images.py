@@ -173,16 +173,25 @@ def main(argv=None) -> int:
     print_pairwise(pairwise)
 
     if len(want_steps) > 1 and "px_psnr" in active_keys:
+        import math
+
         print("\nper-step PSNR (where the error appears)")
         print(f"{'model':36s} " + " ".join(f"{st:>7d}" for st in want_steps))
         for m in candidates:
             vals = []
             for st in want_steps:
-                mine = [r["px_psnr"] for r in pixel_rows if r["model"] == m and int(r["step"]) == st]
-                vals.append(f"{sum(mine)/len(mine):7.2f}" if mine else f"{'nan':>7s}")
+                mine = [
+                    float(r["px_psnr"])
+                    for r in pixel_rows
+                    if r["model"] == m and int(r["step"]) == st
+                ]
+                fin = [v for v in mine if math.isfinite(v)]
+                vals.append(f"{sum(fin)/len(fin):7.2f}" if fin else (f"{mine[0]:7.2f}" if mine else f"{'nan':>7s}"))
             print(f"{m[:36]:36s} " + " ".join(vals))
 
     if args.json:
+        from ditquant.safetensors_meta import sanitize_json
+
         payload = {
             "reference": args.ref,
             "models": candidates,
@@ -194,7 +203,9 @@ def main(argv=None) -> int:
             **({"pairwise": pairwise} if pairwise else {}),
         }
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        Path(args.json).write_text(
+            json.dumps(sanitize_json(payload), indent=2, allow_nan=False), encoding="utf-8"
+        )
         print(f"\nwrote {args.json}")
     return 0
 

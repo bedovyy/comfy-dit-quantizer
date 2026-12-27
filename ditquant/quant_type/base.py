@@ -318,7 +318,7 @@ class QuantType:
         """The block for this context; formats with a configurable group override."""
         return self.algo_block
 
-    def refit_channel(self, w, wq, H, *, mode: str = "ls"):
+    def refit_channel(self, w, wq, H, *, mode: str = "ls", dXXT: torch.Tensor | None = None):
         """Absorb a per-output-row gain into the stored channel scale.
 
         `wq` is the quantized weight in the algorithm's space and `H` the
@@ -438,11 +438,14 @@ def compute_channel_refit(
     mode: str = "ls",
     clamp_lo: float = 0.5,
     clamp_hi: float = 2.0,
+    dXXT: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Compute per-output-row post-PTQ rescaling under Gram matrix `H`.
 
-    Supports `"ls"` (`<q,w>_H / <q,q>_H`), `"energy"` (`sqrt(<w,w>_H / <q,q>_H)`),
-    and `"unit_gain"` (`<w,w>_H / <q,w>_H`). Rows with zero/non-positive
+    Supports `"ls"` (`<q,w>_H / <q,q>_H`, or asymmetric
+    `(<q,w>_H + <q, w @ dXXT>) / <q,q>_H` when `dXXT = (X - X~)^T X~` is
+    provided for GPTAQ), `"energy"` (`sqrt(<w,w>_H / <q,q>_H)`), and
+    `"unit_gain"` (`<w,w>_H / <q,w>_H`). Rows with zero/non-positive
     denominators stay at multiplier 1.0.
     """
     if not isinstance(wq, torch.Tensor) or wq.shape != w.shape or H is None:
@@ -454,6 +457,9 @@ def compute_channel_refit(
     qq = (qf * qH).sum(1)
     if mode == "ls":
         qw = (wf * qH).sum(1)
+        if dXXT is not None:
+            Df = dXXT.to(device=wf.device, dtype=torch.float32)
+            qw = qw + (qf * (wf @ Df)).sum(1)
         valid = torch.isfinite(qq) & torch.isfinite(qw) & (qq > 0) & (qw > 0)
         mul = torch.where(valid, qw / qq.clamp_min(1e-30), torch.ones_like(qq))
     elif mode == "energy":

@@ -406,7 +406,7 @@ def analyze_config_fallbacks(
 
     # 3. refit_channel on formats without per-channel scale
     refit = cal.get("refit_channel", False)
-    if refit not in (False, None, "", "false"):
+    if refit is not False and refit not in (None, "", "false"):
         refit_lbl = "ls" if refit is True else str(refit)
         sup = [
             e for e in ptq_entries
@@ -443,6 +443,20 @@ def analyze_config_fallbacks(
                         f"fallback: off on {', '.join(unsup_pols)}"
                     ),
                 })
+        gptaq_refit = [e for e in sup if e["algorithm"] == "gptaq"]
+        if gptaq_refit and refit_lbl in ("energy", "unit_gain"):
+            g_pols = _unique_ordered([str(e["policy"]) for e in gptaq_refit])
+            advisories.append({
+                "code": "gptaq_refit_mode",
+                "field": "refit_channel",
+                "scope": "all" if len(gptaq_refit) == len(sup) else "partial",
+                "fallback": "fallback: ls (gptaq)",
+                "policies": g_pols,
+                "message": (
+                    f"ptq.refit_channel={refit_lbl} under gptaq needs X^T X -> "
+                    "fallback: ls (asymmetric least-squares refit)"
+                ),
+            })
 
     # 4. block / carry overlaps
     try:

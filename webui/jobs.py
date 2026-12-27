@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
+import signal
 import subprocess
 import tempfile
 import threading
@@ -34,6 +36,7 @@ class JobRecord:
     finished_mono: float | None = None
     exit_code: int | None = None
     cancel_requested: bool = False
+    kill_timer: threading.Timer | None = None
     progress: dict[str, Any] | None = None
     events: deque[tuple[int, str, str]] = field(default_factory=lambda: deque(maxlen=5000))
     next_seq: int = 1
@@ -99,16 +102,20 @@ class JobManager:
                 if cleanup is not None:
                     cleanup.cleanup()
                 raise JobConflictError("a run is already in progress")
+            popen_kw: dict[str, Any] = {
+                "cwd": cwd,
+                "env": env,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+            }
+            if os.name == "posix":
+                popen_kw["start_new_session"] = True
+            elif os.name == "nt" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+                popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
             try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=cwd,
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                )
+                proc = subprocess.Popen(argv, **popen_kw)
             except OSError:
                 if cleanup is not None:
                     cleanup.cleanup()
@@ -188,6 +195,9 @@ class JobManager:
                     pass
                 job.cleanup = None
             with self._lock:
+                if job.kill_timer is not None:
+                    job.kill_timer.cancel()
+                    job.kill_timer = None
                 job.exit_code = exit_code
                 job.finished_at = time.time()
                 job.finished_mono = time.monotonic()
@@ -230,6 +240,25 @@ class JobManager:
         with self._lock:
             job.subscribers.discard(q)
 
+    @staticmethod
+    def _signal_proc(proc: subprocess.Popen[str], *, force: bool = False) -> None:
+        if proc.poll() is not None:
+            return
+        if os.name == "posix":
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            try:
+                os.killpg(proc.pid, sig)
+                return
+            except OSError:
+                pass
+        try:
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+
     def cancel(self) -> tuple[bool, str | None]:
         with self._lock:
             job = self._current
@@ -237,27 +266,33 @@ class JobManager:
                 return False, "no process running"
             job.cancel_requested = True
             proc = job.proc
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+            if job.kill_timer is not None:
+                job.kill_timer.cancel()
+        self._signal_proc(proc, force=False)
 
         def _kill() -> None:
             try:
-                if proc.poll() is None:
-                    proc.kill()
+                self._signal_proc(proc, force=True)
             except Exception:
                 pass
 
-        threading.Timer(3.0, _kill).start()
+        timer = threading.Timer(3.0, _kill)
+        timer.daemon = True
+        with self._lock:
+            if job.status == "running" and proc.poll() is None:
+                job.kill_timer = timer
+                timer.start()
         return True, None
 
     def kill_active(self) -> None:
         with self._lock:
             job = self._current
+            if job is not None and job.kill_timer is not None:
+                job.kill_timer.cancel()
+                job.kill_timer = None
             proc = job.proc if (job is not None and job.status == "running") else None
         if proc is not None and proc.poll() is None:
             try:
-                proc.kill()
+                self._signal_proc(proc, force=True)
             except Exception:
                 pass

@@ -337,7 +337,9 @@ class Overlay:
         return (self.extra is not None and layer in self.extra) or layer in self.base
 
     def __len__(self) -> int:
-        return len(self.base) + (len(self.extra) if self.extra is not None else 0)
+        if self.extra is None:
+            return len(self.base)
+        return len(set(self.base._layers) | set(self.extra._layers))
 
     def get(self, layer: str) -> torch.Tensor | None:
         if self.extra is not None:

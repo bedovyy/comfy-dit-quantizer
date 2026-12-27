@@ -576,6 +576,12 @@ def single_policy(policy: str, scale: str = "amax", algorithm: str = "rtn") -> C
     _check_policy(policy, "--policy")
     if policy in SPECIAL_POLICIES:
         raise ConfigError(f"--policy {policy!r} is not a quantization format")
+    if scale not in ("amax", "mse", "percentile", "none"):
+        raise ConfigError(f"scale: {scale!r} unknown")
+    if algorithm != "rtn" and algorithm not in algorithm_names():
+        raise ConfigError(
+            f"algorithm: {algorithm!r} unknown (known: rtn, {', '.join(algorithm_names())})"
+        )
     cfg = Config(scale=scale, algorithm=algorithm, source="<cli>")
     rule = Rule(("",), policy, False, None, None, {})
     get_type(policy).check(cfg.context(rule))

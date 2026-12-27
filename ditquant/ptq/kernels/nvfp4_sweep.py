@@ -261,8 +261,10 @@ def _nvfp4_sweep_mse_pytorch(w: torch.Tensor, s_global: torch.Tensor, block_size
     for k0 in range(0, _NUM_FP8_POS, 21):
         k1 = min(k0 + 21, _NUM_FP8_POS)
         tots = (s_glob * cands[k0:k1]).view(1, -1, 1)  # [1, C, 1]
-        ax = w_abs.unsqueeze(1) / tots  # [NM, C, B]
-        q_mag = _e2m1_round_mag_pt(ax)
+        tot_zero = tots == 0.0
+        tot_safe = torch.where(tot_zero, torch.ones_like(tots), tots)
+        ax = w_abs.unsqueeze(1) / tot_safe  # [NM, C, B]
+        q_mag = torch.where(tot_zero, torch.zeros_like(ax), _e2m1_round_mag_pt(ax))
         loss = (w_abs.unsqueeze(1) - q_mag * tots).pow_(2).sum(dim=-1)  # [NM, C]
         min_loss, argmin = loss.min(dim=1)
         better = min_loss < best_loss
@@ -293,7 +295,10 @@ def _nvfp4_sweep_hessian_pytorch(
     best_idx = torch.zeros((n, m), dtype=torch.int32, device=w.device)
     for idx in range(_NUM_FP8_POS):
         tot = s_glob * cands[idx]
-        q_mag = _e2m1_round_mag_pt(w_abs / tot)
+        if float(tot) == 0.0:
+            q_mag = torch.zeros_like(w_abs)
+        else:
+            q_mag = _e2m1_round_mag_pt(w_abs / tot)
         dw = w_sign * (w_abs - q_mag * tot)  # [n, m, B]
         hdw = torch.einsum("nmb,mbc->nmc", dw, hb)
         loss = (hdw * dw).sum(dim=-1)  # [n, m]
@@ -353,7 +358,10 @@ def _nvfp4_sweep_diag_pytorch(
     for k0 in range(0, _NUM_FP8_POS, 21):
         k1 = min(k0 + 21, _NUM_FP8_POS)
         tots = (s_glob * cands[k0:k1]).view(1, -1, 1)
-        q_mag = _e2m1_round_mag_pt(w_abs.unsqueeze(1) / tots)
+        tot_zero = tots == 0.0
+        tot_safe = torch.where(tot_zero, torch.ones_like(tots), tots)
+        ax = w_abs.unsqueeze(1) / tot_safe
+        q_mag = torch.where(tot_zero, torch.zeros_like(ax), _e2m1_round_mag_pt(ax))
         loss = (d * (w_abs.unsqueeze(1) - q_mag * tots).pow_(2)).sum(dim=-1)
         min_loss, argmin = loss.min(dim=1)
         better = min_loss < best_loss

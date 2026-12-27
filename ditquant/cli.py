@@ -199,7 +199,16 @@ def _calibration_overrides(cfg, args):
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
     if args.prompts:
-        cal["prompts"] = args.prompts
+        from pathlib import Path
+
+        from .sample_input import resolve_prompts_path
+
+        p_arg = str(args.prompts)
+        if not Path(p_arg).expanduser().is_absolute():
+            resolved = resolve_prompts_path(p_arg)
+            if resolved.is_file():
+                p_arg = str(resolved)
+        cal["prompts"] = p_arg
     if args.clip or args.clip_type:
         clip = dict(cal.get("clip") or {})
         if args.clip:

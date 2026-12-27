@@ -159,9 +159,10 @@ if HAS_TRITON:
                 tl.store(Cols_ptr + rn * stride_cn + j * stride_ck, col, mask=mask_n)
 
             if QTYPE == 0:
-                q_int = tl.extra.cuda.libdevice.rint(tl.div_rn(col, s_row))
+                s_safe = tl.where(s_row == 0.0, 1.0, s_row)
+                q_int = tl.extra.cuda.libdevice.rint(tl.div_rn(col, s_safe))
                 q_int = tl.minimum(tl.maximum(q_int, QMIN), QMAX)
-                q = q_int * s_row
+                q = tl.where(s_row == 0.0, 0.0, q_int * s_row)
             elif QTYPE == 1:
                 at = tl.load(ColIdx_ptr + j).to(tl.int32) if HAS_COL_IDX else (I0 + j)
                 blk = at // 16
@@ -193,11 +194,13 @@ if HAS_TRITON:
                 x = tl.minimum(tl.maximum(col * inv, -448.0), 448.0)
                 q = x.to(tl.float8e4nv).to(tl.float32) * s
             elif QTYPE == 3:
-                x = tl.minimum(tl.maximum(tl.div_rn(col, s_row), -448.0), 448.0)
-                q = x.to(tl.float8e4nv).to(tl.float32) * s_row
+                s_safe = tl.where(s_row == 0.0, 1.0, s_row)
+                x = tl.minimum(tl.maximum(tl.div_rn(col, s_safe), -448.0), 448.0)
+                q = tl.where(s_row == 0.0, 0.0, x.to(tl.float8e4nv).to(tl.float32) * s_row)
             else:
-                x = tl.minimum(tl.maximum(tl.div_rn(col, s_row), -57344.0), 57344.0)
-                q = x.to(tl.float8e5).to(tl.float32) * s_row
+                s_safe = tl.where(s_row == 0.0, 1.0, s_row)
+                x = tl.minimum(tl.maximum(tl.div_rn(col, s_safe), -57344.0), 57344.0)
+                q = tl.where(s_row == 0.0, 0.0, x.to(tl.float8e5).to(tl.float32) * s_row)
 
             w_tile = _propagate_block_error(
                 w_tile, col, q, j, rn, rk, mask_n, mask_m,

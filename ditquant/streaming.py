@@ -377,12 +377,15 @@ class StreamingSafetensorsWriter:
                 self._queue.task_done()
                 return
             try:
+                if self._error is not None:
+                    continue
                 _key, tensor = item
                 nbytes = tensor.numel() * tensor.element_size()
                 _write_exact(self._f, tensor.data_ptr(), nbytes)
                 del tensor
             except BaseException as exc:
-                self._error = exc
+                if self._error is None:
+                    self._error = exc
             finally:
                 self._queue.task_done()
 

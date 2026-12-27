@@ -1,7 +1,9 @@
 """Fused single-pass Triton kernel for AWQ per-channel activation statistics.
 
-Computes per-column `mean(|X|)` and `max(|X|)` in one read of `X` and updates
-`act_sum` / `act_amax` in place without allocating an `[M, K]` `x.abs()` buffer.
+Computes per-column `sum(|X|)` (float64) and `max(|X|)` (float32) in one read
+of `X` and updates `act_sum` / `act_amax` in place without allocating an
+`[M, K]` `x.abs()` buffer, so callers divide by total tokens once at finish()
+for an exact token-weighted mean even when sequence length M varies across calls.
 """
 from __future__ import annotations
 
@@ -45,14 +47,14 @@ if HAS_TRITON:
             acc_sum += tl.sum(av, axis=0)
             acc_max = tl.maximum(acc_max, tl.max(av, axis=0))
 
-        c_mean = acc_sum / M.to(tl.float32)
+        c_sum = acc_sum.to(tl.float64)
         if IS_FIRST:
-            tl.store(Sum_ptr + rk64, c_mean, mask=mask_k)
+            tl.store(Sum_ptr + rk64, c_sum, mask=mask_k)
             tl.store(Max_ptr + rk64, acc_max, mask=mask_k)
         else:
             prev_s = tl.load(Sum_ptr + rk64, mask=mask_k, other=0.0)
             prev_m = tl.load(Max_ptr + rk64, mask=mask_k, other=0.0)
-            tl.store(Sum_ptr + rk64, prev_s + c_mean, mask=mask_k)
+            tl.store(Sum_ptr + rk64, prev_s + c_sum, mask=mask_k)
             tl.store(Max_ptr + rk64, tl.maximum(prev_m, acc_max), mask=mask_k)
 
 
@@ -63,11 +65,11 @@ def awq_col_abs_stats_accum(
     *,
     is_first: bool = False,
 ) -> None:
-    """Accumulate `mean(|x|, dim=0)` into `act_sum` and `max(|x|, dim=0)` into `act_amax`.
+    """Accumulate raw `sum(|x|, dim=0)` into FP64 `act_sum` and `max(|x|, dim=0)` into FP32 `act_amax`.
 
-    `x` is a 2-D `[M, K]` activation tensor; `act_sum` and `act_amax` are 1-D
-    contiguous FP32 vectors of length `K`. On CUDA with Triton enabled, executes
-    in one fused read of `x` with zero temporary GPU allocations.
+    `x` is a 2-D `[M, K]` activation tensor; `act_sum` (FP64) and `act_amax`
+    (FP32) are 1-D contiguous vectors of length `K`. On CUDA with Triton
+    enabled, executes in one fused read of `x` with zero temporary GPU allocations.
     """
     m, k = x.shape
     if m == 0 or k == 0:
@@ -77,7 +79,7 @@ def awq_col_abs_stats_accum(
         x.is_cuda
         and act_sum.device == x.device
         and act_amax.device == x.device
-        and act_sum.dtype == torch.float32
+        and act_sum.dtype == torch.float64
         and act_amax.dtype == torch.float32
         and act_sum.is_contiguous()
         and act_amax.is_contiguous()
@@ -105,23 +107,22 @@ def awq_col_abs_stats_accum(
     chunk_rows = max(1, (16 * 1024 * 1024) // max(1, k))
     if m <= chunk_rows:
         xa = x.abs()
-        c_mean = xa.mean(dim=0, dtype=torch.float32)
+        c_sum = xa.sum(dim=0, dtype=torch.float64)
         c_max = xa.amax(dim=0).float()
     else:
-        c_sum = torch.zeros(k, dtype=torch.float32, device=x.device)
+        c_sum = torch.zeros(k, dtype=torch.float64, device=x.device)
         c_max = torch.zeros(k, dtype=torch.float32, device=x.device)
         for m0 in range(0, m, chunk_rows):
             xa = x[m0 : m0 + chunk_rows].abs()
-            c_sum.add_(xa.sum(dim=0, dtype=torch.float32))
+            c_sum.add_(xa.sum(dim=0, dtype=torch.float64))
             torch.maximum(c_max, xa.amax(dim=0).float(), out=c_max)
-        c_mean = c_sum.div_(float(m))
 
-    if c_mean.device != act_sum.device:
-        c_mean = c_mean.to(act_sum.device)
+    if c_sum.device != act_sum.device:
+        c_sum = c_sum.to(act_sum.device)
         c_max = c_max.to(act_amax.device)
     if is_first:
-        act_sum.copy_(c_mean)
+        act_sum.copy_(c_sum.to(act_sum.dtype))
         act_amax.copy_(c_max)
     else:
-        act_sum.add_(c_mean)
+        act_sum.add_(c_sum.to(act_sum.dtype))
         torch.maximum(act_amax, c_max, out=act_amax)

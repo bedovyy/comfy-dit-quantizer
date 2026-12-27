@@ -1,13 +1,31 @@
 """Forward pre-hooks that accumulate H = X^T X per linear layer."""
 from __future__ import annotations
 
-from collections import OrderedDict
-from contextlib import contextmanager, nullcontext
 import random
 import sys
 import weakref
+from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
 
 import torch
+
+from .dedup import (
+    SharedInputTracker,
+    _input_sig,
+    _sig_matches,
+    _tensor_probe,
+    estimate_hessian_gpu_bytes,
+)
+from .kernels import (
+    MIN_PACKED_K,
+    SYRK_TILE,
+    awq_col_abs_stats_accum,
+    packed_tile_count,
+    syrk_packed_tiles,
+    tiles_to_dense,
+    tiles_to_tril_1d,
+    triton_available,
+)
 
 _FORCE_FORWARD_STATE: weakref.WeakKeyDictionary[object, list] = weakref.WeakKeyDictionary()
 
@@ -27,7 +45,7 @@ def enable_force_forward(module) -> bool:
     had = hasattr(module, "comfy_force_forward")
     prev = getattr(module, "comfy_force_forward", None)
     try:
-        setattr(module, "comfy_force_forward", True)
+        module.comfy_force_forward = True
     except (AttributeError, TypeError):
         return False
     _FORCE_FORWARD_STATE[module] = [1, had, prev]
@@ -46,29 +64,11 @@ def disable_force_forward(module) -> None:
     _, had, prev = entry
     try:
         if had:
-            setattr(module, "comfy_force_forward", prev)
+            module.comfy_force_forward = prev
         elif hasattr(module, "comfy_force_forward"):
             delattr(module, "comfy_force_forward")
     except (AttributeError, TypeError):
         pass
-
-from .dedup import (
-    SharedInputTracker,
-    _input_sig,
-    _sig_matches,
-    _tensor_probe,
-    estimate_hessian_gpu_bytes,
-)
-from .kernels import (
-    MIN_PACKED_K,
-    SYRK_TILE,
-    awq_col_abs_stats_accum,
-    packed_tile_count,
-    syrk_packed_tiles,
-    tiles_to_dense,
-    tiles_to_tril_1d,
-    triton_available,
-)
 
 
 def linear_like(module) -> bool:
@@ -443,7 +443,7 @@ class BlockInputCapture:
 
         self._handle = self.block_module.register_forward_pre_hook(hook, with_kwargs=True)
 
-    def clone_snapshot(self) -> "BlockInputCapture":
+    def clone_snapshot(self) -> BlockInputCapture:
         """Shallow-clone `calls` list (sharing read-only carry tensors) for dual-stream divergence."""
         dup = BlockInputCapture(
             self.block_module,
@@ -822,7 +822,7 @@ class SingleCallInputCapture:
         self._handles: list = []
         self._forced: list = []
 
-    def __enter__(self) -> "SingleCallInputCapture":
+    def __enter__(self) -> SingleCallInputCapture:
         for name, mod in self.modules.items():
             if enable_force_forward(mod):
                 self._forced.append(mod)
@@ -1299,6 +1299,7 @@ class HessianCollector:
         else:
             self.dXXT = None
         self._calls = {n: 0 for n in self.k}
+        self._dxxt_dropped = {n: 0 for n in self.k}
         self._handles = []
         self._forced_modules = []
         self.unseen_layers: list[str] = []
@@ -1328,6 +1329,13 @@ class HessianCollector:
         k = self.k[name]
         return torch.zeros((k, k), dtype=torch.float32, device=self.device)
 
+    def _use_tf32(self, x_dtype: torch.dtype, host: bool) -> bool:
+        return (
+            (not host)
+            and self.compute_dtype != "fp32"
+            and (x_dtype != torch.float32 or self.compute_dtype == "bf16")
+        )
+
     def _accum_dxxt(
         self, name: str, x: torch.Tensor, ref: torch.Tensor, alpha: float = 1.0
     ) -> None:
@@ -1336,10 +1344,11 @@ class HessianCollector:
         want = self.k[name]
         host = self.device.type == "cpu"
         step = max(1, self.chunk_bytes // (4 * want))
-        use_tf32 = (not host) and (x.dtype != torch.float32 or self.compute_dtype == "bf16")
+        use_tf32 = self._use_tf32(x.dtype, host)
         ctx = _tf32(self.device) if use_tf32 else _tf32(torch.device("cpu"))
         ref_flat = _flatten(ref) if ref.ndim > 2 else ref
         if ref_flat.shape != x.shape:
+            self._dxxt_dropped[name] = self._dxxt_dropped.get(name, 0) + 1
             return
         with ctx:
             for a in range(0, x.shape[0], step):
@@ -1399,7 +1408,7 @@ class HessianCollector:
 
         host = self.device.type == "cpu"
         step = max(1, self.chunk_bytes // (4 * want))
-        use_tf32 = (not host) and (x.dtype != torch.float32 or self.compute_dtype == "bf16")
+        use_tf32 = self._use_tf32(x.dtype, host)
         ctx = _tf32(self.device) if use_tf32 else _tf32(torch.device("cpu"))
         with ctx:
             for a in range(0, x.shape[0], step):
@@ -1524,6 +1533,8 @@ class HessianCollector:
 
                 # GPTAQ path (streaming GPU or legacy CPU reference inputs for dXXT)
                 ref_raw = self._next_native_ref(name, tuple(x.shape)) if has_delta else None
+                if has_delta and ref_raw is None:
+                    self._dxxt_dropped[name] = self._dxxt_dropped.get(name, 0) + 1
                 dtracker = self._delta_tracker
                 if dtracker is not None and not self.delta_only:
                     assert self.dXXT is not None
@@ -1573,17 +1584,18 @@ class HessianCollector:
 
         return hook
 
-    def detach(self) -> None:
+    def detach(self, *, clear_ephemeral: bool = False) -> None:
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
         for module in self._forced_modules:
             disable_force_forward(module)
         self._forced_modules.clear()
-        if self._tracker is not None:
-            self._tracker.clear_ephemeral()
-        if self._delta_tracker is not None:
-            self._delta_tracker.clear_ephemeral()
+        if clear_ephemeral:
+            if self._tracker is not None:
+                self._tracker.clear_ephemeral()
+            if self._delta_tracker is not None:
+                self._delta_tracker.clear_ephemeral()
 
     def take_delta(self) -> dict[str, torch.Tensor]:
         """The `(X - X~)ᵀX~` cross product, on the host, released on read.
@@ -1602,6 +1614,22 @@ class HessianCollector:
             for name, owner in self._delta_tracker.alias_of.items():
                 if owner is not None and owner in out:
                     out[name] = out[owner]
+        dropped_layers: list[str] = []
+        for name in list(out):
+            owner = self._delta_tracker.alias_of.get(name) if self._delta_tracker is not None else None
+            if self._dxxt_dropped.get(name, 0) > 0 or (
+                owner is not None and self._dxxt_dropped.get(owner, 0) > 0
+            ):
+                out.pop(name, None)
+                dropped_layers.append(name)
+        if dropped_layers:
+            sample = ", ".join(sorted(dropped_layers)[:3])
+            print(
+                f"warning: GPTAQ dXXT dropped reference call(s) for {len(dropped_layers)} layer(s) "
+                f"(e.g. {sample}) -> falling back to GPTQ for those layers",
+                file=sys.stderr,
+                flush=True,
+            )
         self.dXXT = None
         return out
 
@@ -1637,7 +1665,7 @@ class HessianCollector:
             self._delta_tracker.flush_all(
                 self.H, self.dXXT, self.tokens, self._accum_h, self._accum_dxxt
             )
-        self.detach()
+        self.detach(clear_ephemeral=True)
         self._validate_captured(allow_unseen=allow_unseen)
         out: dict[str, torch.Tensor] = {}
         # Convert owner layers smallest-K first so GPU memory shrinks before
@@ -1682,7 +1710,7 @@ class HessianCollector:
             self._delta_tracker.flush_all(
                 self.H, self.dXXT, self.tokens, self._accum_h, self._accum_dxxt
             )
-        self.detach()
+        self.detach(clear_ephemeral=True)
         self._validate_captured(allow_unseen=allow_unseen)
         half = dtype == "fp16"
         out: dict[str, PackedTriangle] = {}
@@ -1835,13 +1863,14 @@ class AWQCollector:
         self._act_sum: dict[str, torch.Tensor] = {}
         self._act_amax: dict[str, torch.Tensor] = {}
         self._calls: dict[str, int] = {n: 0 for n in self.k}
+        self._tokens: dict[str, int] = {n: 0 for n in self.k}
         self._x_subs: dict[str, list[torch.Tensor | None]] = {n: [] for n in self.k}
         self._rngs: dict[str, random.Random] = {n: random.Random(0) for n in self.k}
         # Shared-input Copy-on-Divergence tracking
         self._alias_of: dict[str, str | None] = {n: None for n in self.k}
         self._aliases: dict[str, set[str]] = {}
         self._discover: OrderedDict[str, tuple[weakref.ref, tuple, torch.Tensor | None]] = OrderedDict()
-        # owner -> (raw_x, sig, cpu_probe_or_None, prev_rng_state, mod_slot, prev_sub)
+        # owner -> (raw_x, sig, cpu_probe_or_None, prev_rng_state, mod_slot, prev_sub, prev_tokens)
         self._rewind: dict[str, tuple] = {}
         self._rewind_sum: dict[str, torch.Tensor] = {}
         self._rewind_amax: dict[str, torch.Tensor] = {}
@@ -1902,15 +1931,17 @@ class AWQCollector:
         subs = list(self._x_subs[owner])
         if behind:
             assert rec is not None
-            _, _, _, prev_rng, mod_slot, prev_sub = rec
+            _, _, _, prev_rng, mod_slot, prev_sub, prev_tokens = rec
             if mod_slot == -1:
                 if subs:
                     subs.pop()
             elif mod_slot is not None and mod_slot < len(subs):
                 subs[mod_slot] = prev_sub
             self._rngs[alias_name].setstate(prev_rng)
+            self._tokens[alias_name] = prev_tokens
         else:
             self._rngs[alias_name].setstate(self._rngs[owner].getstate())
+            self._tokens[alias_name] = self._tokens[owner]
         self._x_subs[alias_name] = subs
 
         self._alias_of[alias_name] = None
@@ -2025,6 +2056,7 @@ class AWQCollector:
                         and self._rewind_matches(raw_x, x, sig, rec)
                     ):
                         self._calls[name] += 1
+                        self._tokens[name] += int(x.shape[0])
                         self._maybe_release_rewind(owner)
                         return
                     self._materialize(name, owner)
@@ -2040,6 +2072,7 @@ class AWQCollector:
                             self._alias_of[name] = cand_owner
                             self._aliases.setdefault(cand_owner, set()).add(name)
                             self._calls[name] = 1
+                            self._tokens[name] = self._tokens[cand_owner]
                             if cand_owner not in self._rewind_sum:
                                 with _pause_malloc_graph():
                                     self._rewind_sum[cand_owner] = torch.empty_like(
@@ -2053,22 +2086,24 @@ class AWQCollector:
             has_aliases = self._dedup and (name in self._aliases)
             prev_rng = None
             prev_sub = None
+            prev_tokens = self._tokens[name]
             is_first = name not in self._act_sum
-            if is_first:
-                with _pause_malloc_graph():
-                    self._act_sum[name] = torch.empty(want, dtype=torch.float32, device=x.device)
+            with _pause_malloc_graph():
+                if is_first:
+                    self._act_sum[name] = torch.empty(want, dtype=torch.float64, device=x.device)
                     self._act_amax[name] = torch.empty(want, dtype=torch.float32, device=x.device)
-            elif has_aliases:
-                self._rewind_sum[name].copy_(self._act_sum[name])
-                self._rewind_amax[name].copy_(self._act_amax[name])
-                prev_rng = self._rngs[name].getstate()
+                elif has_aliases:
+                    self._rewind_sum[name].copy_(self._act_sum[name])
+                    self._rewind_amax[name].copy_(self._act_amax[name])
+                    prev_rng = self._rngs[name].getstate()
 
-            awq_col_abs_stats_accum(
-                x, self._act_sum[name], self._act_amax[name], is_first=is_first
-            )
+                awq_col_abs_stats_accum(
+                    x, self._act_sum[name], self._act_amax[name], is_first=is_first
+                )
 
             call_idx = self._calls[name]
             self._calls[name] = call_idx + 1
+            self._tokens[name] = prev_tokens + int(x.shape[0])
 
             # Deterministic reservoir sampling over forward calls so early and
             # late timesteps/prompts share equal representation within bounded RAM.
@@ -2094,7 +2129,15 @@ class AWQCollector:
                 assert sig is not None
                 if has_aliases:
                     cpu_probe = _tensor_probe(x) if (sig[4] is None and not x.is_cuda) else None
-                    self._rewind[name] = (raw_x, sig, cpu_probe, prev_rng, slot, prev_sub)
+                    self._rewind[name] = (
+                        raw_x,
+                        sig,
+                        cpu_probe,
+                        prev_rng,
+                        slot,
+                        prev_sub,
+                        prev_tokens,
+                    )
                 if call_idx == 0:
                     try:
                         ref = weakref.ref(raw_x)
@@ -2116,7 +2159,7 @@ class AWQCollector:
 
         return hook
 
-    def detach(self) -> None:
+    def detach(self, *, clear_rewind: bool = False) -> None:
         self.flush_staged()
         for handle in self._handles:
             handle.remove()
@@ -2125,9 +2168,10 @@ class AWQCollector:
             disable_force_forward(module)
         self._forced_modules.clear()
         self._discover.clear()
-        self._rewind.clear()
-        self._rewind_sum.clear()
-        self._rewind_amax.clear()
+        if clear_rewind:
+            self._rewind.clear()
+            self._rewind_sum.clear()
+            self._rewind_amax.clear()
         self._stage_buf = None
         self._stage_pos = 0
 
@@ -2138,7 +2182,7 @@ class AWQCollector:
         if self._dedup:
             for owner in list(self._aliases):
                 self._flush_lagging(owner)
-        self.detach()
+        self.detach(clear_rewind=True)
         empty = sorted(n for n, c in self._calls.items() if c == 0)
         if empty and (not allow_unseen or len(empty) == len(self._calls)):
             raise RuntimeError(
@@ -2151,10 +2195,10 @@ class AWQCollector:
         for name in self.k:
             if self._alias_of.get(name) is not None:
                 continue
-            cnt = self._calls[name]
-            if cnt <= 0:
+            tok = self._tokens[name]
+            if tok <= 0:
                 continue
-            sc = (self._act_sum[name] / float(cnt)).cpu()
+            sc = (self._act_sum[name] / float(tok)).to(torch.float32).cpu()
             am = self._act_amax[name].cpu()
             subs = [t for t in self._x_subs[name] if t is not None]
             x_cat = (

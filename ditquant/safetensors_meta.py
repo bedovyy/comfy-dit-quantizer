@@ -18,6 +18,19 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+
+def sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats (`NaN`, `±inf`) with `None` for strict JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_json(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [sanitize_json(v) for v in obj]
+    return obj
+
 MAX_HEADER_BYTES = 256 * 1024 * 1024  # 256 MiB sanity cap
 _HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
 BASE_RULES_VERSION = "rules-1"

@@ -21,7 +21,11 @@ MAXV = 7.0
 
 
 def _qd(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    return (w.float() / s.float()).round().clamp_(LOW, HIGH) * s.float()
+    sf = s.float()
+    zero = sf == 0
+    s_safe = torch.where(zero, torch.ones_like(sf), sf)
+    q = (w.float() / s_safe).round().clamp_(LOW, HIGH) * sf
+    return torch.where(zero, torch.zeros_like(q), q)
 
 
 def _row_scales(weight_rot: torch.Tensor) -> torch.Tensor:
@@ -62,18 +66,24 @@ class ConvRotW4A4(QuantType):
         return self.make_scale(w_rot, ctx, H=H)
 
     def quantize_block(self, w, grid, col=None):
-        s = grid.reshape(-1)
-        return (w.float() / s).round().clamp(LOW, HIGH) * s
+        s = grid.reshape(-1).float()
+        zero = s == 0
+        s_safe = torch.where(zero, torch.ones_like(s), s)
+        q = (w.float() / s_safe).round().clamp(LOW, HIGH) * s
+        return torch.where(zero, torch.zeros_like(q), q)
 
-    def refit_channel(self, w, wq, H, *, mode: str = "ls"):
+    def refit_channel(self, w, wq, H, *, mode: str = "ls", dXXT: torch.Tensor | None = None):
         """Per-output-row rescale under the calibration Gram, absorbed into FP32 row scale."""
-        return compute_channel_refit(w, wq, H, mode=mode)
+        return compute_channel_refit(w, wq, H, mode=mode, dXXT=dXXT)
 
     def _pack_rotated(self, w_rot: torch.Tensor, scale: torch.Tensor, rot: int, odt: torch.dtype) -> QuantizedTensor:
         from comfy_kitchen.backends.eager.convrot_w4a4 import _pack_int4_row_major
 
         s = scale.reshape(-1, 1).float()
-        q = (w_rot.float() / s).round().clamp(LOW, HIGH).to(torch.int32)
+        zero = s == 0
+        s_safe = torch.where(zero, torch.ones_like(s), s)
+        q = (w_rot.float() / s_safe).round().clamp(LOW, HIGH)
+        q = torch.where(zero, torch.zeros_like(q), q).to(torch.int32)
         params = TensorCoreConvRotW4A4Layout.Params(
             scale=scale.reshape(-1).float().contiguous(),
             orig_dtype=odt,

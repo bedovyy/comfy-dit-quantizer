@@ -345,7 +345,11 @@ def validate_plan(
         calibrate_only
         or needs_hessian(cfg)
         or any(
-            (r.options or {}).get("awq") or (r.options or {}).get("input_scale") not in (None, False)
+            (r.options or {}).get("awq")
+            or (
+                (r.options or {}).get("input_scale") is not None
+                and (r.options or {}).get("input_scale") is not False
+            )
             for r in cfg.rules
         )
     )
@@ -765,6 +769,7 @@ def run(
     cal_peak = tracker.vram() if ran_cal else None
     tracker.reset()
     t_quant_start = time.monotonic()
+    had_awq = bool(awq_stats)
 
     total = _count_weights(srcs, requantize)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1095,7 +1100,7 @@ def run(
                         fmt_family="nvfp4" if "nvfp4" in pols else "other",
                         total_params=hs["total_params"],
                         elapsed_s=quant_elapsed,
-                        awq=bool(awq_stats),
+                        awq=had_awq,
                     )
                 except Exception:
                     pass

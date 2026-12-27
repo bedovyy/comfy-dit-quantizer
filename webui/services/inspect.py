@@ -438,6 +438,12 @@ def _split_calibrated_targets(
     return active_base, extras
 
 
+def _bundle_dtype_matches(meta: dict[str, Any], want_dtype: str) -> bool:
+    if want_dtype == "fp32" and meta.get("dtype") == "fp16":
+        return False
+    return True
+
+
 def _check_bundle_family(
     hdir: Path,
     source_sha: str,
@@ -449,6 +455,7 @@ def _check_bundle_family(
     *,
     extras_sig: str | None = None,
     base_layer_count: int = 0,
+    want_dtype: str = "fp16",
 ) -> dict[str, Any] | None:
     """Check Strategy 1 (exact), Strategy 2 (cumulative), and Strategy 3 (disjoint merge)."""
     from ditquant.safetensors_meta import (
@@ -468,43 +475,45 @@ def _check_bundle_family(
     # Strategy 1: Exact bundle
     if exact_file.is_file():
         m = _read_hessian_manifest(exact_file)
-        blayers = len(m.get("layers") or ())
-        return {
-            "status": "exact",
-            "matched_file": exact_file.name,
-            "covered_prompts": len(run_hashes),
-            "total_prompts": len(run_hashes),
-            "missing_prompts": 0,
-            "bundle_layers": blayers,
-            "base_layers": base_layer_count,
-            "partial_layers": bool(blayers and blayers < base_layer_count),
-            "settings_key": settings_key,
-            "exact_key": exact_key,
-            "hessian_dir": str(hdir),
-        }
+        if _bundle_dtype_matches(m, want_dtype):
+            blayers = len(m.get("layers") or ())
+            return {
+                "status": "exact",
+                "matched_file": exact_file.name,
+                "covered_prompts": len(run_hashes),
+                "total_prompts": len(run_hashes),
+                "missing_prompts": 0,
+                "bundle_layers": blayers,
+                "base_layers": base_layer_count,
+                "partial_layers": bool(blayers and blayers < base_layer_count),
+                "settings_key": settings_key,
+                "exact_key": exact_key,
+                "hessian_dir": str(hdir),
+            }
 
     # Strategy 2: Cumulative bundle
     if cum_file.is_file():
         m = _read_hessian_manifest(cum_file)
-        cov = covered_prompt_hashes(m)
-        blayers = len(m.get("layers") or ())
-        if cov is not None:
-            missing = missing_prompt_indices(cov, run_hashes)
-            if missing is not None:
-                covered_cnt = len(run_hashes) - len(missing)
-                return {
-                    "status": "cumulative" if not missing else "partial",
-                    "matched_file": cum_file.name,
-                    "covered_prompts": covered_cnt,
-                    "total_prompts": len(run_hashes),
-                    "missing_prompts": len(missing),
-                    "bundle_layers": blayers,
-                    "base_layers": base_layer_count,
-                    "partial_layers": bool(blayers and blayers < base_layer_count),
-                    "settings_key": settings_key,
-                    "exact_key": exact_key,
-                    "hessian_dir": str(hdir),
-                }
+        if _bundle_dtype_matches(m, want_dtype):
+            cov = covered_prompt_hashes(m)
+            blayers = len(m.get("layers") or ())
+            if cov is not None:
+                missing = missing_prompt_indices(cov, run_hashes)
+                if missing is not None:
+                    covered_cnt = len(run_hashes) - len(missing)
+                    return {
+                        "status": "cumulative" if not missing else "partial",
+                        "matched_file": cum_file.name,
+                        "covered_prompts": covered_cnt,
+                        "total_prompts": len(run_hashes),
+                        "missing_prompts": len(missing),
+                        "bundle_layers": blayers,
+                        "base_layers": base_layer_count,
+                        "partial_layers": bool(blayers and blayers < base_layer_count),
+                        "settings_key": settings_key,
+                        "exact_key": exact_key,
+                        "hessian_dir": str(hdir),
+                    }
 
     # Strategy 3: Legacy prefix seed + disjoint multi-bundle merge (mirrors calibration._seed_candidates/_cover)
     if not hdir.is_dir():
@@ -517,7 +526,7 @@ def _check_bundle_family(
         if not ppath.is_file():
             continue
         pm = _read_hessian_manifest(ppath)
-        if pm.get("n_prompts") != n:
+        if not _bundle_dtype_matches(pm, want_dtype) or pm.get("n_prompts") != n:
             continue
         cov_p = covered_prompt_hashes(pm)
         if cov_p is not None:
@@ -535,7 +544,12 @@ def _check_bundle_family(
         if p in candidates_map or p.name.endswith("-awq.safetensors"):
             continue
         m = _read_hessian_manifest(p)
-        if not m or m.get("kind") == "awq" or m.get("extras") != extras_sig:
+        if (
+            not m
+            or m.get("kind") == "awq"
+            or m.get("extras") != extras_sig
+            or not _bundle_dtype_matches(m, want_dtype)
+        ):
             continue
         cov = covered_prompt_hashes(m)
         if cov is None:
@@ -772,6 +786,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     scheduler = str(eff_cal.get("scheduler") or "simple")
     negative = str(eff_cal.get("negative") or "")
     compute_dtype = str(flags.get("compute_dtype") or eff_cal.get("compute_dtype") or "auto")
+    want_hessian_dtype = str(flags.get("hessian_dtype") or eff_cal.get("hessian_dtype") or "fp16")
 
     parts = hessian_settings_parts(
         source_sha,
@@ -801,6 +816,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
             run_hashes,
             extras_sig=None,
             base_layer_count=base_layer_count,
+            want_dtype=want_hessian_dtype,
         )
         if need_base
         else None
@@ -816,6 +832,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
             run_hashes,
             extras_sig=extras_sig,
             base_layer_count=len(extra_targets),
+            want_dtype=want_hessian_dtype,
         )
         if extras_sig
         else None
@@ -880,6 +897,8 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
             m_cd = str(m.get("compute_dtype") or "auto")
             if m_cd != compute_dtype:
                 diffs.append(f"compute_dtype: cache {m_cd} vs {compute_dtype}")
+            if not _bundle_dtype_matches(m, want_hessian_dtype):
+                diffs.append(f"hessian_dtype: cache {m.get('dtype')} vs {want_hessian_dtype}")
             cov = covered_prompt_hashes(m) or (m.get("prompt_hashes") if isinstance(m.get("prompt_hashes"), list) else [])
             overlap = sum((Counter(cov) & want_set).values()) if cov else 0
             if (not diffs and len(cov) != len(run_hashes)) or (cov and overlap < len(run_hashes)):

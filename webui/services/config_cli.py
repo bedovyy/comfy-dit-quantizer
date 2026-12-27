@@ -147,7 +147,8 @@ def inspect_config_text(
         if isinstance(opts, dict):
             if opts.get("awq"):
                 uses_awq = True
-            if opts.get("input_scale") not in (None, False):
+            ins = opts.get("input_scale")
+            if ins is not None and ins is not False:
                 uses_input_scale = True
 
     cal_raw = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else {}
@@ -247,6 +248,11 @@ def inspect_config_text(
 # ---------------------------------------------------------------------------
 # Single-source CLI argv builders (shared by preview, validate, and run)
 # ---------------------------------------------------------------------------
+def _is_set(v: Any) -> bool:
+    """Return True when a CLI/WebUI flag value is explicitly populated (preserving numeric 0)."""
+    return v is not None and v != "" and v is not False
+
+
 def build_flag_args(flags: dict | None) -> list[str]:
     """Map UI flag dict onto `main.py quantize` CLI flags.
 
@@ -270,7 +276,7 @@ def build_flag_args(flags: dict | None) -> list[str]:
     )
     for key, opt in simple:
         val = f.get(key)
-        if val not in (None, "", False):
+        if _is_set(val):
             argv += [opt, str(val)]
 
     # Mode-scoped flags
@@ -281,11 +287,11 @@ def build_flag_args(flags: dict | None) -> list[str]:
             ("calibration_groups", "--calibration-groups"),
         ):
             val = f.get(key)
-            if val not in (None, "", False):
+            if _is_set(val):
                 argv += [opt, str(val)]
     if mode != "global":
         pb = f.get("per_block")
-        if pb not in (None, "", False):
+        if _is_set(pb):
             argv += ["--per-block", str(pb)]
 
     # Tri-state/mode override for --actorder / --no-actorder / --actorder-group
@@ -298,7 +304,7 @@ def build_flag_args(flags: dict | None) -> list[str]:
         argv.append("--no-actorder")
 
     fu = f.get("fail_under")
-    if fu not in (None, "", False):
+    if _is_set(fu):
         fu_s = str(fu).strip()
         if fu_s:
             if "=" not in fu_s:
@@ -425,7 +431,8 @@ def _config_calibration_hint(
         if isinstance(r.get("algorithm"), str) and r["algorithm"]:
             algos.add(r["algorithm"])
         opts = r.get("options") if isinstance(r.get("options"), dict) else {}
-        if opts.get("awq") or opts.get("input_scale") not in (None, False):
+        ins = opts.get("input_scale")
+        if opts.get("awq") or (ins is not None and ins is not False):
             uses_act_cal = True
     needs_hessian = any(a != "rtn" for a in algos) or uses_act_cal
     cal = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else {}
@@ -629,7 +636,7 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
         if isinstance(selected_samples, list) and selected_samples and key in ("max_samples", "sample_order"):
             continue
         val = payload.get(key)
-        if val not in (None, "", False):
+        if _is_set(val):
             if key == "sample_order" and str(val) in ("sequential", "custom"):
                 continue
             argv += [opt, str(val)]

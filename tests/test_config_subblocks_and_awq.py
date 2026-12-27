@@ -15,9 +15,9 @@ from ditquant.pipeline import _quantize, algorithm_block
 from ditquant.ptq.awq import AWQStats, alpha_grid, search_awq_pre_quant_scale
 from ditquant.ptq.calibration import _with_hessian_dtype
 from ditquant.ptq.hooks import AWQCollector
-from ditquant.quant_type import QuantContext, UnsupportedError, get as get_type
+from ditquant.quant_type import QuantContext, UnsupportedError
+from ditquant.quant_type import get as get_type
 from ditquant.source import Source
-
 
 # -- Calibration sub-blocks & backward-compatible flat aliases --
 
@@ -335,6 +335,7 @@ def test_awq_search_and_quantize_with_pre_quant_scale_improves_outlier_layer(tmp
 
 def test_cli_clip_and_clip_type_overrides(capsys):
     import json
+
     from ditquant import cli
 
     rc = cli.main([
@@ -420,6 +421,7 @@ def test_awq_collector_shared_input_dedup_and_copy_on_divergence():
 
 def test_awq_cache_roundtrip_dedup_and_seed_isolation(tmp_path):
     from safetensors import safe_open
+
     from ditquant.ptq.awq import load_awq_cache, save_awq_cache
     from ditquant.ptq.calibration import (
         _awq_manifest,
@@ -511,6 +513,7 @@ def test_awq_cache_roundtrip_dedup_and_seed_isolation(tmp_path):
 
 def test_prepare_bundle_piggybacks_awq_and_caches(tmp_path, monkeypatch):
     from safetensors.torch import save_file
+
     from ditquant.ptq import calibration as calmod
     from ditquant.ptq.hessian import PackedTriangle
 
@@ -581,16 +584,16 @@ def test_triton_awq_stats_kernel_and_cuda_collector_match_cpu():
         # Also exercise a strided view
         xs[2] = torch.randn(1034, k, device="cuda", dtype=dt)[::2]
 
-        s_gpu = torch.empty(k, device="cuda", dtype=torch.float32)
+        s_gpu = torch.empty(k, device="cuda", dtype=torch.float64)
         m_gpu = torch.empty(k, device="cuda", dtype=torch.float32)
-        s_ref = torch.zeros(k, device="cuda", dtype=torch.float32)
+        s_ref = torch.zeros(k, device="cuda", dtype=torch.float64)
         m_ref = torch.zeros(k, device="cuda", dtype=torch.float32)
         for i, x in enumerate(xs):
             awq_col_abs_stats_accum(x, s_gpu, m_gpu, is_first=(i == 0))
             xa = x.abs()
-            s_ref = s_ref + xa.mean(dim=0, dtype=torch.float32)
+            s_ref = s_ref + xa.sum(dim=0, dtype=torch.float64)
             m_ref = torch.maximum(m_ref, xa.amax(dim=0).float())
-        assert torch.allclose(s_gpu, s_ref, rtol=1e-4, atol=1e-4)
+        assert torch.allclose(s_gpu, s_ref, rtol=1e-4, atol=1e-3)
         assert torch.allclose(m_gpu, m_ref, rtol=1e-5, atol=1e-5)
 
     # Full CUDA AWQCollector with dedup + CoD + async pinned staging vs CPU dedup=False

@@ -417,8 +417,12 @@ def main(argv: list[str] | None = None) -> int:
         json_out[ckpt] = entry
 
     if args.json:
+        from ditquant.safetensors_meta import sanitize_json
+
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.json).write_text(json.dumps(json_out, indent=2), encoding="utf-8")
+        Path(args.json).write_text(
+            json.dumps(sanitize_json(json_out), indent=2, allow_nan=False), encoding="utf-8"
+        )
         print(f"\nwrote {args.json}")
     return 0
 

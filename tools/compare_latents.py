@@ -42,6 +42,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ditquant.cuda_env import configure_cuda_allocator  # noqa: E402
+from ditquant.safetensors_meta import sanitize_json as _sanitize_json  # noqa: E402
 
 configure_cuda_allocator()
 
@@ -230,7 +231,11 @@ def metrics(a: torch.Tensor, b: torch.Tensor, device: torch.device | str | None 
         "mae": float(d.abs().mean()),
         "max": float(d.abs().max()),
         "rel_rmse": math.sqrt(mse / power) if power else 0.0,
-        "snr_db": math.inf if mse == 0 else 10.0 * math.log10(power / mse),
+        "snr_db": (
+            math.inf
+            if mse == 0
+            else (-math.inf if power <= 0 else 10.0 * math.log10(power / mse))
+        ),
         "cos": float(torch.dot(a, b) / (a.norm() * b.norm() + 1e-30)),
         "var_ratio": float(b.var(unbiased=False)) / var_a if var_a else 1.0,
         "outlier_pct": 100.0 * float((d.abs() > 0.05 * peak).double().mean()),
@@ -424,10 +429,13 @@ def aggregate_latents(rows: list[dict], names: list[str]) -> list[dict]:
         row: dict[str, float | str] = {"model": name}
         for m in METRICS:
             values = [float(r[m]) for r in mine]
-            row[m] = sum(values) / len(values)
+            fin = [v for v in values if math.isfinite(v)]
+            row[m] = (sum(fin) / len(fin)) if fin else values[0]
         snrs = [float(r["snr_db"]) for r in mine]
-        row["snr_p10"] = _quantile(snrs, 0.10)
-        row["snr_min"] = min(snrs)
+        fin_snrs = [v for v in snrs if math.isfinite(v)]
+        snr_pool = fin_snrs if fin_snrs else snrs
+        row["snr_p10"] = _quantile(snr_pool, 0.10)
+        row["snr_min"] = min(snr_pool)
         out.append(row)
     return out
 
@@ -442,7 +450,8 @@ def aggregate_pixels(rows: list[dict], names: list[str], keys: list[str]) -> lis
         for k in keys:
             values = [float(r[k]) for r in mine if k in r]
             if values:
-                row[k] = sum(values) / len(values)
+                fin = [v for v in values if math.isfinite(v)]
+                row[k] = (sum(fin) / len(fin)) if fin else values[0]
         if "px_lpips" in keys and all("px_lpips" in r for r in mine):
             row["px_lpips_max"] = max(float(r["px_lpips"]) for r in mine)
         if "px_dists" in keys and all("px_dists" in r for r in mine):
@@ -553,21 +562,27 @@ def compute_pairwise(
         entry: dict[str, object] = {"model": name, "baseline": base_name, "metrics": {}}
         for metric, higher_better, table in specs:
             deltas = []
+            n_pairs = 0
             wins = 0
             for s in samples:
                 a = table.get((base_name, s))
                 b = table.get((name, s))
                 if a is None or b is None or metric not in a or metric not in b:
                     continue
-                d = float(b[metric]) - float(a[metric])
-                deltas.append(d)
-                if (d > 0) if higher_better else (d < 0):
+                va = float(a[metric])
+                vb = float(b[metric])
+                if math.isnan(va) or math.isnan(vb):
+                    continue
+                n_pairs += 1
+                if (vb > va) if higher_better else (vb < va):
                     wins += 1
-            if deltas:
+                if math.isfinite(va) and math.isfinite(vb):
+                    deltas.append(vb - va)
+            if n_pairs:
                 entry["metrics"][metric] = {
                     "wins": wins,
-                    "n": len(deltas),
-                    "mean_delta": sum(deltas) / len(deltas),
+                    "n": n_pairs,
+                    "mean_delta": (sum(deltas) / len(deltas)) if deltas else 0.0,
                 }
         out.append(entry)
     return out
@@ -811,7 +826,7 @@ def _write_and_print_results(
         result["cache_refs"] = sorted(cache_refs)
     if dest is not None:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        dest.write_text(json.dumps(_sanitize_json(result), indent=2, allow_nan=False), encoding="utf-8")
         log(f"results: {dest}")
 
     print_table(summary, f"{ref} (final step {last})")
@@ -1127,8 +1142,16 @@ def main(argv=None) -> int:
         # latent sits. Report that as the headline and keep the trajectory mean
         # as a second table, since every number recorded before this split was a
         # trajectory mean.
-        last = max(int(r["step"]) for r in rows) if rows else None
-        final_rows = [r for r in rows if int(r["step"]) == last]
+        last_by_pair: dict[tuple[str, str], int] = {}
+        for r in rows:
+            pair = (str(r["model"]), str(r["sample"]))
+            st = int(r["step"])
+            if pair not in last_by_pair or st > last_by_pair[pair]:
+                last_by_pair[pair] = st
+        last = max(last_by_pair.values()) if last_by_pair else None
+        final_rows = [
+            r for r in rows if int(r["step"]) == last_by_pair[(str(r["model"]), str(r["sample"]))]
+        ]
 
         summary = aggregate_latents(final_rows, names)
         trajectory = aggregate_latents(rows, names)

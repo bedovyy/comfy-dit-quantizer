@@ -1172,7 +1172,8 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
   }
   if ($("cfgRegex").checked) raw.regex = true; else delete raw.regex;
 
-  if (raw.algorithm === "gptaq") {
+  const hasGptaqRule = Array.isArray(raw.rules) && raw.rules.some((r) => r && r.algorithm === "gptaq");
+  if (raw.algorithm === "gptaq" || hasGptaqRule) {
     if (!raw.calibration || typeof raw.calibration !== "object") raw.calibration = {};
     raw.calibration.mode = "sequential";
     if (raw.calibration.global) delete raw.calibration.global;

@@ -46,9 +46,10 @@ from .hooks import AWQCollector, HessianCollector, InputAmaxCollector, gpu_budge
 from .kernels import triton_available
 
 
-def _estimate_bytes(shapes: dict[str, tuple[int, ...]]) -> int:
-    """fp16 lower triangle is about K^2 bytes per layer."""
-    return sum(shape[-1] * shape[-1] for shape in shapes.values())
+def _estimate_bytes(shapes: dict[str, tuple[int, ...]], dtype: str = "fp16") -> int:
+    """Packed lower triangle is ~K^2 bytes for fp16, ~2*K^2 bytes for fp32."""
+    elem = 2 if dtype == "fp32" else 1
+    return sum(shape[-1] * shape[-1] for shape in shapes.values()) * elem
 
 
 def _estimate_gpu_bytes(shapes: dict[str, tuple[int, ...]], *, dedup: bool = True) -> int:
@@ -103,7 +104,9 @@ def _split(shapes: dict[str, tuple[int, ...]], n: int) -> list[dict[str, tuple[i
     return [g for g in groups if g]
 
 
-def _passes(shapes, src, requested, log, reserve: int = 0) -> list[dict[str, tuple[int, ...]]]:
+def _passes(
+    shapes, src, requested, log, reserve: int = 0, *, dtype: str = "fp16"
+) -> list[dict[str, tuple[int, ...]]]:
     """One pass when the Hessians fit, otherwise as many as needed.
 
     A pass's fp32 accumulators have to fit the GPU budget (`hooks.gpu_budget`:
@@ -115,7 +118,7 @@ def _passes(shapes, src, requested, log, reserve: int = 0) -> list[dict[str, tup
         groups = _split(shapes, requested)
         log(f"calibration: {len(groups)} passes over {len(shapes)} layers (requested)")
         return groups
-    need = _estimate_bytes(shapes)
+    need = _estimate_bytes(shapes, dtype=dtype)
     gpu_need = _estimate_gpu_bytes(shapes)
     budget = gpu_budget(reserve)
     n_gpu = math.ceil(gpu_need / budget) if budget else 1
@@ -391,6 +394,10 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         want_rk = canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
         if have_rk != want_rk:
             odd.append(f"measured with resolution={have_rk}, this run uses {want_rk}")
+    cur_attn = provenance.attention()
+    have_attn = meta.get("attention")
+    if cur_attn and have_attn and have_attn != cur_attn:
+        odd.append(f"measured with attention={have_attn}, this run uses {cur_attn}")
 
     if not quiet:
         for note in odd:
@@ -1012,8 +1019,14 @@ def _collect(
             awq_lin_shapes: dict[str, tuple[int, ...]] = {}
             if awq_shapes:
                 awq_lin_shapes, _ = linear_shapes(model, awq_shapes)
-            passes = _passes(shapes, src, groups or cal.get("groups"), log,
-                             reserve=model_reserve(model))
+            passes = _passes(
+                shapes,
+                src,
+                groups or cal.get("groups"),
+                log,
+                reserve=model_reserve(model),
+                dtype=packed_dtype,
+            )
             clip = None
             if cal.get("clip"):
                 clip = env.load_clip(cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion"))
@@ -1288,12 +1301,20 @@ def _bundle_covers_layers(meta: dict, needed_layers: set[str]) -> bool:
     return needed_layers <= (stored | ignored)
 
 
+def _bundle_dtype_ok(meta: dict, want_dtype: str) -> bool:
+    """An fp32 request must not silently reuse a rounded fp16 bundle."""
+    if want_dtype == "fp32" and meta.get("dtype") == "fp16":
+        return False
+    return True
+
+
 def _seed_candidates(
     identity: dict,
     prompts: list[str],
     hessian_dir: str | Path,
     *,
     required_layers: set[str] | None = None,
+    want_dtype: str = "fp16",
 ) -> list[tuple[Path, list[str]]]:
     """Existing bundles for these settings that record the prompts they cover.
 
@@ -1307,7 +1328,10 @@ def _seed_candidates(
     seed = _prefix_seed(identity, prompts, hessian_dir)
     if seed is not None:
         path, n = seed
-        if required_layers is None or _bundle_covers_layers(read_manifest(path), required_layers):
+        smeta = read_manifest(path)
+        if _bundle_dtype_ok(smeta, want_dtype) and (
+            required_layers is None or _bundle_covers_layers(smeta, required_layers)
+        ):
             found[path] = [cumulative.prompt_hash(p) for p in prompts[:n]]
     source = identity["source"]["sha256_16"]
     extras = identity.get("extras")
@@ -1317,7 +1341,7 @@ def _seed_candidates(
         if path in found or path.name.endswith("-awq.safetensors"):
             continue
         meta = read_manifest(path)
-        if meta.get("kind") == "awq":
+        if meta.get("kind") == "awq" or not _bundle_dtype_ok(meta, want_dtype):
             continue
         hashes = cumulative.covered(meta)
         if hashes is None or meta.get("extras") != extras:
@@ -1380,12 +1404,15 @@ def prepare_bundle(
 
     if exact.is_file():
         exact_meta = read_manifest(exact)
-        if _bundle_covers_layers(exact_meta, needed_layers):
+        if not _bundle_dtype_ok(exact_meta, out_dtype):
+            log(f"  note: {exact.name} is fp16, rebuilding in fp32 as requested")
+        elif _bundle_covers_layers(exact_meta, needed_layers):
             return exact
-        log(
-            f"  note: {exact.name} covers {len(exact_meta.get('layers') or ())} layers, "
-            f"missing layers needed by this config — rebuilding full base set ({len(shapes)} layers)"
-        )
+        else:
+            log(
+                f"  note: {exact.name} covers {len(exact_meta.get('layers') or ())} layers, "
+                f"missing layers needed by this config — rebuilding full base set ({len(shapes)} layers)"
+            )
 
     base_H = None
     base_amax: dict[str, float] | None = None
@@ -1396,41 +1423,48 @@ def prepare_bundle(
         meta = read_manifest(cum)
         covered = cumulative.covered(meta)
         gap = cumulative.missing_indices(covered, run_hashes) if covered is not None else None
-        if gap is not None:
-            if not _bundle_covers_layers(meta, needed_layers):
-                log(
-                    f"  note: {cum.name} covers {len(meta.get('layers') or ())} of {len(shapes)} "
-                    f"base layers — rebuilding full base set ({len(shapes)} layers)"
-                )
-            elif not gap:
-                verify_bundle(meta, identity, quiet=quiet)
-                return cum
-            elif not _bundle_covers_layers(meta, collect_layers):
-                # Existing cumulative bundle lacks some base layers outside this
-                # config; rebuild full base set on extension so it serves all rules.
-                log(
-                    f"  note: {cum.name} is missing base layers — rebuilding full base set ({len(shapes)} layers)"
-                )
-            else:
-                verify_bundle(meta, identity, quiet=quiet)
-                if meta.get("dtype") == "fp16" and out_dtype == "fp16":
-                    log(
-                        "  note: fp16 cumulative master: every add re-rounds it; "
-                        "set hessian_dtype: fp32 to keep the sum exact"
-                    )
-                log(f"extending {cum.name} with {len(gap)} prompt(s) ({len(run_hashes)} total)")
-                base_H = _sum_bundles([cum])
-                base_amax = meta.get("input_amax") if isinstance(meta.get("input_amax"), dict) else None
-                missing = gap
-        else:
+        if gap is None:
             log(
                 f"  note: {cum.name} is not a usable subset of this run's prompts; "
                 "measuring an exact bundle instead"
             )
             target = exact
+        elif not _bundle_dtype_ok(meta, out_dtype):
+            log(f"  note: {cum.name} is fp16, rebuilding in fp32 as requested")
+        elif not _bundle_covers_layers(meta, needed_layers):
+            log(
+                f"  note: {cum.name} covers {len(meta.get('layers') or ())} of {len(shapes)} "
+                f"base layers — rebuilding full base set ({len(shapes)} layers)"
+            )
+        elif not gap:
+            verify_bundle(meta, identity, quiet=quiet)
+            return cum
+        elif not _bundle_covers_layers(meta, collect_layers):
+            # Existing cumulative bundle lacks some base layers outside this
+            # config; rebuild full base set on extension so it serves all rules.
+            log(
+                f"  note: {cum.name} is missing base layers — rebuilding full base set ({len(shapes)} layers)"
+            )
+        else:
+            verify_bundle(meta, identity, quiet=quiet)
+            if meta.get("dtype") == "fp16" and out_dtype == "fp16":
+                log(
+                    "  note: fp16 cumulative master: every add re-rounds it; "
+                    "set hessian_dtype: fp32 to keep the sum exact"
+                )
+            log(f"extending {cum.name} with {len(gap)} prompt(s) ({len(run_hashes)} total)")
+            base_H = _sum_bundles([cum])
+            base_amax = meta.get("input_amax") if isinstance(meta.get("input_amax"), dict) else None
+            missing = gap
     if base_H is None:
         picked, missing = _cover(
-            _seed_candidates(identity, prompts, hessian_dir, required_layers=collect_layers),
+            _seed_candidates(
+                identity,
+                prompts,
+                hessian_dir,
+                required_layers=collect_layers,
+                want_dtype=out_dtype,
+            ),
             run_hashes,
         )
         label = "calibrating extras" if extra else "calibrating"

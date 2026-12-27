@@ -102,12 +102,21 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
     hstats = header_shape_stats(src_paths)
     vram_total = _gpu_vram_bytes(cfg.gpu)
 
+    def _is_set(v: Any) -> bool:
+        return v is not None and v != "" and v is not False
+
+    def _pick(*vals: Any, default: Any = None) -> Any:
+        for v in vals:
+            if _is_set(v):
+                return v
+        return default
+
     # Approximate pass count for global mode from model size vs VRAM when groups not explicit.
-    groups_raw = flags.get("calibration_groups") or eff_cal.get("groups")
-    if groups_raw:
+    groups_raw = _pick(flags.get("calibration_groups"), eff_cal.get("groups"))
+    if _is_set(groups_raw):
         try:
             n_passes = max(1, int(groups_raw))
-        except ValueError:
+        except (ValueError, TypeError):
             n_passes = 1
     else:
         n_passes = 1
@@ -132,9 +141,13 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         parse_resolutions_arg,
     )
 
-    steps = int(flags.get("calib_steps") or eff_cal.get("steps") or 30)
-    raw_res = flags.get("calib_resolution") or eff_cal.get("resolution") or 1024
-    raw_ratios = flags.get("calib_ratios") or eff_cal.get("aspect_ratios")
+    steps_raw = _pick(flags.get("calib_steps"), eff_cal.get("steps"), default=30)
+    try:
+        steps = max(1, int(steps_raw))
+    except (ValueError, TypeError):
+        steps = 30
+    raw_res = _pick(flags.get("calib_resolution"), eff_cal.get("resolution"), default=1024)
+    raw_ratios = _pick(flags.get("calib_ratios"), eff_cal.get("aspect_ratios"))
     try:
         res_val = parse_resolutions_arg(raw_res) if isinstance(raw_res, str) else raw_res
         rat_val = parse_aspect_ratios_arg(raw_ratios) if isinstance(raw_ratios, str) else raw_ratios
@@ -143,10 +156,13 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         res = 1024
         res_buckets = [(1024, 1024)]
     cfg_val = float(eff_cal.get("cfg") if eff_cal.get("cfg") is not None else 5.0)
-    n_prompts = int(payload.get("prompt_count") or info.get("prompt_count") or 64)
-    per_block_raw = flags.get("per_block") or eff_cal.get("per_block")
-    per_block = int(per_block_raw) if per_block_raw not in (None, "", False) else None
-    max_ram_gb = float(eff_cal.get("max_ram_gb") or 8)
+    n_prompts = int(_pick(payload.get("prompt_count"), info.get("prompt_count"), default=64))
+    per_block_raw = _pick(flags.get("per_block"), eff_cal.get("per_block"))
+    try:
+        per_block = int(per_block_raw) if _is_set(per_block_raw) else None
+    except (ValueError, TypeError):
+        per_block = None
+    max_ram_gb = float(_pick(eff_cal.get("max_ram_gb"), default=8))
     gptaq_overflow = False
     if eff_mode == "sequential" and eff_algo == "gptaq":
         pb_val = per_block or n_prompts
@@ -157,7 +173,8 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         cap_est = pb_val * steps * tokens * elem_b * approx_k
         gptaq_overflow = cap_est > int(max_ram_gb * (1 << 30))
 
-    awq_step = float(((eff_cal.get("awq") or {}).get("alpha_step")) or 0.1)
+    awq_step_raw = (eff_cal.get("awq") or {}).get("alpha_step")
+    awq_step = float(awq_step_raw) if _is_set(awq_step_raw) else 0.1
     awq_steps = max(2, int(round(1.0 / max(0.01, awq_step))) + 1)
 
     est = estimate_quantize_time(
@@ -242,10 +259,10 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
     else:
         max_s = payload.get("max_samples")
         try:
-            limit = int(max_s) if max_s not in (None, "", False) else None
-        except ValueError:
+            limit = int(max_s) if (max_s is not None and max_s != "" and max_s is not False) else None
+        except (ValueError, TypeError):
             limit = None
-        chosen = raw_samples[:limit] if (limit and limit > 0) else raw_samples
+        chosen = raw_samples[:limit] if (limit is not None and limit > 0) else raw_samples
     if not chosen:
         return None
 

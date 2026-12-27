@@ -161,9 +161,11 @@ re-run.
    scatters a block across group boundaries, while w4a4's scale is per row and is
    indifferent. Kept as an option, off by default.
 4. GPTAQ's `alpha` was 0.25, borrowed from gptqmodel's `alpha` — which is the AWQ
-   smoothing exponent and unrelated to this correction. It is now 1.0, which lowers
-   the true objective (0.986x vs GPTQ) where 0.25 raised it (1.005x), gains +0.36 dB
-   end to end at w4a4, and matches the third-party aesthetic checkpoint. Even so
+   smoothing exponent and unrelated to this correction. It was raised to 1.0 here,
+   which lowered the true objective (0.986x vs GPTQ) where 0.25 raised it (1.005x),
+   gained +0.36 dB end to end at w4a4, and matched the third-party aesthetic checkpoint.
+   *(Later reverted to default `0.25` after adopting dual-stream target-shifted GPTAQ;
+   see `05-paper-deltas.md`.)* Even so
    GPTAQ ties GPTQ (−0.26 dB, p=1.00) and LDLQ (−0.06 dB, p=0.60): the correction
    is now correct but not measurably useful on this model.
 5. Then, and only then, revisit the remaining llm-compressor deltas: dead input

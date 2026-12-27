@@ -23,15 +23,22 @@ class _FP8(QuantType):
         return torch.tensor([float(amax) / self.maxval], dtype=torch.float32)
 
     def _qd(self, w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        q = quantize_per_tensor_fp8(w, scale, self.dtype)
-        return dequantize_per_tensor_fp8(q, scale, w.dtype)
+        zero = scale == 0
+        if bool(zero.all()):
+            return torch.zeros_like(w)
+        s_safe = torch.where(zero, torch.ones_like(scale), scale)
+        q = quantize_per_tensor_fp8(w, s_safe, self.dtype)
+        out = dequantize_per_tensor_fp8(q, s_safe, w.dtype)
+        return torch.where(zero, torch.zeros_like(out), out)
 
     def make_scale(self, w, ctx, H: torch.Tensor | None = None):
         return resolve(w, ctx.scale, self.maxval, self._qd, H=H)
 
     def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
         s = self.make_scale(w, ctx) if scale is None else scale
-        q, params = TensorCoreFP8Layout.quantize(w, scale=s, dtype=self.dtype)
+        s_safe = torch.where(s == 0, torch.ones_like(s), s)
+        w_in = torch.zeros_like(w) if bool((s == 0).all()) else w
+        q, params = TensorCoreFP8Layout.quantize(w_in, scale=s_safe, dtype=self.dtype)
         if orig_dtype is not None and params.orig_dtype != orig_dtype:
             from dataclasses import replace
 

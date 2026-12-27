@@ -62,18 +62,21 @@ if HAS_TRITON:
         rn = tn * BLOCK_M + tl.arange(0, BLOCK_M)
         mask_m = rm < K
         mask_n = rn < K
+        rm64 = rm.to(tl.int64)
+        rn64 = rn.to(tl.int64)
         acc = tl.zeros((BLOCK_M, BLOCK_M), dtype=tl.float32)
 
         for k0 in range(0, M, BLOCK_K):
             rk = k0 + tl.arange(0, BLOCK_K)
             mask_k = rk < M
+            rk64 = rk.to(tl.int64)
             a = tl.load(
-                X_ptr + rk[None, :] * stride_xm + rm[:, None] * stride_xk,
+                X_ptr + rk64[None, :] * stride_xm + rm64[:, None] * stride_xk,
                 mask=mask_k[None, :] & mask_m[:, None],
                 other=0.0,
             )
             b = tl.load(
-                X_ptr + rk[:, None] * stride_xm + rn[None, :] * stride_xk,
+                X_ptr + rk64[:, None] * stride_xm + rn64[None, :] * stride_xk,
                 mask=mask_k[:, None] & mask_n[None, :],
                 other=0.0,
             )

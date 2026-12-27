@@ -77,9 +77,18 @@ def merge(base: dict, new: dict) -> dict:
     """
     from .hessian import PackedTriangle
 
-    # Snapshot original (base_ptr, new_ptr) pairs before any in-place mutation.
+    # Snapshot original (base_ptr, new_ptr) pairs AND total refcounts across ALL
+    # entries in `base` (including layers absent from `new`) before any in-place
+    # mutation, so an alias not present in `new` is never silently overwritten.
+    base_refcount: dict[int, int] = {}
+    for cur in base.values():
+        cur_t = cur.data if isinstance(cur, PackedTriangle) else cur
+        ptr = cur_t.data_ptr()
+        base_refcount[ptr] = base_refcount.get(ptr, 0) + 1
+
     pair_sigs: dict[str, tuple[int, int]] = {}
     ptr_pairs: dict[int, set[tuple[int, int]]] = {}
+    ptr_updates: dict[int, int] = {}
     for layer, h in new.items():
         if layer in base:
             cur = base[layer]
@@ -88,28 +97,37 @@ def merge(base: dict, new: dict) -> dict:
             psig = (cur_t.data_ptr(), new_t.data_ptr())
             pair_sigs[layer] = psig
             ptr_pairs.setdefault(psig[0], set()).add(psig)
+            ptr_updates[psig[0]] = ptr_updates.get(psig[0], 0) + 1
 
-    merged_pairs: dict[tuple[int, int], PackedTriangle] = {}
+    merged_pairs: dict[tuple[int, int], PackedTriangle | torch.Tensor] = {}
     for layer, h in new.items():
         if layer not in base:
             base[layer] = h
             continue
         cur = base[layer]
+        psig = pair_sigs[layer]
+        can_inplace = (
+            len(ptr_pairs[psig[0]]) == 1
+            and ptr_updates[psig[0]] == base_refcount[psig[0]]
+        )
         if isinstance(cur, PackedTriangle) or isinstance(h, PackedTriangle) or cur.ndim == 1 or h.ndim == 1:
-            psig = pair_sigs[layer]
             if psig in merged_pairs:
                 base[layer] = merged_pairs[psig]
                 continue
             v_cur, k = _as_fp32_tril(cur)
             v_new, _ = _as_fp32_tril(h)
-            # Only mutate `v_cur` in-place when no other distinct update reads
-            # from the same underlying `base` storage.
-            if len(ptr_pairs[psig[0]]) > 1 and v_cur.data_ptr() == psig[0]:
+            if (not can_inplace) and v_cur.data_ptr() == psig[0]:
                 v_cur = v_cur.clone()
             v_cur = v_cur.add_(v_new)
             pt = PackedTriangle(data=v_cur, scale=None, k=k)
             base[layer] = pt
             merged_pairs[psig] = pt
         else:
-            cur.add_(h.to(cur.dtype))
+            if psig in merged_pairs:
+                base[layer] = merged_pairs[psig]
+                continue
+            dst = cur if can_inplace else cur.clone()
+            dst.add_(h.to(dst.dtype))
+            base[layer] = dst
+            merged_pairs[psig] = dst
     return base

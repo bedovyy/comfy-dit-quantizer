@@ -58,9 +58,13 @@ def compare(orig: torch.Tensor, deq: torch.Tensor, bits: float) -> Metrics:
         dot += c_dot
         norm_b += c_norm_b
     n = orig.numel()
-    mse = err / n
-    sqnr = 10.0 * math.log10(sig / err) if err > 0 and sig > 0 else float("inf")
-    cos = dot / math.sqrt(sig * norm_b) if sig > 0 and norm_b > 0 else 1.0
+    mse = err / n if n > 0 else 0.0
+    sqnr = (
+        10.0 * math.log10(sig / err)
+        if err > 0 and sig > 0
+        else (0.0 if err > 0 else float("inf"))
+    )
+    cos = dot / math.sqrt(sig * norm_b) if sig > 0 and norm_b > 0 else (1.0 if err == 0 else 0.0)
     return Metrics(
         mse=mse,
         rmse=math.sqrt(mse),
@@ -110,7 +114,8 @@ def summary(rows: list[tuple[str, Metrics]], worst: int = 5) -> str:
     if not rows:
         return "no quantized layers"
     n = len(rows)
-    mean_sqnr = sum(m.sqnr for _, m in rows) / n
+    fin_sqnrs = [m.sqnr for _, m in rows if math.isfinite(m.sqnr)]
+    mean_sqnr = sum(fin_sqnrs) / len(fin_sqnrs) if fin_sqnrs else float("inf")
     mean_bits = sum(m.bits for _, m in rows) / n
     cos = min(m.cos for _, m in rows)
     w_errs = [m.w_err for _, m in rows if m.w_err and m.w_err > 0]

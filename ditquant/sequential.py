@@ -23,6 +23,85 @@ def block_key(layer: str) -> str:
     return block_of(layer) or "~" + layer
 
 
+def _needs_topo_order(order: list[str]) -> bool:
+    """Return True when groups span multiple block families or unindexed stem/tail layers."""
+    if len(order) <= 1:
+        return False
+    families: set[str] = set()
+    for gname in order:
+        if gname.startswith("~"):
+            return True
+        prefix, sep, idx = gname.rpartition(".")
+        if not sep or not idx.isdigit():
+            return True
+        families.add(prefix)
+    return len(families) > 1
+
+
+def _probe_group_order(
+    order: list[str],
+    groups: dict[str, list],
+    model,
+    positive,
+    negative,
+    latent: torch.Tensor,
+    sampling: dict,
+) -> list[str]:
+    """Order block groups by first forward execution via one lightweight 1-step probe."""
+    from .ptq import inputs
+    from .ptq.hooks import ModuleIndex, disable_force_forward, enable_force_forward
+
+    index = ModuleIndex(model)
+    first_seen: dict[str, int] = {}
+    counter = [0]
+    handles = []
+    forced = []
+    try:
+        for gname in order:
+            for layer, _key, _qt, _ctx, shape in groups[gname]:
+                try:
+                    mod = index.resolve(layer, shape)
+                except KeyError:
+                    continue
+                if enable_force_forward(mod):
+                    forced.append(mod)
+
+                def _make_hook(gn: str):
+                    def _hook(_mod, _args):
+                        if gn not in first_seen:
+                            first_seen[gn] = counter[0]
+                            counter[0] += 1
+
+                    return _hook
+
+                handles.append(mod.register_forward_pre_hook(_make_hook(gname)))
+        if handles:
+            inputs.sample(
+                model,
+                positive,
+                negative,
+                latent,
+                1,
+                seed=sampling["seed"],
+                cfg=1.0,
+                sampler=sampling["sampler"],
+                scheduler=sampling["scheduler"],
+                disable_pbar=True,
+            )
+    except Exception:
+        return order
+    finally:
+        for h in handles:
+            h.remove()
+        for mod in forced:
+            disable_force_forward(mod)
+
+    if not first_seen:
+        return order
+    default_pos = {gname: i for i, gname in enumerate(order)}
+    return sorted(order, key=lambda g: (first_seen.get(g, 1 << 30), default_pos[g]))
+
+
 def resolve_per_block(per_block: int | None, prompts: list) -> int:
     """Prompts per block for a sequential run; None means all prompts in the file."""
     return len(prompts) if per_block is None else max(1, int(per_block))
@@ -61,7 +140,6 @@ def stage_hessian(
         compute_dtype=compute_dtype,
         consume_native=consume_native,
     )
-    collector.attach(model)
     awq_col = None
     if awq_shapes:
         cfg_awq = awq_cfg or {}
@@ -70,13 +148,15 @@ def stage_hessian(
             tokens_per_step=int(cfg_awq.get("tokens_per_step", 128)),
             max_calls=int(cfg_awq.get("max_calls", 16)),
         )
-        awq_col.attach(model)
     try:
-        sample()
-    except Exception:
-        collector.detach()
+        collector.attach(model)
         if awq_col is not None:
-            awq_col.detach()
+            awq_col.attach(model)
+        sample()
+    except BaseException:
+        collector.detach(clear_ephemeral=True)
+        if awq_col is not None:
+            awq_col.detach(clear_rewind=True)
         raise
     dXXT = collector.take_delta() if native is not None else None
     H = (
@@ -141,7 +221,6 @@ def stage_hessian_block_replay(
         device=device,
         compute_dtype=compute_dtype,
     )
-    collector.attach(model)
     awq_col = None
     if awq_shapes:
         cfg_awq = awq_cfg or {}
@@ -150,9 +229,11 @@ def stage_hessian_block_replay(
             tokens_per_step=int(cfg_awq.get("tokens_per_step", 128)),
             max_calls=int(cfg_awq.get("max_calls", 16)),
         )
-        awq_col.attach(model)
     n_calls = len(block_cap.calls)
     try:
+        collector.attach(model)
+        if awq_col is not None:
+            awq_col.attach(model)
         with torch.inference_mode():
             for idx in range(n_calls):
                 call_q = block_cap.materialize_call(idx)
@@ -189,11 +270,11 @@ def stage_hessian_block_replay(
                 del call_q
                 if on_call is not None:
                     on_call(idx + 1, n_calls)
-    except Exception:
+    except BaseException:
         collector.clear_step_native()
-        collector.detach()
+        collector.detach(clear_ephemeral=True)
         if awq_col is not None:
-            awq_col.detach()
+            awq_col.detach(clear_rewind=True)
         raise
     dXXT = collector.take_delta() if has_delta else None
     H = collector.finish_packed("fp32", allow_unseen=True)
@@ -712,6 +793,20 @@ def run_sequential(
                     negative = None
                     positives = None
 
+                if _needs_topo_order(order):
+                    probe_latent = inputs.empty_latent(model, bucket_for_prompt(buckets, 0))
+                    probe_pos = positives[0] if positives is not None else None
+                    topo_order = _probe_group_order(
+                        order, groups, model, probe_pos, negative, probe_latent, sampling
+                    )
+                    if topo_order != order:
+                        log(
+                            f"  order: forward probe reordered {len(topo_order)} group(s) "
+                            f"({order[0]} -> {topo_order[0]})",
+                            quiet,
+                        )
+                        order = topo_order
+
                 bars = Bars(len(order), sampling["steps"], desc="blocks")
                 bars.reset_inner(per_block * sampling["steps"])
 
@@ -898,6 +993,12 @@ def run_sequential(
                                 if needs_any_cal:
                                     sample_block(gi)
                             finally:
+                                if collector is not None:
+                                    collector.detach()
+                                if awq_col is not None:
+                                    awq_col.detach()
+                                if in_col is not None:
+                                    in_col.detach()
                                 if q_cap is not None:
                                     q_cap.detach()
                                 if cprobe is not None:
@@ -1155,20 +1256,22 @@ def run_sequential(
                             stage0_col = HessianCollector(
                                 s0_shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
                             )
-                            stage0_col.attach(model)
                             if s0_awq_shapes:
                                 stage0_awq_col = AWQCollector(
                                     s0_awq_shapes,
                                     tokens_per_step=int(cal["awq"]["tokens_per_step"]),
                                     max_calls=int(cal["awq"]["max_calls"]),
                                 )
-                                stage0_awq_col.attach(model)
-                        block_cap.attach()
-                        if cprobe is not None:
-                            cprobe.attach()
-                        if probe is not None:
-                            probe.attach(model)
                         try:
+                            if stage0_col is not None:
+                                stage0_col.attach(model)
+                            if stage0_awq_col is not None:
+                                stage0_awq_col.attach(model)
+                            block_cap.attach()
+                            if cprobe is not None:
+                                cprobe.attach()
+                            if probe is not None:
+                                probe.attach(model)
                             sample_block(gi)
                         finally:
                             block_cap.detach()
@@ -1373,19 +1476,21 @@ def run_sequential(
                             stage0_col = HessianCollector(
                                 s0_shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
                             )
-                            stage0_col.attach(model)
                             if s0_awq_shapes:
                                 stage0_awq_col = AWQCollector(
                                     s0_awq_shapes,
                                     tokens_per_step=int(cal["awq"]["tokens_per_step"]),
                                     max_calls=int(cal["awq"]["max_calls"]),
                                 )
-                                stage0_awq_col.attach(model)
-                        if cap is not None:
-                            cap.attach(model)
-                        if probe is not None:
-                            probe.attach(model)
                         try:
+                            if stage0_col is not None:
+                                stage0_col.attach(model)
+                            if stage0_awq_col is not None:
+                                stage0_awq_col.attach(model)
+                            if cap is not None:
+                                cap.attach(model)
+                            if probe is not None:
+                                probe.attach(model)
                             sample_block(gi)
                         finally:
                             if cap is not None:

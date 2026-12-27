@@ -569,7 +569,11 @@ is not doing" below. The pre-fix numbers showed the correction beating RTN by
 0.79 dB and trailing GPTQ by 0.23 dB on this model; that ordering is exactly
 what the re-measurement has to confirm.
 
-Getting a working implementation took five corrections, each measured:
+Getting a working implementation took five historical corrections (each measured;
+the current implementation in `ditquant/ptq/algo/gptaq.py` later superseded the
+in-loop `P` matrix with exact target-shifted asymmetric PTQ
+`W* = W + α · (W · dXXT) H⁻¹`, default `alpha: 0.25`, running the standard
+GPTQ/Triton loop on `W*` with the same `fixed_obj < plain_obj` guard):
 
 1. **`P` uses a square root of `H⁻¹`, not `H⁻¹`.** `P = α · triu(ΔXXᵀ L) Lᵀ` with
    `L Lᵀ = H⁻¹`. Substituting the plain inverse (as the reference code appears to

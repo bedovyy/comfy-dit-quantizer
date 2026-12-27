@@ -105,12 +105,13 @@ def mse(
         s = (base * r).unsqueeze(-1)
         dW = wf - quant_dequant(w, s).float()
         if d_vec is not None:
-            errs.append((dW.pow(2) * d_vec).sum(dim=dim))
+            e = (dW.pow(2) * d_vec).sum(dim=dim)
         elif Hf is not None:
             e = _hessian_row_errors(dW, Hf)
-            errs.append(torch.where(torch.isfinite(e).all(), e, dW.pow(2).mean(dim=dim)))
+            e = torch.where(torch.isfinite(e), e, dW.pow(2).mean(dim=dim))
         else:
-            errs.append(dW.pow(2).mean(dim=dim))
+            e = dW.pow(2).mean(dim=dim)
+        errs.append(torch.where(torch.isfinite(e), e, torch.full_like(e, float("inf"))))
     idx = torch.stack(errs).argmin(0)
     ratios = torch.tensor(RATIOS, device=w.device, dtype=torch.float32)[idx]
     return (base * ratios).float()
