@@ -1,20 +1,20 @@
-scale: amax
+scale: mse
 scope: ["net.blocks.", "diffusion_model.blocks."]
 rules:
   - {match: ["adaln_modulation"], policy: "keep"}
+  # Negligible speed difference vs int8; keeps text K/V projections lossless
+  - {match: ["cross_attn.k_proj", "cross_attn.v_proj"], policy: "keep"}
   - {match: ["q_proj", "k_proj", "v_proj", "output_proj", ".mlp"], policy: "int8_tensorwise"}
 algorithm: ldlq
 calibration:
-  mode: global
-  max_prompts: 32
   clip:
     path: qwen_3_06b_base.safetensors
     type: qwen_image
   vae:
     path: qwen_image_vae.safetensors
   cfg: 1.0
-  steps: 8
-  resolution: 1024
+  resolution: [1024, 1536]
+  aspect_ratios: ["1:1", "2:3", "3:2"]
   max_ram_gb: 16
   ptq:
     actorder: true

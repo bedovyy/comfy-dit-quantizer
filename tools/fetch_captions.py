@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out-calib", type=Path, default=Path("prompts/danbooru-64.txt"),
                    help="output calibration prompt .txt file")
-    p.add_argument("--out-eval", type=Path, default=Path("samples/anima-danbooru-64.json"),
+    p.add_argument("--out-eval", type=Path, default=Path("samples/anime-danbooru-64.json"),
                    help="output Compare sample spec .json file")
     p.add_argument("--calib", type=int, default=64, help="calibration prompt count (default 64)")
     p.add_argument("--eval", type=int, default=64, help="evaluation sample count (default 64)")
@@ -247,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         "# Authentic Danbooru tag calibration prompts (64 prompts, 8 categories x 8).",
         f"# Source: HuggingFace `{DATASET}` (config={CONFIG}, rating=g, score>={args.min_score}).",
         "# Pure Danbooru general tags — compatible with Anima, Illustrious, NoobAI, Pony, and anime DiTs.",
-        "# Zero overlap with `samples/anima-danbooru-64.json`.",
+        "# Zero overlap with `samples/anime-danbooru-64.json`.",
         "",
     ]
     for cat, desc in CATEGORIES:

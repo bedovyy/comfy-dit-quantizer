@@ -53,7 +53,7 @@ $P main.py compare-weights $M $O/hessians/<sha16>-<key>.safetensors \
     $O/a-rtn.safetensors $O/a-gptq.safetensors
 
 # 8. latent + pixel comparison
-$P main.py compare $M $O/a-gptq.safetensors --input samples/anima-danbooru-64.json \
+$P main.py compare $M $O/a-gptq.safetensors --input samples/anime-danbooru-64.json \
     --clip qwen_3_06b_base.safetensors --clip-type qwen_image --vae qwen_image_vae.safetensors \
     --comfyui ~/Servers/ComfyUI --max-samples 16 --pixels final \
     --json $O/compare/results.json --images $O/compare/images
@@ -64,7 +64,7 @@ $P main.py compare $M $O/a-gptq.safetensors --input samples/anima-danbooru-64.js
 Sample the original and the quantized model with the same prompt, seed, and steps,
 **comparing the latents at every step**. The first model is the reference.
 
-Sample inputs are model-agnostic presets under `samples/*.json` (e.g. `samples/dit-natural-64.json`, `samples/anima-danbooru-64.json`), with CLIP/VAE passed on the CLI (`--clip`, `--clip-type`, `--vae`) or inherited from quantized checkpoint metadata:
+Sample inputs are model-agnostic presets under `samples/*.json` (e.g. `samples/dit-natural-64.json`, `samples/anime-danbooru-64.json`), with CLIP/VAE passed on the CLI (`--clip`, `--clip-type`, `--vae`) or inherited from quantized checkpoint metadata:
 
 ```json
 {

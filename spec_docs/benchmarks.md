@@ -546,7 +546,7 @@ Systematic evaluation of MXFP8 (`float8_e4m3fn` + per-32 `float8_e8m0fnu` block 
 
 ### End-to-End Model Comparison (16 prompts, 1024×1024, `blocks.0` quantized)
 
-#### Anima Turbo v1.2b (`blocks.0..27` = 280 layers, `adaln_modulation` kept, 8 steps, `samples/anima-danbooru-64.json[:16]`)
+#### Anima Turbo v1.2b (`blocks.0..27` = 280 layers, `adaln_modulation` kept, 8 steps, `samples/anime-danbooru-64.json[:16]`)
 - **Inference speed (steady)**: BF16 `1.00 s/img (8.00 it/s)` → MXFP8 **`0.77 s/img (10.41 it/s)`** (**1.30× faster**).
 
 | Variant | Build | Peak VRAM | Final SNR | SNR min | PSNR | MS-SSIM | MS min | LPIPS | LPIPS max | PatchLP | vs RTN |
@@ -597,7 +597,7 @@ Replaced per-stage/per-block full-model passes with runtime-probed `BlockChainPr
 - **Single-block streaming dual-forward (`b157ab0`)**: captures only block-entry `(args, kwargs)` (no internal `NativeCapture` host RAM for `4D` MLP inputs), streams on-GPU `X_ref` via `comfy_force_forward` weight override (zero VBAR/pin thrash), merges Stage 0 into Pass 0, and enables CoD dedup + `state_cache` Cholesky sharing for GPTAQ.
 - **Auto-chained block propagation**: propagates `q_cap` (GPTQ/LDLQ) or `fp_cap + q_cap` (GPTAQ) in-place across contiguous transformer block chains while sharing read-only conditioning tensors (`rope`, `crossattn`, `mod`, `pe`, `mask`, step `sigmas`) by reference, breaking and re-syncing automatically at non-chained boundaries (e.g. Flux `double_blocks → torch.cat → single_blocks`).
 
-### Anima Turbo v1.2b — NVFP4 (280 layers, `adaln_modulation` kept, `steps=4`, `cfg=1.0`, `actorder=false`, RTX 5090, 16-sample eval on `samples/anima-danbooru-64.json[:16]`)
+### Anima Turbo v1.2b — NVFP4 (280 layers, `adaln_modulation` kept, `steps=4`, `cfg=1.0`, `actorder=false`, RTX 5090, 16-sample eval on `samples/anime-danbooru-64.json[:16]`)
 
 | Variant | Build | VRAM (res) | Peak RAM | Final SNR | SNR p10 / min | Traj SNR | PSNR | MS-SSIM | MS min | LPIPS | DISTS | Guard / Chain |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -611,7 +611,7 @@ Replaced per-stage/per-block full-model passes with runtime-probed `BlockChainPr
 | `gptaq-chain` (`pb=4`, α=1.00) | 98.0 s | 1.91 GiB | 7.49 GiB | 7.60 dB | 4.72 / 2.84 | 24.91 dB | 14.97 | 0.6872 | 0.3519 | 0.3088 | 0.1310 | 221/221 (cap 30%), 1×28 dual-stream |
 | **`gptaq-chain` (`pb=16`, α=0.25)** | 246.7 s | 2.22 GiB | 10.09 GiB | **8.20 dB** | 4.97 / 3.60 | **25.77 dB** | **15.77** | **0.7034** | 0.4453 | **0.2894** | **0.1248** | 220/221 (cap 14%), 1×28 dual-stream |
 
-*\*8-sample A/B comparison on `samples/anima-danbooru-64.json[:8]` (where `gptq-seq` scored 8.23 dB / LPIPS 0.2929).*
+*\*8-sample A/B comparison on `samples/anime-danbooru-64.json[:8]` (where `gptq-seq` scored 8.23 dB / LPIPS 0.2929).*
 
 ### Flux 2 Klein 4B — NVFP4 (80 layers = 5 `double_blocks` + 20 `single_blocks`, `per_block=4`, `steps=4`, `cfg=1.0`, `actorder=false`, 8-sample eval on `samples/dit-natural-64.json[:8]`)
 

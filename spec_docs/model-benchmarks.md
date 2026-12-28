@@ -43,7 +43,7 @@ Synthesized from 64-sample paired evaluations across 4-bit (`nvfp4`), 8-bit (`in
 | **Model** | `anima-turbo-v1.2b.safetensors` (`15e47432107d9786`, 3.90 GiB BF16 · 28 blocks, 280 quantized layers, `adaln_modulation` protected by default denylist) |
 | **CLIP / VAE** | `qwen_3_06b_base.safetensors` (`cd2a512003e2f9f3`, `qwen_image`) · `qwen_image_vae.safetensors` (`a70580f0213e6796`) |
 | **Calibration** | `prompts/default-64.txt` (`b628ada0fe71d5d7`), `steps: 8`, `cfg: 1.0`, `1024×1024`, `max_ram_gb: 16` (+ `prompts/danbooru-64.txt` `51332c5ac65ec9ca` cross-check) |
-| **Evaluation** | `samples/dit-natural-64.json` (`bf8db675338d91c3`, 64 samples) and `samples/anima-danbooru-64.json` (`8ed3303cd5c7424e`, 64 samples), `steps=8`, `cfg=1.0`, `1024×1024`, `--pixels final` |
+| **Evaluation** | `samples/dit-natural-64.json` (`bf8db675338d91c3`, 64 samples) and `samples/anime-danbooru-64.json` (`8ed3303cd5c7424e`, 64 samples), `steps=8`, `cfg=1.0`, `1024×1024`, `--pixels final` |
 
 ### 1A. NVFP4 — RTN vs Global vs Sequential vs GPTAQ (`dit-natural-64`, N=64)
 
@@ -70,18 +70,18 @@ Synthesized from 64-sample paired evaluations across 4-bit (`nvfp4`), 8-bit (`in
 
 *GPTAQ guard telemetry: `pb=4` accepted 221/221 (trust-capped 30/221 = 14%); `pb=8` accepted 221/221 (trust-capped 28/221 = 13%).*
 
-### 1B. NVFP4 Domain Cross-Check (`anima-danbooru-64`, N=64)
+### 1B. NVFP4 Domain Cross-Check (`anime-danbooru-64`, N=64)
 
-Evaluating the exact same 14 checkpoints on `samples/anima-danbooru-64.json` (64 anime tag prompts) confirms two points:
+Evaluating the exact same 14 checkpoints on `samples/anime-danbooru-64.json` (64 anime tag prompts) confirms two points:
 1. **Algorithm and sample-count rankings are domain-invariant**: `Global LDLQ 64p ≥ 32p > ao=0 / GPTQ ≥ Seq LDLQ pb=16 > Global 16p ≥ Seq GPTAQ pb=8 ≥ Global 8p ≥ Seq pb=4 > RTN`.
 2. **`default-64.txt` vs `danbooru-64.txt` trade-off**:
 
-| Calibration Prompts (`global ldlq 32p`) | Eval: `dit-natural-64` (SNR / LPIPS / DISTS) | Eval: `anima-danbooru-64` (SNR / LPIPS / DISTS) |
+| Calibration Prompts (`global ldlq 32p`) | Eval: `dit-natural-64` (SNR / LPIPS / DISTS) | Eval: `anime-danbooru-64` (SNR / LPIPS / DISTS) |
 |---|---|---|
 | `prompts/default-64.txt` (natural language) | **9.68 dB / 0.2539 / 0.1222** | 7.61 dB / 0.3009 / 0.1170 (`58/64` DISTS vs RTN) |
 | `prompts/danbooru-64.txt` (anime tags) | 8.61 dB / 0.2947 / 0.1387 (`-1.07 dB`) | **7.76 dB / 0.2937 / 0.1148** (`+0.15 dB`, `59/64` DISTS) |
 
-Full 14-arm table on `samples/anima-danbooru-64.json` (N=64):
+Full 14-arm table on `samples/anime-danbooru-64.json` (N=64):
 
 | Variant | Final SNR (p10 / min) | PSNR | MS-SSIM (min) | LPIPS (max) | PatchLP | DISTS | vs RTN (SNR / LPIPS / DISTS) |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -179,6 +179,32 @@ Measured via `main.py compare --attention {sdpa,flash,ck} --max-samples 8 --pixe
 | | NVFP4 LDLQ+IS | 7.55s | 7.48s (1.01×) | **6.45s (1.17×)** | 5.71 dB / 0.1744 / 0.0851 *(SDPA: 5.62 / 0.1743)* |
 
 - **CK INT8 Attention trade-off**: On small models like Anima 1.2B (3.9 GiB) at 1024 px, per-call Q/K/V quantization overhead makes quantized INT8/NVFP4 4–5% slower (`0.95–0.96×`), while BF16 speeds up `1.11×` at `19.20 dB / LPIPS 0.0738` drift. On larger DiTs where linear quantization shrinks GEMM time so attention dominates, CK INT8 delivers clear speedups — **1.09–1.13× on Krea2 Turbo** and **1.14–1.17× on Moss Image** (saving `1.10 s/img` on Moss NVFP4 with essentially zero extra LPIPS/DISTS loss over SDPA: `0.1744` vs `0.1743`). Distilled 8-step models (Krea2 Turbo) show higher worst-case tail variance under CK (`BF16 ck vs sdpa` min SNR `1.03 dB`), whereas 30-step CFG models (Moss Image) stay tightly aligned (`BF16 ck vs sdpa` LPIPS `0.0300`, min SNR `10.83 dB`).
+
+### 1F. INT8 Preset Refinement — `cross_attn.{k,v}` BF16, Multi-Resolution/AR, and `scale: mse` vs `amax` (64 Pooled Samples)
+
+Evaluated `2026-12-28` (commit `18a664c`, RTX 5090, `prompts/default-64.txt`, `cfg=1.0`, `steps=8`) to tune `configs/anima-int8.yaml` across two resolutions (`1024×1024`, `1536×1536`) and two domains (`samples/dit-natural-64.json[:16]`, `samples/anime-danbooru-64.json[:16]` → **64 pooled paired samples** per candidate):
+
+- **`cross_attn.{k,v}_proj` BF16 inference speed** (authentic 2-checkpoint interleaved AB/BA in ComfyUI, 56 layers = `+112 MiB` / `6.7%` of quantized block weights):
+  - `cfg=1.0, 8s` (`1024px`): BF16 **`0.630s`** vs INT8 `0.640s` (`-9.1 ms`, **`-1.4%` faster**; Python `QuantizedTensor` launch overhead shows at short `B=1` kernels).
+  - `cfg=1.0, 8s` (`1536px`): INT8 `1.762s` vs BF16 `1.764s` (`+2.0 ms`, `+0.11%`).
+  - `cfg=5.0, 30s` (`1024px` / `1536px`, `B=2`, `M=1024`): INT8 `4.372s` / `13.310s` vs BF16 `4.383s` / `13.329s` (`+10.6 ms` / `+18.8 ms`, `+0.14–0.24%` — GPU-bound so CPU dispatch hides behind queue).
+  - Bottom line: keeping `cross_attn.{k,v}_proj` in BF16 has **essentially zero speed cost** across all regimes while keeping text-embedding projections lossless and eliminating text-domain calibration drift.
+
+#### Pooled 64-Sample Quality (`16 nat-1024 + 16 dan-1024 + 16 nat-1536 + 16 dan-1536`)
+
+| Variant (`default-64`, `global ldlq`) | Quant Layers | Weight SQNR (min) | Final SNR (p10 / min) | PSNR | MS-SSIM | LPIPS (med / max / `>0.10`) | PatchLP | DISTS (`p90`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `old-best` *(32p, `1024`, `amax`, `ao=1`)* | 280 | 39.33 dB (37.46) | 19.17 (11.89 / 7.4) | 25.50 | 0.9434 | 0.0626 (0.0450 / 0.369 / 11) | 0.2205 | 0.0297 (0.0487) |
+| `mix64-amax-ao1-kv` *(64p mix, `amax`, `ao=1`, `kv` BF16)* | 224 | 39.48 dB (37.56) | 18.99 (11.93 / 7.8) | 25.61 | 0.9441 | 0.0640 (0.0496 / 0.346 / 10) | 0.2268 | 0.0303 (0.0539) |
+| **`mix64-mse-ao1-kv`** *(64p mix, `mse`, `ao=1`, `kv` BF16 — **adopted**)* | **224** | **39.53 dB (37.61)** | 19.17 (12.34 / **8.7**) | 25.57 | **0.9510** | **0.0556** (0.0382 / **0.223** / **9**) | **0.2084** | **0.0286** (**0.0460**) |
+| `mix64-amax-ao1-b0kv` *(+ `blocks.0` BF16)* | 216 | 39.46 dB (37.56) | 19.44 (12.18 / 8.0) | 25.79 | 0.9446 | 0.0616 (0.0406 / 0.313 / 11) | 0.2097 | 0.0294 (0.0535) |
+| `mix64-mse-ao1-b0kv` *(+ `blocks.0` BF16)* | 216 | 39.51 dB (37.61) | 18.45 (**12.56** / 8.5) | 25.17 | 0.9462 | 0.0624 (0.0470 / 0.306 / 11) | 0.2398 | 0.0308 (0.0520) |
+| `mix64-mse-ao0-b0kv` *(`ao=0`, + `blocks.0` BF16)* | 216 | 39.42 dB (37.08) | **19.58** (12.37 / 6.8) | **26.11** | 0.9466 | 0.0613 (**0.0370** / 0.432 / 12) | **0.2078** | 0.0289 (0.0571) |
+
+- **Adopted into `configs/anima-int8.yaml`** (`mix64-mse-ao1-kv`):
+  1. **`scale: mse` over `amax`**: beats paired `mix64-amax-ao1-kv` **`36/64`** across SNR (`+0.18 dB`), LPIPS (`-0.0084`, `-13.1%`), and DISTS (`-0.0017`), with higher weight SQNR (`39.53` vs `39.48 dB`) and far tighter worst-case tail (`LPIPS max 0.223` vs `0.346`).
+  2. **`actorder: true` over `false`**: improves worst-layer weight SQNR by `+0.53 dB` (`37.61` vs `37.08 dB`) and prevents high-resolution outliers (`1536px` Danbooru `LPIPS max 0.178` vs `0.432`).
+  3. **`cross_attn.{k,v}_proj` BF16 + 64p `[1024, 1536]` × `["1:1", "2:3", "3:2"]`** (with `blocks.0` kept quantized): beats previous `configs/anima-int8.yaml` (`old-best`) across LPIPS (`-11.2%`, `0.0626 → 0.0556`), LPIPS max (`-39.6%`, `0.369 → 0.223`), MS-SSIM (`+0.0076`), PatchLP (`-5.5%`), DISTS (`-3.7%`), and `SNR min` (`+1.3 dB`).
 
 ---
 

@@ -15,7 +15,7 @@ without editing it.
 
 | preset | what it does |
 |---|---|
-| `anima-int8.yaml` | Anima Turbo: `int8_tensorwise` + global LDLQ (`actorder: true`, 8 steps, `cfg: 1.0`, first 32 prompts), `adaln_modulation` kept in BF16. |
+| `anima-int8.yaml` | Anima Turbo: `int8_tensorwise` (`scale: mse`) + global LDLQ (`actorder: true`, `cfg: 1.0`, `[1024, 1536]` × `["1:1", "2:3", "3:2"]`, all `default-64` prompts), with `adaln_modulation` and `cross_attn.{k,v}_proj` kept in BF16. |
 | `flux2-klein-int8.yaml` | Flux 2 Klein: `int8_tensorwise` + sequential GPTQ (`per_block: 1`, `actorder: true`, 4 steps, `cfg: 1.0`). |
 
 *(CLI RTN quantization of Hugging Face text encoders via `replace_names` and multi-shard merging remains supported; see [spec_docs/03-config.md](../spec_docs/03-config.md#text-encoder-cli-notes) for a reference recipe.)*
@@ -62,7 +62,7 @@ All built-in prompt files contain 64 prompts interleaved round-robin across 8 ca
 | preset | style & best fit |
 |---|---|
 | `default-64.txt` | Rich multi-clause natural language for modern DiTs (Flux, Z-Image, Qwen-Image, Lumina2, Krea2, SD3.5). Used when `calibration.prompts` is omitted. |
-| `danbooru-64.txt` | Authentic Danbooru general tags for anime models (Anima, Illustrious, NoobAI, Pony). Zero overlap with `samples/anima-danbooru-64.json`. |
+| `danbooru-64.txt` | Authentic Danbooru general tags for anime models (Anima, Illustrious, NoobAI, Pony). Zero overlap with `samples/anime-danbooru-64.json`. |
 | `illustration-64.txt` | Artistic & illustration prompts across distinct media (ink, watercolour, oil, ukiyo-e, pixel art, vector). |
 | `photo-64.txt` | Photographic & realistic scenes (monochrome, film grain, macro, long exposure, portraits). |
 | `sdxl-short-64.txt` | Concise SDXL-style natural language for shorter-caption checkpoints. |
@@ -74,5 +74,5 @@ Built-in `compare` specs omit `clip` and `vae` so the same 64-prompt evaluation 
 | preset | style & defaults |
 |---|---|
 | `dit-natural-64.json` | 64 rich natural-language prompts (`steps: 8`, `cfg: 1`, `1024×1024`, `euler`). General DiT default. |
-| `anima-danbooru-64.json` | 64 Danbooru-tag prompts with anime negative prompt (`steps: 8`, `cfg: 1.0`, `1024×1024`, `euler`). Disjoint from `prompts/danbooru-64.txt`. |
+| `anime-danbooru-64.json` | 64 Danbooru-tag prompts with anime negative prompt (`steps: 8`, `cfg: 1.0`, `1024×1024`, `euler`). Disjoint from `prompts/danbooru-64.txt`. |
 | `sdxl-mixed-64.json` | 64 mixed concise natural-language prompts (`steps: 8`, `cfg: 1.0`, `1024×1024`, `euler`). |

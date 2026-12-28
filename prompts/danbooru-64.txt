@@ -2,7 +2,7 @@
 # Source: HuggingFace `isek-ai/danbooru-tags-2016-2023` (config=safe, rating=g, score>=6).
 # Pure Danbooru general tags — compatible with Anima, Illustrious, NoobAI, Pony, and anime DiTs.
 # Round-robin interleaved so any prefix (max_prompts: 8, 16, 24, 32, 48, 64) and sequential
-# per_block slices cover all 8 categories evenly. Zero overlap with `samples/anima-danbooru-64.json`.
+# per_block slices cover all 8 categories evenly. Zero overlap with `samples/anime-danbooru-64.json`.
 #
 # Categories (line order within each round):
 #   1. Solo female portraits & upper/full-body scenes
