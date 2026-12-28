@@ -87,3 +87,56 @@ def test_a_resolved_per_block_is_recorded_instead_of_null(tmp_path):
         provenance.build(cfg, src, calibration={"per_block": 30})["ditquant"]
     )
     assert payload["calibration"]["per_block"] == 30
+
+
+def test_ditquant_config_yaml_records_all_defaults_and_roundtrips(tmp_path):
+    """__metadata__['ditquant_config'] carries a complete, portable, re-parseable YAML with explicit defaults."""
+    import yaml
+
+    cfg = cfgmod.parse(
+        {
+            "scope": ["layers."],
+            "algorithm": "ldlq",
+            "rules": [
+                {"match": ["layers.0."], "policy": "keep"},
+                {"match": [""], "policy": "int8_tensorwise"},
+            ],
+            "calibration": {
+                "prompts": "/secret/path/noob2prompt-64.txt",
+                "clip": {"path": "/secret/models/qwen.safetensors", "type": "moss_image"},
+                "vae": {"path": "/secret/models/vae.safetensors"},
+                "global": {"hessian_dir": "/secret/hessians"},
+                "steps": 16,
+                "resolution": [1024, 1536],
+            },
+        }
+    )
+    meta = provenance.build(cfg, tmp_path / "model.safetensors")
+    yaml_text = meta["ditquant_config"]
+    assert "/secret" not in yaml_text
+
+    parsed_dict = yaml.safe_load(yaml_text)
+    # Explicit defaults expanded even though omitted in input config
+    assert parsed_dict["container"] == "comfy_quant"
+    assert parsed_dict["default"] == "keep"
+    assert parsed_dict["rules"][0] == {"match": ["layers.0."], "policy": "keep"}
+    assert parsed_dict["rules"][1]["options"] == {
+        "per_channel": True,
+        "convrot": True,
+        "convrot_groupsize": 256,
+    }
+    assert parsed_dict["calibration"]["prompts"] == "noob2prompt-64.txt"
+    assert parsed_dict["calibration"]["clip"] == {"path": "qwen.safetensors", "type": "moss_image"}
+    assert parsed_dict["calibration"]["vae"] == {"path": "vae.safetensors"}
+    assert parsed_dict["calibration"]["global"]["hessian_dir"] is None
+    assert parsed_dict["calibration"]["aspect_ratios"] == ["1:1"]
+    assert parsed_dict["calibration"]["ptq"]["damp"] == 0.01
+    assert parsed_dict["calibration"]["ptq"]["actorder"] is False
+    assert parsed_dict["calibration"]["ptq"]["carry"] is True
+
+    # Must round-trip cleanly through config.parse()!
+    reparsed = cfgmod.parse(parsed_dict)
+    assert reparsed.algorithm == "ldlq"
+    assert reparsed.rules[1].options["convrot_groupsize"] == 256
+    assert reparsed.calibration["resolution"] == [1024, 1536]
+

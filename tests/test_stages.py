@@ -339,6 +339,36 @@ def test_resolve_block_module_finds_indexed_block_and_rejects_top_level():
 
     assert resolve_block_module(_Model(_TopOnly()), {"proj": (8, 8)}) is None
 
+    # Block storing its linears inside an nn.ModuleDict (e.g. MOSSImage
+    # `layers.1.proj.{qkv,o,ffn_up_gate,ffn_down}`) must resolve to the indexed
+    # enclosing Block (`layers.0`), never the non-callable ModuleDict `layers.0.proj`.
+    class _DictBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.ModuleDict(
+                {
+                    "qkv": torch.nn.Linear(8, 24, bias=False),
+                    "o": torch.nn.Linear(8, 8, bias=False),
+                }
+            )
+
+        def forward(self, x):
+            q, _, _ = self.proj["qkv"](x).chunk(3, dim=-1)
+            return x + self.proj["o"](q)
+
+    class _DictNet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_DictBlock()])
+
+    dict_net = _DictNet()
+    got_dict = resolve_block_module(
+        _Model(dict_net),
+        {"layers.0.proj.qkv": (24, 8), "layers.0.proj.o": (8, 8)},
+    )
+    assert got_dict is not None
+    assert got_dict[0] == "layers.0" and got_dict[1] is dict_net.layers[0]
+
 
 def test_block_input_capture_dedups_shared_conditioning_and_flags_out_kwargs():
     from ditquant.ptq.hooks import BlockInputCapture

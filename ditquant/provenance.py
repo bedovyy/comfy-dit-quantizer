@@ -57,6 +57,7 @@ def attention() -> str | None:
 
 
 _REGISTERED_SHA: dict[tuple[str, int, int], str] = {}
+_CACHED_KEYS: set[tuple[str, int, int]] = set()
 
 
 def _stat_key(path: str | Path) -> tuple[str, int, int]:
@@ -72,17 +73,29 @@ def _sha16_cached(realpath: str, size: int, mtime_ns: int) -> str:
     if idx_dir is not None:
         disk_hit = lookup_sha_index(read_sha_index(idx_dir), key)
         if disk_hit is not None:
+            _CACHED_KEYS.add(key)
             return disk_hit
     digest = compute_file_sha16(realpath)
+    _CACHED_KEYS.add(key)
     _persist_sha16(key, digest)
     return digest
 
 
 def has_cached_sha16(path: str | Path) -> bool:
+    """Return True when *path*'s SHA-16 is already cached in memory or `_sha_index.json`."""
     try:
-        return _stat_key(path) in _REGISTERED_SHA
+        key = _stat_key(path)
     except OSError:
         return False
+    if key in _REGISTERED_SHA or key in _CACHED_KEYS:
+        return True
+    idx_dir = default_sha_index_dir()
+    if idx_dir is not None:
+        disk_hit = lookup_sha_index(read_sha_index(idx_dir), key)
+        if disk_hit is not None:
+            _CACHED_KEYS.add(key)
+            return True
+    return False
 
 
 def _persist_sha16(key: tuple[str, int, int], digest_hex16: str) -> None:
@@ -100,6 +113,14 @@ def register_sha16(path: str | Path, digest_hex16: str) -> None:
         key = _stat_key(path)
     except OSError:
         return
+    # Never overwrite an already-verified cached digest for the exact same (path, size, mtime_ns).
+    if key in _REGISTERED_SHA or key in _CACHED_KEYS:
+        return
+    idx_dir = default_sha_index_dir()
+    if idx_dir is not None:
+        if lookup_sha_index(read_sha_index(idx_dir), key) is not None:
+            _CACHED_KEYS.add(key)
+            return
     if len(_REGISTERED_SHA) >= 256:
         _REGISTERED_SHA.pop(next(iter(_REGISTERED_SHA)))
     _REGISTERED_SHA[key] = digest_hex16
@@ -138,6 +159,117 @@ def _file(path: str | Path | None) -> dict | None:
         record["bytes"] = p.stat().st_size
         record["sha256_16"] = _sha16(p)
     return record
+
+
+def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
+    """Serialize a fully-resolved, portable YAML config with all defaults expanded.
+
+    Writing every default explicitly (including per-format rule options and
+    calibration sub-blocks) lets a checkpoint be reproduced even if built-in
+    defaults change in future versions. Machine-specific paths are stripped to
+    portable file names and `global.hessian_dir` is omitted (`null`).
+    """
+    import yaml
+
+    from .catalog import FORMAT_OPTION_SPECS
+    from .config import DTYPES, SPECIAL_POLICIES, calibration_settings, normalize_actorder
+
+    cal = dict(calibration_settings(cfg))
+    if calibration:
+        cal.update(calibration)
+
+    clip_raw = dict(cal.get("clip") or {})
+    clip_out = (
+        {
+            "path": Path(str(clip_raw["path"])).name,
+            **({"type": clip_raw["type"]} if clip_raw.get("type") else {}),
+        }
+        if clip_raw.get("path")
+        else None
+    )
+    vae_raw = dict(cal.get("vae") or {})
+    vae_out = {"path": Path(str(vae_raw["path"])).name} if vae_raw.get("path") else None
+    prompts_raw = cal.get("prompts")
+    prompts_out = Path(str(prompts_raw)).name if prompts_raw else "default-64.txt"
+
+    downcast = next((k for k, v in DTYPES.items() if v is cfg.downcast_fp32), None)
+    rules_out: list[dict] = []
+    for r in cfg.rules:
+        entry: dict = {"match": list(r.match), "policy": r.policy}
+        if r.regex:
+            entry["regex"] = True
+        if r.policy not in SPECIAL_POLICIES:
+            entry["scale"] = r.scale or cfg.scale
+            entry["algorithm"] = r.algorithm or cfg.algorithm
+            opts = {
+                str(spec["key"]): spec["default"]
+                for spec in FORMAT_OPTION_SPECS.get(r.policy, ())
+            }
+            if r.options:
+                opts.update(r.options)
+            if opts:
+                entry["options"] = opts
+        rules_out.append(entry)
+
+    per_block_val = (
+        cal.get("per_block")
+        if (
+            cal.get("mode") == "sequential"
+            or (calibration and "per_block" in calibration)
+        )
+        else cal.get("per_block")
+    )
+
+    doc: dict = {
+        "container": cfg.container,
+        "default": cfg.default,
+        "scope": list(cfg.scope),
+        "regex": bool(cfg.regex),
+        "scale": cfg.scale,
+        "algorithm": cfg.algorithm,
+        **({"downcast_fp32": downcast} if downcast is not None else {}),
+        **({"replace_names": dict(cfg.replace_names)} if cfg.replace_names else {}),
+        "rules": rules_out,
+        "calibration": {
+            "mode": cal.get("mode"),
+            "prompts": prompts_out,
+            "max_prompts": cal.get("max_prompts"),
+            "steps": cal.get("steps"),
+            "resolution": cal.get("resolution"),
+            "aspect_ratios": list(cal.get("aspect_ratios") or ["1:1"]),
+            "cfg": cal.get("cfg"),
+            "sampler": cal.get("sampler"),
+            "scheduler": cal.get("scheduler"),
+            "negative": cal.get("negative"),
+            "seed": cal.get("seed"),
+            "clip": clip_out,
+            "vae": vae_out,
+            "max_ram_gb": cal.get("max_ram_gb"),
+            "compute_dtype": cal.get("compute_dtype"),
+            "global": {
+                "hessian_dir": None,
+                "hessian_dtype": cal.get("hessian_dtype"),
+                "groups": cal.get("groups"),
+            },
+            "sequential": {
+                "per_block": per_block_val,
+            },
+            "ptq": {
+                "damp": cal.get("damp"),
+                "actorder": normalize_actorder(cal.get("actorder", False)),
+                "block": cal.get("block"),
+                "carry": cal.get("carry"),
+                "refit_channel": cal.get("refit_channel"),
+                "rtn_frozen": cal.get("rtn_frozen"),
+            },
+            "gptaq": {
+                "alpha": cal.get("alpha"),
+                "trust": cal.get("trust"),
+            },
+            "awq": dict(cal.get("awq") or {}),
+        },
+    }
+    return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
 
 
 def build(cfg, src: str | Path | None = None, extra: dict | None = None,
@@ -221,5 +353,6 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
             separators=(",", ":"),
             sort_keys=True,
         ),
+        "ditquant_config": build_config_yaml(cfg, calibration=calibration),
     }
     return record

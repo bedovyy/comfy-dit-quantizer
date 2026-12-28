@@ -321,6 +321,8 @@ def build_flag_args(flags: dict | None) -> list[str]:
         argv.append("--requantize")
     if f.get("verify"):
         argv.append("--verify")
+    if f.get("no_metadata"):
+        argv.append("--no-metadata")
     if f.get("quiet"):
         argv.append("-q")
     if f.get("test"):

@@ -75,6 +75,7 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--metrics-json FILE` | Write per-layer metrics and peak memory stats as JSON. |
 | `--dump-resolved-config FILE` | Write the resolved per-layer policy map as JSON. |
 | `--verify` | Re-read and validate output structure before exiting. |
+| `--no-metadata` | Omit `ditquant` provenance JSON and `ditquant_config` YAML from `__metadata__` (source custom metadata is still preserved). |
 | `-q, --quiet` | Errors and progress only. |
 | `--validate-only` | Validate config and print peak VRAM/RAM & runtime estimates if `SRC` is given, without quantizing. |
 | `--dump-paths` | Print all model paths ComfyUI resolves (including `extra_model_paths.yaml`) as JSON. |

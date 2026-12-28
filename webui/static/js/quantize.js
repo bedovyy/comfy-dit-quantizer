@@ -1343,6 +1343,7 @@ function buildQuantizeFlags() {
     calibrate_only: $("calibrateOnly").checked,
     requantize: $("requantize").checked,
     verify: $("verify").checked,
+    no_metadata: !$("saveMetadata").checked,
     test: $("test").checked,
     quiet: $("quiet").checked,
     verbose: $("verbose").checked,
@@ -2093,7 +2094,7 @@ export function initQuantize({ onHandoffToCompare }) {
   $("refreshModels").addEventListener("click", () => hooks.loadModels({ refresh: true }));
   for (const id of [
     "dst", "calibrateOnly", "metrics", "failUnder",
-    "requantize", "verify", "test", "quiet", "verbose",
+    "requantize", "verify", "saveMetadata", "test", "quiet", "verbose",
   ]) {
     $(id).addEventListener("input", updateQuantizeUI);
     $(id).addEventListener("change", updateQuantizeUI);

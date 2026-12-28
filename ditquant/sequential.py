@@ -619,6 +619,7 @@ def run_sequential(
     metrics_json: str | None = None,
     estimate=None,
     tracker=None,
+    save_metadata: bool = True,
 ) -> int:
     """Quantize block by block, calibrating each on the blocks already quantized.
 
@@ -634,6 +635,7 @@ def run_sequential(
         _memory_block,
         _peak_dict,
         _warn_named_denied,
+        collect_source_metadata,
         log,
         progress,
     )
@@ -684,11 +686,13 @@ def run_sequential(
     kept: dict[str, int] = {}
     dropped: list[str] = []
 
+    source_meta, extra_hdr_bytes = collect_source_metadata([src])
     with Writer(
         cfg.container,
         cfg.replace_names,
         stream_path=dst,
         expected_tensors=256,
+        extra_header_bytes=extra_hdr_bytes,
     ) as writer:
         with Source(src) as s:
             for key in s.weights():
@@ -862,11 +866,19 @@ def run_sequential(
                     bars.outer()
                     bars.reset_inner(per_block * sampling["steps"])
 
+                full_pass_sec = 0.0
+                full_pass_rf_prompts = 0.0
+
                 def sample_block(gi: int) -> None:
+                    nonlocal full_pass_sec, full_pass_rf_prompts
+                    from .timing import resolution_factor
+
                     start = (gi * per_block) % len(prompts)
+                    t_pass0 = time.time()
                     for n in range(per_block):
                         pidx = (start + n) % len(prompts)
-                        latent = inputs.empty_latent(model, bucket_for_prompt(buckets, pidx))
+                        wh = bucket_for_prompt(buckets, pidx)
+                        latent = inputs.empty_latent(model, wh)
                         positive = positives[pidx] if positives is not None else None
                         bars.begin()
                         inputs.sample(
@@ -883,6 +895,8 @@ def run_sequential(
                             disable_pbar=True,
                         )
                         bars.end()
+                        full_pass_rf_prompts += resolution_factor(wh[0], wh[1])
+                    full_pass_sec += time.time() - t_pass0
 
                 disable_replay = os.environ.get("DITQUANT_DISABLE_BLOCK_REPLAY", "").lower() in (
                     "1",
@@ -1617,38 +1631,28 @@ def run_sequential(
                 bars.close()
                 model = None
                 env.unload()
-                seq_elapsed = time.time() - started
-                if seq_elapsed >= 10.0 and estimate is not None:
+                if full_pass_sec >= 5.0 and full_pass_rf_prompts > 0 and estimate is not None:
                     try:
                         from . import provenance
                         from .memory import probe_hardware
                         from .timing import record_forward_step
 
-                        eff_pb = max(1, int(per_block) if per_block else len(prompts))
                         steps_v = max(1, int(cal.get("steps", 8)))
                         cfg_m = 2.0 if float(cal.get("cfg", 5.0)) > 1.0 else 1.0
-                        # Normalize by approximate sequential multiplier (~2.15 for GPTAQ replay, ~1.35 for single-stream).
-                        has_delta_any = any(
-                            "delta" in (algos.get(ctx.algorithm).needs if ctx.algorithm != "rtn" else ())
-                            for grp in groups.values()
-                            for (_, _, _, ctx, _) in grp
-                        )
-                        mult = 2.15 if has_delta_any else 1.35
                         hw_now = probe_hardware()
                         off = bool(
                             hw_now.vram_total
                             and estimate.model_bytes
                             and estimate.model_bytes * 1.08 > hw_now.vram_total * 0.90
                         )
-                        from .safetensors_meta import effective_resolution_stats
-
-                        _, mean_res, _ = effective_resolution_stats(
-                            cal.get("resolution", 1024), cal.get("aspect_ratios")
-                        )
+                        # Record only the measured full-model sampling passes
+                        # (excluding CLIP encode, block-chain PCIe copies, and
+                        # multi-stage GPTAQ replays) so global `phase="calib"`
+                        # timing history stays uncontaminated.
                         record_forward_step(
                             model_bytes=estimate.model_bytes,
-                            resolution=mean_res,
-                            sec_per_step=seq_elapsed / (eff_pb * steps_v * cfg_m * mult),
+                            resolution=1024,
+                            sec_per_step=full_pass_sec / (full_pass_rf_prompts * steps_v * cfg_m),
                             source_sha=provenance.file_sha16(src),
                             offload=off,
                             phase="calib",
@@ -1690,4 +1694,6 @@ def run_sequential(
             metrics_json,
             cal_override={"per_block": per_block},
             memory=memory,
+            source_metadata=source_meta,
+            save_metadata=save_metadata,
         )

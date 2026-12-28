@@ -216,6 +216,103 @@ Tests whether a standard non-distilled CFG model (`cfg=5.0`, `steps=30`) can be 
 
 ---
 
+## 3. MossTard v1 (`MOSSImage`, `cfg=5.0`, `steps=30`) — INT8 ConvRot Calibration & Multi-Resolution Study
+
+High-fidelity `int8_tensorwise` (ConvRot 256) calibration study on a 42-block fused-QKV DiT (`MOSSImage`, 9.62 GiB BF16) with `layers.0` kept in BF16 (164/168 block linears quantized) and custom-node `moss_engrams.weight` (`[5002, 4, 4096]` BF16) + all 13 `engram.*` / `mosstard.*` / `vocab_json` source `__metadata__` keys preserved intact. Evaluated against an unfused all-block RTN INT8 ConvRot 256 baseline (`MossTard_v1_int8_convrot`, 252 quantized layers).
+
+### Environment & Metadata
+
+| Field | Value |
+|---|---|
+| **Date / Commit** | `2026-12-28` · commit `7c0e916` *(+ metadata preservation, `ditquant_config` embedding, `resolve_block_module` `ModuleDict` chaining fix, SHA cache-hit fix, and sequential timing isolation)* |
+| **Hardware / Software** | Same RTX 5090 (32 GiB VRAM) / PyTorch `2.15.0+cu132` / Triton `3.9.0` / `comfy-kitchen 0.2.45` / ComfyUI `v0.50.0` environment as Section 1 |
+| **Model** | `MossTard_v1_bf16.safetensors` (`afbbe43dd205ec99`, 9.62 GiB BF16 · 42 blocks `layers.0..41` × 4 fused linears `qkv`/`o`/`ffn_up_gate`/`ffn_down` = 168 layers; `layers.0` kept BF16 → 164 quantized) |
+| **Baseline** | `MossTard_v1_int8_convrot.safetensors` (`df403688cbb260be`, 5.19 GiB · unfused RTN `int8_tensorwise` ConvRot 256 across all 42 blocks, 252 quantized layers) |
+| **CLIP / VAE** | `qwen3.5_9b_bf16.safetensors` (`moss_image`) · `flux2-vae.safetensors` (`db0842e1`) |
+| **Calibration** | `user/prompts/noob2prompt-64.txt` (`54633c68b7f3045a`) & `prompts/default-64.txt` (`b628ada0fe71d5d7`), `steps: 16`, `cfg: 5.0`, `euler/simple`, `resolution: [1024, 1536]` (`32×1024 + 32×1536`) vs `1024`-only control, `max_prompts: 64` (global) / `per_block: 4` (sequential) |
+| **Evaluation** | `user/samples/noob2prompt-128.json` (`79d41d3cfe9fd120`, 0 prompt overlap with calibration), native **`steps=30`, `cfg=5.0`, `euler/simple`**, `--pixels final`: 16p & 32p screening @ `1024×1024`, 8p spot check @ `1536×1536`, and **128p final verification @ `1024×1024`** |
+
+- **Checkpoint size**: `9.62 GiB → 5.30 GiB` (**1.82× smaller**, including untouched `moss_engrams.weight` and 195 KB `vocab_json`).
+- **Inference speed (steady, 30 steps, CFG 5.0)**:
+  - `1024×1024`: BF16 `20.39 s/img` → INT8 **`10.10 s/img`** (**2.02× faster**; keeping `layers.0` in BF16 adds `<0.01 s/img` vs all-block INT8 `10.095 s/img`).
+  - `1536×1536`: BF16 `52.43 s/img` → INT8 **`29.56 s/img`** (**1.77× faster**).
+- **Bundle reuse**: Reusing a `3.7 GiB` 64p Hessian bundle cuts build time from **~27 min → `24.1–24.9s`** (**~67× faster**, `1.8 GiB` VRAM / `2.1 GiB` RAM).
+
+### 3A. Solver Knob Probe (9-Way Offline Hessian `compare-weights`, 1024px `noob2-64` Bundle)
+
+All 9 variants share one cached 64p × 16s `cfg=5.0` 1024px Hessian bundle (`afbbe43dd205ec99-a95369dfc8ab.safetensors`, 164 quantized layers):
+
+| Solver Variant | Mean SQNR (min) | Mean `w_err` | Max NMSE | Verdict |
+|---|---:|---:|---:|---|
+| **`ldlq` + `scale: mse` + `actorder: true` + `convrot: 256` (`damp=0.01`)** | **39.21 dB** (37.82) | **0.004077** | **0.000036** | **Best solver** |
+| `ldlq` + `scale: mse` + `actorder: true` + `refit_channel: ls` | 39.21 dB (37.82) | 0.004076 | 0.000036 | Virtually identical to `mse` alone |
+| `ldlq` + `scale: amax` + `actorder: true` + `convrot: 256` | 39.12 dB (37.80) | 0.004127 | 0.000037 | Solid baseline; kept for E2E `amax` vs `mse` test |
+| `gptq` + `scale: amax` + `actorder: true` + `convrot: 256` | 39.12 dB (37.80) | 0.004127 | 0.000037 | Identical to `ldlq` |
+| `ldlq` + `scale: amax` + `actorder: true` + `refit_channel: ls` / `energy` | 39.12 dB (37.80) | 0.004126 | 0.000037 | Negligible delta (`-0.000001`) |
+| `ldlq` + `scale: amax` + `actorder: false` + `convrot: 256` | 39.10 dB (**37.95**) | 0.004158 | 0.000038 | Slightly worse `w_err` than `actorder: true` |
+| `ldlq` + `scale: amax` + `actorder: true` + `damp: 0.005` | 39.01 dB (37.21) | 0.004156 | 0.000040 | Worse tail SQNR (`-0.59 dB`) |
+| `ldlq` + `scale: amax` + `actorder: true` + `convrot: false` | 37.94 dB (34.69) | 0.004734 | 0.000073 | **Eliminated** (`-1.18 dB`, `2×` max NMSE) |
+
+### 3B. Stage 1 Screening (`noob2prompt-128`, 16p & 32p @ 1024×1024 + 8p @ 1536×1536)
+
+#### Build Cost & 16-Sample Initial Screening @ `1024×1024` (`output/results/moss-int8-screen-16-1024.json`)
+
+| Candidate (`layers.0` BF16, `convrot: 256`, `actorder: true`) | Build Wall (Cal + Quant) | Peak VRAM / RAM | 16p SNR (p10 / min) | PSNR | MS-SSIM | LPIPS (med / max) | DISTS | PatchLP |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `MossTard_v1_int8_convrot` *(RTN baseline)* | — | — | 11.93 (8.73 / 5.23) | 23.24 | 0.9281 | 0.0604 (0.0497 / 0.1670) | 0.0259 | 0.1999 |
+| `g64-noob-mix-amax` (`global 64p`, `noob2`, `[1024,1536]`, `amax`) | 27m 47s (27m 25s + 22s) | 7.9 / 6.7 GiB | 13.10 (10.27 / 8.08) | 24.68 | 0.9504 | 0.0434 (0.0448 / **0.0825**) | **0.0197** | 0.1595 |
+| `g64-noob-mix-mse` (`global 64p`, `noob2`, `[1024,1536]`, `mse`) | *24.1s cached* (~27.8m cold) | 1.8 / 2.1 GiB | 12.59 (7.77 / 6.60) | 23.94 | 0.9341 | 0.0542 (0.0367 / 0.1475) | 0.0239 | 0.2027 |
+| `g64-def-mix-amax` (`global 64p`, `default`, `[1024,1536]`, `amax`) | 26m 41s (26m 18s + 23s) | 7.9 / 6.2 GiB | 11.99 (8.52 / 6.05) | 23.70 | 0.9339 | 0.0542 (0.0443 / 0.1368) | 0.0248 | 0.2038 |
+| `g64-def-mix-mse` (`global 64p`, `default`, `[1024,1536]`, `mse`) | *24.6s cached* (~26.7m cold) | 2.6 / 2.1 GiB | 13.21 (10.20 / 6.35) | 24.68 | 0.9444 | 0.0486 (**0.0353** / 0.1260) | 0.0210 | **0.1549** |
+| `seq4-noob-mix-ldlq` (`seq pb=4`, `noob2`, `[1024,1536]`, `mse`, auto-chain) | **6m 20s** | **3.8** / 19.8 GiB | 12.69 (9.52 / **8.09**) | 24.31 | 0.9431 | 0.0496 (0.0444 / 0.1157) | 0.0218 | 0.1898 |
+| `seq4-noob-mix-gptaq` (`seq pb=4`, `noob2`, `[1024,1536]`, `α=0.25`, dual-chain) | 21m 36s | 4.7 / 25.0 GiB | 12.54 (9.41 / 6.29) | 24.22 | 0.9402 | 0.0521 (0.0397 / 0.1931) | 0.0220 | 0.1658 |
+| `g64-noob-1024-mse` (`global 64p`, `noob2`, `1024`-only, `mse`) | *24.9s cached* (~16m cold) | 1.8 / 2.1 GiB | **13.47** (**10.57** / 6.96) | **25.09** | **0.9520** | **0.0426** (0.0376 / 0.1061) | 0.0204 | 0.1554 |
+
+*Note: `seq4-noob-mix-gptaq` auto-detected all 41 blocks (dual-stream FP+Q) and all 4 stages per block via `StageProbe` with 163/163 layers accepted (32/163 = 20% trust-capped).*
+
+#### Expanded 32-Sample Screening @ `1024×1024` (`output/results/moss-int8-screen-32-1024.json`)
+
+| Candidate | 32p SNR (p10 / min) | PSNR | MS-SSIM | LPIPS (med / max) | DISTS (med) | PatchLP | vs Baseline (SNR / LPIPS / DISTS) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `MossTard_v1_int8_convrot` *(baseline)* | 11.54 (8.33 / 2.22) | 23.39 | 0.9188 | 0.0689 (0.0554 / 0.3176) | 0.0300 (0.0283) | 0.2324 | baseline |
+| **`g64-noob-mix-mse`** | 13.06 (9.19 / **6.60**) | 25.03 | 0.9427 | 0.0485 (0.0385 / 0.1475) | 0.0228 (**0.0192**) | 0.1860 | **27/32** · 25/32 · **28/32** |
+| **`g64-noob-1024-mse`** | **13.30** (8.97 / 6.23) | **25.22** | **0.9460** | **0.0471** (0.0431 / **0.1392**) | **0.0219** (0.0198) | 0.1749 | 26/32 · **27/32** · **28/32** |
+| `g64-def-mix-mse` | 13.16 (**9.30** / 1.89) | 25.03 | 0.9352 | 0.0567 (**0.0370** / 0.3648) | 0.0237 (0.0201) | **0.1740** | 23/32 · 22/32 · 24/32 |
+| `g64-noob-mix-amax` | 12.86 (8.10 / 3.16) | 25.02 | 0.9389 | 0.0534 (0.0448 / 0.2656) | 0.0231 (0.0200) | 0.1970 | 22/32 · 24/32 · 26/32 |
+| `seq4-noob-mix-ldlq` | 12.56 (7.73 / 2.84) | 24.50 | 0.9307 | 0.0590 (0.0448 / 0.2859) | 0.0255 (0.0217) | 0.2132 | 22/32 · 23/32 · 22/32 |
+
+#### High-Resolution 8-Sample Spot Check @ `1536×1536` (`output/results/moss-int8-screen-8-1536.json`)
+
+| Candidate | 8p SNR (p10 / min) | PSNR | MS-SSIM | LPIPS (max) | DISTS | PatchLP | vs Baseline (SNR / LPIPS / DISTS) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `MossTard_v1_int8_convrot` *(baseline)* | 10.66 (6.52 / 4.21) | 23.26 | 0.9021 | 0.0803 (0.2128) | 0.0305 | 0.2280 | baseline |
+| `g64-noob-mix-mse` | 11.65 (6.32 / 5.22) | **24.40** | 0.9138 | 0.0679 (0.1849) | 0.0257 | 0.2119 | 4/8 · 5/8 · 5/8 |
+| `g64-def-mix-mse` | 11.53 (7.59 / 6.09) | 24.39 | 0.9199 | 0.0647 (0.1385) | 0.0271 | **0.1818** | 4/8 · 4/8 · 4/8 |
+| `g64-noob-1024-mse` | 11.64 (**7.92** / 5.16) | 24.09 | 0.9256 | 0.0605 (0.1788) | 0.0247 | 0.2028 | **6/8 · 6/8 · 6/8** |
+| `seq4-noob-mix-ldlq` | **11.74** (6.70 / **6.44**) | 24.29 | **0.9268** | **0.0602** (**0.1298**) | **0.0242** | 0.1844 | 3/8 · 5/8 · 4/8 |
+| `g64-noob-mix-amax` | 11.21 (6.22 / 5.57) | 23.65 | 0.9192 | 0.0672 (0.1579) | 0.0285 | 0.2089 | 4/8 · 4/8 · 4/8 |
+
+### 3C. Stage 2 Final Verification — Full 128 Samples @ `1024×1024` (`output/results/moss-int8-final-128-1024.json`)
+
+| Candidate (SHA-16) | Final SNR (p10 / min) | Latent Cos / MSE | PSNR | MS-SSIM | LPIPS (med / **p90** / `>0.10` / `>0.15`) | DISTS (med / **p90**) | PatchLP | vs Baseline (SNR / LPIPS / DISTS / MS-SSIM) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `MossTard_v1_int8_convrot` (`df403688cbb260be`, baseline) | 12.05 (6.96 / 2.22) | 0.9516 / 0.0959 | 24.65 | 0.9217 | 0.0679 (0.0484 / 0.1447 / 24 / 12) | 0.0291 (0.0233 / 0.0495) | 0.2188 | baseline |
+| **🥇 `g64-noob-mix-mse`** (`12bdb05c8e6686f5`, `[1024,1536]`, `noob2-64`) | 13.60 (**8.37** / 1.65) | **0.9652** / **0.0694** | 26.33 | **0.9404** | **0.0511** (0.0367 / **0.0904** / **12** / **6**) | **0.0224** (0.0190 / **0.0386**) | 0.1843 | **94/128 · 96/128 · 102/128 · 98/128** |
+| **🥈 `g64-noob-1024-mse`** (`6232c189aeb8d4d1`, `1024`, `noob2-64`) | **13.70** (7.36 / **4.13**) | 0.9638 / 0.0727 | **26.51** | 0.9392 | 0.0525 (**0.0348** / 0.1218 / 19 / 9) | **0.0224** (**0.0183** / 0.0406) | **0.1819** | 93/128 · 95/128 · 96/128 · 92/128 |
+| `g64-def-mix-mse` (`b84236618469a2a2`, `[1024,1536]`, `default-64`) | 13.39 (7.83 / 1.89) | 0.9604 / 0.0789 | 26.14 | 0.9352 | 0.0567 (0.0376 / 0.1109 / 15 / 9) | 0.0243 (0.0200 / 0.0408) | 0.1881 | 86/128 · 87/128 · 87/128 · 89/128 |
+
+*Direct 128-sample head-to-head: `g64-noob-mix-mse` vs `g64-def-mix-mse` = `66/128` SNR (`+0.21 dB`), `67/128` LPIPS (`-0.0055`), `76/128` DISTS (`-0.0019`); `g64-noob-1024-mse` vs `g64-def-mix-mse` = `73/128` across SNR (`+0.31 dB`), LPIPS (`-0.0041`), and DISTS (`-0.0019`); `g64-noob-mix-mse` vs `g64-noob-1024-mse` = virtual tie on medians (`64/128` LPIPS), with `[1024, 1536]` cutting `p90` LPIPS by `-26%` (`0.1218 → 0.0904`) and high-drift images (`LPIPS > 0.10`) from `19 → 12`.*
+
+### Key Takeaways from Section 3
+
+1. **Calibrated INT8 decisively outperforms RTN INT8 ConvRot**: On 128 unseen prompts, **`g64-noob-mix-mse`** improves over unfused RTN `int8_tensorwise` ConvRot 256 by **`+1.55 dB` SNR (`+1.41 dB` p10), `-24.7%` LPIPS (`0.0679 → 0.0511`), `-37.5%` p90 LPIPS (`0.1447 → 0.0904`), `-23.0%` DISTS (`0.0291 → 0.0224`)**, cutting `LPIPS > 0.10` drift cases in half (`24/128 → 12/128`) and winning **`102/128` (80%)** on DISTS at identical `10.10 s/img` (`2.02×` faster than BF16).
+2. **`scale: mse` + `actorder: true` + `convrot: 256` wins end-to-end at 8-bit**: Both offline Hessian `w_err` (`0.004077` vs `0.004127`) and 32-sample inference (`LPIPS 0.0485` vs `0.0534`, `SNR min 6.60` vs `3.16 dB`, `18/32` head-to-head) confirmed `scale: mse` over `scale: amax`.
+3. **Mixed `[1024, 1536]` calibration tightens tail stability even at 1024px evaluation**: Because 1536×1536 supplies `2.25×` more spatial tokens per prompt (`9,216` vs `4,096`), both mixed-resolution models (`g64-noob-mix-mse`: `p90 LPIPS 0.0904`, `p10 SNR 8.37 dB`; `g64-def-mix-mse`: `p90 LPIPS 0.1109`, `p10 SNR 7.83 dB`) achieved tighter worst-decile tails than the `1024`-only control (`p90 LPIPS 0.1218`, `p10 SNR 7.36 dB`), while `g64-noob-mix-mse` also won overall mean LPIPS, MS-SSIM, Latent Cos, MSE, and baseline win rate.
+4. **In-domain (`noob2-64`) vs general (`default-64`)**: On a specialized anime/illustration checkpoint evaluated on `noob2prompt-128`, `noob2-64` beat `default-64` cleanly (`-0.0055` LPIPS, `-0.0019` DISTS, `76/128` DISTS wins) and triggered far fewer FP16 Cholesky fallbacks (`2` vs `14`), while `default-64` remained a strong domain-agnostic fallback (`+1.34 dB`, `87/128` wins over baseline).
+5. **Global 64p beats Sequential at 8-bit (even at matched wall-clock time)**: At 8-bit (~`39.2 dB` per-layer SQNR, `cos 0.99992`), cumulative block-to-block activation drift is negligible (even dual-stream `seq gptaq pb=4` did not outperform `seq ldlq pb=4`), so 64-prompt diversity (`Global`) outweighs sequential drift tracking on 4 chained trajectories (`Seq pb=4`: `6m 20s` cold vs `Global 64p`: `27m 47s` cold / `24s` cached). Scaling `seq ldlq` up to `pb=16` to match `Global 64p`'s ~25–28 min budget is also not expected to beat `Global 64p` at 8-bit: auto-chaining still exposes all 41 blocks to only 16 prompts (`8×1024 + 8×1536`, 4× narrower prompt diversity for tails), requires ~38–40 GiB host RAM with no reusable Hessian cache, and already trailed `Global 32p/64p` even at 4-bit NVFP4 in Section 1A where upstream drift is far larger. Reserve `sequential` for tight-VRAM setups or extreme low-bit (3–4 bit) regimes with large upstream drift.
+
+---
+
 ## Template for Future Model Additions
 
 Copy this block when benchmarking additional architectures (e.g. FLUX.2, Z-Image, Krea2, Moss):

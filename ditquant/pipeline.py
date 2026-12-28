@@ -31,6 +31,7 @@ from .layer_runner import (
     _quantize,
     _warn_named_denied,
     algorithm_block,  # noqa: F401
+    collect_source_metadata,
     log,
     log_config_fallbacks,
     progress,
@@ -615,6 +616,7 @@ def run(
     verify: bool = False,
     quiet: bool = False,
     metrics_json: str | None = None,
+    save_metadata: bool = True,
 ) -> int:
     started = time.time()
     plan = Plan(cfg)
@@ -675,6 +677,7 @@ def run(
             metrics_json=metrics_json,
             estimate=est,
             tracker=tracker,
+            save_metadata=save_metadata,
         )
 
     nonlinear: set[str] = set()
@@ -790,12 +793,14 @@ def run(
     bar = Bar(total, desc="quantize")
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     fp32_bf16_layers = 0
+    source_meta, extra_hdr_bytes = collect_source_metadata(srcs)
     try:
         with Writer(
             cfg.container,
             cfg.replace_names,
             stream_path=dst,
             expected_tensors=max(64, total * 4),
+            extra_header_bytes=extra_hdr_bytes,
         ) as writer:
             with torch.inference_mode():
                 for idx_src, src in enumerate(srcs):
@@ -1140,7 +1145,8 @@ def run(
                 peak["vram_reserved"] = max(cal_peak[1], quant_peak[1])
             memory = _memory_block(est, peak, phases)
             return _finish(cfg, writer, rows, resolved, dst, dump, verify, metrics_mode, fail_under, quiet, started,
-                           srcs[0], metrics_json, memory=memory)
+                           srcs[0], metrics_json, memory=memory, source_metadata=source_meta,
+                           save_metadata=save_metadata)
     finally:
         bar.close()
         if hasattr(hess, "close"):

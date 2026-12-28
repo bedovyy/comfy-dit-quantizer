@@ -274,13 +274,13 @@ class ColdSafetensorsReader:
                 _read_exact(self._f, abs_off, self._stage.data_ptr(), nbytes)
                 if do_evict:
                     _evict_tensor_range(self._fd, abs_off, nbytes)
+                # Hash host staging buffer before launching async H2D DMA.
+                self._feed_hash(abs_off, self._stage.data_ptr(), nbytes)
                 view = self._stage[:nbytes].view(dt).reshape(shape)
                 dst.copy_(view, non_blocking=True)
                 if self._stage_event is None:
                     self._stage_event = torch.cuda.Event()
                 self._stage_event.record(torch.cuda.current_stream(dev))
-                # Overlap read-only CPU SHA-256 with async GPU H2D DMA above.
-                self._feed_hash(abs_off, self._stage.data_ptr(), nbytes)
             return dst
 
         # Large tensor fallback (>256 MiB): ephemeral CPU buffer + cold eviction.
@@ -333,6 +333,7 @@ class StreamingSafetensorsWriter:
         *,
         expected_tensors: int = 256,
         reserve_bytes: int | None = None,
+        extra_header_bytes: int = 0,
         async_write: bool = True,
     ):
         self.dst = Path(dst)
@@ -341,7 +342,7 @@ class StreamingSafetensorsWriter:
         self._tmp = self.dst.with_name(f"{self.dst.name}.tmp.{os.getpid()}.{tid}")
 
         if reserve_bytes is None:
-            raw_est = max(65536, int(expected_tensors) * 512)
+            raw_est = max(65536, int(expected_tensors) * 512) + max(0, int(extra_header_bytes))
             reserve_bytes = ((raw_est + _PAGE_SIZE - 1) // _PAGE_SIZE) * _PAGE_SIZE
         else:
             reserve_bytes = max(8, ((int(reserve_bytes) + 7) // 8) * 8)

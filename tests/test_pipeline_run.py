@@ -269,3 +269,54 @@ def test_group_actorder_end_to_end_nvfp4_and_w4a8(tmp_path, write_checkpoint):
             assert payload["settings"]["actorder"] == "group"
 
 
+def test_quantize_preserves_custom_source_metadata_including_large_vocab(tmp_path):
+    """Custom safetensors __metadata__ (e.g. engram.*, vocab_json) must survive quantization intact."""
+    from safetensors.torch import save_file
+
+    src = tmp_path / "custom_meta_src.safetensors"
+    big_vocab = json.dumps({f"artist_{i}": i for i in range(6000)}, separators=(",", ":"))
+    assert len(big_vocab) > 100_000
+    save_file(
+        _tensors(),
+        str(src),
+        metadata={
+            "engram.version": "1",
+            "engram.tensor_key": "moss_engrams.weight",
+            "mosstard.name": "MOSS-TARD",
+            "vocab_json": big_vocab,
+            # Stale quantization metadata should be replaced, not leaked verbatim
+            "_quantization_metadata": '{"stale": true}',
+        },
+    )
+    dst = tmp_path / "custom_meta_out.safetensors"
+    rc = run(_cfg(), [str(src)], str(dst), quiet=True)
+    assert rc == 0
+    with Source(dst) as s:
+        assert s.meta["engram.version"] == "1"
+        assert s.meta["engram.tensor_key"] == "moss_engrams.weight"
+        assert s.meta["mosstard.name"] == "MOSS-TARD"
+        assert s.meta["vocab_json"] == big_vocab
+        assert "ditquant" in s.meta
+        assert "ditquant_config" in s.meta
+        assert s.meta.get("format") == "pt"
+        assert "_quantization_metadata" not in s.meta
+
+    # --no-metadata omits ditquant & ditquant_config while still keeping source custom metadata
+    dst_nometa = tmp_path / "custom_nometa_out.safetensors"
+    rc = run(_cfg(), [str(src)], str(dst_nometa), quiet=True, save_metadata=False)
+    assert rc == 0
+    with Source(dst_nometa) as s:
+        assert s.meta["engram.version"] == "1"
+        assert s.meta["vocab_json"] == big_vocab
+        assert s.meta.get("format") == "pt"
+        assert "ditquant" not in s.meta
+        assert "ditquant_config" not in s.meta
+        assert "_quantization_metadata" not in s.meta
+
+    from webui.services.config_cli import build_flag_args
+
+    assert "--no-metadata" not in build_flag_args({"no_metadata": False})
+    assert "--no-metadata" in build_flag_args({"no_metadata": True})
+
+
+

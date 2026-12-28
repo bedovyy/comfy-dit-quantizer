@@ -167,6 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--verify", action="store_true",
                    help="re-read the output and check it before reporting success")
+    p.add_argument("--no-metadata", action="store_true",
+                   help="omit ditquant provenance and config YAML from safetensors __metadata__ (source custom metadata is still preserved)")
     p.add_argument("-q", "--quiet", action="store_true", help="only errors and progress")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="same as --metrics layer")
@@ -468,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
             metrics_json=args.metrics_json,
             verify=args.verify,
             quiet=args.quiet,
+            save_metadata=not args.no_metadata,
         )
     except (ConfigError, UnsupportedError) as exc:
         print(f"error: {exc}", file=sys.stderr)

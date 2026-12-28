@@ -380,6 +380,42 @@ def _memory_block(est, peak, phases=None) -> dict:
     }
 
 
+#: Header `__metadata__` keys owned by ditquant/safetensors quantization that
+#: must be regenerated fresh rather than copied verbatim from a source file.
+_SOURCE_META_SKIP = frozenset({"format", "ditquant", "ditquant_config", "_quantization_metadata"})
+
+
+def collect_source_metadata(srcs: list[str | Path]) -> tuple[dict[str, str], int]:
+    """Read and merge custom `__metadata__` keys from source safetensors headers.
+
+    Preserves model-specific metadata (e.g. `vocab_json`, `engram.*`, `mosstard.*`,
+    `modelspec.*`) while stripping stale quantization records. Returns
+    `(metadata_dict, estimated_json_bytes)` so `StreamingSafetensorsWriter` can
+    pre-reserve enough header room for large custom entries without rewriting.
+    """
+    from .safetensors_meta import read_safetensors_header
+
+    merged: dict[str, str] = {}
+    for src in srcs:
+        try:
+            hdr, _ = read_safetensors_header(src)
+        except Exception:
+            continue
+        raw_meta = hdr.get("__metadata__")
+        if not isinstance(raw_meta, dict):
+            continue
+        for k, v in raw_meta.items():
+            ks = str(k)
+            if ks in _SOURCE_META_SKIP:
+                continue
+            if ks not in merged:
+                merged[ks] = str(v)
+    if not merged:
+        return {}, 0
+    est_bytes = len(json.dumps(merged, separators=(",", ":")).encode("utf-8")) + 4096
+    return merged, est_bytes
+
+
 def _finish(
     cfg,
     writer,
@@ -396,6 +432,8 @@ def _finish(
     metrics_json=None,
     cal_override=None,
     memory=None,
+    source_metadata: dict[str, str] | None = None,
+    save_metadata: bool = True,
 ) -> int:
     if verify:
         problems = writer.verify()
@@ -403,7 +441,16 @@ def _finish(
             raise ConfigError("output check failed:\n  " + "\n  ".join(problems[:10]))
 
     t_save = time.monotonic()
-    writer.save(dst, provenance.build(cfg, src, calibration=cal_override))
+    meta: dict[str, str] = {}
+    if source_metadata:
+        for k, v in source_metadata.items():
+            if k not in _SOURCE_META_SKIP:
+                meta[str(k)] = str(v)
+    if save_metadata:
+        meta.update(provenance.build(cfg, src, calibration=cal_override))
+    else:
+        meta["format"] = "pt"
+    writer.save(dst, meta)
     save_s = time.monotonic() - t_save
     try:
         from .timing import record_disk_io

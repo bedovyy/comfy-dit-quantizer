@@ -304,15 +304,20 @@ resolved policy, which is the honest record of what a mixed build did.
 
 ## Provenance
 
-Every written checkpoint carries a `ditquant` entry in `__metadata__`: version,
-UTC timestamp, source file name (never a path), the scale, algorithm, `actorder`,
-the attention backend ComfyUI ran, the rules (including non-empty `options`), and
-the calibration inputs (prompt file name, `max_prompts`, CLIP/VAE file names and
-CLIP type, steps, resolution, non-default `aspect_ratios`, cfg, seed, sampler,
-scheduler, negative prompt, mode, `groups`, `per_block`, damp, block, carry,
-refit_channel, trust, hessian_dtype, compute_dtype, alpha, and `awq` settings).
-It is enough to reproduce a build without recording where the machine kept its files.
-`per_block` in that record is `null` for global builds and the integer actually
+Every written checkpoint preserves non-quantization source `__metadata__` keys
+(such as custom node metadata) and writes two `ditquant` entries:
+
+- `ditquant` (JSON): version, UTC timestamp, source file name/hash (never a path),
+  resolved settings, attention backend, and calibration inputs.
+- `ditquant_config` (YAML): a complete, portable, directly re-loadable config YAML
+  with every default expanded (including per-format rule options and calibration
+  sub-blocks, with machine-specific paths stripped) so builds stay reproducible
+  even if defaults change later.
+
+Pass `--no-metadata` (or uncheck **save metadata** in the WebUI) to omit both
+`ditquant` and `ditquant_config` while still preserving source custom metadata.
+
+`per_block` in `ditquant` is `null` for global builds and the integer actually
 used for sequential builds (default `4`; explicit `per_block: null` writes the
 resolved prompt count N, not `null`).
 

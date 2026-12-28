@@ -37,6 +37,7 @@ class Writer:
         *,
         stream_path: str | Path | None = None,
         expected_tensors: int = 256,
+        extra_header_bytes: int = 0,
         async_write: bool = True,
     ):
         self.container = container
@@ -48,6 +49,7 @@ class Writer:
             StreamingSafetensorsWriter(
                 stream_path,
                 expected_tensors=expected_tensors,
+                extra_header_bytes=extra_header_bytes,
                 async_write=async_write,
             )
             if stream_path is not None

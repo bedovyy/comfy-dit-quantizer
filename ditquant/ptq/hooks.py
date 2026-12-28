@@ -179,16 +179,21 @@ def resolve_block_module(
             common.append(segs[0])
         else:
             break
-    # Require an indexed block segment (a numeric index like `blocks.0`) so we
-    # never replay the entire diffusion model as a "block".
+    # Walk up to the enclosing indexed block module (ending at a numeric index
+    # like `blocks.0` or `layers.1`, never a sub-container like `layers.1.proj`
+    # `nn.ModuleDict` or an internal `self_attn` submodule that doesn't chain
+    # across consecutive blocks) and skip non-callable containers whose
+    # `forward` is still `nn.Module.forward`.
     while common:
         prefix = ".".join(common)
         if (
-            any(seg.isdigit() for seg in common)
+            common[-1].isdigit()
             and prefix in index._modules
             and all(n.startswith(prefix + ".") for n in full_names)
         ):
-            return prefix, index._modules[prefix]
+            mod = index._modules[prefix]
+            if type(mod).forward is not torch.nn.Module.forward:
+                return prefix, mod
         common.pop()
     return None
 
