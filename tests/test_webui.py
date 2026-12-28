@@ -2867,12 +2867,53 @@ def test_compare_preview_resolves_random_sample_selection_matching_cli(tmp_path)
         assert [n for n, _ in chosen] == [s["name"] for s in cli_chosen]
 
 
+def test_browser_url_and_gui_session_guards(monkeypatch):
+    """--auto-launch maps wildcard hosts to loopback and skips SSH/CI sessions."""
+    srv = _server()
+    assert srv._browser_url("0.0.0.0", 8239) == "http://127.0.0.1:8239"
+    assert srv._browser_url("", 8239) == "http://127.0.0.1:8239"
+    assert srv._browser_url("::", 8239) == "http://[::1]:8239"
+    assert srv._browser_url("127.0.0.1", 8239) == "http://127.0.0.1:8239"
+    assert srv._browser_url("192.168.1.5", 9000) == "http://192.168.1.5:9000"
+
+    monkeypatch.setenv("SSH_CONNECTION", "1.2.3.4 12345 5.6.7.8 22")
+    assert srv._has_gui_session() is False
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.setenv("CI", "true")
+    assert srv._has_gui_session() is False
 
 
+def test_calibration_modes_global_first_and_utf8_subprocess_env(monkeypatch):
+    """Schema puts global calibration mode first and subprocess_env forces UTF-8."""
+    br = _bridge()
+    schema = br.get_schema(REPO)
+    assert schema["calibration_modes"][0] == "global"
+    assert set(schema["calibration_modes"]) == {"global", "sequential"}
+
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    env = br.subprocess_env(None)
+    assert env["PYTHONUTF8"] == "1"
 
 
+def test_detect_gpu_falls_back_to_amd_smi(monkeypatch):
+    """detect_gpu() falls back to amd-smi JSON when nvidia-smi is unavailable."""
+    import subprocess as sp
 
+    from webui.services import env as env_mod
 
+    amd_json = json.dumps({
+        "gpu_data": [
+            {"asic": {"market_name": "AMD Radeon AI PRO R9700"}, "vram": {"size": {"value": 32624, "unit": "MB"}}},
+        ]
+    })
 
+    def fake_run(cmd, **kw):
+        if cmd[0] == "nvidia-smi":
+            raise FileNotFoundError("nvidia-smi")
+        if cmd[0] == "amd-smi":
+            return sp.CompletedProcess(cmd, 0, stdout=amd_json, stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
 
+    monkeypatch.setattr(env_mod.subprocess, "run", fake_run)
+    assert env_mod.detect_gpu() == "AMD Radeon AI PRO R9700, 32624 MB"
 

@@ -10,3 +10,5 @@ user/
 *.egg-info/
 build/
 dist/
+webui.sh
+webui.bat

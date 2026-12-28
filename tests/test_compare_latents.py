@@ -220,8 +220,9 @@ def test_pixel_metrics_are_ordered_and_bounded():
     Only the weight-free metrics are checked here: lpips and dists download
     pretrained weights on first use, which a test run should not depend on.
     """
-    keys = ("px_psnr", "px_ssim", "px_ms_ssim", "px_cos")
-    fns = cl.build_pixel_metrics(keys, "cpu")
+    from tools import _pixel_metrics as pm
+
+    keys, fns = pm.build_engine_with_fallback(("px_psnr", "px_ssim", "px_ms_ssim", "px_cos"), "cpu")
     torch.manual_seed(0)
     a = torch.rand(1, 3, 256, 256)
     near = (a + 0.01 * torch.randn_like(a)).clamp(0, 1)
@@ -230,9 +231,11 @@ def test_pixel_metrics_are_ordered_and_bounded():
     close = cl.pixel_metrics(a, near, fns)
     away = cl.pixel_metrics(a, far, fns)
     assert set(close) == set(keys)
-    for k in ("px_psnr", "px_ssim", "px_ms_ssim", "px_cos"):
+    assert {"px_psnr", "px_cos"} <= set(keys)
+    for k in keys:
         assert close[k] > away[k], k
-    assert 0.0 < away["px_ssim"] < close["px_ssim"] <= 1.0
+    if "px_ssim" in keys:
+        assert 0.0 < away["px_ssim"] < close["px_ssim"] <= 1.0
 
 
 def test_quantile_interpolation_and_edge_cases():

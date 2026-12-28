@@ -60,7 +60,7 @@ CALIBRATION_KEYS = {
     "max_ram_gb",
     "compute_dtype",
 }
-CALIBRATION_MODES = ("sequential", "global")
+CALIBRATION_MODES = ("global", "sequential")
 COMPUTE_DTYPES = ("auto", "fp32", "bf16")
 REFIT_CHANNEL_MODES = ("ls", "energy", "unit_gain")
 ACTORDER_MODES = ("group",)

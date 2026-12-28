@@ -261,6 +261,10 @@ class NVFP4(QuantType):
         if self._scale_sweep(ctx):
             bs = _block_scales(w, s, scale_sweep=True)
             return self._pack(w, s, bs, orig_dtype=odt)
+        if w.is_cuda and getattr(torch.version, "hip", None) is not None:
+            # comfy_kitchen's Triton `quantize_nvfp4` emits Blackwell PTX on cap >= (10, 0),
+            # which collides with AMD RDNA4's (12, 0) capability and aborts AMDGPU LLVM.
+            return self._pack(w, s, _block_scales(w, s, scale_sweep=False), orig_dtype=odt)
         q, params = TensorCoreNVFP4Layout.quantize(w, scale=s)
         if orig_dtype is not None and params.orig_dtype != orig_dtype:
             from dataclasses import replace

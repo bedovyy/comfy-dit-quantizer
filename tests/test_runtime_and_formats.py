@@ -392,8 +392,10 @@ def test_compare_latents_main_caches_negatives_ref_decodes_and_images(tmp_path, 
         return {0: torch.full((1, 4, 8, 8), v), 1: torch.full((1, 4, 8, 8), v + 0.5)}
 
     def fake_build_metrics(keys, device):
+        from tools import _pixel_metrics as pm
+
         base = [k for k in keys if k not in ("px_lpips", "px_lpips_patch", "px_dists")]
-        return base, cl.build_pixel_metrics(base, device)
+        return pm.build_engine_with_fallback(base, device)
 
     monkeypatch.setattr(cl, "ComfyEnv", _FakeEnv)
     monkeypatch.setattr(cl.inputs, "encode", fake_encode)

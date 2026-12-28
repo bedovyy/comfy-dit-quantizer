@@ -160,7 +160,7 @@ if HAS_TRITON:
 
             if QTYPE == 0:
                 s_safe = tl.where(s_row == 0.0, 1.0, s_row)
-                q_int = tl.extra.cuda.libdevice.rint(tl.div_rn(col, s_safe))
+                q_int = tl.extra.libdevice.rint(tl.div_rn(col, s_safe))
                 q_int = tl.minimum(tl.maximum(q_int, QMIN), QMAX)
                 q = tl.where(s_row == 0.0, 0.0, q_int * s_row)
             elif QTYPE == 1:
@@ -281,7 +281,7 @@ if HAS_TRITON:
                 SRel_ptr + rn * stride_srn + g * stride_srg, mask=mask_n, other=0.0
             ).to(tl.float32)
             levels = tl.minimum(
-                tl.maximum(tl.extra.cuda.libdevice.rint(s_rel[:, None] * cb[None, :]), -127.0),
+                tl.maximum(tl.extra.libdevice.rint(s_rel[:, None] * cb[None, :]), -127.0),
                 127.0,
             )
             scaled = col * inv_s_ch

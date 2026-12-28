@@ -9,12 +9,24 @@ python main.py webui --port 8239 --comfyui /path/to/ComfyUI
 # Alias: `python main.py server ...`
 ```
 
-Open `http://127.0.0.1:8239` in your browser. If `--comfyui` is omitted, `COMFYUI_PATH` is used automatically. Without a ComfyUI path, the UI runs in **RTN-only mode** (calibration and Compare are disabled).
+Open `http://127.0.0.1:8239` in your browser (or pass `--auto-launch` to open it automatically on desktop sessions). If `--comfyui` is omitted, `COMFYUI_PATH` is used automatically. Without a ComfyUI path, the UI runs in **RTN-only mode** (calibration and Compare are disabled).
+
+On **Windows (`ComfyUI_windows_portable`)**, point `COMFYUI_PATH` to the inner `ComfyUI` folder and launch with `python_embeded\python.exe -s`:
+
+```bat
+@echo off
+set COMFYUI_PATH=C:\path\to\ComfyUI_windows_portable\ComfyUI
+"C:\path\to\ComfyUI_windows_portable\python_embeded\python.exe" -s "%~dp0main.py" webui --auto-launch %*
+pause
+```
+
+(`webui.bat` and `webui.sh` are listed in `.gitignore` so a local launcher never conflicts with `git pull`.)
 
 | Option | Default | Description |
 |---|---|---|
 | `--host` | `127.0.0.1` | Bind address |
 | `--port` | `8239` | HTTP port |
+| `--auto-launch` | off | Open the WebUI in the default browser on startup (skipped in headless/SSH sessions; maps `0.0.0.0` → `127.0.0.1` and `::` → `[::1]`) |
 | `--comfyui DIR` | `$COMFYUI_PATH` | ComfyUI checkout root (overrides `COMFYUI_PATH` if both are set) |
 | `--models-dir DIR` | auto from ComfyUI | Root folder for diffusion checkpoints (falls back to `./models`) |
 | `--user-dir DIR` | `$DITQUANT_USER_DIR` or `<repo>/user` | User-owned `configs/`, `prompts/`, and `samples/` (Git-ignored; WebUI saves here) |

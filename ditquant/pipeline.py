@@ -639,13 +639,24 @@ def run(
 
     validate_plan(cfg, mode, calibrate_only=calibrate_only, hessian_dir=hessian_dir)
 
-    if len(srcs) > 1:
-        has_act_opt = any(r.options.get("awq") or r.options.get("input_scale") for r in cfg.rules)
-        if needs_hessian(cfg) or (has_act_opt and any(any(_scan_activation_targets(s, plan)) for s in srcs)):
-            raise ConfigError(
-                f"calibrated quantization / activation options take one SRC checkpoint, got {len(srcs)}: "
-                "merging multiple sharded sources (SRC...) is supported for data-free RTN only"
-            )
+    has_act_opt = any(
+        (r.options or {}).get("awq")
+        or (
+            (r.options or {}).get("input_scale") is not None
+            and (r.options or {}).get("input_scale") is not False
+        )
+        for r in cfg.rules
+    )
+    needs_cal = bool(
+        needs_hessian(cfg)
+        or (has_act_opt and any(any(_scan_activation_targets(s, plan)) for s in srcs))
+    )
+
+    if len(srcs) > 1 and needs_cal:
+        raise ConfigError(
+            f"calibrated quantization / activation options take one SRC checkpoint, got {len(srcs)}: "
+            "merging multiple sharded sources (SRC...) is supported for data-free RTN only"
+        )
 
     est = _announce_memory(
         cfg, srcs, plan, hessian_dir if mode == "global" else None, quiet,
@@ -657,7 +668,7 @@ def run(
     reset_runtime_fallbacks(quiet=quiet)
     tracker = PeakTracker()
 
-    if mode == "sequential":
+    if mode == "sequential" and needs_cal:
         if len(srcs) > 1:
             raise ConfigError(
                 f"calibration.mode=sequential takes one SRC checkpoint, got {len(srcs)}: "

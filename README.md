@@ -14,7 +14,7 @@ Quantize ComfyUI diffusion transformer checkpoints into `.safetensors` files tha
 
 - Python **3.12+**
 - A ComfyUI checkout and its Python environment (provides PyTorch and `comfy_kitchen`; tested on Linux with ComfyUI **v0.48+** and `comfy_kitchen >= 0.2.43`; `w*a8_int8` requires ComfyUI **v0.32+**; optional `torchmetrics` + `torchvision` enable full perceptual pixel metrics in `compare --pixels final`)
-- CUDA GPU (Blackwell / RTX 50xx for native `nvfp4`/`mxfp8` kernels; RTX 30xx/40xx+ for `int8_tensorwise`, `convrot_w4a4`, and `w*a8_int8`; Triton kernels fall back to PyTorch automatically if Triton is unavailable)
+- CUDA or AMD ROCm GPU (NVIDIA Blackwell / RTX 50xx for native `nvfp4`/`mxfp8` kernels; RTX 30xx/40xx+ and AMD ROCm RDNA3/4 — tested on Radeon AI PRO R9700 — for `int8_tensorwise`, `float8_*`, `convrot_w4a4`, and `w*a8_int8`; Triton kernels fall back to PyTorch automatically if Triton is unavailable; data-free RTN also runs on CPU)
 
 Run directly from a repository checkout (`python main.py ...`) or install in editable mode (`-e .`) so `configs/`, `prompts/`, `samples/`, `tools/`, and `webui/` stay resolved from the checkout:
 
@@ -29,9 +29,18 @@ export COMFYUI_PATH=/path/to/ComfyUI
 ```
 
 ```powershell
-# Windows (PowerShell / ComfyUI Portable)
-$env:COMFYUI_PATH = "C:\path\to\ComfyUI"
-C:\path\to\ComfyUI_windows_portable\python_embeded\python.exe main.py webui
+# Windows (PowerShell / ComfyUI Portable — point COMFYUI_PATH to the inner ComfyUI folder)
+$env:COMFYUI_PATH = "C:\path\to\ComfyUI_windows_portable\ComfyUI"
+C:\path\to\ComfyUI_windows_portable\python_embeded\python.exe -s main.py webui --auto-launch
+```
+
+For double-click launching on Windows Portable, save a local `webui.bat` in the repo root (Git-ignored; adjust the path to match your install):
+
+```bat
+@echo off
+set COMFYUI_PATH=C:\path\to\ComfyUI_windows_portable\ComfyUI
+"C:\path\to\ComfyUI_windows_portable\python_embeded\python.exe" -s "%~dp0main.py" webui --auto-launch %*
+pause
 ```
 
 ## Quick Start

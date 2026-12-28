@@ -243,11 +243,30 @@ class ComfyEnv:
                 return None
         return provmod.attention()
 
+    @staticmethod
+    def _has_gpu_accelerator() -> bool:
+        if torch.cuda.is_available():
+            return True
+        xpu = getattr(torch, "xpu", None)
+        if xpu is not None and callable(getattr(xpu, "is_available", None)) and xpu.is_available():
+            return True
+        mps = getattr(getattr(torch, "backends", None), "mps", None)
+        if mps is not None and callable(getattr(mps, "is_available", None)) and mps.is_available():
+            return True
+        return False
+
     def __enter__(self):
         sys.path.insert(0, str(self.path))
         import comfy.options
 
         comfy.options.args_parsing = False
+        if not self._has_gpu_accelerator() and "comfy.model_management" not in sys.modules:
+            try:
+                import comfy.cli_args as cli_args
+
+                cli_args.args.cpu = True
+            except Exception:
+                pass
         self._configure_attention()
         # comfy-aimdo is initialized before any comfy module is imported: its
         # submodules (host_buffer, model_vbar, ...) capture `control.lib` at

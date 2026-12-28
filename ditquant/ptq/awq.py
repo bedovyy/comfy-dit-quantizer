@@ -91,8 +91,14 @@ def _nvfp4_w4a4_linear(
     import comfy_kitchen as ck
 
     pad_x = (m_orig % 16 != 0) or (x_s.shape[1] % 16 != 0)
-    x_qdata, bs_x = ck.quantize_nvfp4(x_s, in_sc, pad_16x=pad_x)
-    if x_s.is_cuda:
+    is_rocm = x_s.is_cuda and getattr(torch.version, "hip", None) is not None
+    if is_rocm and hasattr(ck, "use_backend"):
+        # Avoid comfy_kitchen Triton NVFP4 inline PTX on AMD RDNA4 (cap=(12, 0)).
+        with ck.use_backend("eager"):
+            x_qdata, bs_x = ck.quantize_nvfp4(x_s, in_sc, pad_16x=pad_x)
+    else:
+        x_qdata, bs_x = ck.quantize_nvfp4(x_s, in_sc, pad_16x=pad_x)
+    if x_s.is_cuda and not is_rocm:
         try:
             y_q = ck.scaled_mm_nvfp4(
                 x_qdata,

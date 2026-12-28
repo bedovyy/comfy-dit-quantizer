@@ -19,7 +19,9 @@ import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -806,6 +808,8 @@ class Handler(BaseHTTPRequestHandler):
                     env=bridge.subprocess_env(b),
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=300,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
@@ -984,6 +988,56 @@ class Handler(BaseHTTPRequestHandler):
             JOBS.unsubscribe(job, q)
 
 
+_TEXT_BROWSERS = frozenset({"lynx", "w3m", "links", "elinks", "www-browser"})
+
+
+def _browser_url(host: str, port: int) -> str:
+    """Return a browser-navigable URL for a server bound to *(host, port)*."""
+    h = (host or "").strip()
+    if h in ("", "0.0.0.0"):
+        return f"http://127.0.0.1:{port}"
+    if h in ("::", "[::]"):
+        return f"http://[::1]:{port}"
+    if ":" in h and not (h.startswith("[") and h.endswith("]")):
+        return f"http://[{h}]:{port}"
+    return f"http://{h}:{port}"
+
+
+def _has_gui_session() -> bool:
+    """Return True when launching a desktop web browser looks safe (not headless/SSH/CI)."""
+    if any(os.environ.get(k) for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CI")):
+        return False
+    if Path("/.dockerenv").exists():
+        return False
+    if sys.platform == "win32":
+        return os.environ.get("SESSIONNAME", "").strip().lower() != "services"
+    if sys.platform == "darwin":
+        return True
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    try:
+        browser = webbrowser.get()
+        bname = Path(str(getattr(browser, "name", "") or "")).name.lower()
+        if bname in _TEXT_BROWSERS:
+            return False
+    except webbrowser.Error:
+        return False
+    return True
+
+
+def _schedule_browser_open(host: str, port: int) -> bool:
+    """Open the WebUI URL in a daemon timer when a desktop GUI session is available."""
+    if not _has_gui_session():
+        sys.stderr.write("[webui] note: --auto-launch skipped (headless or SSH session detected)\n")
+        return False
+    url = _browser_url(host, port)
+    print(f"Opening browser at {url}")
+    timer = threading.Timer(0.15, webbrowser.open, args=(url,))
+    timer.daemon = True
+    timer.start()
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -992,6 +1046,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Local WebUI for the comfy-dit-quantizer CLI")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default localhost)")
     ap.add_argument("--port", type=int, default=8239)
+    ap.add_argument(
+        "--auto-launch",
+        action="store_true",
+        help="open the WebUI in the default browser on startup (skipped in headless/SSH sessions)",
+    )
     ap.add_argument(
         "--comfyui",
         type=Path,
@@ -1117,13 +1176,17 @@ def main(argv: list[str] | None = None) -> int:
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
+    addr = getattr(httpd, "server_address", None)
+    bound_port = addr[1] if isinstance(addr, tuple) and len(addr) >= 2 else args.port
     comfy_desc = f"{args.comfyui} ({comfy_src})" if args.comfyui else "none (RTN-only mode)"
     print(
-        f"comfy-dit-quantizer WebUI on http://{args.host}:{args.port} "
+        f"comfy-dit-quantizer WebUI on http://{args.host}:{bound_port} "
         f"(repo={args.repo_root}, user={args.user_dir}, comfyui={comfy_desc}, "
         f"save={args.save_dir}, hessians={args.hessians_dir}, "
         f"compare_cache={args.compare_cache_dir}, gpu={args.gpu})"
     )
+    if args.auto_launch:
+        _schedule_browser_open(args.host, bound_port)
     print("Ctrl-C to stop.")
     try:
         httpd.serve_forever()

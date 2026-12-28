@@ -263,17 +263,72 @@ def resolve_models_dir(
 # Environment & dynamic CLI schema discovery
 # ---------------------------------------------------------------------------
 def detect_gpu() -> str | None:
-    """Best-effort GPU name for the env banner; None if unavailable."""
+    """Best-effort GPU name for the env banner (NVIDIA or AMD ROCm); None if unavailable."""
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
         )
         if out.returncode == 0 and out.stdout.strip():
             names = [ln.strip() for ln in out.stdout.strip().splitlines() if ln.strip()]
-            return " | ".join(names) if names else None
+            if names:
+                return " | ".join(names)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        out = subprocess.run(
+            ["amd-smi", "static", "--asic", "--vram", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            data = json.loads(out.stdout)
+            entries = data.get("gpu_data") if isinstance(data, dict) else data
+            if isinstance(entries, list):
+                names: list[str] = []
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    asic = item.get("asic") or {}
+                    vram = item.get("vram") or {}
+                    size = vram.get("size") if isinstance(vram, dict) else None
+                    name = str(asic.get("market_name") or "").strip()
+                    if not name:
+                        continue
+                    if isinstance(size, dict) and size.get("value") not in (None, "N/A"):
+                        unit = str(size.get("unit") or "MB").strip()
+                        names.append(f"{name}, {size['value']} {unit}")
+                    else:
+                        names.append(name)
+                if names:
+                    return " | ".join(names)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    try:
+        out = subprocess.run(
+            ["rocm-smi", "--showproductname", "--csv"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            lines = [ln.strip() for ln in out.stdout.strip().splitlines() if ln.strip()]
+            names = []
+            for ln in lines[1:]:
+                parts = [p.strip() for p in ln.split(",") if p.strip()]
+                if len(parts) >= 2:
+                    names.append(parts[1])
+            if names:
+                return " | ".join(names)
     except (OSError, subprocess.SubprocessError):
         pass
     return None

@@ -44,7 +44,7 @@ def _is_fast_fp64_gpu(device: torch.device | str | None) -> bool:
     if device is None:
         return False
     dev = torch.device(device)
-    if dev.type != "cuda":
+    if dev.type != "cuda" or getattr(torch.version, "hip", None) is not None:
         return False
     try:
         major, minor = torch.cuda.get_device_capability(dev)

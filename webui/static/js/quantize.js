@@ -1201,6 +1201,8 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
   if (!state.cfgObj) state.cfgObj = { default: "keep", scale: "amax", algorithm: "rtn", rules: [{ match: [""], policy: "int8_tensorwise" }] };
   const raw = state.cfgObj;
   const defs = (state.schema && state.schema.calibration_defaults) || {};
+  const calCard = $("qCfgCalibCard");
+  const wasCalVisible = Boolean(calCard && !calCard.classList.contains("hidden"));
 
   raw.algorithm = $("cfgAlgorithm").value || "rtn";
   raw.scale = $("cfgScale").value || "amax";
@@ -1230,7 +1232,10 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
   }
 
   const s = effectiveQuantizeState();
-  if (s.needsCal) {
+  // Only read calibration inputs when the calibration card was already rendered;
+  // when switching from RTN to a calibrated algorithm, let renderConfigGui()
+  // populate defaults first instead of scraping uninitialized hidden DOM controls.
+  if (s.needsCal && wasCalVisible) {
     if (!raw.calibration || typeof raw.calibration !== "object") raw.calibration = {};
     const cal = raw.calibration;
 

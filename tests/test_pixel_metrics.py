@@ -20,6 +20,7 @@ from tools import contact_sheet as cs
 
 
 def test_pixel_engine_base_metrics_and_ref_cache_parity():
+    pytest.importorskip("torchmetrics")
     torch.manual_seed(0)
     a = torch.rand(1, 3, 256, 256)
     b1 = (a + 0.03 * torch.randn_like(a)).clamp(0, 1)
@@ -42,6 +43,7 @@ def test_pixel_engine_base_metrics_and_ref_cache_parity():
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda")
 def test_pixel_engine_perceptual_matches_torchmetrics_and_catches_local_patch():
+    pytest.importorskip("torchmetrics")
     from torchmetrics.image import (
         DeepImageStructureAndTextureSimilarity as Dists,
         LearnedPerceptualImagePatchSimilarity as Lpips,
@@ -147,7 +149,7 @@ def test_compare_latents_images_steps_auto_saves_final_only_with_pixels_final(tm
 
     def fake_build_metrics(keys, device):
         base = [k for k in keys if k not in pm.PERCEPTUAL_METRICS]
-        return base, cl.build_pixel_metrics(base, device)
+        return pm.build_engine_with_fallback(base, device)
 
     monkeypatch.setattr(cl, "ComfyEnv", _FakeEnv)
     monkeypatch.setattr(cl.inputs, "encode", lambda c, t: t)
@@ -193,15 +195,17 @@ def test_compare_images_gpu_engine_end_to_end(tmp_path):
     assert data["steps"] == [3]
     by_m = {r["model"]: r for r in data["pixel_summary"]}
     assert by_m["good"]["px_psnr"] > by_m["bad"]["px_psnr"]
-    assert by_m["good"]["px_ms_ssim"] > by_m["bad"]["px_ms_ssim"]
+    has_ms = "px_ms_ssim" in by_m["good"]
+    if has_ms:
+        assert by_m["good"]["px_ms_ssim"] > by_m["bad"]["px_ms_ssim"]
     # Pairwise head-to-head must be populated from pixel_rows even without latent final_rows
     assert len(data["pairwise"]) == 1
-    assert "px_ms_ssim" in data["pairwise"][0]["metrics"]
+    assert ("px_ms_ssim" if has_ms else "px_psnr") in data["pairwise"][0]["metrics"]
     # contact_sheet must also accept compare_images JSON directly
     sheet_png = tmp_path / "from_ci.png"
     assert cs.main([
         "--json", str(out_json), "--images", str(img_dir),
-        "--worst", "1", "--sort-by", "ms_ssim", "--diff", "--width", "64", "--out", str(sheet_png),
+        "--worst", "1", "--sort-by", "ms_ssim" if has_ms else "psnr", "--diff", "--width", "64", "--out", str(sheet_png),
     ]) == 0
     assert sheet_png.is_file()
 

@@ -828,9 +828,12 @@ def normalize_progress(raw: dict) -> dict[str, Any]:
 
 
 def subprocess_env(cfg: BridgeConfig | None = None) -> dict[str, str]:
-    """Environment for CLI subprocesses: unbuffered output + structured JSON progress."""
+    """Environment for CLI subprocesses: unbuffered UTF-8 output + JSON progress."""
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
+    env.setdefault("PYTHONUTF8", "1")
+    if getattr(sys.flags, "no_user_site", 0):
+        env.setdefault("PYTHONNOUSERSITE", "1")
     env["DITQUANT_PROGRESS_JSON"] = "1"
     if cfg is not None:
         env["DITQUANT_USER_DIR"] = str(effective_user_dir(cfg))

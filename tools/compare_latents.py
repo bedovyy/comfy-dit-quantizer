@@ -555,6 +555,7 @@ def compute_pairwise(
         ("px_lpips_patch", False, px_by),
         ("px_dists", False, px_by),
         ("px_ms_ssim", True, px_by),
+        ("px_psnr", True, px_by),
     ]
     out = []
     for name in names[2:]:
@@ -610,6 +611,9 @@ def print_pairwise(pairwise: list[dict]) -> None:
         if "px_ms_ssim" in m:
             s = m["px_ms_ssim"]
             parts.append(f"ms_ssim {s['wins']}/{s['n']} ({s['mean_delta']:+.4f})")
+        if "px_psnr" in m:
+            s = m["px_psnr"]
+            parts.append(f"psnr {s['wins']}/{s['n']} ({s['mean_delta']:+.2f} dB)")
         if parts:
             print(f"  {item['model']:<22} " + " | ".join(parts))
 

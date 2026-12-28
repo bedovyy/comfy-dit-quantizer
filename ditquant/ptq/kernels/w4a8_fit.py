@@ -82,7 +82,7 @@ if HAS_TRITON:
             g_scale = tl.maximum(amax / lmax_f, 1e-8)
             for _ in tl.static_range(2):
                 q = tl.minimum(
-                    tl.maximum(tl.extra.cuda.libdevice.rint(tl.div_rn(w_tile, g_scale[:, None])), -lmax_f),
+                    tl.maximum(tl.extra.libdevice.rint(tl.div_rn(w_tile, g_scale[:, None])), -lmax_f),
                     lmax_f,
                 )
                 num = tl.sum(d_vec[None, :] * w_tile * q, axis=1)
@@ -122,7 +122,7 @@ if HAS_TRITON:
             c_bits = tl.minimum(tl.maximum(raw_i + delta, 0), 126)
             c_val = tl.load(fp8_tbl_ptr + c_bits)
             lv = tl.minimum(
-                tl.maximum(tl.extra.cuda.libdevice.rint(cb[None, :] * c_val[:, None]), -127.0),
+                tl.maximum(tl.extra.libdevice.rint(cb[None, :] * c_val[:, None]), -127.0),
                 127.0,
             )
             err = tl.zeros([BLOCK_N], dtype=tl.float32)

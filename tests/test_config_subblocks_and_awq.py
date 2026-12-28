@@ -294,17 +294,27 @@ def test_awq_search_and_quantize_with_pre_quant_scale_improves_outlier_layer(tmp
     assert torch.equal(H, H_orig)  # H_preloaded must never be mutated in-place!
 
     # Effective weight reconstruction error in output space should improve under W4A4
+    import contextlib
+
     import comfy_kitchen as ck
 
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    nv_ctx = (
+        (lambda: ck.use_backend("eager"))
+        if (is_rocm and hasattr(ck, "use_backend"))
+        else contextlib.nullcontext
+    )
     y_ref = F.linear(x, w).float()
     # Baseline W4A4
     s_in0 = (stats.act_amax_ch.max() / 2688.0).to(device).reshape(1)
-    xq0, bsx0 = ck.quantize_nvfp4(x, s_in0)
+    with nv_ctx():
+        xq0, bsx0 = ck.quantize_nvfp4(x, s_in0)
     y0 = F.linear(ck.dequantize_nvfp4(xq0, s_in0, bsx0, torch.bfloat16), qt_base.dequantize()).float()
     # AWQ W4A4
     xs = (x * pqs[None, :]).contiguous()
     s_in1 = ((stats.act_amax_ch.to(device) * pqs.float()).amax() / 2688.0).reshape(1)
-    xq1, bsx1 = ck.quantize_nvfp4(xs, s_in1)
+    with nv_ctx():
+        xq1, bsx1 = ck.quantize_nvfp4(xs, s_in1)
     y1 = F.linear(ck.dequantize_nvfp4(xq1, s_in1, bsx1, torch.bfloat16), qt_awq.dequantize()).float()
     mse0 = float((y0 - y_ref).pow(2).mean().item())
     mse1 = float((y1 - y_ref).pow(2).mean().item())

@@ -319,4 +319,30 @@ def test_quantize_preserves_custom_source_metadata_including_large_vocab(tmp_pat
     assert "--no-metadata" in build_flag_args({"no_metadata": True})
 
 
+def test_data_free_rtn_skips_sequential_mode(tmp_path, write_checkpoint, monkeypatch):
+    """A pure RTN config with leftover calibration.mode=sequential runs RTN without entering sequential/ComfyUI."""
+    from ditquant import pipeline as pipemod
+
+    src = write_checkpoint(_tensors())
+    dst = tmp_path / "rtn_seq_leftover.safetensors"
+    cfg = parse(
+        {
+            "algorithm": "rtn",
+            "calibration": {"mode": "sequential"},
+            "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+        },
+        "t",
+    )
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("_run_sequential must not be called for data-free RTN")
+
+    monkeypatch.setattr(pipemod, "_run_sequential", _boom)
+    rc = run(cfg, [str(src)], str(dst), quiet=True)
+    assert rc == 0
+    with Source(dst) as s:
+        assert "blocks.0.mlp.layer1" in s.conf
+
+
+
 

@@ -17,9 +17,9 @@ Features:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +32,7 @@ SORT_SPECS = {
     "patch_lpips": ("pixel", "px_lpips_patch", True),
     "dists": ("pixel", "px_dists", True),
     "ms_ssim": ("pixel", "px_ms_ssim", False),
+    "psnr": ("pixel", "px_psnr", False),
     "snr": ("latent", "snr_db", False),
 }
 
@@ -93,6 +94,12 @@ def select_worst_samples(
     if sort_by == "auto":
         if any("px_lpips" in r for r in px_map.values()):
             sort_by = "lpips"
+        elif any("snr_db" in r for r in lat_map.values()):
+            sort_by = "snr"
+        elif any("px_ms_ssim" in r for r in px_map.values()):
+            sort_by = "ms_ssim"
+        elif any("px_psnr" in r for r in px_map.values()):
+            sort_by = "psnr"
         else:
             sort_by = "snr"
     source, key, higher_is_worse = SORT_SPECS[sort_by]
@@ -169,9 +176,9 @@ def main(argv=None) -> int:
     )
     p.add_argument(
         "--sort-by",
-        choices=("auto", "lpips", "patch_lpips", "dists", "ms_ssim", "snr"),
+        choices=("auto", "lpips", "patch_lpips", "dists", "ms_ssim", "psnr", "snr"),
         default="auto",
-        help="metric used to rank samples when --worst is set (default: auto -> lpips else snr)",
+        help="metric used to rank samples when --worst is set (default: auto -> lpips else snr/psnr)",
     )
     p.add_argument(
         "--diff",
