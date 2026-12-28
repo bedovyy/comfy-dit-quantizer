@@ -16,8 +16,33 @@ import {
 } from "./ab_viewer.js";
 
 // ---------------------------------------------------------------------------
-// Saved Runs List + Delete
+// Saved Runs List + Sort + Delete
 // ---------------------------------------------------------------------------
+const RUN_SORT_KEY = "dq_runs_sort";
+const RUN_SORT_MODES = new Set(["newest", "oldest", "name_asc", "name_desc"]);
+
+function runTimestamp(r) {
+  if (r && r.created) {
+    const t = Date.parse(r.created);
+    if (Number.isFinite(t)) return t;
+  }
+  return (Number(r && r.mtime) || 0) * 1000;
+}
+
+function sortedRuns(runs) {
+  const mode = ($("runSort") && $("runSort").value) || "newest";
+  const cmpName = (a, b) =>
+    (a.display_title || a.name).localeCompare(b.display_title || b.name, undefined, {
+      numeric: true, sensitivity: "base",
+    }) || a.name.localeCompare(b.name);
+  return [...runs].sort((a, b) => {
+    if (mode === "oldest") return (runTimestamp(a) - runTimestamp(b)) || a.name.localeCompare(b.name);
+    if (mode === "name_asc") return cmpName(a, b);
+    if (mode === "name_desc") return cmpName(b, a);
+    return (runTimestamp(b) - runTimestamp(a)) || b.name.localeCompare(a.name);
+  });
+}
+
 function updateBatchDeleteBtn() {
   const n = state.checkedRuns.size;
   const btn = $("deleteSelectedRunsBtn");
@@ -65,8 +90,9 @@ async function handleDeleteRuns(names) {
     if (deletedActive) {
       state.selectedRun = null;
       state.selectedResult = null;
-      if (state.runs.length) {
-        await selectCompareRun(state.runs[0].name);
+      const ordered = sortedRuns(state.runs);
+      if (ordered.length) {
+        await selectCompareRun(ordered[0].name);
       } else {
         $("resultsContent").classList.add("hidden");
         $("resultsEmpty").classList.remove("hidden");
@@ -82,7 +108,7 @@ async function handleDeleteRuns(names) {
 
 function renderRunsList() {
   const q = ($("runFilter").value || "").trim().toLowerCase();
-  const list = q
+  const filtered = q
     ? state.runs.filter((r) => {
         const hay = [
           r.name, r.display_title, r.ref_label,
@@ -91,6 +117,7 @@ function renderRunsList() {
         return hay.includes(q);
       })
     : state.runs;
+  const list = sortedRuns(filtered);
   const box = $("runsList");
   if (!list.length) {
     box.innerHTML = `<div class="muted">${state.runs.length ? "No runs match filter." : "No comparison runs yet."}</div>`;
@@ -556,6 +583,14 @@ function renderResultsDashboard(name, res) {
 // Event Wiring
 // ---------------------------------------------------------------------------
 export function initResults() {
+  try {
+    const saved = localStorage.getItem(RUN_SORT_KEY);
+    if (saved && RUN_SORT_MODES.has(saved)) $("runSort").value = saved;
+  } catch (_) {}
+  $("runSort").addEventListener("change", () => {
+    try { localStorage.setItem(RUN_SORT_KEY, $("runSort").value); } catch (_) {}
+    renderRunsList();
+  });
   $("refreshRuns").addEventListener("click", () => loadCompareRuns({ clearCache: true }));
   $("deleteSelectedRunsBtn").addEventListener("click", () => handleDeleteRuns([...state.checkedRuns]));
   $("runFilter").addEventListener("input", renderRunsList);

@@ -677,3 +677,20 @@ def test_inspect_and_compare_extract_ditquant_input_scale_mult(tmp_path):
     q_row = next(L for L in cmp_res["layers"] if L["name"] == "blocks.0.attn.q")
     assert q_row["diff"] is True
 
+
+def test_inspect_model_extracts_ditquant_config_metadata(tmp_path):
+    """Embedded __metadata__.ditquant_config YAML is surfaced in the model summary."""
+    yaml_text = "scale: mse\nalgorithm: ldlq\nrules:\n- match: ['']\n  policy: int8_tensorwise\n"
+    m = _write(
+        tmp_path / "with_cfg.safetensors",
+        {"blocks.0.w.weight": ("BF16", [4, 8], b"\x00" * 64)},
+        metadata={
+            "ditquant": json.dumps({"version": "1.0.0", "settings": {"algorithm": "ldlq", "scale": "mse"}}),
+            "ditquant_config": yaml_text,
+        },
+    )
+    summary, _ = insp.inspect_model(m)
+    assert summary["ditquant_config"] == yaml_text
+    assert summary["ditquant_meta"]["settings"]["algorithm"] == "ldlq"
+
+

@@ -5,6 +5,9 @@
 import { api } from "../api.js";
 import { $, esc, fillSelectOptions, fix, isNil, state, stepOf } from "./state.js";
 import { isAnyModalOpen } from "./modals.js";
+import { fill5xDiffRgba, initABExport } from "./ab_export.js";
+
+let abExport = null;
 
 // ---------------------------------------------------------------------------
 // 2-Stage Visual Compare (Overview Grid <-> Deep A/B Zoom/Pan Viewer)
@@ -18,6 +21,9 @@ export function showResultsStage(stage) {
   const inCompare = state.ab.view === "compare";
   if (!inCompare && state.ab.fullscreen) {
     exitABFullscreen();
+  }
+  if (!inCompare && abExport && abExport.isOpen()) {
+    abExport.close();
   }
   $("resOverview").classList.toggle("hidden", inCompare);
   $("abSection").classList.toggle("hidden", !inCompare);
@@ -399,10 +405,15 @@ function renderABHudAndCard(res, mA, mB, sample, step) {
     const fmtSide = (tag, info) => {
       if (!info) return `<span><strong>${tag}</strong> –</span>`;
       const bits = [`<strong>${tag}</strong>`];
-      if (info.lat && !isNil(info.lat.snr_db)) bits.push(`SNR ${fix(info.lat.snr_db, 1)}`);
-      if (info.px && !isNil(info.px.px_lpips)) bits.push(`LP ${fix(info.px.px_lpips, 3)}`);
-      if (info.px && !isNil(info.px.px_lpips_patch)) bits.push(`P ${fix(info.px.px_lpips_patch, 2)}`);
-      if (info.px && !isNil(info.px.px_dists)) bits.push(`DI ${fix(info.px.px_dists, 3)}`);
+      if (info.px) {
+        if (!isNil(info.px.px_psnr)) bits.push(`PSNR ${fix(info.px.px_psnr, 1)}`);
+        if (!isNil(info.px.px_ms_ssim)) bits.push(`MS ${fix(info.px.px_ms_ssim, 3)}`);
+        if (!isNil(info.px.px_lpips)) bits.push(`LP ${fix(info.px.px_lpips, 3)}`);
+        if (!isNil(info.px.px_dists)) bits.push(`DI ${fix(info.px.px_dists, 3)}`);
+      }
+      if (bits.length === 1 && info.lat && !isNil(info.lat.snr_db)) {
+        bits.push(`SNR ${fix(info.lat.snr_db, 1)}`);
+      }
       return `<span>${bits.join(" · ")}</span>`;
     };
     hudParts.push(fmtSide("A", infoA));
@@ -410,19 +421,23 @@ function renderABHudAndCard(res, mA, mB, sample, step) {
     hudParts.push(fmtSide("B", infoB));
   } else if (primary) {
     hudParts.push(`<span><strong>${esc(primaryName)}</strong> vs ${esc(ref)}</span>`);
-    if (primary.lat && !isNil(primary.lat.snr_db)) {
-      const snr = primary.lat.snr_db;
-      const c = snr >= 15 ? "h-ok" : (snr < 9 ? "h-err" : "");
-      hudParts.push(`<span class="${c}">SNR ${fix(snr, 2)} dB</span>`);
-    }
     if (primary.px) {
-      if (!isNil(primary.px.px_lpips)) hudParts.push(`<span>LP ${fix(primary.px.px_lpips, 4)}</span>`);
+      if (!isNil(primary.px.px_psnr)) {
+        const psnr = primary.px.px_psnr;
+        const c = psnr >= 25 ? "h-ok" : (psnr < 18 ? "h-err" : "");
+        hudParts.push(`<span class="${c}">PSNR ${fix(psnr, 1)}</span>`);
+      }
+      if (!isNil(primary.px.px_ms_ssim)) hudParts.push(`<span>MS ${fix(primary.px.px_ms_ssim, 3)}</span>`);
+      if (!isNil(primary.px.px_lpips)) hudParts.push(`<span>LP ${fix(primary.px.px_lpips, 3)}</span>`);
       if (!isNil(primary.px.px_lpips_patch)) {
         const pv = primary.px.px_lpips_patch;
         hudParts.push(`<span class="${pv >= 0.45 ? "h-warn" : ""}">Patch ${fix(pv, 3)}</span>`);
       }
-      if (!isNil(primary.px.px_dists)) hudParts.push(`<span>DISTS ${fix(primary.px.px_dists, 4)}</span>`);
-      if (!isNil(primary.px.px_ms_ssim)) hudParts.push(`<span>MS ${fix(primary.px.px_ms_ssim, 4)}</span>`);
+      if (!isNil(primary.px.px_dists)) hudParts.push(`<span>DISTS ${fix(primary.px.px_dists, 3)}</span>`);
+    } else if (primary.lat && !isNil(primary.lat.snr_db)) {
+      const snr = primary.lat.snr_db;
+      const c = snr >= 15 ? "h-ok" : (snr < 9 ? "h-err" : "");
+      hudParts.push(`<span class="${c}">SNR ${fix(snr, 2)} dB</span>`);
     }
   } else {
     hudParts.push(`<span>Reference (${esc(ref)})</span>`);
@@ -522,16 +537,7 @@ function render5xDiffCanvas(imgA, imgB) {
   ctx.drawImage(imgB, 0, 0, w, h);
   const dB = ctx.getImageData(0, 0, w, h).data;
   const out = ctx.createImageData(w, h);
-  const dst = out.data;
-  const gain = 5.0;
-  for (let i = 0; i < dA.length; i += 4) {
-    const e = ((Math.abs(dA[i] - dB[i]) + Math.abs(dA[i + 1] - dB[i + 1]) + Math.abs(dA[i + 2] - dB[i + 2])) / 3.0) * gain;
-    const mag = Math.min(1.0, e / 255.0);
-    dst[i] = Math.round(Math.min(1.0, mag * 2.5) * 255);
-    dst[i + 1] = Math.round(Math.max(0.0, Math.min(1.0, (mag - 0.35) * 2.2)) * 255);
-    dst[i + 2] = Math.round(Math.max(0.0, Math.min(1.0, (mag - 0.72) * 3.5)) * 255);
-    dst[i + 3] = 255;
-  }
+  fill5xDiffRgba(dA, dB, out.data);
   ctx.putImageData(out, 0, 0);
 }
 
@@ -584,6 +590,7 @@ function renderABStage() {
   $("abTagB").classList.toggle("hidden", mode === "diff");
 
   renderABHudAndCard(res, mA, mB, sample, step);
+  if (abExport) abExport.refreshUI();
   if (getABNaturalDims().w > 0) {
     applyABTransform();
   }
@@ -606,6 +613,7 @@ function renderABStage() {
       if (state.ab.mode === "diff" && imgA.naturalWidth && imgB.naturalWidth) {
         render5xDiffCanvas(imgA, imgB);
       }
+      if (abExport) abExport.refreshUI();
     });
   });
 }
@@ -703,6 +711,11 @@ export function initABViewer() {
 
   document.addEventListener("keydown", (e) => {
     if (state.view !== "results" || state.ab.view !== "compare") return;
+    if (e.key === "Escape" && abExport && abExport.isOpen()) {
+      e.preventDefault();
+      abExport.close();
+      return;
+    }
     if (e.key === "Escape" && state.ab.fullscreen && !isAnyModalOpen()) {
       e.preventDefault();
       exitABFullscreen();
@@ -789,4 +802,5 @@ export function initABViewer() {
   });
   $("abZoomFit").addEventListener("click", setABFitMode);
   $("abFullscreenBtn").addEventListener("click", toggleABFullscreen);
+  abExport = initABExport({ findImageFile, lookupMetrics, preloadImage, getABNaturalDims });
 }

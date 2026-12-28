@@ -2814,6 +2814,61 @@ def test_compare_attention_argv_and_cache_timing(tmp_path):
     assert est_ck is not None and est_ck["cache_hits"] == 0
 
 
+def test_list_compare_runs_sorts_newest_first_and_exposes_mtime(tmp_path):
+    """Saved runs sort by created timestamp (falling back to mtime), newest first."""
+    import os
+
+    from webui import bridge as br
+
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+    # Custom-named run created newer than timestamped run must still sort first.
+    (res_dir / "20261227-100000-old.json").write_text(
+        json.dumps({"created": "2026-12-27T10:00:00", "reference": "orig", "models": ["orig"], "samples": []}),
+        encoding="utf-8",
+    )
+    (res_dir / "anima-custom-newest.json").write_text(
+        json.dumps({"created": "2026-12-29T00:30:00", "reference": "orig", "models": ["orig"], "samples": []}),
+        encoding="utf-8",
+    )
+    no_ts = res_dir / "legacy-no-created.json"
+    no_ts.write_text(json.dumps({"reference": "orig", "models": ["orig"], "samples": []}), encoding="utf-8")
+    os.utime(no_ts, (1700000000, 1700000000))
+
+    cfg_b = br.BridgeConfig(repo_root=REPO, models_dir=tmp_path, results_dir=res_dir)
+    runs = br.list_compare_runs(cfg_b)
+    assert [r["name"] for r in runs] == [
+        "anima-custom-newest",
+        "20261227-100000-old",
+        "legacy-no-created",
+    ]
+    assert all(isinstance(r["mtime"], float) and r["mtime"] > 0 for r in runs)
+
+
+def test_compare_preview_resolves_random_sample_selection_matching_cli(tmp_path):
+    """WebUI random sample selection preview matches compare_latents.select_samples bit-for-bit."""
+    from tools.compare_latents import select_samples
+    from webui import bridge as br
+
+    samples = [{"name": f"s{i:02d}", "prompt": f"prompt {i}", "seed": 100 + i} for i in range(20)]
+    spec_path = tmp_path / "user" / "samples" / "mix.json"
+    spec_path.parent.mkdir(parents=True)
+    spec_path.write_text(json.dumps({"samples": samples}), encoding="utf-8")
+
+    cfg_b = br.BridgeConfig(
+        repo_root=REPO, models_dir=tmp_path, results_dir=tmp_path / "results", user_dir=tmp_path / "user"
+    )
+    for seed_val, expected_seed in ((None, 0), (0, 0), (42, 42)):
+        payload = {"input": "user/samples/mix.json", "max_samples": 6, "sample_order": "random"}
+        if seed_val is not None:
+            payload["seed"] = seed_val
+        _, chosen = br.resolve_compare_selected_samples(cfg_b, payload)
+        cli_chosen = select_samples(samples, max_samples=6, order="random", seed=expected_seed)
+        assert [n for n, _ in chosen] == [s["name"] for s in cli_chosen]
+
+
+
+
 
 
 

@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,16 @@ def _short_cand_label(cand_name: str, ref_stem: str) -> str:
     return cand_name
 
 
+def _run_sort_ts(created: Any, mtime: float) -> float:
+    """Resolve a comparable epoch timestamp from `created` ISO string, else file `mtime`."""
+    if isinstance(created, str) and created.strip():
+        try:
+            return datetime.fromisoformat(created.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return mtime
+
+
 def list_compare_runs(cfg: BridgeConfig) -> list[dict[str, Any]]:
     base = cfg.results_dir
     if not base.is_dir():
@@ -67,6 +78,7 @@ def list_compare_runs(cfg: BridgeConfig) -> list[dict[str, Any]]:
     runs: list[dict[str, Any]] = []
     for run_name, f in entries:
         try:
+            mtime = f.stat().st_mtime
             obj = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
@@ -99,6 +111,7 @@ def list_compare_runs(cfg: BridgeConfig) -> list[dict[str, Any]]:
             "ref_label": ref_stem,
             "cand_labels": cand_labels,
             "created": obj.get("created"),
+            "mtime": mtime,
             "reference": obj.get("reference"),
             "models": models,
             "sample_count": len(obj.get("samples") or []),
@@ -108,6 +121,7 @@ def list_compare_runs(cfg: BridgeConfig) -> list[dict[str, Any]]:
             "image_count": img_count,
             "sampling_sec_per_img": obj.get("sampling_sec_per_img") or {},
         })
+    runs.sort(key=lambda r: (_run_sort_ts(r.get("created"), r.get("mtime") or 0.0), r["name"]), reverse=True)
     return runs
 
 

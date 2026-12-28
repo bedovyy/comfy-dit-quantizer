@@ -948,7 +948,15 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
               <button class="xs" id="refreshRuns" type="button">Refresh</button>
             </div>
           </div>
-          <input id="runFilter" class="filter-input" placeholder="filter runs…" spellcheck="false">
+          <div class="run-controls">
+            <input id="runFilter" class="filter-input" placeholder="filter runs…" spellcheck="false">
+            <select id="runSort" title="Sort saved runs">
+              <option value="newest" selected>Newest</option>
+              <option value="oldest">Oldest</option>
+              <option value="name_asc">Name A–Z</option>
+              <option value="name_desc">Name Z–A</option>
+            </select>
+          </div>
           <div id="runsList" class="fill-scroll"></div>
         </section>
       </div>
@@ -1017,6 +1025,23 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
                   </div>
                   <div class="tool-group" role="group" aria-label="Overlay">
                     <label class="inline-chk"><input type="checkbox" id="abHudToggle" checked> Overlay</label>
+                  </div>
+                  <div class="tool-group ab-export-wrap" role="group" aria-label="Export">
+                    <button class="xs" id="abExportBtn" type="button" title="Export comparison PNG">⬇ Export</button>
+                    <button class="xs ab-export-caret" id="abExportMenuBtn" type="button" aria-haspopup="true" aria-expanded="false" title="Export options">▾</button>
+                    <div class="ab-export-pop hidden" id="abExportPop" role="dialog" aria-label="Export image options">
+                      <div class="ab-exp-lbl">Models</div>
+                      <div class="seg-toggle ab-exp-seg" role="radiogroup" aria-label="Export models">
+                        <button class="xs active-toggle" id="abExpScopeAB" type="button" role="radio" aria-checked="true">A/B only</button>
+                        <button class="xs" id="abExpScopeAll" type="button" role="radio" aria-checked="false">All models</button>
+                      </div>
+                      <label class="inline-chk"><input type="checkbox" id="abExpDiff"> Include 5× diff vs ref</label>
+                      <label class="inline-chk"><input type="checkbox" id="abExpMetrics" checked> Show metrics</label>
+                      <div class="ab-exp-foot">
+                        <span class="hint" id="abExpSizeHint">–</span>
+                        <button class="xs primary" id="abExpDownloadBtn" type="button">Download PNG</button>
+                      </div>
+                    </div>
                   </div>
                   <div class="tool-group" role="group" aria-label="Fullscreen">
                     <button class="xs" id="abFullscreenBtn" type="button" title="Fullscreen A/B viewer (F)">⛶ Fullscreen</button>

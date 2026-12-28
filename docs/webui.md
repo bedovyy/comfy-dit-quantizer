@@ -52,7 +52,7 @@ Run `python main.py webui --help` for additional folder-name overrides (`--model
 The **Model Compare** view works without `--comfyui` and without a GPU: Phase 1 reads only safetensors or GGUF v2/v3 headers, so inspecting and diffing checkpoints is instant.
 
 1. **Models to Inspect**: Pick an optional **Reference** model (BF16 / FP16 / FP32) and click candidate checkpoints to add/remove them (1..N). Results refresh automatically as the selection changes; `--all-tensors` also lists non-weight tensors.
-2. **Summary strip**: One card per model with file size, a stacked format-distribution bar (colored like the Layer Tree policies), per-format layer counts, kept / quantized counts, static vs. dynamic activation badges, anomaly count, and the `ditquant` provenance pill when present.
+2. **Summary strip**: One card per model with file size, a stacked format-distribution bar (colored like the Layer Tree policies), per-format layer counts, kept / quantized counts, static vs. dynamic activation badges, anomaly count, and a collapsible **Metadata** drawer showing embedded `ditquant_config` YAML (with **Copy YAML** and **Load in Quantize →**) and `ditquant` provenance JSON when present.
 3. **Layer comparison tree**: Prefix-grouped collapsible tree with one aligned column per model showing a color-coded format pill (`nvfp4 · blk16 · dyn`, `fp8_e4m3 · tensor · static`, `keep · bf16`, …), granularity/activation shorthand, and anomaly dots. Toolbar: **+ / −** expand & collapse all, filter (layer name or format), **2D linear only**, **diff only**, **anomalies only**, and a sort dropdown (tree order; worst-SQNR / Rel L2 / H-NMSE unlock after Phase 2).
 4. **Layer detail drawer**: Click any leaf row to see, per model: format + source, dtype/shape, granularity/group, activation scaling, flags, anomalies, every sidecar scale tensor with its stats, the full `comfy_quant` JSON, and Phase 2 metrics when available.
 5. **Deep Weight Analysis (Phase 2)**: Requires a reference + at least one candidate. Optionally pick a Hessian bundle from the calibration cache, then **Run Weight Analysis** (`compare-weights`). Live progress and a collapsible log drawer stream over SSE; on completion the per-layer SQNR / Rel L2 / Max Abs / Cosine (+ Hessian NMSE) metrics are merged into the same tree as inline badges (green ≥ 35 dB, amber ≥ 25 dB, red below), the summary cards gain mean/min SQNR and mean Rel L2 / H-NMSE, and the error-based sorts unlock. The sidebar `RUN` badge tracks the job and survives a page reload. Results are cached as JSON under `<work-dir>/inspect_cache/`.
@@ -71,13 +71,14 @@ The **Model Patch** tab works without `--comfyui` and without a GPU, wrapping `m
 
 The **Results & Visual** tab has two stages:
 
-1. **Overview**: Lists saved runs on the left (filterable, single or batch delete with **Keep Cache** / **Delete Unused** option) and displays summary tables, paired win-rates, steady-state speed (`s/img`, `it/s`), a **Copy Markdown** export button, and a **Sample Previews** grid.
+1. **Overview**: Lists saved runs on the left (filterable, sortable by **Newest** / **Oldest** / **Name A–Z** / **Name Z–A** with **Newest** default, single or batch delete with **Keep Cache** / **Delete Unused** option) and displays summary tables, paired win-rates, steady-state speed (`s/img`, `it/s`), a **Copy Markdown** export button, and a **Sample Previews** grid.
 2. **Visual A/B**: Click any preview card or table row to compare models pixel-by-pixel:
    - **Split A/B**: Drag the vertical divider (or use the slider) to wipe between A and B.
    - **Side-by-Side**: Two independent clipped panes sharing identical zoom and pan — at 200% centered, both panes show the exact same region, and dragging or `Ctrl+Wheel` zooming on either pane moves both in lockstep.
    - **5× Diff**: Amplified `5× |A − B|` residual heatmap.
    - **Zoom**: Sticky **Fit** mode, plus discrete `25%–200%` stops (`−` / `+` / click badge for `100%` 1:1 natural pixels).
-   - **Fullscreen**: Click **⛶ Fullscreen** (or press `F`) to hide sidebars and metric cards while keeping sample selection, model A/B switching & swap, view mode, zoom controls, overlay toggle, and the full-screen viewport.
+   - **Export PNG**: Click **⬇ Export** to download a horizontal white-header composite PNG of the current sample, or click **▾** to toggle **A/B only** vs. **All models**, **Include 5× diff vs ref** (bottom row with reference legend), and **Show metrics** (enabled by default).
+   - **Fullscreen**: Click **⛶ Fullscreen** (or press `F`) to hide sidebars and metric cards while keeping sample selection, model A/B switching & swap, view mode, zoom controls, overlay toggle, export, and the full-screen viewport.
 
 ### Keyboard Shortcuts (Visual A/B)
 

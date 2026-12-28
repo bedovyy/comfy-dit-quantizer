@@ -168,6 +168,32 @@ export async function loadPromptPreset(name) {
 // ---------------------------------------------------------------------------
 // Unified Quantize Config Editor (GUI <-> Raw YAML/JSON)
 // ---------------------------------------------------------------------------
+export async function openConfigInQuantize(yamlText, modelName = "") {
+  if (!yamlText || !String(yamlText).trim()) return;
+  if (state.cfgDirty && !window.confirm("Replace current unsaved config in Quantize Editor?")) return;
+  const rawStem = String(modelName || "imported")
+    .split(/[\\/]/).pop()
+    .replace(/\.(safetensors|gguf|ckpt|pt|pth|bin)$/i, "")
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "") || "imported";
+  const existing = new Set(state.configs || []);
+  let draftName = `user/${rawStem}.yaml`;
+  for (let n = 2; existing.has(draftName); n++) {
+    draftName = `user/${rawStem}-${n}.yaml`;
+  }
+  hooks.showView("quantize");
+  hooks.showQuantizeRightTab("editor");
+  renderConfigSelect({ selectName: draftName });
+  const text = String(yamlText).endsWith("\n") ? String(yamlText) : String(yamlText) + "\n";
+  $("configText").value = text;
+  state.cfgDirty = true;
+  $("cfgDirtyHint").textContent = "• unsaved (from metadata)";
+  await inspectConfigText(draftName, text, { syncGui: true });
+  renderPromptPresetSelect();
+  await loadPromptPreset(resolveSelectedPromptName());
+  updateQuantizeUI();
+}
+
 export async function loadConfig(name) {
   if (!name) return;
   try {
@@ -445,20 +471,28 @@ export function showConfigEditorMode(mode) {
 function updateConfigActionButtons() {
   const cur = $("config").value || "";
   const isUser = isUserAsset(cur);
+  const isSaved = (state.configs || []).includes(cur);
+  const isSavedUser = isUser && isSaved;
   const saveBtn = $("saveCfg");
   if (saveBtn) {
-    saveBtn.textContent = isUser ? "Save" : "Save to user/";
-    saveBtn.title = isUser
+    saveBtn.textContent = isSavedUser ? "Save" : "Save to user/";
+    saveBtn.title = isSavedUser
       ? "Save changes to this user config"
-      : "Copy-on-write: saves a copy under user/configs/ without modifying the built-in preset";
+      : (isUser
+        ? `Save imported config to user/configs/${stripUserPrefix(cur)}`
+        : "Copy-on-write: saves a copy under user/configs/ without modifying the built-in preset");
+  }
+  if ($("reloadCfg")) {
+    $("reloadCfg").disabled = !isSaved;
+    $("reloadCfg").title = isSaved ? "Reload config from disk" : "Not yet saved on disk";
   }
   if ($("renameCfg")) {
-    $("renameCfg").disabled = !isUser;
-    $("renameCfg").title = isUser ? "Rename this user config" : "Built-in presets are read-only";
+    $("renameCfg").disabled = !isSavedUser;
+    $("renameCfg").title = isSavedUser ? "Rename this user config" : "Save to user/ first (built-in presets are read-only)";
   }
   if ($("deleteCfg")) {
-    $("deleteCfg").disabled = !isUser;
-    $("deleteCfg").title = isUser ? "Delete this user config" : "Built-in presets are read-only";
+    $("deleteCfg").disabled = !isSavedUser;
+    $("deleteCfg").title = isSavedUser ? "Delete this user config" : "Built-in presets are read-only";
   }
 }
 

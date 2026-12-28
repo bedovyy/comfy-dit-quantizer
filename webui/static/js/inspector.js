@@ -8,7 +8,8 @@
  * onto the same rows / summary cards when present.
  */
 import { api } from "../api.js";
-import { $, esc, fillModelSelect, fmtBytes, fmtCompactNum, hooks, state } from "./state.js";
+import { $, copyTextToClipboard, esc, fillModelSelect, fmtBytes, fmtCompactNum, hooks, state } from "./state.js";
+import { openMarkdownFallbackModal } from "./modals.js";
 import {
   buildNodeTintStyle, buildPrefixTree, expandPathAncestors, findFirstLeafInTree,
   naturalCompare, policyColor,
@@ -462,6 +463,29 @@ function _summaryCard(m, idx, res) {
     ? `<button class="xs" type="button" data-ins-patch="${esc(m.path)}" title="Open in Model Patch (zero-requant edits)">Model Patch →</button>`
     : "";
 
+  let metaDrawer = "";
+  const dqCfg = typeof m.ditquant_config === "string" && m.ditquant_config.trim() ? m.ditquant_config.trim() : "";
+  if (dqCfg || prov) {
+    const provJson = prov ? JSON.stringify(prov, null, 2) : "";
+    const sumLabel = dqCfg ? "Metadata · ditquant_config (YAML)" : "Metadata · ditquant provenance (JSON)";
+    let body = "";
+    if (dqCfg) {
+      body += `<div class="ins-meta-actions">` +
+        `<button class="xs" type="button" data-ins-copy-cfg="${idx}" title="Copy embedded ditquant_config YAML">Copy YAML</button>` +
+        `<button class="xs primary" type="button" data-ins-load-cfg="${idx}" title="Load into Quantize Editor as an unsaved draft">Load in Quantize →</button>` +
+        `</div><pre class="ins-meta-pre">${esc(dqCfg)}</pre>`;
+      if (provJson) {
+        body += `<details class="drawer mt-sm"><summary>Provenance JSON (ditquant)</summary><div class="drawer-body">` +
+          `<div class="ins-meta-actions"><button class="xs" type="button" data-ins-copy-meta="${idx}">Copy JSON</button></div>` +
+          `<pre class="ins-meta-pre">${esc(provJson)}</pre></div></details>`;
+      }
+    } else {
+      body += `<div class="ins-meta-actions"><button class="xs" type="button" data-ins-copy-meta="${idx}">Copy JSON</button></div>` +
+        `<pre class="ins-meta-pre">${esc(provJson)}</pre>`;
+    }
+    metaDrawer = `<details class="drawer ins-meta-drawer"><summary>${sumLabel}</summary><div class="drawer-body">${body}</div></details>`;
+  }
+
   return `<div class="ins-model-card${m.is_ref ? " ref" : ""}">
     <div class="ins-model-head">
       <span class="ins-model-name" title="${esc(m.path)}">${esc(m.name)}</span>
@@ -479,6 +503,7 @@ function _summaryCard(m, idx, res) {
       ${m.anomaly_count ? `<span class="pill err" title="layers with anomalies">⚠ ${m.anomaly_count}</span>` : `<span class="pill ok">✓ no anomalies</span>`}
       ${prefPill}${provPill}${metBits.join("")}
     </div>
+    ${metaDrawer}
   </div>`;
 }
 
@@ -850,12 +875,48 @@ export function initInspector() {
   });
   const sumBox = $("insSummary");
   if (sumBox) {
-    sumBox.addEventListener("click", (ev) => {
-      const btn = ev.target.closest("[data-ins-patch]");
-      if (!btn) return;
-      const srcPath = btn.dataset.insPatch || "";
-      const donorPath = state.inspector.ref && state.inspector.ref !== srcPath ? state.inspector.ref : "";
-      hooks.openInPatch(srcPath, donorPath);
+    sumBox.addEventListener("click", async (ev) => {
+      const patchBtn = ev.target.closest("[data-ins-patch]");
+      if (patchBtn) {
+        const srcPath = patchBtn.dataset.insPatch || "";
+        const donorPath = state.inspector.ref && state.inspector.ref !== srcPath ? state.inspector.ref : "";
+        hooks.openInPatch(srcPath, donorPath);
+        return;
+      }
+      const copyCfgBtn = ev.target.closest("[data-ins-copy-cfg]");
+      if (copyCfgBtn) {
+        const m = (state.inspector.result?.models || [])[Number(copyCfgBtn.dataset.insCopyCfg)];
+        if (!m || !m.ditquant_config) return;
+        const ok = await copyTextToClipboard(m.ditquant_config);
+        if (ok) {
+          copyCfgBtn.textContent = "Copied ✓";
+          setTimeout(() => { copyCfgBtn.textContent = "Copy YAML"; }, 1400);
+        } else {
+          openMarkdownFallbackModal(m.ditquant_config);
+        }
+        return;
+      }
+      const copyMetaBtn = ev.target.closest("[data-ins-copy-meta]");
+      if (copyMetaBtn) {
+        const m = (state.inspector.result?.models || [])[Number(copyMetaBtn.dataset.insCopyMeta)];
+        if (!m || !m.ditquant_meta) return;
+        const txt = JSON.stringify(m.ditquant_meta, null, 2);
+        const ok = await copyTextToClipboard(txt);
+        if (ok) {
+          copyMetaBtn.textContent = "Copied ✓";
+          setTimeout(() => { copyMetaBtn.textContent = "Copy JSON"; }, 1400);
+        } else {
+          openMarkdownFallbackModal(txt);
+        }
+        return;
+      }
+      const loadCfgBtn = ev.target.closest("[data-ins-load-cfg]");
+      if (loadCfgBtn) {
+        const m = (state.inspector.result?.models || [])[Number(loadCfgBtn.dataset.insLoadCfg)];
+        if (m && m.ditquant_config) {
+          await hooks.openConfigInQuantize(m.ditquant_config, m.name);
+        }
+      }
     });
   }
   const tree = $("insTree");

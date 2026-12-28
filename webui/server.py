@@ -839,6 +839,11 @@ class Handler(BaseHTTPRequestHandler):
         b = _bridge_cfg()
         out: dict[str, Any] = {"argv": bridge.preview_compare_argv(b, payload)}
         try:
+            _, chosen = bridge.resolve_compare_selected_samples(b, payload)
+            out["selected_samples"] = [name for name, _ in chosen]
+        except Exception:
+            pass
+        try:
             timing = bridge.estimate_compare_preview(b, payload)
             if timing is not None:
                 out["timing"] = timing

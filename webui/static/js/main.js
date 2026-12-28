@@ -10,9 +10,9 @@ import {
 import { initModals, openCompareCacheModal, openHessianModal, showErrorModal } from "./modals.js";
 import { reconnectActiveJob } from "./jobs.js";
 import {
-  initQuantize, loadConfig, loadPromptPreset, renderConfigSelect, renderPromptPresetSelect,
-  renderQuantizeModelList, resolveSelectedPromptName, showConfigEditorMode,
-  updateQuantizeUI,
+  initQuantize, loadConfig, loadPromptPreset, openConfigInQuantize, renderConfigSelect,
+  renderPromptPresetSelect, renderQuantizeModelList, resolveSelectedPromptName,
+  showConfigEditorMode, updateQuantizeUI,
 } from "./quantize.js";
 import {
   handoffFromQuantize, initCompare, loadSampleSpec, refreshCompareLoaderDetection,
@@ -415,6 +415,7 @@ hooks.openHessianModal = openHessianModal;
 hooks.refreshCompareCacheBadge = refreshCompareCacheBadge;
 hooks.openCompareCacheModal = openCompareCacheModal;
 hooks.openInPatch = openInPatch;
+hooks.openConfigInQuantize = openConfigInQuantize;
 hooks.refreshPatchBundles = refreshPatchBundles;
 hooks.handoffToCompare = handoffFromQuantize;
 

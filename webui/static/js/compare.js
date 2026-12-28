@@ -233,6 +233,7 @@ export async function loadSampleSpec(name) {
     parseRawIntoSpecObj(txt);
     const totalN = state.sampleSpec && Array.isArray(state.sampleSpec.samples) ? state.sampleSpec.samples.length : 0;
     state.cmpCustomSelected = null;
+    state.cmpRandomSelected = null;
     if ($("cmpSampleOrder").value === "custom") $("cmpSampleOrder").value = "sequential";
     $("cmpMaxSamples").value = totalN > 16 ? "16" : "";
     renderMaxSamplesMenu();
@@ -241,6 +242,7 @@ export async function loadSampleSpec(name) {
     $("cmpSampleText").value = "";
     state.sampleSpec = null;
     state.cmpCustomSelected = null;
+    state.cmpRandomSelected = null;
     state.sampleParseErr = err.message;
     renderMaxSamplesMenu();
     renderSpecGui();
@@ -371,7 +373,9 @@ function activeSampleNameSet() {
   if (isCustom && state.cmpCustomSelected instanceof Set) {
     return state.cmpCustomSelected;
   }
-  if (order === "random") return null;
+  if (order === "random") {
+    return state.cmpRandomSelected instanceof Set ? state.cmpRandomSelected : null;
+  }
   return new Set(samples.slice(0, used).map((s, idx) => s.name ?? `s${idx}`));
 }
 
@@ -802,6 +806,12 @@ function scheduleComparePreview() {
       const res = await api.previewCompare(payload);
       if (seq === cmpPreviewSeq) {
         $("cmpCmdPreview").textContent = (res.argv || []).join(" ");
+        if ($("cmpSampleOrder").value === "random" && Array.isArray(res.selected_samples)) {
+          state.cmpRandomSelected = new Set(res.selected_samples);
+        } else {
+          state.cmpRandomSelected = null;
+        }
+        syncSampleCardHighlights();
         state.cmpTimeEst = res.timing || null;
         renderTimeEstBox($("cmpTimeEstBox"), state.cmpTimeEst);
       }
@@ -1081,11 +1091,13 @@ export function initCompare() {
   });
   $("cmpMaxSamples").addEventListener("input", () => {
     state.cmpCustomSelected = null;
+    state.cmpRandomSelected = null;
     if ($("cmpSampleOrder").value === "custom") $("cmpSampleOrder").value = "sequential";
     updateCompareUI();
   });
   $("cmpSampleOrder").addEventListener("change", () => {
     if ($("cmpSampleOrder").value !== "custom") state.cmpCustomSelected = null;
+    if ($("cmpSampleOrder").value !== "random") state.cmpRandomSelected = null;
     updateCompareUI();
   });
 

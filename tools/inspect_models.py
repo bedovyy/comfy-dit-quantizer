@@ -727,6 +727,7 @@ def _inspect_gguf_model(
         "total_tensors": len(tensors),
         "weight_count": weight_count,
         "ditquant_meta": None,
+        "ditquant_config": None,
         "format_counts": dict(sorted(format_counts.items(), key=lambda kv: -kv[1]["params"])),
         "kept_count": kept,
         "quantized_count": len(weight_entries) - kept,
@@ -792,6 +793,9 @@ def _inspect_safetensors_model(
             parsed = None
         if isinstance(parsed, dict):
             ditquant_meta = parsed
+
+    raw_dq_cfg = meta.get("ditquant_config")
+    ditquant_config = raw_dq_cfg if isinstance(raw_dq_cfg, str) and raw_dq_cfg.strip() else None
 
     tensors = {k: v for k, v in header.items() if k != "__metadata__" and isinstance(v, dict)}
     weights: dict[str, str] = {}
@@ -862,6 +866,7 @@ def _inspect_safetensors_model(
         "total_tensors": len(tensors),
         "weight_count": len(weights),
         "ditquant_meta": ditquant_meta,
+        "ditquant_config": ditquant_config,
         "format_counts": dict(sorted(format_counts.items(), key=lambda kv: -kv[1]["params"])),
         "kept_count": kept,
         "quantized_count": len(weight_entries) - kept,

@@ -117,4 +117,5 @@ from .services.runs import (  # noqa: F401
 from .services.timing import (  # noqa: F401
     estimate_compare_preview,
     estimate_quantize_preview,
+    resolve_compare_selected_samples,
 )

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import sys
 from pathlib import Path
@@ -215,19 +216,10 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
     return est.as_dict()
 
 
-def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any] | None:
-    """Zero-torch cache-aware time estimate for the WebUI Compare form (<10ms, no file hashing)."""
-    raw_models = payload.get("models") or []
-    if not isinstance(raw_models, list) or len(raw_models) < 2:
-        return None
-    resolved_models: list[Path] = []
-    for m in raw_models:
-        p = resolve_model_path(cfg, str(m))
-        if p is None or not p.is_file():
-            return None
-        resolved_models.append(p)
-
-    # Parse sample spec (prefer unsaved sample_text if provided)
+def resolve_compare_selected_samples(
+    cfg: BridgeConfig, payload: dict
+) -> tuple[dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
+    """Resolve the exact ordered `(name, sample)` list `compare_latents.select_samples` will run."""
     spec_obj: dict[str, Any] | None = None
     sample_text = payload.get("sample_text") if isinstance(payload.get("sample_text"), str) else None
     if sample_text:
@@ -240,30 +232,73 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
     if spec_obj is None:
         sp = resolve_sample_spec(cfg, str(payload.get("input") or ""))
         if sp is None or not sp.is_file():
-            return None
+            return None, []
         try:
             parsed = json.loads(sp.read_text(encoding="utf-8"))
             if isinstance(parsed, dict):
                 spec_obj = parsed
         except (OSError, ValueError):
-            return None
+            return None, []
     if not spec_obj or not isinstance(spec_obj.get("samples"), list) or not spec_obj["samples"]:
-        return None
+        return spec_obj, []
 
-    # Apply sample selection identical to compare_latents
-    raw_samples = [s for s in spec_obj["samples"] if isinstance(s, dict)]
+    indexed: list[tuple[str, dict[str, Any]]] = [
+        (str(s.get("name") or f"s{i}"), s)
+        for i, s in enumerate(spec_obj["samples"])
+        if isinstance(s, dict)
+    ]
+    if not indexed:
+        return spec_obj, []
+
     selected_names = payload.get("samples_selected")
     if isinstance(selected_names, list) and selected_names:
-        wanted = {str(x).strip() for x in selected_names if str(x).strip()}
-        chosen = [s for s in raw_samples if str(s.get("name") or "") in wanted]
-    else:
-        max_s = payload.get("max_samples")
+        by_name = {name: s for name, s in indexed}
+        seen: set[str] = set()
+        chosen: list[tuple[str, dict[str, Any]]] = []
+        for raw_n in selected_names:
+            name = str(raw_n).strip()
+            if name and name in by_name and name not in seen:
+                seen.add(name)
+                chosen.append((name, by_name[name]))
+        return spec_obj, chosen
+
+    max_s = payload.get("max_samples")
+    try:
+        limit = int(max_s) if (max_s is not None and max_s != "" and not isinstance(max_s, bool)) else None
+    except (ValueError, TypeError):
+        limit = None
+    if limit is None or limit <= 0 or limit >= len(indexed):
+        return spec_obj, list(indexed)
+
+    order = str(payload.get("sample_order") or "sequential").strip().lower()
+    if order == "random":
+        seed_raw = payload.get("seed")
         try:
-            limit = int(max_s) if (max_s is not None and max_s != "" and max_s is not False) else None
+            seed_i = (
+                int(seed_raw)
+                if (seed_raw is not None and seed_raw != "" and not isinstance(seed_raw, bool))
+                else 0
+            )
         except (ValueError, TypeError):
-            limit = None
-        chosen = raw_samples[:limit] if (limit is not None and limit > 0) else raw_samples
-    if not chosen:
+            seed_i = 0
+        return spec_obj, random.Random(seed_i).sample(indexed, limit)
+    return spec_obj, indexed[:limit]
+
+
+def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any] | None:
+    """Zero-torch cache-aware time estimate for the WebUI Compare form (<10ms, no file hashing)."""
+    raw_models = payload.get("models") or []
+    if not isinstance(raw_models, list) or len(raw_models) < 2:
+        return None
+    resolved_models: list[Path] = []
+    for m in raw_models:
+        p = resolve_model_path(cfg, str(m))
+        if p is None or not p.is_file():
+            return None
+        resolved_models.append(p)
+
+    spec_obj, chosen_pairs = resolve_compare_selected_samples(cfg, payload)
+    if not spec_obj or not chosen_pairs:
         return None
 
     root_str = str(cfg.repo_root)
@@ -288,17 +323,22 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
         "type": str(payload.get("clip_type") or (spec_obj.get("clip") or {}).get("type") or "stable_diffusion"),
     }
 
+    seed_override = (
+        int(payload["seed"])
+        if (payload.get("seed") not in (None, "") and not isinstance(payload.get("seed"), bool))
+        else None
+    )
     norm_samples: list[dict[str, Any]] = []
     sample_keys: list[str] = []
-    for idx, s in enumerate(chosen):
+    for idx, (sname, s) in enumerate(chosen_pairs):
         ns = {
-            "name": str(s.get("name") or f"s{idx}"),
+            "name": sname,
             "prompt": str(s.get("prompt") or ""),
             "negative": str(s.get("negative") if s.get("negative") is not None else def_neg),
-            "seed": int(
-                payload.get("seed")
-                if payload.get("seed") not in (None, "")
-                else (s.get("seed") if s.get("seed") is not None else idx)
+            "seed": (
+                seed_override + idx
+                if seed_override is not None
+                else int(s.get("seed") if s.get("seed") is not None else idx)
             ),
             "steps": int(payload.get("steps") or s.get("steps") or def_steps),
             "width": int(payload.get("width") or s.get("width") or def_w),

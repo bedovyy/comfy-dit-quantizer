@@ -32,6 +32,7 @@ export const state = {
   cmpCandidates: [],
   cmpTimeEst: null,
   cmpCustomSelected: null, // Set<string> when selection order === "custom", else null
+  cmpRandomSelected: null, // Set<string> resolved from /api/compare/preview when order === "random"
   cmpModelHints: null,
   cmpDetectedLoaders: null,
   cmpRightTab: "editor",
@@ -121,6 +122,7 @@ export const hooks = {
   openInInspector: () => {},
   updatePatchUI: () => {},
   openInPatch: () => {},
+  openConfigInQuantize: async () => {},
   refreshPatchBundles: async () => {},
   handoffToCompare: () => {},
 };
