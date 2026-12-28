@@ -1,0 +1,20 @@
+scale: mse
+scope: ["layers."]
+rules:
+  # Always INT8: fused-situ ffn_down, low-cost proj.o, and sensitive U-curve end blocks (0..2, 37..41)
+  - {match: ["proj.ffn_down", "proj.o", '/layers\.(0|1|2|37|38|39|40|41)\./'], policy: "int8_tensorwise"}
+  # Middle QKV layers (3..36) in INT8 (HQ); remove or comment out this rule to fall through to nvfp4 below for faster speed
+  - {match: ["proj.qkv"], policy: "int8_tensorwise"}
+  - {match: [""], policy: "nvfp4", scale: "amax", options: {input_scale: true}}
+algorithm: ldlq
+calibration:
+  clip:
+    path: qwen3.5_9b_bf16.safetensors
+    type: moss_image
+  vae:
+    path: flux2-vae.safetensors
+  steps: 16
+  resolution: [1024, 1536]
+  max_ram_gb: 16
+  ptq:
+    actorder: group

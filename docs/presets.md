@@ -17,6 +17,8 @@ without editing it.
 |---|---|
 | `anima-int8.yaml` | Anima Turbo: `int8_tensorwise` (`scale: mse`) + global LDLQ (`actorder: true`, `cfg: 1.0`, `[1024, 1536]` × `["1:1", "2:3", "3:2"]`, all `default-64` prompts), with `adaln_modulation` and `cross_attn.{k,v}_proj` kept in BF16. |
 | `flux2-klein-int8.yaml` | Flux 2 Klein: `int8_tensorwise` + sequential GPTQ (`per_block: 1`, `actorder: true`, 4 steps, `cfg: 1.0`). |
+| `moss-int8.yaml` | MOSS-Image / MOSS-TARD: `int8_tensorwise` (`scale: mse`) + global LDLQ (`actorder: true`, `steps: 16`, `[1024, 1536]`, `layers.0` and non-block layers kept in BF16). |
+| `moss-nvfp4.yaml` | MOSS-Image / MOSS-TARD mixed NVFP4 + INT8 (HQ): middle `ffn_up_gate` (`3..36`) in NVFP4 (`input_scale: true`, `actorder: group`), rest in INT8 `mse` (remove the `proj.qkv` rule to switch middle `3..36` QKV layers to NVFP4 for faster speed). |
 
 *(CLI RTN quantization of Hugging Face text encoders via `replace_names` and multi-shard merging remains supported; see [spec_docs/03-config.md](../spec_docs/03-config.md#text-encoder-cli-notes) for a reference recipe.)*
 

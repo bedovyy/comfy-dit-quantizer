@@ -1,0 +1,17 @@
+scale: mse
+scope: ["layers."]
+rules:
+  - {match: ["layers.0."], policy: "keep"}
+  - {match: [""], policy: "int8_tensorwise"}
+algorithm: ldlq
+calibration:
+  clip:
+    path: qwen3.5_9b_bf16.safetensors
+    type: moss_image
+  vae:
+    path: flux2-vae.safetensors
+  steps: 16
+  resolution: [1024, 1536]
+  max_ram_gb: 16
+  ptq:
+    actorder: true
