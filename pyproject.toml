@@ -29,11 +29,6 @@ ditquant = "ditquant.__main__:main"
 # packages in ComfyUI's venv and to keep user-editable presets/outputs in the checkout).
 packages = ["ditquant", "ditquant.ptq", "ditquant.ptq.algo", "ditquant.ptq.kernels", "ditquant.quant_type", "ditquant.scale"]
 
-[tool.setuptools.package-data]
-# The stage-order tables ship with the package so `stages.load_arch()` can find
-# `ditquant/architectures/<family>.yaml` even from an installed wheel.
-ditquant = ["architectures/*.yaml"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

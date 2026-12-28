@@ -81,14 +81,69 @@ def test_probe_sequential_block_gives_one_stage_per_layer():
     assert _short(got) == [["a"], ["b"], ["c"]]
 
 
+def test_probe_separates_inplace_mutated_tensor_under_inference_mode():
+    """An in-place residual op (`x.add_(...)`) keeps `id(x)` identical, yet must open a new stage."""
+
+    class _InPlaceBlock(torch.nn.Module):
+        def __init__(self, k: int = 8):
+            super().__init__()
+            self.q = torch.nn.Linear(k, k, bias=False)
+            self.k = torch.nn.Linear(k, k, bias=False)
+            self.mlp = torch.nn.Linear(k, k, bias=False)
+
+        def forward(self, x):
+            delta = self.q(x) + self.k(x)
+            x.add_(delta)
+            return self.mlp(x)
+
+    block = _InPlaceBlock()
+    shapes = {f"blocks.0.{n}": (8, 8) for n in ("q", "k", "mlp")}
+    probe = st.StageProbe(shapes)
+    probe.attach(_Model(_Net(block)))
+    with torch.inference_mode():
+        block(torch.randn(2, 8))
+    order, inputs = probe.finish()
+    got, source = st.split_stages(_group(["q", "k", "mlp"]), order=order, inputs=inputs)
+    assert source == "order"
+    assert _short(got) == [["q", "k"], ["mlp"]]
+
+
+def test_normalize_arch_name_and_detect_model_arch():
+    assert st.normalize_arch_name("Anima") == "anima"
+    assert st.normalize_arch_name("Flux2") == "flux2"
+    assert st.normalize_arch_name("Krea2") == "krea2"
+    assert st.normalize_arch_name("ZImage") == "z_image"
+    assert st.normalize_arch_name("MOSSImage") == "moss_image"
+    assert st.normalize_arch_name("QwenImage21") == "qwen_image21"
+    assert st.normalize_arch_name("WAN21_T2V") == "wan21_t2v"
+    assert st.normalize_arch_name("SDXLRefiner") == "sdxl_refiner"
+    assert st.normalize_arch_name("CosmosT2IPredict2") == "cosmos_t2i_predict2"
+    assert st.normalize_arch_name(None) is None
+    assert st.normalize_arch_name("") is None
+
+    class MOSSImage:
+        pass
+
+    class _Inner:
+        model_config = MOSSImage()
+
+    class _Patcher:
+        model = _Inner()
+
+    assert st.detect_model_arch(_Patcher()) == ("MOSSImage", "moss_image")
+    assert st.detect_model_arch(object()) == (None, None)
+
+
 def test_yaml_override_takes_priority_over_the_probe(tmp_path, monkeypatch):
-    monkeypatch.setattr(st, "_ARCH_DIR", tmp_path)
-    (tmp_path / "anima.yaml").write_text(
+    monkeypatch.setenv("DITQUANT_USER_DIR", str(tmp_path))
+    arch_root = tmp_path / "architectures"
+    arch_root.mkdir()
+    (arch_root / "anima.yaml").write_text(
         "stages:\n  - ['\\.q$', '\\.k$']\n  - ['\\.out$']\n  - ['\\.w1$']\n  - ['\\.w2$']\n",
         encoding="utf-8",
     )
-    arch, name = st.load_arch("anima-turbo")
-    assert name == "anima.yaml"
+    arch, path = st.load_arch("Anima")
+    assert path == arch_root / "anima.yaml"
     got, source = st.split_stages(
         _group(), arch=arch, order=["blocks.0.out"], inputs={}
     )
@@ -97,9 +152,11 @@ def test_yaml_override_takes_priority_over_the_probe(tmp_path, monkeypatch):
 
 
 def test_yaml_with_an_unplaced_layer_falls_back_to_the_probe(tmp_path, monkeypatch):
-    monkeypatch.setattr(st, "_ARCH_DIR", tmp_path)
-    (tmp_path / "anima.yaml").write_text("stages:\n  - ['\\.q$']\n", encoding="utf-8")
-    arch, _ = st.load_arch("anima-turbo")
+    monkeypatch.setenv("DITQUANT_USER_DIR", str(tmp_path))
+    arch_root = tmp_path / "architectures"
+    arch_root.mkdir()
+    (arch_root / "anima.yaml").write_text("stages:\n  - ['\\.q$']\n", encoding="utf-8")
+    arch, _ = st.load_arch("Anima")
     order, inputs = _probe(_Block(), ["q", "k", "out", "w1", "w2"])
     got, source = st.split_stages(_group(), arch=arch, order=order, inputs=inputs)
     assert source == "order"
@@ -119,39 +176,70 @@ def test_uncalled_layers_go_to_the_last_stage():
     assert _short(got) == [["a"], ["c"], ["b"]]
 
 
-def test_load_arch_matches_the_longest_existing_prefix(tmp_path, monkeypatch):
-    monkeypatch.setattr(st, "_ARCH_DIR", tmp_path)
-    (tmp_path / "z_image.yaml").write_text("stages:\n  - ['x']\n", encoding="utf-8")
-    arch, name = st.load_arch("z_image_turbo_bf16")
-    assert name == "z_image.yaml" and arch is not None
-    assert st.load_arch("flux2-klein-4b") == (None, None)
+def test_load_arch_matches_canonical_comfy_name_only_no_filename_prefix(tmp_path, monkeypatch):
+    monkeypatch.setenv("DITQUANT_USER_DIR", str(tmp_path))
+    arch_root = tmp_path / "architectures"
+    arch_root.mkdir()
+    (arch_root / "z_image.yaml").write_text("stages:\n  - ['x']\n", encoding="utf-8")
+    arch, path = st.load_arch("ZImage")
+    assert path == arch_root / "z_image.yaml" and arch is not None
+    # Checkpoint-like stems with extra suffixes must NOT prefix-match.
+    assert st.load_arch("z_image_turbo_bf16") == (None, None)
+    assert st.load_arch("Flux2") == (None, None)
     assert st.load_arch(None) == (None, None)
-    # The real file name splits into ["flux", "2", ...] and must still find flux2.yaml.
-    (tmp_path / "flux2.yaml").write_text("stages:\n  - ['x']\n", encoding="utf-8")
-    arch, name = st.load_arch("flux-2-klein-4b")
-    assert name == "flux2.yaml" and arch is not None
+    assert st.load_arch("../escape") == (None, None)
 
 
-def test_shipped_anima_yaml_places_every_anima_layer():
+def test_stage_probe_recovers_full_anima_six_stages_without_yaml():
+    """Anima blocks get identical 6-stage grouping automatically via StageProbe."""
+
+    class _Attn(torch.nn.Module):
+        def __init__(self, k: int = 8):
+            super().__init__()
+            self.q_proj = torch.nn.Linear(k, k, bias=False)
+            self.k_proj = torch.nn.Linear(k, k, bias=False)
+            self.v_proj = torch.nn.Linear(k, k, bias=False)
+            self.output_proj = torch.nn.Linear(k, k, bias=False)
+
+        def forward(self, x):
+            return self.output_proj(self.q_proj(x) + self.k_proj(x) + self.v_proj(x))
+
+    class _Mlp(torch.nn.Module):
+        def __init__(self, k: int = 8):
+            super().__init__()
+            self.layer1 = torch.nn.Linear(k, k, bias=False)
+            self.layer2 = torch.nn.Linear(k, k, bias=False)
+
+        def forward(self, x):
+            return self.layer2(self.layer1(x))
+
+    class _AnimaBlock(torch.nn.Module):
+        def __init__(self, k: int = 8):
+            super().__init__()
+            self.self_attn = _Attn(k)
+            self.cross_attn = _Attn(k)
+            self.mlp = _Mlp(k)
+
+        def forward(self, x):
+            x = x + self.self_attn(x)
+            x = x + self.cross_attn(x)
+            return x + self.mlp(x)
+
     names = [
-        "blocks.0.self_attn.q_proj",
-        "blocks.0.self_attn.k_proj",
-        "blocks.0.self_attn.v_proj",
-        "blocks.0.self_attn.output_proj",
-        "blocks.0.cross_attn.q_proj",
-        "blocks.0.cross_attn.k_proj",
-        "blocks.0.cross_attn.v_proj",
-        "blocks.0.cross_attn.output_proj",
-        "blocks.0.mlp.layer1",
-        "blocks.0.mlp.layer2",
+        "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.output_proj",
+        "cross_attn.q_proj", "cross_attn.k_proj", "cross_attn.v_proj", "cross_attn.output_proj",
+        "mlp.layer1", "mlp.layer2",
     ]
-    arch, name = st.load_arch("anima-turbo")
-    assert name == "anima.yaml"
-    group = [(n, n + ".weight", "int8_tensorwise", {}, (8, 8)) for n in names]
-    got, source = st.split_stages(group, arch=arch)
-    assert source == "yaml"
+    order, inputs = _probe(_AnimaBlock(), names)
+    group = [(f"blocks.0.{n}", f"blocks.0.{n}.weight", "int8_tensorwise", {}, (8, 8)) for n in names]
+    got, source = st.split_stages(group, order=order, inputs=inputs)
+    assert source == "order"
     assert len(got) == 6
     assert [i[0].split(".")[-1] for i in got[0]] == ["q_proj", "k_proj", "v_proj"]
+    assert [i[0].split(".")[-1] for i in got[1]] == ["output_proj"]
+    assert [i[0].split(".")[-1] for i in got[2]] == ["q_proj", "k_proj", "v_proj"]
+    assert [i[0].split(".")[-1] for i in got[3]] == ["output_proj"]
+    assert [i[0].split(".")[-1] for i in got[4]] == ["layer1"]
     assert [i[0].split(".")[-1] for i in got[5]] == ["layer2"]
 
 
@@ -289,7 +377,6 @@ def test_stage_hessian_block_replay_matches_native_capture_and_dedups_siblings()
     torch.manual_seed(42)
     block = _InPlaceMultiStageBlock(8, 32)
     model = _Model(_Net(block))
-    names = ("q", "k", "out", "gate", "up", "down")
     shapes = {
         "blocks.0.q": (8, 8),
         "blocks.0.k": (8, 8),
@@ -404,7 +491,7 @@ def test_delta_shared_tracker_materializes_on_divergence():
 
 
 def test_gptaq_none_delta_matches_gptq_and_reuses_state_cache():
-    from ditquant.ptq.algo.gptaq import GPTAQ, reset_stats, STATS
+    from ditquant.ptq.algo.gptaq import GPTAQ, STATS, reset_stats
     from ditquant.ptq.algo.gptq import GPTQ
     from ditquant.quant_type import get as get_type
     from ditquant.quant_type.base import QuantContext
@@ -437,7 +524,7 @@ def test_gptaq_none_delta_matches_gptq_and_reuses_state_cache():
     w2 = torch.randn(16, 16) * 3.0  # distinct weight scale -> distinct grid_step
     cache: dict = {}
     ck = (H.data_ptr(), dxxt.data_ptr())
-    q1 = _quantize(
+    _quantize(
         w, qt, ctx, "blocks.0.q", {"blocks.0.q": H}, cfg, torch.device("cpu"), True,
         {"dXXT": dxxt}, H_preloaded=H, state_cache=cache, canon_key=ck, cache_state=True,
     )
@@ -648,6 +735,7 @@ def test_block_input_capture_non_raising_overflow_clears_safely():
 def test_gptaq_chain_start_uses_non_raising_overflow_and_respects_dual_stream_ram_cap():
     """Verify GPTAQ's chain-start block capture guards both 1x overflow fallback and 2x dual-stream RAM cap."""
     import inspect
+
     from ditquant import sequential as seqmod
     from ditquant.ptq.hooks import BlockInputCapture
 

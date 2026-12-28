@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import sys
 import time
-from pathlib import Path
 
 import torch
 
@@ -653,7 +652,14 @@ def run_sequential(
         resolve_modules,
     )
     from .ptq.progress import Bars
-    from .ptq.stages import StageProbe, load_arch, split_stages
+    from .ptq.stages import (
+        StageProbe,
+        arch_dir,
+        detect_model_arch,
+        format_arch_path,
+        load_arch,
+        split_stages,
+    )
 
     started = time.time()
     cal = calibration_settings(cfg)
@@ -669,9 +675,6 @@ def run_sequential(
     if auto:
         log(f"per_block: {per_block} (auto: all prompts in the file)", quiet)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    arch, arch_file = load_arch(Path(src).stem)
-    if arch_file:
-        log(f"architectures: {arch_file}", quiet)
     gptaq_mod.reset_stats()
     reset_runtime_fallbacks(quiet=quiet)
 
@@ -772,6 +775,51 @@ def run_sequential(
                 model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
                 groups = _drop_nonlinear(groups, model, s, writer, cfg, quiet)
                 order = sorted(groups)
+                arch: dict | None = None
+                any_gptaq = any(
+                    ctx.algorithm == "gptaq"
+                    for g in groups.values()
+                    for (_, _, _, ctx, _) in g
+                )
+                if any_gptaq:
+                    raw_arch, canon_arch = detect_model_arch(model)
+                    arch, arch_path = load_arch(canon_arch)
+                    if arch_path is not None:
+                        log(
+                            f"  gptaq stages: {raw_arch} ({canon_arch}) -> "
+                            f"{format_arch_path(arch_path)} (manual override)",
+                            quiet,
+                        )
+                    elif raw_arch and canon_arch:
+                        override_hint = format_arch_path(arch_dir() / f"{canon_arch}.yaml")
+                        log(
+                            f"  gptaq stages: {raw_arch} ({canon_arch}) -> auto "
+                            f"(StageProbe; override: {override_hint})",
+                            quiet,
+                        )
+                    else:
+                        log("  gptaq stages: unknown model arch -> auto (StageProbe)", quiet)
+
+                def _make_stage0_collectors(stage0: list):
+                    s0_shapes = {layer: shape for (layer, _, _, _, shape) in stage0}
+                    s0_awq_shapes = {
+                        layer: shape
+                        for (layer, _, qtype, ctx, shape) in stage0
+                        if qtype.uses_awq(ctx)
+                    }
+                    h_col = HessianCollector(
+                        s0_shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
+                    )
+                    awq_col = (
+                        AWQCollector(
+                            s0_awq_shapes,
+                            tokens_per_step=int(cal["awq"]["tokens_per_step"]),
+                            max_calls=int(cal["awq"]["max_calls"]),
+                        )
+                        if s0_awq_shapes
+                        else None
+                    )
+                    return h_col, awq_col
                 clip = None
                 if cal.get("clip"):
                     clip = env.load_clip(
@@ -1243,25 +1291,9 @@ def run_sequential(
                         )
                         cprobe = _make_chain_probe(gi)
                         probe = None if has_yaml else StageProbe(shapes)
-                        stage0_col = None
-                        stage0_awq_col = None
-                        if has_yaml:
-                            s0 = stages_yaml[0]
-                            s0_shapes = {layer: shape for (layer, _, _, _, shape) in s0}
-                            s0_awq_shapes = {
-                                layer: shape
-                                for (layer, _, qtype, ctx, shape) in s0
-                                if qtype.uses_awq(ctx)
-                            }
-                            stage0_col = HessianCollector(
-                                s0_shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
-                            )
-                            if s0_awq_shapes:
-                                stage0_awq_col = AWQCollector(
-                                    s0_awq_shapes,
-                                    tokens_per_step=int(cal["awq"]["tokens_per_step"]),
-                                    max_calls=int(cal["awq"]["max_calls"]),
-                                )
+                        stage0_col, stage0_awq_col = (
+                            _make_stage0_collectors(stages_yaml[0]) if has_yaml else (None, None)
+                        )
                         try:
                             if stage0_col is not None:
                                 stage0_col.attach(model)
@@ -1463,25 +1495,9 @@ def run_sequential(
                         )
                         cap = NativeCapture(native_shapes, max_bytes=max_bytes) if native_shapes else None
                         probe = None if has_yaml else StageProbe(shapes)
-                        stage0_col = None
-                        stage0_awq_col = None
-                        if has_yaml:
-                            s0 = stages_yaml[0]
-                            s0_shapes = {layer: shape for (layer, _, _, _, shape) in s0}
-                            s0_awq_shapes = {
-                                layer: shape
-                                for (layer, _, qtype, ctx, shape) in s0
-                                if qtype.uses_awq(ctx)
-                            }
-                            stage0_col = HessianCollector(
-                                s0_shapes, max_bytes=max_bytes, compute_dtype=compute_dtype
-                            )
-                            if s0_awq_shapes:
-                                stage0_awq_col = AWQCollector(
-                                    s0_awq_shapes,
-                                    tokens_per_step=int(cal["awq"]["tokens_per_step"]),
-                                    max_calls=int(cal["awq"]["max_calls"]),
-                                )
+                        stage0_col, stage0_awq_col = (
+                            _make_stage0_collectors(stages_yaml[0]) if has_yaml else (None, None)
+                        )
                         try:
                             if stage0_col is not None:
                                 stage0_col.attach(model)

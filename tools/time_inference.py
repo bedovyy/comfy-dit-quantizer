@@ -116,7 +116,7 @@ def main(argv=None) -> int:
     except (RuntimeError, ValueError) as exc:
         raise SystemExit(f"error: {exc}") from exc
     try:
-        attn_name = env.attention_backend
+        attn_name = getattr(env, "attention_backend", None)
         if attn_name:
             if args.attention not in ("default", "sdpa") or attn_name != "pytorch":
                 print(

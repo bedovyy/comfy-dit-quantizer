@@ -28,7 +28,6 @@ ditquant/
 prompts/default-64.txt 64 default calibration prompts (plus danbooru/illustration/photo/sdxl-short)
 samples/               model-agnostic evaluation sample presets (`*.json`)
 ditquant/
-  architectures/       anima.yaml: per-block dependency stage order (gptaq)
   scale/__init__.py    amax | percentile | mse (scalar/rowwise; 25-point 0.40..1.00 grid, optional 1-D D_jj or 2-D H weighting)
   quant_type/
     base.py            QuantType contract + registry + option validation
@@ -47,7 +46,7 @@ ditquant/
     hessian.py         bundle save/load with `aliases` dedup, PackedTriangle, GPU/CPU triangle pack/unpack
     dedup.py           Copy-on-Divergence shared-input Hessian deduplication (Q/K/V, gate/up)
     kernels/           Triton kernels: syrk.py (packed SYRK & GPU pack/unpack), ptq_block.py (in-register deterministic GPTQ/LDLQ/GPTAQ), nvfp4_sweep.py (126-candidate FP8 E4M3 MSE/diag/Hessian sweep), w4a8_fit.py (fused 2-step D_jj ALS + ±1 ULP FP8 s_rel)
-    stages.py          gptaq dependency-stage inference (arch yaml or probe)
+    stages.py          gptaq dependency-stage inference (`StageProbe` default + optional `user/architectures/<model_arch>.yaml`)
     progress.py        progress lines / tqdm bars
     algo/              gptq.py ldlq.py gptaq.py + rtn (algorithm axis)
 webui/bridge.py        thin facade re-exporting `webui/services/*` (single CLI boundary)

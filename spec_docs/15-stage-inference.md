@@ -7,93 +7,73 @@ stage: stage 0 sees the block input unchanged (delta is zero), stage 1 sees the
 input after stage 0 was quantized, and so on. A block that is quantized in one
 shot always has `dXXT = 0` and gptaq returns plain GPTQ.
 
-## The old mapping
+## How stages are decided
 
-`pipeline.py` used to carry `_stage_index()`, a table of Anima suffixes
-(`.self_attn.`, `.cross_attn.`, `.mlp.layer1`, `.mlp.layer2`) with `0` as the
-default. Any model whose layer names did not contain those substrings put every
-layer of a block in stage 0, so the delta pass ran before anything was
-quantized and the correction did nothing. That is why the first z_image and
-flux2 runs could not have shown an alpha effect.
+`ditquant/ptq/stages.py`, in priority order (GPTAQ sequential runs only — RTN,
+GPTQ, and LDLQ do not use stages):
 
-## How stages are decided now
-
-`ditquant/ptq/stages.py`, in priority order:
-
-1. **`ditquant/architectures/<family>.yaml`** — an explicit stage list, if one
-   exists for the source. The family is the longest prefix of the source stem
-   (split on `-`, `_`, `.`) that names a file: `anima-turbo` -> `anima.yaml`,
-   `z_image_turbo_bf16` -> `z_image.yaml`, `flux2-klein-4b` -> `flux2.yaml`.
-   Each stage is a list of regular expressions matched against the full layer
-   name. A file that leaves a layer unplaced is ignored for that block.
-2. **The execution-order probe** (`StageProbe`) — used only by the GPTAQ path,
-   where it is attached next to `NativeCapture` during the block-entry
-   native/probe pass, so it costs no extra forward. GPTQ and LDLQ run a single
-   `HessianCollector` pass and never build stages. It records the order in
-   which the block's linear layers run and the
-   `id()` of the input tensor each one received (the tensors are kept alive
-   until the pass ends so the id cannot be reused). A layer whose input is the
-   same tensor as an earlier layer's input does not depend on it and joins its
-   stage; any other layer opens a new stage.
+1. **`user/architectures/<model_arch>.yaml`** (or `$DITQUANT_USER_DIR/architectures/`) —
+   an optional manual override, matched strictly by ComfyUI's detected
+   `model_config` class name converted to **lowercase + `_`** (`[a-z0-9_]+`).
+   Checkpoint filenames are never used for matching, so renaming a `.safetensors`
+   file does not change stage resolution.
+   - Examples: `Anima` → `anima.yaml`, `Flux2` → `flux2.yaml`, `Krea2` →
+     `krea2.yaml`, `ZImage` → `z_image.yaml`, `MOSSImage` → `moss_image.yaml`,
+     `QwenImage21` → `qwen_image21.yaml`, `WAN21_T2V` → `wan21_t2v.yaml`.
+   - Each stage is a list of regular expressions matched against the full layer
+     name. A file that leaves any layer in a block unplaced is ignored for that
+     block and falls back to `StageProbe`.
+2. **Runtime execution-order probe (`StageProbe`, default for all models)** —
+   attached during GPTAQ's block-entry pass at zero extra full-model forward
+   cost. It records the order in which the block's linear layers run and an
+   input-tensor fingerprint `(id(x), data_ptr, shape, stride, value summary)`
+   (input tensors are kept alive until the pass ends so ids/pointers cannot be
+   reused). Parallel projections receiving the exact same untouched tensor
+   (e.g. `q_proj`/`k_proj`/`v_proj`, `w1`/`w3`) join one stage; any later
+   tensor — including one mutated in place (`x += attn_out`) — produces a
+   different fingerprint and opens a new stage even under `torch.inference_mode()`.
 3. **Fallback** — one stage per layer in listed order, when neither a file nor
    a probe is available.
 
-`split_stages()` returns `(stages, source)` where source is `yaml`, `order` or
-`list`; the per-block log line reports it.
+### Startup console notice
 
-### Why the probe is usually safe
+Every GPTAQ run announces the resolved model architecture and stage source right
+after ComfyUI loads the model:
 
-Call order is always a valid topological order: a layer cannot consume a tensor
-produced by a layer that runs later. Merging by shared input tensor is usually
-safe for the same reason — two layers that receive the identical tensor object
-cannot depend on each other. Two caveats keep this from being a theorem:
+- Auto (default): `gptaq stages: Anima (anima) -> auto (StageProbe; override: user/architectures/anima.yaml)`
+- Manual override: `gptaq stages: Anima (anima) -> user/architectures/anima.yaml (manual override)`
 
-- A layer that mutates its input in place (an in-place residual add) and a
-  later layer that receives the same tensor object get merged into one stage
-  even though they are dependent. z_image and flux2 have a norm/activation
-  before every linear, so this pattern is unlikely there, but it is not ruled
-  out for a new architecture.
-- The probe sees only the tensors it is given: a layer whose input was
-  produced outside the captured block (or never called) is placed by fallback
-  rules (last stage), not by observation.
+`split_stages()` returns `(stages, source)` where `source` is `yaml`, `order`,
+or `list`; the per-block log line reports it too.
 
-So the probe can under-separate in those cases. Pin new architectures with a
-yaml file (`ditquant/architectures/<family>.yaml`) rather than trusting the
-probe.
+## Why `StageProbe` is the default (zero built-in arch YAMLs)
 
-Anima check: `q_proj`, `k_proj`, `v_proj` share the block input and land in
-one stage, `output_proj` in the next, and so on — the same six stages the old
-hand-written table produced. `anima.yaml` pins that result explicitly; the
-probe alone gives the same grouping.
+- Call order is always a valid topological order: a layer cannot consume a
+  tensor produced by a layer that runs later.
+- Combining `id(x)` + `data_ptr` + shape/stride + a lightweight value summary
+  eliminates the earlier in-place residual-add hazard (`x += ...`) without
+  relying on PyTorch's autograd `_version` counter (which is disabled in
+  `torch.inference_mode()`).
+- On Anima (`blocks.N`), `StageProbe` produces the exact same 6 stages as the
+  former shipped `anima.yaml` (`self_attn.{q,k,v}` → `self_attn.output_proj` →
+  `cross_attn.{q,k,v}` → `cross_attn.output_proj` → `mlp.layer1` → `mlp.layer2`).
+- Keeping `ditquant/` free of model-specific YAML files matches `user/loaders/`:
+  core stays architecture-agnostic and `user/architectures/` serves as an opt-in
+  escape hatch that never conflicts with `git pull`.
 
-## Cost
+## Cost & reference block layouts
 
-Each stage costs one forward pass over the calibration prompts for that block,
-because the delta is measured on the model after the previous stages were
-quantized. Anima: 6 stages (unchanged).
+Each stage runs one block-replay pass over the block's captured inputs (or one
+full-model pass in the fallback path), because the delta is measured after the
+previous stages are quantized.
 
-The layer names below were read off the real `state_dict` of the ComfyUI
-modules (random-init instantiation with the detector-derived configs, since no
-checkpoint was loaded for this):
-
-| model | block | quantizable linears in execution order |
-|---|---|---|
-| z_image (`NextDiT`, `JointTransformerBlock`) | `layers.N` | `adaLN_modulation.0` (conditioning vector, 256-d), `attention.qkv`, `attention.out`, `feed_forward.w1`, `feed_forward.w3` (same input), `feed_forward.w2` |
-| z_image refiner blocks | `noise_refiner.N`, `context_refiner.N` | same minus `adaLN_modulation` (`context_refiner` has no modulation) |
-| flux2 double | `double_blocks.N` | `img_attn.qkv`, `txt_attn.qkv`, `img_attn.proj`, `img_mlp.0`, `img_mlp.2`, `txt_attn.proj`, `txt_mlp.0`, `txt_mlp.2` |
-| flux2 single | `single_blocks.N` | `linear1`, `linear2` |
-
-Two things worth knowing for flux2: its per-block modulation linears do not
-exist — `double_stream_modulation_img.lin`, `double_stream_modulation_txt.lin`
-and `single_stream_modulation.lin` sit at the model root (flux1's
-`double_blocks.N.img_mod.lin` layout does not apply), so they are outside any
-block group. And the MLP is `Linear, SiLU, Linear` so the paths are `.0` and
-`.2`, with `.0` twice as wide because the SiLU gate splits it.
-
-The per-block log line reports the stage count and its source, so a mismatch is
-visible on the first run. The probe should give z_image 4–5 stages (adaLN's
-conditioning input is its own tensor, so it lands in its own stage), flux2
-double 8 and single 2.
+| ComfyUI `model_config` | Override filename (`lowercase + _`) | Block | Quantizable linears in execution order |
+|---|---|---|---|
+| `Anima` | `anima.yaml` | `blocks.N` | `self_attn.{q,k,v}_proj`, `self_attn.output_proj`, `cross_attn.{q,k,v}_proj`, `cross_attn.output_proj`, `mlp.layer1`, `mlp.layer2` |
+| `ZImage` | `z_image.yaml` | `layers.N` | `adaLN_modulation.0`, `attention.qkv`, `attention.out`, `feed_forward.{w1,w3}`, `feed_forward.w2` |
+| `Flux2` | `flux2.yaml` | `double_blocks.N` / `single_blocks.N` | `img_attn.qkv`, `txt_attn.qkv`, `img_attn.proj`, `img_mlp.0`, `img_mlp.2`, `txt_attn.proj`, `txt_mlp.0`, `txt_mlp.2` / `linear1`, `linear2` |
+| `MOSSImage` | `moss_image.yaml` | `blocks.N` | detected automatically by `StageProbe` |
+| `Krea2` | `krea2.yaml` | `blocks.N` | detected automatically by `StageProbe` |
 
 Layers that receive a conditioning vector rather than the token stream (e.g.
 `adaLN_modulation`) get their own stage in call order; their input does not
@@ -109,11 +89,32 @@ harmless.
 - Layers never called during the probe pass are placed in the last stage; their
   delta is zero and gptaq falls back to GPTQ for them.
 
-## Adding an architecture
+## Writing a manual override (`user/architectures/<model_arch>.yaml`)
 
-Try the probe first: run a gptaq build and read the per-block line
-(`... N layers in K stage(s) via order`). If the stage count or grouping is
-wrong, add `ditquant/architectures/<family>.yaml`:
+Run GPTAQ once with default `StageProbe` and read the startup line
+(`gptaq stages: <Class> (<model_arch>) -> auto ...`) and per-block stage count.
+If you need to force a custom grouping, create
+`user/architectures/<model_arch>.yaml` where **`<model_arch>` must use
+lowercase letters, digits, and underscores (`_`) only** (matching the exact
+name shown in the startup log).
+
+Example (`user/architectures/anima.yaml`):
+
+```yaml
+# Optional manual GPTAQ stage order for ComfyUI model_config `Anima`.
+# File name MUST be ComfyUI's model name in lowercase + `_` (e.g. anima.yaml,
+# z_image.yaml, moss_image.yaml). Only needed if StageProbe auto-detection
+# misgroups a custom architecture.
+stages:
+  - ['\.self_attn\.(q_proj|k_proj|v_proj)$']
+  - ['\.self_attn\.output_proj$']
+  - ['\.cross_attn\.(q_proj|k_proj|v_proj)$']
+  - ['\.cross_attn\.output_proj$']
+  - ['\.mlp\.layer1$']
+  - ['\.mlp\.layer2$']
+```
+
+Example (`user/architectures/z_image.yaml`):
 
 ```yaml
 stages:
@@ -123,10 +124,12 @@ stages:
   - ['\.feed_forward\.w2$']
 ```
 
-No code change is needed in either case.
+No code change is needed.
 
 ## Tests
 
-`tests/test_stages.py`: shared-input grouping, sequential blocks, yaml priority
-and fallback, uncalled layers, prefix matching, and the shipped `anima.yaml`
-against the real Anima layer names. All run without a GPU.
+`tests/test_stages.py`: shared-input grouping, in-place mutation separation
+under `torch.inference_mode()`, `normalize_arch_name` / `detect_model_arch`
+ComfyUI class matching, `user/architectures/` YAML override and fallback,
+uncalled layers, and per-stage GPTAQ Hessian + delta alignment. All run without
+a GPU.

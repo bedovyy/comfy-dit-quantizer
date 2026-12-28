@@ -47,7 +47,7 @@ Full 64-sample quality and cold/cached timing tables live in [spec_docs/model-be
 
 - `sequential` rejects both `--calibrate-only` and `global.hessian_dir`.
 - In `sequential`, every prompt uses the configured `seed` (`39` by default) and walks prompts via `(block * per_block) % len(prompts)`. Blocks are ordered by forward execution when multiple block families or unindexed stem layers are present, and already-quantized layers propagate dequantized weights (`W_q`, without runtime activation fake-quant; see [spec_docs/benchmarks.md](../spec_docs/benchmarks.md) for why activation fake-quant is omitted).
-- For `gptaq` dependency-stage inference details, see [spec_docs/15-stage-inference.md](../spec_docs/15-stage-inference.md).
+- For `gptaq`, intra-block dependency stages are inferred automatically at runtime (`StageProbe`) and logged on startup (`gptaq stages: ...`). If a custom architecture ever needs manual stage grouping, place an override YAML at `user/architectures/<model_arch>.yaml` using ComfyUI's detected model name in **lowercase + `_`** (e.g. `anima.yaml`, `z_image.yaml`, `moss_image.yaml`; see [spec_docs/15-stage-inference.md](../spec_docs/15-stage-inference.md)).
 
 ## Schema at a glance
 

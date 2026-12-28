@@ -983,7 +983,7 @@ def main(argv=None) -> int:
                     )
                 except (RuntimeError, ValueError) as exc:
                     raise SystemExit(f"error: {exc}") from exc
-                actual_attn = _env_box[0].attention_backend
+                actual_attn = getattr(_env_box[0], "attention_backend", None)
                 if actual_attn:
                     if args.attention not in ("default", "sdpa") or actual_attn != "pytorch":
                         log(
@@ -1428,7 +1428,7 @@ def main(argv=None) -> int:
 
         active_attention: str | None = None
         if _env_box[0] is not None:
-            active_attention = _env_box[0].attention_backend
+            active_attention = getattr(_env_box[0], "attention_backend", None)
         elif args.attention != "default":
             active_attention = {"ck": "ck_int8", "sdpa": "pytorch"}.get(args.attention, args.attention)
 
