@@ -149,8 +149,12 @@ Two limits hold regardless of the config, because they are properties of the
 kernels rather than taste:
 
 - the weight must be 2-D;
-- `in_features` must divide the format's block (256 for `int8_tensorwise`,
-  `convrot_w4a4` and the `asym_w4a8_int8` family, 32 for `mxfp8`; `nvfp4` pads instead).
+- `in_features` must divide the format's active block size:
+  - `int8_tensorwise`: `convrot_groupsize` (default `256`) when `convrot: true`; no alignment requirement when `convrot: false`
+  - `convrot_w4a4`: `convrot_groupsize` (default `256`)
+  - `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8`: `16`, `group_size` (default `16`), and `convrot_groupsize` (default `256`)
+  - `mxfp8`: `32`
+  - `nvfp4` / `float8_*`: no alignment constraint (`nvfp4` pads)
 
 Everything else is a default that a rule can override:
 
@@ -301,12 +305,13 @@ resolved policy, which is the honest record of what a mixed build did.
 ## Provenance
 
 Every written checkpoint carries a `ditquant` entry in `__metadata__`: version,
-UTC timestamp, source file name (never a path), the scale and algorithm, the
-attention backend ComfyUI ran, the rules (including non-empty `options`), and
-the calibration inputs (prompt file name, CLIP type, steps, resolution, cfg,
-sampler, scheduler, negative prompt, mode, per_block, damp, block, carry,
-refit_channel, trust, hessian_dtype, compute_dtype, alpha). It is enough to
-reproduce a build without recording where the machine kept its files.
+UTC timestamp, source file name (never a path), the scale, algorithm, `actorder`,
+the attention backend ComfyUI ran, the rules (including non-empty `options`), and
+the calibration inputs (prompt file name, `max_prompts`, CLIP/VAE file names and
+CLIP type, steps, resolution, non-default `aspect_ratios`, cfg, seed, sampler,
+scheduler, negative prompt, mode, `groups`, `per_block`, damp, block, carry,
+refit_channel, trust, hessian_dtype, compute_dtype, alpha, and `awq` settings).
+It is enough to reproduce a build without recording where the machine kept its files.
 `per_block` in that record is `null` for global builds and the integer actually
 used for sequential builds (default `4`; explicit `per_block: null` writes the
 resolved prompt count N, not `null`).

@@ -67,6 +67,11 @@ tools/contact_sheet.py     visual triage grid (`--worst N`, metric overlays, `--
 tools/time_inference.py    median-of-N inference time
 tools/check_comfy_load.py  verify actual ComfyUI load
 tools/check_matrix.py      format x algorithm x scale on a small tensor (GPU)
+tools/inspect_bundle.py    zero-torch Hessian calibration bundle inspector (`main.py inspect-bundle`)
+tools/fetch_captions.py    fetch Danbooru tag calibration/eval prompt sets (`main.py fetch-captions`)
+tools/profile_quantize.py  profile quantization kernels on synthetic layers (`main.py profile`)
+tools/quant_fixtures.py    golden per-layer (w, H) quantization regression fixtures (--write / --check)
+tools/sampling.py          shared CLI sampling-override arguments for `compare` and `time-inference`
 tests/                 pytest (no model needed, torch required)
 ```
 
@@ -140,7 +145,7 @@ chosen by the loop. `algorithms` is now informational, and the gate is decided b
 | `nvfp4` | nvfp4 | ditto (tensor scale) | rtn/gptq family | defaults: `four_over_six: true` (`E4M3_MAX_46=256`), `scale_sweep: true` (126-candidate FP8 Triton sweep: MSE for RTN, Local-Hessian in `freeze`, on-the-fly `D_jj` in `fit_group`), `algo_block=16`; optional `input_scale` and `awq` (`pre_quant_scale`); 100% stock ComfyUI `TensorCoreNVFP4Layout` |
 | `mxfp8` | mxfp8 | amax/none | rtn/gptq family | E8M0 block scales frozen by `freeze`, `algo_block=32` |
 | `convrot_w4a4` | convrot_w4a4 | amax/mse/percentile/none | rtn/gptq family | option `convrot_groupsize` (default 256); `scale: mse` uses exact `D_jj` weights under LDLQ/GPTQ; supports `refit_channel` |
-| `w3a8_int8` / `asym_w4a8_int8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=group_size`; Triton-fused on-the-fly `D_jj`-weighted FP8 E4M3 `s_rel` (±1 ULP) + 1.02× `s_channel` headroom during PTQ (`actorder=False`); options `group_size` (16), `convrot_groupsize` (256) |
+| `w3a8_int8` / `asym_w4a8_int8` | w3a8_int8 / asym_w4a8_int8 | amax/none | rtn/gptq family | symmetric forced, `algo_block=group_size`; Triton-fused on-the-fly `D_jj`-weighted FP8 E4M3 `s_rel` (±1 ULP) + 1.02× `s_channel` headroom during PTQ (`actorder: false` or `"group"`); options `group_size` (16), `convrot_groupsize` (256) |
 | `w5a8_int8` / `w6a8_int8` | w5a8_int8 / w6a8_int8 | amax/none | rtn/gptq family | uniform storage: `freeze` builds the -L..L level table (no codebook stored), Triton-fused on-the-fly `D_jj`-weighted FP8 E4M3 `s_rel` during PTQ |
 | `awq_w4a16` / `svdquant_w4a4` / `mxfp4` | — | — | — | **Not implemented**. Only the name is registered, so the config fails with a reason (`quant_type/offline.py`) |
 

@@ -678,3 +678,70 @@ def test_gpu_triton_zero_row_and_awq_token_weighted():
     # (10*2 + 30*6) / 40 = 200 / 40 = 5.0
     assert torch.allclose(stats["lin"].act_scale, torch.full((64,), 5.0), atol=1e-4)
 
+
+# ---------------------------------------------------------------------------
+# 11. Calibration validation, --fail-under/--metrics off, Ctrl-C 130, pixel fallback
+# ---------------------------------------------------------------------------
+def test_calibration_validates_max_ram_gb_prompts_and_hessian_dir(tmp_path):
+    base = {"rules": [{"match": [""], "policy": "int8_tensorwise"}]}
+    for bad_ram in (0, -4, "8", True, float("nan"), float("inf")):
+        with pytest.raises(config.ConfigError, match="max_ram_gb"):
+            config.parse({**base, "calibration": {"max_ram_gb": bad_ram}})
+    for bad_prompts in (123, ["a.txt"], "", "   ", True):
+        with pytest.raises(config.ConfigError, match="calibration.prompts"):
+            config.parse({**base, "calibration": {"prompts": bad_prompts}})
+    for bad_hdir in (123, ["dir"], "", "   ", False):
+        with pytest.raises(config.ConfigError, match="hessian_dir"):
+            config.parse({**base, "calibration": {"global": {"hessian_dir": bad_hdir}}})
+
+    # Non-string prompts in YAML file must raise ConfigError (not TypeError in Path())
+    bad_yaml = tmp_path / "bad_prompts.yaml"
+    bad_yaml.write_text("rules:\n  - match: ['']\n    policy: int8_tensorwise\ncalibration:\n  prompts: 42\n", encoding="utf-8")
+    with pytest.raises(config.ConfigError, match="calibration.prompts"):
+        config.load(bad_yaml)
+
+
+def test_cli_rejects_fail_under_with_metrics_off(tmp_path):
+    from ditquant import cli as climod
+
+    cfg_p = tmp_path / "c.yaml"
+    cfg_p.write_text("rules:\n  - match: ['']\n    policy: int8_tensorwise\n", encoding="utf-8")
+    assert climod.main([str(cfg_p), "--validate-only", "--metrics", "off", "--fail-under", "sqnr=30"]) == 2
+    assert climod.main([str(cfg_p), "--validate-only", "--prompts", ""]) == 2
+    assert climod.main([str(cfg_p), "--validate-only", "--hessian-dir", ""]) == 2
+
+
+def test_main_dispatcher_returns_130_on_keyboard_interrupt(monkeypatch):
+    import ditquant.__main__ as mainmod
+
+    class _FakeMod:
+        @staticmethod
+        def main(_argv):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(mainmod.importlib, "import_module", lambda _name: _FakeMod)
+    assert mainmod.main(["inspect-models"]) == 130
+
+
+def test_pixel_metric_engine_falls_back_to_pure_torch_without_torchmetrics(monkeypatch, capsys):
+    from tools import _pixel_metrics as pm
+
+    orig_init = pm.PixelMetricEngine.__init__
+
+    def _no_torchmetrics(self, keys, device):
+        if any(k in pm.PERCEPTUAL_METRICS or k in pm.TORCHMETRICS_METRICS for k in keys):
+            raise ModuleNotFoundError("No module named 'torchmetrics'", name="torchmetrics")
+        return orig_init(self, keys, device)
+
+    monkeypatch.setattr(pm.PixelMetricEngine, "__init__", _no_torchmetrics)
+    keys, eng = pm.build_engine_with_fallback(pm.ALL_PIXEL_METRICS, "cpu")
+    assert keys == ["px_psnr", "px_cos"]
+    err = capsys.readouterr().err
+    assert err.count("note:") == 1
+    assert "torchmetrics" in err
+    a = torch.rand(1, 3, 64, 64)
+    b = (a + 0.05).clamp(0, 1)
+    scores = eng.score(a, b)
+    assert "px_psnr" in scores and "px_cos" in scores and scores["px_psnr"] > 10.0
+
+

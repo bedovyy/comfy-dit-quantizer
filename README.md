@@ -13,7 +13,7 @@ Quantize ComfyUI diffusion transformer checkpoints into `.safetensors` files tha
 ## Requirements & Installation
 
 - Python **3.12+**
-- A ComfyUI checkout and its Python environment (provides PyTorch and `comfy_kitchen`; tested on Linux with ComfyUI **v0.48+** and `comfy_kitchen >= 0.2.43`; `w*a8_int8` requires ComfyUI **v0.32+**)
+- A ComfyUI checkout and its Python environment (provides PyTorch and `comfy_kitchen`; tested on Linux with ComfyUI **v0.48+** and `comfy_kitchen >= 0.2.43`; `w*a8_int8` requires ComfyUI **v0.32+**; optional `torchmetrics` + `torchvision` enable full perceptual pixel metrics in `compare --pixels final`)
 - CUDA GPU (Blackwell / RTX 50xx for native `nvfp4`/`mxfp8` kernels; RTX 30xx/40xx+ for `int8_tensorwise`, `convrot_w4a4`, and `w*a8_int8`; Triton kernels fall back to PyTorch automatically if Triton is unavailable)
 
 Run directly from a repository checkout (`python main.py ...`) or install in editable mode (`-e .`) so `configs/`, `prompts/`, `samples/`, `tools/`, and `webui/` stay resolved from the checkout:

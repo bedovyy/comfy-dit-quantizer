@@ -38,6 +38,7 @@ ALL_PIXEL_METRICS = (
     "px_cos",
 )
 PERCEPTUAL_METRICS = frozenset({"px_lpips", "px_lpips_patch", "px_dists"})
+TORCHMETRICS_METRICS = frozenset({"px_ssim", "px_ms_ssim"})
 
 
 @dataclass
@@ -188,24 +189,51 @@ class PixelMetricEngine:
 def build_engine_with_fallback(
     keys: Iterable[str], device: torch.device | str
 ) -> tuple[list[str], PixelMetricEngine]:
-    """Build `PixelMetricEngine` once on `device`, dropping perceptual nets if unavailable."""
+    """Build `PixelMetricEngine` once on `device`, degrading gracefully if optional deps are absent.
+
+    Order: full requested metrics -> drop perceptual (`lpips`/`dists`) -> drop
+    `torchmetrics` (`ssim`/`ms_ssim`, leaving pure-PyTorch `px_psnr` / `px_cos`).
+    """
     active = list(keys)
     perceptual = [k for k in active if k in PERCEPTUAL_METRICS]
     base_keys = [k for k in active if k not in PERCEPTUAL_METRICS]
-    if not perceptual:
-        return base_keys, PixelMetricEngine(base_keys, device)
-    try:
-        eng = PixelMetricEngine(active, device)
-        # MS-SSIM (5 scales, kernel 11) requires H, W > 160; 192x192 exercises every metric.
-        probe = torch.zeros(1, 3, 192, 192, device=eng.device)
-        eng.score(probe, probe)
-        return active, eng
-    except Exception as exc:  # noqa: BLE001 - offline box / missing weights
-        print(
-            f"note: skipping perceptual metrics (lpips/dists): {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        return base_keys, PixelMetricEngine(base_keys, device)
+    pure_keys = [k for k in base_keys if k not in TORCHMETRICS_METRICS]
+
+    if perceptual:
+        try:
+            eng = PixelMetricEngine(active, device)
+            # MS-SSIM (5 scales, kernel 11) requires H, W > 160; 192x192 exercises every metric.
+            probe = torch.zeros(1, 3, 192, 192, device=eng.device)
+            eng.score(probe, probe)
+            return active, eng
+        except Exception as exc:  # noqa: BLE001 - offline box / missing weights or torchmetrics
+            if isinstance(exc, ModuleNotFoundError) and (
+                (exc.name or "").split(".")[0] == "torchmetrics"
+                or "'torchmetrics'" in str(exc)
+            ):
+                print(
+                    f"note: skipping ssim/ms_ssim/lpips/dists (install torchmetrics torchvision for full pixel metrics): "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                return pure_keys, PixelMetricEngine(pure_keys, device)
+            print(
+                f"note: skipping perceptual metrics (lpips/dists): {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+
+    if any(k in TORCHMETRICS_METRICS for k in base_keys):
+        try:
+            return base_keys, PixelMetricEngine(base_keys, device)
+        except Exception as exc:  # noqa: BLE001 - torchmetrics not installed
+            print(
+                f"note: skipping ssim/ms_ssim (install torchmetrics torchvision for full pixel metrics): "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            return pure_keys, PixelMetricEngine(pure_keys, device)
+
+    return base_keys, PixelMetricEngine(base_keys, device)
 
 
 def tensor_to_uint8_hwc(pixels: torch.Tensor):

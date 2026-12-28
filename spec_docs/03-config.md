@@ -25,11 +25,13 @@ Application order: `scope` → rules (first match from the top) → `default`, f
 The config file **contains no absolute paths.** If a value is an actual file, it is used
 as-is; otherwise it is located the way ComfyUI locates it.
 
-1. Inside `ComfyEnv`, ask ComfyUI's own `folder_paths` first →
-   paths added via `extra_model_paths.yaml` are recognized too.
-2. If that fails, search `models/<folder>` under the ComfyUI root
-   (`--comfyui` or `COMFYUI_PATH`): diffusion → `diffusion_models/`, `unet/`;
-   clip → `text_encoders/`, `clip/`.
+1. `ditquant/paths.py:resolve_model()` resolves names without importing ComfyUI
+   or torch: it searches `models/<folder>` under the ComfyUI root (`--comfyui`
+   or `COMFYUI_PATH`: diffusion → `diffusion_models/`, `unet/`; clip →
+   `text_encoders/`, `clip/`; vae → `vae/`) plus every extra folder parsed
+   directly from `extra_model_paths.yaml`.
+2. Inside `ComfyEnv` (when loading CLIP/VAE or running `--dump-paths`), ComfyUI's
+   own `folder_paths` is consulted alongside the same resolved folders.
 3. If that still fails, the error states exactly **where it searched**.
 
 If `calibration.prompts` is a relative path, the directory containing the config file is checked first.

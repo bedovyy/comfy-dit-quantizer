@@ -147,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
              "default auto when the Hessians do not fit in VRAM or RAM",
     )
     p.add_argument("--metrics", default="summary", choices=["summary", "layer", "off"],
-                   help="summary prints totals (incl. w_err when calibrated) and worst layers; layer prints every one")
+                   help="summary prints totals (incl. w_err when calibrated) and worst layers; layer prints every layer; off skips measurement")
     p.add_argument("--fail-under", metavar="KEY=VALUE",
                    help="exit 3 if any layer is below it, e.g. sqnr=30")
     p.add_argument("--dump-resolved-config", metavar="FILE",
@@ -198,13 +198,13 @@ def _calibration_overrides(cfg, args):
             cal["aspect_ratios"] = parse_aspect_ratios_arg(args.calib_ratios)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
-    if args.prompts:
+    if args.prompts is not None:
         from pathlib import Path
 
         from .sample_input import resolve_prompts_path
 
         p_arg = str(args.prompts)
-        if not Path(p_arg).expanduser().is_absolute():
+        if p_arg.strip() and not Path(p_arg).expanduser().is_absolute():
             resolved = resolve_prompts_path(p_arg)
             if resolved.is_file():
                 p_arg = str(resolved)
@@ -226,7 +226,7 @@ def _calibration_overrides(cfg, args):
         ptq = dict(cal.get("ptq") or {})
         ptq["actorder"] = args.actorder
         cal["ptq"] = ptq
-    if args.hessian_dir:
+    if args.hessian_dir is not None:
         glob = dict(cal.get("global") or {})
         glob["hessian_dir"] = args.hessian_dir
         cal["global"] = glob
@@ -392,6 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg, srcs, dst = _load(args)
         fail_under = _fail_under(args.fail_under) if args.fail_under else None
+        if fail_under and metrics_mode == "off":
+            raise ConfigError("--fail-under requires metrics (cannot combine with --metrics off)")
     except (ConfigError, UnsupportedError) as exc:
         if args.validate_only:
             print(json.dumps({"ok": False, "errors": [str(exc)]}))

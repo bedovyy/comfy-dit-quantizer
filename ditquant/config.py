@@ -315,6 +315,30 @@ def _check_calibration(cal) -> None:
         raise ConfigError(
             "calibration.max_prompts: expected an integer >= 1, or null for the whole file"
         )
+    prompts_val = cal.get("prompts")
+    if prompts_val is not None and (
+        not isinstance(prompts_val, str) or not prompts_val.strip()
+    ):
+        raise ConfigError(
+            f"calibration.prompts: expected a non-empty file path string or null, got {prompts_val!r}"
+        )
+    hessian_dir = glob.get("hessian_dir")
+    if hessian_dir is not None and (
+        not isinstance(hessian_dir, str) or not hessian_dir.strip()
+    ):
+        raise ConfigError(
+            f"calibration.global.hessian_dir: expected a non-empty directory path string or null, got {hessian_dir!r}"
+        )
+    max_ram_gb = cal.get("max_ram_gb", CALIBRATION_DEFAULTS["max_ram_gb"])
+    if (
+        isinstance(max_ram_gb, bool)
+        or not isinstance(max_ram_gb, (int, float))
+        or not math.isfinite(float(max_ram_gb))
+        or float(max_ram_gb) <= 0.0
+    ):
+        raise ConfigError(
+            f"calibration.max_ram_gb: expected a positive number, got {max_ram_gb!r}"
+        )
     steps = cal.get("steps", CALIBRATION_DEFAULTS["steps"])
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
         raise ConfigError(f"calibration.steps: expected an integer >= 1, got {steps!r}")
@@ -564,12 +588,13 @@ def load(path: str | Path) -> Config:
     # Resolve relative calibration.prompts next to the config first, then
     # `user/prompts/` (or `$DITQUANT_USER_DIR/prompts/`), then repo `prompts/`.
     cal = raw.get("calibration") or {}
-    prompts = cal.get("prompts")
-    if prompts and not Path(prompts).expanduser().is_absolute():
-        resolved = resolve_prompts_path(prompts, config_path=path)
-        if resolved.is_file():
-            cal["prompts"] = str(resolved)
-            raw["calibration"] = cal
+    if isinstance(cal, dict):
+        prompts = cal.get("prompts")
+        if isinstance(prompts, str) and prompts.strip() and not Path(prompts).expanduser().is_absolute():
+            resolved = resolve_prompts_path(prompts, config_path=path)
+            if resolved.is_file():
+                cal["prompts"] = str(resolved)
+                raw["calibration"] = cal
     return parse(raw, source=str(path))
 
 

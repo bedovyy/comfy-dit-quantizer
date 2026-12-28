@@ -23,6 +23,8 @@ Open `http://127.0.0.1:8239` in your browser. If `--comfyui` is omitted, `COMFYU
 | `--hessians-dir DIR` | `<work-dir>/hessians` | Where Hessian calibration bundles are cached and reused |
 | `--compare-cache-dir DIR` | `$DITQUANT_COMPARE_CACHE_DIR` or `<work-dir>/compare_cache` | Where shared comparison latents, PNGs, and `_sha_index.json` are stored |
 
+Run `python main.py webui --help` for additional folder-name overrides (`--model-dirs`, `--clip-dirs`).
+
 ## Interface Overview
 
 - **Top bar**: Displays detected GPU, ComfyUI status (`ok` / `unset`), default output directory, and clickable buttons to inspect or prune **Hessians** and **Compare Cache**.

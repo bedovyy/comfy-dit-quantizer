@@ -24,7 +24,7 @@ after a 400-second build.
 | float8_e5m2 | ✓ | ✓ | ✓ | ✓ | |
 | mxfp8 | ✓ | ✓ | ✓ | ✓ | `algo_block = 32` |
 | nvfp4 | ✓ | ✓ | ✓ | ✓ | `algo_block = 16`; default 4/6 + 126-candidate FP8 sweep + OTF `D_jj` |
-| awq_w4a16, mxfp4, svdquant_w4a4 | — | — | — | — | offline-only: we can load but not produce them |
+| awq_w4a16, mxfp4, svdquant_w4a4 | — | — | — | — | unimplemented / reserved names only (fail fast with reason; neither readable nor writable; `mxfp4` has no `comfy_kitchen` layout) |
 
 Policy names are the `comfy_quant` format strings, so `policy` in a config can be
 grepped straight out of a checkpoint's `comfy_quant` JSON.
@@ -41,8 +41,8 @@ validation.
 | `int8_tensorwise` | `per_channel` | `true` (rowwise `[N,1]` scale) | `false` → one scalar scale |
 | `int8_tensorwise` | `convrot` | `true` | `false` → no rotation |
 | `int8_tensorwise` | `convrot_groupsize` | 256 | power of 4 (4,16,64,256,1024…), divides K |
-| `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `group_size` | 16 | ≥4 and divides 16 or multiple of 16; 3/5/6-bit: multiple of 16 |
-| `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `convrot_groupsize` | 256 | power of 4, divides K; 3/5/6-bit also needs K%64 / K%32 |
+| `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `group_size` | 16 | positive integer dividing `K` (fast CUDA decode GEMV requires `group_size >= 16` and `% 16 == 0`) |
+| `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `convrot_groupsize` | 256 | power of 4 (`4, 16, 64, 256, ...`) dividing `K`; shape gate also requires `K % 16 == 0` |
 | `convrot_w4a4` | `convrot_groupsize` | 256 | power of 4, divides K (`quant_group_size` stays 64) |
 | `nvfp4` | `four_over_six` | `true` | `false` → legacy `E4M3_MAX = 448` tensor scale |
 | `nvfp4` | `scale_sweep` | `true` | `false` → legacy `amax_16 / 6 / s` block scales (no 126-candidate sweep or OTF refit) |
@@ -65,7 +65,7 @@ family so GPTQ feedback stays inside one group.
   minimizes per-block MSE, `freeze()` initializes with Local-Hessian `H_b`, and
   `gptq`/`ldlq`/`gptaq` refit each 16-column block on-the-fly under exact
   post-feedback diagonal weights `D_jj` right before quantizing it (`actorder`
-  off), packing into stock `TensorCoreNVFP4Layout` via `_pack()`.
+  `false` or `"group"`), packing into stock `TensorCoreNVFP4Layout` via `_pack()`.
 - **convrot_w4a4**: supports `scale: mse` / `percentile` (25 clipping ratios
   `0.40..1.00`, `D_jj`-weighted under LDLQ/GPTQ) and `refit_channel` (`ls`,
   `energy`, `unit_gain`).
@@ -75,7 +75,7 @@ family so GPTQ feedback stays inside one group.
 - **w3a8_int8 / asym_w4a8_int8 / w5a8_int8 / w6a8_int8 (Triton on-the-fly FP8 `s_rel`)**:
   `freeze()` adds 2% `s_channel` headroom and fits FP8 E4M3 `s_rel` via a single
   fused Triton kernel (`w4a8_fit.py`: 2-step `D_jj`-weighted ALS + ±1 ULP E4M3
-  search) directly on the FP32 rotated weight; when `actorder` is off,
+  search) directly on the FP32 rotated weight; when `actorder` is `false` or `"group"`,
   `gptq`/`ldlq`/`gptaq` keep a wide outer panel (`128`) for BLAS-3 `addmm_`
   while calling `fit_group(..., col_weight=D_jj)` per 16-column group right
   before quantizing it, and `quantize(..., prepared=True)` stores `weight_s_rel`
@@ -109,10 +109,11 @@ reconstructions) — `tests/test_algo_all_types.py::test_frozen_grid_reproduces_
 
 ## Scope note
 
-`comfy_kitchen` registers layouts of its own (`awq_w4a16`, `mxfp4`,
-`svdquant_w4a4`). They are offline-only here — we can read a checkpoint that uses
-them but cannot produce one — so they are excluded from the matrix rather than
-silently skipped.
+`awq_w4a16`, `mxfp4`, and `svdquant_w4a4` are registered in `ditquant/quant_type/offline.py`
+only as reserved unimplemented names so configs naming them fail fast with an
+explicit reason rather than silently leaving layers unquantized (none implement
+`load()` or `quantize()`, and `mxfp4` has no `comfy_kitchen` layout at all). They
+are excluded from the matrix rather than silently skipped.
 
 ## The matrix tool
 
@@ -131,8 +132,8 @@ when it is in fact doing its job.
 
 ### What it says about the current tree
 
-80 combinations ran, 0 refused, 0 errors, with the pipeline's own defaults
-(`carry: true`, `alpha: 1.0`, `refit_channel: false`, `actorder: false`; the
+80 combinations ran, 0 refused, 0 errors, with the snapshot's settings
+(`carry: true`, `alpha: 1.0` [current CLI/pipeline default is `0.25`], `refit_channel: false`, `actorder: false`; the
 `--no-carry`, `--actorder`, `--refit-channel` and `--alpha` flags measure the
 variants). Best algorithm by `H-rel`:
 

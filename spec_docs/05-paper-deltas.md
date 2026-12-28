@@ -23,10 +23,9 @@ blocked columns, `Hinv = cholesky_inverse(cholesky(H + λI))`, then per column
 sequences per block. More prompts measured worse here at w4a4 (1 → 4 → 8 prompts
 per block gave 15.33 → 14.52 → 13.76), but at int8 on base 1.0 it went the
 other way (+0.8 dB at 4), so `per_block` is a per-model knob. The default is
-every prompt in the resolved prompt file (`null` = auto); the sequential
-presets pin `per_block: 1` explicitly to preserve the previous implicit default.
-Measured settings vary by preset and model — anima-turbo's 16.72 dB headline
-used `per_block: 2` (see `14-keep-list.md`).
+`4` (set `calibration.sequential.per_block: null` in YAML to use every prompt
+in the resolved prompt file). Measured settings vary by preset and model —
+anima-turbo's 16.72 dB headline used `per_block: 2` (see `14-keep-list.md`).
 
 ## LDLQ — Chee et al., arXiv:2307.13304
 
@@ -61,7 +60,7 @@ minimum without an extra `O(K²)` inner-loop term.)
 | 2 | `L = Inverse_Cholesky(H + λI)`, meaning a square root of `H⁻¹` | same | using the plain inverse instead puts `P` on 1/act² and the correction becomes inert — bit-identical output to GPTQ |
 | 3 | `α` unspecified | `0.25` (default; earlier `1.0`) | matches reference GPTAQ (`fasterquant(..., alpha=0.25)`) and `GPTQModel` (`GPTAQConfig.alpha = 0.25`); `1.0` over-corrects under dual-stream propagation on finite calibration sets while `0.25`–`0.5` is robust on DiT |
 | 4 | no bound on the correction | capped at half a quantization step | the derivation assumes an unbounded grid. On blocks 13-15 the minimiser sits outside the grid and the loop ran away (sqnr −12 dB); with the cap the loop stays in range (worst layer 28.15 dB) |
-| 5 | layer-by-layer propagation assumed | 6 dependency stages per block (qkv, out, qkv, out, mlp1, mlp2) | at block granularity `ΔX` is exactly 0 and GPTAQ reduces to GPTQ, byte-identical checkpoints |
+| 5 | layer-by-layer propagation assumed | dynamic dependency stages per block inferred by `StageProbe` (e.g. 6 stages on Anima; overridable via `user/architectures/<model_arch>.yaml`) | at block granularity `ΔX` is exactly 0 and GPTAQ reduces to GPTQ, byte-identical checkpoints |
 | 6 | dead-column neutralisation (gptqmodel rewrites the diagonal and zeroes the weight column) | not needed | a column of `X` that is zero in every sample zeroes that row of `H`, so the row of the triangular factor above the diagonal is zero too and `err * U[j, :]` is zero whatever `err` is. Measured: 591 dead columns in `blocks.3.mlp.layer2`, and neutralising the diagonal changed 0 of 280 layers -- in both modes. gptqmodel needs it because its loop indexes the dense inverse |
 | 7 | `H = X_qᵀX_q` from the quantized-side stage input, with `dXXT = (X_ref − X_q)ᵀX_q` in the same pass | same: per dependency stage, `H` and `dXXT` accumulated together on the quantized-side input against dual-stream FP reference `X_ref` across contiguous block chains | the objective needs both on the same `X_q`. With auto-chained dual-stream `FP+Q` propagation (`BlockChainProbe` / `advance_block_calls`), `X_ref` carries genuine unquantized FP activations across every block in a chain (falling back to block-entry `X_ref` only across chain breaks or when `DITQUANT_DISABLE_BLOCK_CHAIN=1`) |
 

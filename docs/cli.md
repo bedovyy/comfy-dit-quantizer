@@ -51,8 +51,8 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--clip FILE` | Text encoder checkpoint for calibration (overrides `calibration.clip.path`). |
 | `--clip-type TYPE` | ComfyUI CLIP type, e.g. `qwen_image`, `flux2` (overrides `calibration.clip.type`). |
 | `-m, --mode {global,sequential}` | Overrides `calibration.mode` (`global` default). |
-| `--per-block N` | Prompts per block in `sequential` mode (default: all prompts in file). |
-| `--calibrate-only` | Collect Hessians and write only the bundle (`CONFIG SRC`, no `DST`; requires `--hessian-dir`). |
+| `--per-block N` | Prompts per block in `sequential` mode (default: `4`; set `calibration.sequential.per_block: null` in YAML for all prompts). |
+| `--calibrate-only` | Collect Hessians and write only the bundle (`CONFIG` or `--policy` with one `SRC`, no `DST`; requires `--hessian-dir` or `calibration.global.hessian_dir`). |
 | `--hessian-dir DIR` | Directory for reusable Hessian bundles (overrides `calibration.global.hessian_dir`). |
 | `--hessian-dtype {fp16,fp32}` | Bundle storage precision (default `fp16`). |
 | `--compute-dtype {auto,fp32,bf16}` | Precision for FP32 layers and Hessian math (`auto` preserves FP32 layers; `bf16` downcasts with a warning). |
@@ -70,7 +70,7 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 
 | Option | Meaning |
 |---|---|
-| `--metrics {summary,layer,off}` | Print totals + worst layers (`summary`, default), every layer (`layer` / `-v`), or totals only (`off`). |
+| `--metrics {summary,layer,off}` | Print totals + worst layers (`summary`, default), per-layer lines only (`layer` / `-v`), or skip metric calculation (`off`; cannot combine with `--fail-under`). |
 | `--fail-under KEY=VALUE` | Exit `3` if any layer falls below the threshold (`sqnr`, `cos`, `rel_fro`, `rel_max`). |
 | `--metrics-json FILE` | Write per-layer metrics and peak memory stats as JSON. |
 | `--dump-resolved-config FILE` | Write the resolved per-layer policy map as JSON. |
@@ -94,9 +94,10 @@ Evaluate one or more quantized checkpoints against a reference checkpoint (`ORIG
 | `--input FILE` | Sample spec JSON (e.g. `samples/dit-natural-64.json`, required). |
 | `--comfyui DIR` | ComfyUI checkout path (default: `COMFYUI_PATH`). |
 | `--clip FILE` / `--clip-type TYPE` / `--vae FILE` | Override CLIP / CLIP type / VAE (omittable when recorded in quantized checkpoint metadata). |
-| `--pixels {none,final,all}` | Compute decoded pixel metrics (`psnr`, `ms_ssim`, `lpips`, `dists`, `patch_lp`). Prefer `final`. |
+| `--pixels {none,final,all}` | Compute decoded pixel metrics (`psnr`, `ms_ssim`, `lpips`, `dists`, `patch_lp`; default `none`). Prefer `final`. |
 | `--cache-dir DIR` / `--no-cache` | Reuse content-addressed per-model latents and PNGs; `--no-cache` forces fresh sampling. |
-| `--images DIR` | Save decoded PNGs to `DIR` (or pass `cache` with `--cache-dir`). |
+| `--images DIR` / `--images-steps {auto,final,all}` | Save decoded PNGs to `DIR` (or `cache` with `--cache-dir`) for selected steps. |
+| `--calib-prompts FILE` | Warn if any evaluation prompt also appears in this calibration prompt file. |
 | `--json FILE` / `--force` | Write the full comparison report JSON (`--force` overwrites an existing file). |
 | `--max-samples N` / `--sample-order {sequential,random}` / `--samples NAMES` | Select a subset of samples from the spec. |
 | `--steps N` / `--cfg F` / `--width PX` / `--height PX` / `--size PX` / `--sampler S` / `--scheduler S` / `--seed N` | Override sampling parameters without editing `samples/*.json`. |
@@ -142,6 +143,7 @@ Zero-requantization, streaming safetensors checkpoint patcher (no GPU, no ComfyU
 | `--input-scale-mult FACTOR` | Multiply existing `input_scale` scalars (safe even on AWQ-Lite layers). |
 | `--input-scale-set VAL` | Set explicit F32 `input_scale` on `nvfp4` / `float8_e4m3fn` / `float8_e5m2`. |
 | `--drop-input-scale` | Remove `input_scale` to revert to dynamic activation quantization. |
+| `--bundle CACHE` | Hessian or AWQ (`*-awq.safetensors`) bundle used by `--inspect` and `--inject-input-scale`. |
 | `--inject-input-scale [MULT]` | Inject `input_scale` from `--bundle` (plain Hessian bundle works on non-AWQ layers; AWQ-Lite layers with `pre_quant_scale` require an AWQ cache `*-awq.safetensors`). |
 | `--full-precision-mm {true,false}` | Toggle `comfy_quant.full_precision_matrix_mult` (keep quantized weights in VRAM, run BF16/FP16 matmul; all quantized formats, including AWQ-Lite). |
 | `--linear-dtype {int4,int8}` | Toggle `comfy_quant.linear_dtype` on `convrot_w4a4` layers (`int4` = W4A4, `int8` = W4A8). |
@@ -149,6 +151,7 @@ Zero-requantization, streaming safetensors checkpoint patcher (no GPU, no ComfyU
 | `--drop` | Remove matched layers/tensors (requires `--match`). |
 | `--downcast-fp32 {bf16,fp16}` | Downcast unquantized FP32 tensors while preserving FP32 quantization scales. |
 | `--rename-prefix OLD=NEW` | Rewrite tensor key prefixes (repeatable). |
+| `--json` | Emit `--inspect` or `--dry-run` output as structured JSON. |
 | `--force` | Allow atomic in-place overwrite when `DST == SRC`. |
 
 ## `compare-weights`
@@ -207,7 +210,7 @@ python main.py time-inference orig.safetensors model-Q4_K_M.gguf \
 | Variable | Effect & purpose |
 |---|---|
 | `COMFYUI_PATH` | Default ComfyUI checkout path (overridden by `--comfyui`). |
-| `DITQUANT_USER_DIR` | Directory for user-owned `configs/`, `prompts/`, `samples/`, and `loaders/` (default `<repo>/user`; bare preset names check `user/<kind>/` before built-in `<kind>/`). |
+| `DITQUANT_USER_DIR` | Directory for user-owned `configs/`, `prompts/`, `samples/`, `loaders/`, and `architectures/` (default `<repo>/user`; bare preset names check `user/<kind>/` before built-in `<kind>/`). |
 | `DITQUANT_WORK_DIR` | Base directory for runtime outputs (`results/`, `hessians/`, `compare_cache/`) and local self-calibrating `timing_history.json` (default `<repo>/output`; also used as `--work-dir` fallback by `webui`; override timing path directly via `DITQUANT_TIMING_FILE`). |
 | `DITQUANT_COMPARE_CACHE_DIR` | Override directory for shared comparison cache and `_sha_index.json` checkpoint fingerprint index (default `<work-dir>/compare_cache`; also used as `--compare-cache-dir` fallback by `webui`). |
 | `DITQUANT_LOADERS` | Default `--loader` specs (`;`-separated) for `compare`, `check-load`, and `time-inference` (CLI `--loader` flags take precedence; unset = zero custom-node imports). |
@@ -223,9 +226,9 @@ python main.py time-inference orig.safetensors model-Q4_K_M.gguf \
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `2` | Config or usage error |
-| `3` | `--fail-under` threshold not met |
-| `130` | Interrupted |
+| `2` | Config or usage error (`quantize` / unknown command; other subcommands exit `1` or `2` on error) |
+| `3` | `--fail-under` threshold not met (`quantize`) |
+| `130` | Interrupted (`Ctrl+C`) |
 
 ## Examples
 

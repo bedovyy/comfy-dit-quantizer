@@ -98,6 +98,9 @@ def main(argv: list[str] | None = None) -> int:
     sys.argv = [f"{prog} {cmd}", *rest]
     try:
         rc = fn(rest) if pass_argv else fn()
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
     finally:
         sys.argv = prev_argv
     return 0 if rc is None else int(rc)

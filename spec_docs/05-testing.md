@@ -68,7 +68,13 @@ Sample inputs are model-agnostic presets under `samples/*.json` (e.g. `samples/d
 
 ```json
 {
-  "defaults": {"negative": "", "steps": 8, "cfg": 1.0, "width": 1024, "height": 1024, "sampler": "euler", "scheduler": "simple"},
+  "negative": "",
+  "steps": 8,
+  "cfg": 1.0,
+  "width": 1024,
+  "height": 1024,
+  "sampler": "euler",
+  "scheduler": "simple",
   "samples": [
     {"name": "fox", "prompt": "a red fox in a snowy forest", "seed": 0}
   ]

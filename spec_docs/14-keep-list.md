@@ -85,7 +85,7 @@ it for speed.
 ## Decision
 
 - **Preset: keep `adaln_modulation`, quantize every attention and mlp linear.**
-  `configs/anima-turbo.yaml`. 1.62x faster than bf16 at 4.4 dB above the
+  `configs/anima-int8.yaml`. 1.62x faster than bf16 at 4.4 dB above the
   fully-quantized model.
 - **Mixed-precision automation is dropped** (decision 41). Sensitivity is a
   property of the architecture: the ranking that failed here is a general
