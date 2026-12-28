@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import __version__
 
-# (module, attr, pass_argv, needs_cuda_env, summary)
+# (module, attr, pass_argv, needs_gpu_env, summary)
 _COMMANDS: dict[str, tuple[str, str, bool, bool, str]] = {
     "quantize": ("ditquant.cli", "main", True, True, "Quantize a ComfyUI diffusion model"),
     "webui": ("webui.server", "main", True, False, "Launch the local Studio WebUI server"),
@@ -67,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_help(prog)
         return 2
 
-    mod_name, attr, pass_argv, needs_cuda, _ = _COMMANDS[cmd]
+    mod_name, attr, pass_argv, needs_gpu_env, _ = _COMMANDS[cmd]
     rest = raw[1:]
 
     # Ensure repo root is importable for `tools.*` and `webui.*` even when launched from another cwd.
@@ -75,8 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
 
-    if needs_cuda:
-        from .cuda_env import configure_cuda_allocator
+    if needs_gpu_env:
+        from .gpu_env import configure_cuda_allocator
 
         configure_cuda_allocator()
 

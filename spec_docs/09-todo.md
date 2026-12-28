@@ -93,7 +93,7 @@ rather than at the repo root so the decisions and the work left are read togethe
       block kernels for GPTQ, LDLQ, and GPTAQ across all built-in formats
       (including `actorder`) with automatic PyTorch fallback.
 - [x] Speed/memory optimization pass (`499d7fd`, targeting ≥16 GB VRAM / 32 GB RAM):
-      pre-torch `backend:cudaMallocAsync` (`ditquant/cuda_env.py`), full
+      pre-torch `backend:cudaMallocAsync` (`ditquant/gpu_env.py`), full
       ComfyUI/aimdo cleanup in `ComfyEnv.unload()`/`__exit__()` and
       `torch.inference_mode()`; `compare_latents` GPU pixel metrics fix,
       single-decode reference framing, tiled-VAE OOM latch, single-load

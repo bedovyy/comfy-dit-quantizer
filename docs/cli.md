@@ -57,6 +57,7 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--hessian-dtype {fp16,fp32}` | Bundle storage precision (default `fp16`). |
 | `--compute-dtype {auto,fp32,bf16}` | Precision for FP32 layers and Hessian math (`auto` preserves FP32 layers; `bf16` downcasts with a warning). |
 | `-g, --calibration-groups N` | Split global calibration into `N` passes (default: auto). |
+| `--gpus SPEC` | GPU ID(s) to use (`0,1,2,3`, `0,2`, `1`, or `all`). With ≥2 GPUs, shards `mode: global` Hessian calibration (and piggybacked AWQ / `input_scale`) across parallel workers and merges shards in FP32. |
 | `--prompts FILE` | Calibration prompt file (one prompt per line; default `prompts/default-64.txt`). |
 | `--calib-steps N` | Sampling steps used during calibration. |
 | `--calib-resolution N[,N...]` | Calibration resolution(s) in pixels (e.g. `1024` or `1024,1536`). |
@@ -103,6 +104,7 @@ Evaluate one or more quantized checkpoints against a reference checkpoint (`ORIG
 | `--max-samples N` / `--sample-order {sequential,random}` / `--samples NAMES` | Select a subset of samples from the spec. |
 | `--steps N` / `--cfg F` / `--width PX` / `--height PX` / `--size PX` / `--sampler S` / `--scheduler S` / `--seed N` | Override sampling parameters without editing `samples/*.json`. |
 | `--attention {default,sdpa,flash,ck,sage}` | Select ComfyUI attention backend (`default`/`sdpa`: PyTorch SDPA; `ck`: `--use-ck-attention` INT8; `flash`: `--use-flash-attention`; `sage`: `--use-sage-attention`). Non-default backends isolate `--cache-dir` keys automatically. Also supported on `time-inference`. |
+| `--gpus SPEC` | GPU ID(s) to use (`0,1,2,3`, `0,2`, `1`, or `all`). With ≥2 GPUs, shards models (when active models ≥ GPUs) or samples across parallel workers, running diffusion sampling and VAE decoding concurrently into the shared cache. |
 | `--loader SPEC` | Opt-in third-party custom-node loader (`auto`, `NodeDir`, `NodeDir:Class`, or plugin `.py`; see [Custom loaders](#custom-loaders-compare-check-load-time-inference)). |
 
 ## `inspect-models`

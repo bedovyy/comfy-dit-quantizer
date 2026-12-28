@@ -1373,6 +1373,7 @@ def prepare_bundle(
     extra: bool = False,
     awq_shapes: dict[str, tuple[int, ...]] | None = None,
     awq_out: dict[str, object] | None = None,
+    gpus: list[str] | None = None,
 ) -> Path:
     """Find or build the bundle for this run's prompts; returns its path.
 
@@ -1511,11 +1512,31 @@ def prepare_bundle(
             collect_kw["awq_shapes"] = piggyback_shapes
             collect_kw["awq_out"] = piggyback_buf
             collect_kw["awq_unseen_out"] = piggyback_unseen
-        new_H, meta = _collect(
-            collect_cfg, src, shapes, identity, quiet=quiet, groups=groups, extra=extra,
-            prompts=[prompts[i] for i in missing],
-            **collect_kw,
-        )
+        if gpus and len(gpus) >= 2 and len(missing) >= 2:
+            from ._cal_worker import collect_multigpu
+
+            new_H, meta = collect_multigpu(
+                collect_cfg,
+                src,
+                shapes,
+                identity,
+                prompts=[prompts[i] for i in missing],
+                prompt_indices=missing,
+                gpu_ids=list(gpus),
+                work_parent_dir=hessian_dir,
+                quiet=quiet,
+                groups=groups,
+                extra=extra,
+                awq_shapes=piggyback_shapes,
+                awq_out=piggyback_buf,
+                awq_unseen_out=piggyback_unseen,
+            )
+        else:
+            new_H, meta = _collect(
+                collect_cfg, src, shapes, identity, quiet=quiet, groups=groups, extra=extra,
+                prompts=[prompts[i] for i in missing],
+                **collect_kw,
+            )
         if piggyback_buf:
             from .awq import save_awq_cache
 
@@ -1569,6 +1590,7 @@ def calibrate(
     identity: dict | None = None,
     awq_shapes: dict[str, tuple[int, ...]] | None = None,
     awq_out: dict[str, object] | None = None,
+    gpus: list[str] | None = None,
 ) -> dict:
     """Measure the base Hessians and write one bundle file. Returns its identity.
 
@@ -1583,18 +1605,38 @@ def calibrate(
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
     log(f"calibration: {len(shapes)} layers, source={src}")
     started = time.time()
-    out_dtype = dtype or calibration_settings(cfg).get("hessian_dtype", "fp16")
+    cal = calibration_settings(cfg)
+    out_dtype = dtype or cal.get("hessian_dtype", "fp16")
     collect_cfg = cfg
-    if out_dtype != calibration_settings(cfg).get("hessian_dtype", "fp16"):
+    if out_dtype != cal.get("hessian_dtype", "fp16"):
         collect_cfg = _with_hessian_dtype(cfg, out_dtype)
-    collect_kw: dict[str, object] = {}
-    if awq_shapes:
-        collect_kw["awq_shapes"] = awq_shapes
-        collect_kw["awq_out"] = awq_out
-    H, meta = _collect(
-        collect_cfg, src, shapes, identity, quiet=quiet, groups=groups,
-        **collect_kw,
-    )
+    prompts = inputs.calibration_prompts(cal)
+    if gpus and len(gpus) >= 2 and len(prompts) >= 2:
+        from ._cal_worker import collect_multigpu
+
+        H, meta = collect_multigpu(
+            collect_cfg,
+            src,
+            shapes,
+            identity,
+            prompts=prompts,
+            prompt_indices=list(range(len(prompts))),
+            gpu_ids=list(gpus),
+            work_parent_dir=Path(out_path).parent,
+            quiet=quiet,
+            groups=groups,
+            awq_shapes=awq_shapes,
+            awq_out=awq_out,
+        )
+    else:
+        collect_kw: dict[str, object] = {}
+        if awq_shapes:
+            collect_kw["awq_shapes"] = awq_shapes
+            collect_kw["awq_out"] = awq_out
+        H, meta = _collect(
+            collect_cfg, src, shapes, identity, quiet=quiet, groups=groups,
+            **collect_kw,
+        )
     save_bundle(out_path, H, meta, dtype=out_dtype)
     log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
     return identity
@@ -1608,6 +1650,7 @@ def calibrate_extras(
     dtype: str | None = None,
     groups: int | None = None,
     identity: dict | None = None,
+    gpus: list[str] | None = None,
 ) -> dict:
     """Measure the layers a config names past the base set; write an overlay."""
     base = _base_targets(src)
@@ -1622,11 +1665,30 @@ def calibrate_extras(
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
     log(f"calibration: {len(extras)} extra layers, source={src}")
     started = time.time()
-    out_dtype = dtype or calibration_settings(cfg).get("hessian_dtype", "fp16")
+    cal = calibration_settings(cfg)
+    out_dtype = dtype or cal.get("hessian_dtype", "fp16")
     collect_cfg = cfg
-    if out_dtype != calibration_settings(cfg).get("hessian_dtype", "fp16"):
+    if out_dtype != cal.get("hessian_dtype", "fp16"):
         collect_cfg = _with_hessian_dtype(cfg, out_dtype)
-    H, meta = _collect(collect_cfg, src, extras, identity, quiet=quiet, groups=groups, extra=True)
+    prompts = inputs.calibration_prompts(cal)
+    if gpus and len(gpus) >= 2 and len(prompts) >= 2:
+        from ._cal_worker import collect_multigpu
+
+        H, meta = collect_multigpu(
+            collect_cfg,
+            src,
+            extras,
+            identity,
+            prompts=prompts,
+            prompt_indices=list(range(len(prompts))),
+            gpu_ids=list(gpus),
+            work_parent_dir=Path(out_path).parent,
+            quiet=quiet,
+            groups=groups,
+            extra=True,
+        )
+    else:
+        H, meta = _collect(collect_cfg, src, extras, identity, quiet=quiet, groups=groups, extra=True)
     save_bundle(out_path, H, meta, dtype=out_dtype)
     log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
     return identity

@@ -4,7 +4,7 @@
 
 ```
 Phase 0  calibrate()
-  cuda_env: set PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync before torch import
+  gpu_env: set PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync before torch import (NVIDIA CUDA)
   ComfyEnv: sys.path insertion, comfy.options.args_parsing=False, aimdo DynamicVRAM init
   load_diffusion_model(src, dtype=compute_dtype)  # auto: fp32 ckpt -> fp32, bf16/quant -> bf16
   load_clip(path, CLIPType.<type>)

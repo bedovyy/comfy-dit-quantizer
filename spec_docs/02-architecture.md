@@ -7,7 +7,7 @@ main.py                 unified CLI entry point (repo root)
 ditquant/
   __main__.py          subcommand dispatcher (`main.py <command>`)
   cli.py               argparse → config → pipeline (--help works without torch)
-  cuda_env.py          pre-torch `backend:cudaMallocAsync` configuration (torch-free)
+  gpu_env.py           pre-torch GPU allocator (`cudaMallocAsync`) + CUDA/ROCm multi-GPU discovery & worker helpers (torch-free)
   catalog.py           policy/algorithm/scale/dtype names only (torch-free)
   config.py            YAML/JSON loading, schema validation, Config/Rule
   policy.py            layer name → (QuantType, QuantContext). first match
@@ -37,6 +37,7 @@ ditquant/
     __init__.py        empty (config imports ptq.algo before anything else)
     calibration.py     calibrate()/calibrate_extras()/prepare_bundle()/calibrate_input_amax()/calibrate_awq():
                        load ComfyUI → hooks → save bundle; pass splitting; verify
+    _cal_worker.py     multi-GPU prompt-sharded calibration worker & FP32 shard merger (`--gpus`)
     awq.py             NVFP4 AWQ-Lite (`pre_quant_scale`) alpha grid search under W4A4 output MSE
     cumulative.py      cumulative bundle identity and prompt-subset merge
     comfy_env.py       sys.path insertion, args_parsing=False, load/unload
@@ -54,7 +55,8 @@ webui/services/        env.py, config_cli.py, timing.py, runs.py, inspect.py, pa
 webui/jobs.py          reconnectable background JobManager + SSE event ring buffer
 webui/server.py        thin stdlib HTTP + SSE transport delegating to bridge.py & jobs.py
 webui/index.html       UI shell (links static assets)
-webui/static/          api.js, style.css, js/{main,state,modals,jobs,quantize,layers,compare,results,ab_viewer,inspector,patch}.js
+webui/static/          api.js, style.css, js/{main,state,modals,jobs,quantize,layers,compare,results,ab_viewer,ab_export,inspector,patch}.js
+tools/_compare_multigpu.py multi-GPU model/sample-sharded compare worker & orchestrator (`--gpus`)
 tools/_pixel_metrics.py    shared persistent GPU pixel metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS + ref feature cache) & AsyncPngWriter
 tools/compare_cache.py     shared content-addressed compare latent/PNG cache + refcount cleanup
 tools/custom_loaders.py    opt-in third-party ComfyUI model loader plugins (`--loader auto`, Type A/B/C)

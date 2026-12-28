@@ -146,6 +146,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="split calibration into N passes (overrides calibration.global.groups); "
              "default auto when the Hessians do not fit in VRAM or RAM",
     )
+    p.add_argument(
+        "--gpus",
+        metavar="SPEC",
+        default=None,
+        help="GPU ID(s) to use, e.g. '0,1,2,3', '0,2', '1', or 'all' "
+             "(>=2 GPUs shards global Hessian calibration across parallel workers)",
+    )
     p.add_argument("--metrics", default="summary", choices=["summary", "layer", "off"],
                    help="summary prints totals (incl. w_err when calibrated) and worst layers; layer prints every layer; off skips measurement")
     p.add_argument("--fail-under", metavar="KEY=VALUE",
@@ -352,7 +359,20 @@ def _fail_under(text: str) -> tuple[str, float]:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    from .cuda_env import configure_cuda_allocator
+    from .gpu_env import configure_cuda_allocator, resolve_gpu_list
+
+    try:
+        gpu_ids = resolve_gpu_list(args.gpus)
+    except ValueError as exc:
+        if args.validate_only:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if len(gpu_ids) == 1 and "torch" not in sys.modules:
+        os.environ["CUDA_VISIBLE_DEVICES"] = gpu_ids[0]
+        os.environ["HIP_VISIBLE_DEVICES"] = gpu_ids[0]
+        os.environ.pop("ROCR_VISIBLE_DEVICES", None)
 
     configure_cuda_allocator()
     from .config import ConfigError
@@ -471,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
             verify=args.verify,
             quiet=args.quiet,
             save_metadata=not args.no_metadata,
+            gpus=gpu_ids or None,
         )
     except (ConfigError, UnsupportedError) as exc:
         print(f"error: {exc}", file=sys.stderr)

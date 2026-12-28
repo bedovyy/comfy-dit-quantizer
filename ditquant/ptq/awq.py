@@ -282,3 +282,48 @@ def load_awq_cache(
         if owner in owner_stats:
             stats[layer] = owner_stats[owner]
     return stats, meta
+
+
+def merge_awq_stats(
+    shards: list[tuple[dict[str, AWQStats], int]],
+    *,
+    max_rows: int = 2048,
+) -> dict[str, AWQStats]:
+    """Merge per-shard `AWQStats` dictionaries weighted by each shard's prompt count."""
+    non_empty = [(st_map, max(1, int(w))) for st_map, w in shards if st_map]
+    if not non_empty:
+        return {}
+    if len(non_empty) == 1:
+        return dict(non_empty[0][0])
+
+    all_layers = sorted({layer for st_map, _ in non_empty for layer in st_map})
+    merged: dict[str, AWQStats] = {}
+    cap = max(1, int(max_rows))
+    for layer in all_layers:
+        parts = [(st_map[layer], w) for st_map, w in non_empty if layer in st_map]
+        if not parts:
+            continue
+        if len(parts) == 1:
+            merged[layer] = parts[0][0]
+            continue
+        total_w = float(sum(w for _, w in parts))
+        act_scale = sum(st.act_scale.float() * (w / total_w) for st, w in parts)
+        act_amax = parts[0][0].act_amax_ch.float().clone()
+        for st, _ in parts[1:]:
+            torch.maximum(act_amax, st.act_amax_ch.float(), out=act_amax)
+        subs = [st.x_sub.to(torch.bfloat16) for st, _ in parts if st.x_sub.numel() > 0]
+        if subs:
+            cat = torch.cat(subs, dim=0)
+            if cat.shape[0] > cap:
+                idx = torch.linspace(0, cat.shape[0] - 1, steps=cap).round().long()
+                cat = cat.index_select(0, idx)
+            x_sub = cat.contiguous()
+        else:
+            x_sub = parts[0][0].x_sub
+        merged[layer] = AWQStats(
+            act_scale=act_scale.contiguous(),
+            act_amax_ch=act_amax.contiguous(),
+            x_sub=x_sub,
+        )
+    return merged
+

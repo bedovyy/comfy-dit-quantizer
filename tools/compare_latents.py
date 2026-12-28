@@ -41,7 +41,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ditquant.cuda_env import configure_cuda_allocator  # noqa: E402
+from ditquant.gpu_env import configure_cuda_allocator  # noqa: E402
 from ditquant.safetensors_meta import sanitize_json as _sanitize_json  # noqa: E402
 
 configure_cuda_allocator()
@@ -698,6 +698,13 @@ def _build_parser() -> argparse.ArgumentParser:
              "ck (--use-ck-attention, comfy_kitchen INT8), "
              "flash (--use-flash-attention), sage (--use-sage-attention)",
     )
+    ap.add_argument(
+        "--gpus",
+        metavar="SPEC",
+        default=None,
+        help="GPU ID(s) to run on, e.g. '0,1,2,3', '0,2', '1', or 'all' "
+             "(>=2 GPUs shards models/samples across parallel worker processes)",
+    )
     ap.add_argument("-q", "--quiet", action="store_true")
     return ap
 
@@ -866,9 +873,21 @@ def _write_and_print_results(
 
 
 def main(argv=None) -> int:
+    from ditquant import gpu_env as gpuenv
     from ditquant import paths as pathsmod
 
     args = _build_parser().parse_args(argv)
+    try:
+        gpu_ids = gpuenv.resolve_gpu_list(args.gpus)
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from exc
+    if gpu_ids and gpu_ids[0].isdigit() and torch.cuda.is_available():
+        idx = int(gpu_ids[0])
+        if idx >= torch.cuda.device_count():
+            raise SystemExit(
+                f"error: --gpus {gpu_ids[0]} out of range (detected {torch.cuda.device_count()} GPU(s))"
+            )
+        torch.cuda.set_device(idx)
     if not args.comfyui:
         args.comfyui = os.environ.get("COMFYUI_PATH") or None
     if not args.comfyui and not args.cache_dir:
@@ -920,10 +939,17 @@ def main(argv=None) -> int:
     sample_keys: dict[str, str] = {}
     vae_id = cc.vae_cache_id(vae_spec)
     cache_refs: set[str] = set()
-    if cache_dir is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_mgpu_cache: Path | None = None
+    work_cache_dir: Path | None = cache_dir
+    if len(gpu_ids) >= 2 and work_cache_dir is None:
+        import tempfile as _tempfile
+
+        tmp_mgpu_cache = Path(_tempfile.mkdtemp(prefix="ditquant-cmp-cache-"))
+        work_cache_dir = tmp_mgpu_cache
+    if work_cache_dir is not None:
+        work_cache_dir.mkdir(parents=True, exist_ok=True)
         model_ids = cc.resolve_model_cache_ids(
-            cache_dir, models, loader_ids=loader_ids, log=log
+            work_cache_dir, models, loader_ids=loader_ids, log=log
         )
         for s in samples:
             sample_keys[s["name"]] = cc.sample_cache_key(
@@ -970,6 +996,8 @@ def main(argv=None) -> int:
     total = len(runs)
 
     with ExitStack() as env_stack:
+        if tmp_mgpu_cache is not None:
+            env_stack.callback(shutil.rmtree, tmp_mgpu_cache, True)
         _env_box: list[ComfyEnv | None] = [None]
 
         def ensure_env() -> ComfyEnv:
@@ -1001,7 +1029,10 @@ def main(argv=None) -> int:
         positive: dict[str, object] = {}
         negative: dict[str, object] = {}
         needed = {s["name"] for _, s in runs}
-        if needed and clip_spec:
+        use_multigpu = len(gpu_ids) >= 2 and len(runs) >= 2 and work_cache_dir is not None
+        worker_decoded_pngs: set[tuple[str, str, int]] = set()
+        worker_attn_backend: str | None = None
+        if needed and clip_spec and not use_multigpu:
             env = ensure_env()
             clip_type = clip_spec.get("type", "stable_diffusion")
             log(f"[clip] loading {clip_spec['path']} ({clip_type})...")
@@ -1041,129 +1072,253 @@ def main(argv=None) -> int:
         # the steps of the run that is going, both reused in place.
         bars = Bars(total, max((s["steps"] for _, s in runs), default=1), desc="samples")
         try:
-            use_cuda_sync = torch.cuda.is_available()
-            for m_idx, (name, path) in enumerate(models):
-                missing = [s for s in samples if (name, s["name"]) not in captured]
-                cached_samples = [s for s in samples if (name, s["name"]) in captured]
-                cached_records = (
-                    cc.lookup_cached_timing_records(
-                        cc.read_model_meta(cache_dir, model_ids[name]),
-                        [(s, sample_keys[s["name"]]) for s in cached_samples],
-                    )
-                    if cache_dir is not None and cached_samples
-                    else []
+            if use_multigpu:
+                from tools._compare_multigpu import run_compare_multigpu
+
+                try:
+                    root = pathsmod.comfyui_root(args.comfyui)
+                except FileNotFoundError as exc:
+                    raise SystemExit(f"error: {exc}") from exc
+                args.comfyui = str(root)
+                missing_by_model: dict[int, list[int]] = {}
+                for m_idx, (name, _) in enumerate(models):
+                    m_sidxs = [
+                        s_idx for s_idx, s in enumerate(samples)
+                        if (name, s["name"]) not in captured
+                    ]
+                    if m_sidxs:
+                        missing_by_model[m_idx] = m_sidxs
+
+                raw_loader_args = list(getattr(args, "loader", None) or [])
+                decode_pngs = bool((args.pixels != "none" or args.images) and vae_spec.get("path"))
+                decode_all_steps = bool(args.pixels == "all" or (args.images and images_steps == "all"))
+                assert work_cache_dir is not None
+                t_mgpu0 = time.perf_counter()
+                w_timings, w_refs, worker_decoded_pngs, worker_attn_backend = run_compare_multigpu(
+                    gpu_ids=gpu_ids,
+                    models=models,
+                    model_ids=model_ids,
+                    loader_ids=loader_ids,
+                    samples=samples,
+                    sample_keys=sample_keys,
+                    missing_by_model=missing_by_model,
+                    clip_spec=clip_spec,
+                    vae_spec=vae_spec,
+                    vae_id=vae_id,
+                    work_cache_dir=work_cache_dir,
+                    need_all_steps=need_all_steps,
+                    decode_pngs=decode_pngs,
+                    decode_all_steps=decode_all_steps,
+                    use_cache_read=use_cache_read,
+                    attention=args.attention,
+                    comfyui=args.comfyui,
+                    loader_args=raw_loader_args,
+                    quiet=args.quiet,
+                    bars=bars,
+                    done_start=done,
+                    total=total,
+                    log=log,
                 )
-                if not missing:
-                    t_sum, s_sec = cc.build_timing_summary(cached_records, cached=True)
+                if cache_dir is not None:
+                    cache_refs.update(w_refs)
+                mgpu_elapsed = time.perf_counter() - t_mgpu0
+                log(f"[multi-gpu] finished sampling in {mgpu_elapsed:.1f}s")
+
+                # Merge worker outputs into parent state and update meta.json once per model.
+                for m_idx, (name, path) in enumerate(models):
+                    mid = model_ids[name]
+                    m_new_t = w_timings.get(name) or {}
+                    cached_samples = [s for s in samples if (name, s["name"]) in captured]
+                    cached_records = (
+                        cc.lookup_cached_timing_records(
+                            cc.read_model_meta(cache_dir, mid),
+                            [(s, sample_keys[s["name"]]) for s in cached_samples],
+                        )
+                        if cache_dir is not None and cached_samples
+                        else []
+                    )
+                    missing_sidxs = missing_by_model.get(m_idx) or []
+                    if not missing_sidxs:
+                        t_sum, s_sec = cc.build_timing_summary(cached_records, cached=True)
+                        if t_sum is not None and s_sec is not None:
+                            timing[name] = t_sum
+                            sampling_sec[name] = s_sec
+                            log(
+                                f"[{name}] cached ({len(samples)}/{len(samples)}; "
+                                f"recorded steady {s_sec:.2f} s/img, {t_sum['steady_it_per_sec']:.2f} it/s)"
+                            )
+                        else:
+                            log(f"[{name}] cached ({len(samples)}/{len(samples)})")
+                        continue
+
+                    new_records: list[tuple[str, float, int, bool]] = []
+                    for s_idx in missing_sidxs:
+                        s = samples[s_idx]
+                        skey = sample_keys[s["name"]]
+                        loaded = cc.load_cached_latents(
+                            work_cache_dir,
+                            mid,
+                            skey,
+                            need_all_steps=need_all_steps,
+                            expected_steps=int(s["steps"]),
+                        )
+                        if loaded is None:
+                            raise SystemExit(
+                                f"error: worker output latent missing for {name}/{s['name']}"
+                            )
+                        captured[(name, s["name"])] = loaded
+                        t_entry = m_new_t.get(skey)
+                        if isinstance(t_entry, dict) and t_entry.get("sec"):
+                            new_records.append((
+                                s["name"],
+                                float(t_entry["sec"]),
+                                int(t_entry.get("steps") or s["steps"]),
+                                bool(t_entry.get("warmup")),
+                            ))
+                    if cache_dir is not None and m_new_t:
+                        cc.update_model_meta(
+                            cache_dir,
+                            mid,
+                            name=Path(path).stem,
+                            size_bytes=_file_size(path),
+                            loader=loader_ids.get(name),
+                            sample_timings=m_new_t,
+                        )
+                    t_sum, s_sec = cc.build_timing_summary(
+                        cached_records + new_records, cached=False
+                    )
                     if t_sum is not None and s_sec is not None:
                         timing[name] = t_sum
                         sampling_sec[name] = s_sec
                         log(
-                            f"[{name}] cached ({len(samples)}/{len(samples)}; "
-                            f"recorded steady {s_sec:.2f} s/img, {t_sum['steady_it_per_sec']:.2f} it/s)"
+                            f"  [{name}] {len(missing_sidxs)} sample(s) "
+                            f"(steady {s_sec:.2f} s/img, {t_sum['steady_it_per_sec']:.2f} it/s)"
                         )
-                    else:
-                        log(f"[{name}] cached ({len(samples)}/{len(samples)})")
-                    continue
-                env = ensure_env()
-                log(f"[{name}] {path}")
-                model = cl.load_model(env, path, loader_registry, is_ref=(m_idx == 0), log=log)
-                new_records: list[tuple[str, float, int, bool]] = []
-                model_stem = Path(path).stem
-                model_size_bytes = _file_size(path)
-                m_t0 = time.perf_counter()
-                for idx, s in enumerate(missing):
-                    if use_cuda_sync:
-                        torch.cuda.synchronize()
-                    t0 = time.perf_counter()
-                    bars.set_desc(f"{name}/{s['name']}")
-                    bars.reset_inner(s["steps"])
-                    bars.begin()
-                    lat_dict = run_sample(
-                        model, positive.get(s["name"]), negative.get(s["name"]), s, bars
-                    )
-                    captured[(name, s["name"])] = lat_dict
-                    if use_cuda_sync:
-                        torch.cuda.synchronize()
-                    dt = time.perf_counter() - t0
-                    is_warmup = idx == 0 and len(missing) >= 2
-                    new_records.append((s["name"], dt, int(s["steps"]), is_warmup))
-                    if cache_dir is not None:
-                        mid = model_ids[name]
-                        skey = sample_keys[s["name"]]
-                        rel_lat, _ = cc.save_cached_latents(
-                            cache_dir, mid, skey, lat_dict, keep_all_steps=need_all_steps
-                        )
-                        cache_refs.add(rel_lat)
-                        # Persist timing incrementally per sample (<1 ms atomic replace) so
-                        # cancelled runs keep both latent files and accurate speed metadata.
-                        cc.update_model_meta(
-                            cache_dir,
-                            mid,
-                            name=model_stem,
-                            size_bytes=model_size_bytes,
-                            loader=loader_ids.get(name),
-                            sample_timings={
-                                skey: {
-                                    "name": s["name"],
-                                    "sec": round(dt, 3),
-                                    "warmup": is_warmup,
-                                    "steps": int(s["steps"]),
-                                }
-                            },
-                        )
-                    bars.end()
-                    bars.outer()
-                    done += 1
-                    if not bars.enabled and not bars.json_progress:
-                        print("PROGRESS " + json.dumps({
-                            "done": done, "total": total, "model": name,
-                            "sample": s["name"], "seconds": round(dt, 2),
-                        }), flush=True)
-                elapsed = time.perf_counter() - m_t0
-                t_sum, s_sec = cc.build_timing_summary(
-                    cached_records + new_records, cached=False
-                )
-                if t_sum is not None and s_sec is not None:
-                    timing[name] = t_sum
-                    sampling_sec[name] = s_sec
-                    wu = (
-                        f"; warmup {t_sum['warmup_sec']:.2f}s"
-                        if t_sum.get("warmup_sec") is not None and len(new_records) >= 2
-                        else ""
-                    )
-                    log(
-                        f"  [{name}] {len(missing)} sample(s) in {elapsed:.1f}s "
-                        f"(steady {s_sec:.2f} s/img, {t_sum['steady_it_per_sec']:.2f} it/s{wu})"
-                    )
-                    try:
-                        from ditquant.timing import record_compare_model
-
-                        s0 = missing[0] if missing else samples[0]
-                        vram_tot = (
-                            int(torch.cuda.get_device_properties(0).total_memory)
-                            if torch.cuda.is_available()
-                            else None
-                        )
-                        sz_b = _file_size(path)
-                        off = bool(vram_tot and sz_b and sz_b * 1.08 > vram_tot * 0.90)
-                        record_compare_model(
-                            model_name=name,
-                            model_bytes=sz_b,
-                            steady_sec_per_img=float(s_sec),
-                            steps=int(s0.get("steps") or 8),
-                            width=int(s0.get("width") or 1024),
-                            height=int(s0.get("height") or 1024),
-                            cfg=float(s0.get("cfg") if s0.get("cfg") is not None else 1.0),
-                            model_sha=model_ids.get(name),
-                            offload=off,
-                        )
-                    except Exception:
-                        pass
-                del model
-                env.unload()
-                # Incremental cache save after each model protects long sweeps.
                 _save_latents_cache()
+            else:
+                use_cuda_sync = torch.cuda.is_available()
+                for m_idx, (name, path) in enumerate(models):
+                    missing = [s for s in samples if (name, s["name"]) not in captured]
+                    cached_samples = [s for s in samples if (name, s["name"]) in captured]
+                    cached_records = (
+                        cc.lookup_cached_timing_records(
+                            cc.read_model_meta(cache_dir, model_ids[name]),
+                            [(s, sample_keys[s["name"]]) for s in cached_samples],
+                        )
+                        if cache_dir is not None and cached_samples
+                        else []
+                    )
+                    if not missing:
+                        t_sum, s_sec = cc.build_timing_summary(cached_records, cached=True)
+                        if t_sum is not None and s_sec is not None:
+                            timing[name] = t_sum
+                            sampling_sec[name] = s_sec
+                            log(
+                                f"[{name}] cached ({len(samples)}/{len(samples)}; "
+                                f"recorded steady {s_sec:.2f} s/img, {t_sum['steady_it_per_sec']:.2f} it/s)"
+                            )
+                        else:
+                            log(f"[{name}] cached ({len(samples)}/{len(samples)})")
+                        continue
+                    env = ensure_env()
+                    log(f"[{name}] {path}")
+                    model = cl.load_model(env, path, loader_registry, is_ref=(m_idx == 0), log=log)
+                    new_records = []
+                    model_stem = Path(path).stem
+                    model_size_bytes = _file_size(path)
+                    m_t0 = time.perf_counter()
+                    for idx, s in enumerate(missing):
+                        if use_cuda_sync:
+                            torch.cuda.synchronize()
+                        t0 = time.perf_counter()
+                        bars.set_desc(f"{name}/{s['name']}")
+                        bars.reset_inner(s["steps"])
+                        bars.begin()
+                        lat_dict = run_sample(
+                            model, positive.get(s["name"]), negative.get(s["name"]), s, bars
+                        )
+                        captured[(name, s["name"])] = lat_dict
+                        if use_cuda_sync:
+                            torch.cuda.synchronize()
+                        dt = time.perf_counter() - t0
+                        is_warmup = idx == 0 and len(missing) >= 2
+                        new_records.append((s["name"], dt, int(s["steps"]), is_warmup))
+                        if cache_dir is not None:
+                            mid = model_ids[name]
+                            skey = sample_keys[s["name"]]
+                            rel_lat, _ = cc.save_cached_latents(
+                                cache_dir, mid, skey, lat_dict, keep_all_steps=need_all_steps
+                            )
+                            cache_refs.add(rel_lat)
+                            # Persist timing incrementally per sample (<1 ms atomic replace) so
+                            # cancelled runs keep both latent files and accurate speed metadata.
+                            cc.update_model_meta(
+                                cache_dir,
+                                mid,
+                                name=model_stem,
+                                size_bytes=model_size_bytes,
+                                loader=loader_ids.get(name),
+                                sample_timings={
+                                    skey: {
+                                        "name": s["name"],
+                                        "sec": round(dt, 3),
+                                        "warmup": is_warmup,
+                                        "steps": int(s["steps"]),
+                                    }
+                                },
+                            )
+                        bars.end()
+                        bars.outer()
+                        done += 1
+                        if not bars.enabled and not bars.json_progress:
+                            print("PROGRESS " + json.dumps({
+                                "done": done, "total": total, "model": name,
+                                "sample": s["name"], "seconds": round(dt, 2),
+                            }), flush=True)
+                    elapsed = time.perf_counter() - m_t0
+                    t_sum, s_sec = cc.build_timing_summary(
+                        cached_records + new_records, cached=False
+                    )
+                    if t_sum is not None and s_sec is not None:
+                        timing[name] = t_sum
+                        sampling_sec[name] = s_sec
+                        wu = (
+                            f"; warmup {t_sum['warmup_sec']:.2f}s"
+                            if t_sum.get("warmup_sec") is not None and len(new_records) >= 2
+                            else ""
+                        )
+                        log(
+                            f"  [{name}] {len(missing)} sample(s) in {elapsed:.1f}s "
+                            f"(steady {s_sec:.2f} s/img, {t_sum['steady_it_per_sec']:.2f} it/s{wu})"
+                        )
+                        try:
+                            from ditquant.timing import record_compare_model
+
+                            s0 = missing[0] if missing else samples[0]
+                            vram_tot = (
+                                int(torch.cuda.get_device_properties(0).total_memory)
+                                if torch.cuda.is_available()
+                                else None
+                            )
+                            sz_b = _file_size(path)
+                            off = bool(vram_tot and sz_b and sz_b * 1.08 > vram_tot * 0.90)
+                            record_compare_model(
+                                model_name=name,
+                                model_bytes=sz_b,
+                                steady_sec_per_img=float(s_sec),
+                                steps=int(s0.get("steps") or 8),
+                                width=int(s0.get("width") or 1024),
+                                height=int(s0.get("height") or 1024),
+                                cfg=float(s0.get("cfg") if s0.get("cfg") is not None else 1.0),
+                                model_sha=model_ids.get(name),
+                                offload=off,
+                            )
+                        except Exception:
+                            pass
+                    del model
+                    env.unload()
+                    # Incremental cache save after each model protects long sweeps.
+                    _save_latents_cache()
         finally:
             bars.close()
 
@@ -1207,13 +1362,16 @@ def main(argv=None) -> int:
             images_out.mkdir(parents=True, exist_ok=True)
 
         def _cache_img_info(model_name: str, sample_name: str, step: int) -> tuple[Path | None, str | None]:
-            if cache_dir is None:
+            if work_cache_dir is None:
                 return None, None
             rel = cc.image_rel_path(model_ids[model_name], vae_id, sample_keys[sample_name], step)
-            return cache_dir / rel, rel
+            return work_cache_dir / rel, rel
 
         def _has_cached_png(model_name: str, sample_name: str, step: int) -> bool:
-            if not use_cache_read or cache_dir is None:
+            if work_cache_dir is None:
+                return False
+            from_worker = (model_name, sample_name, step) in worker_decoded_pngs
+            if not use_cache_read and not from_worker:
                 return False
             cpath, _ = _cache_img_info(model_name, sample_name, step)
             return cpath is not None and cc.is_valid_png_file(cpath)
@@ -1301,7 +1459,8 @@ def main(argv=None) -> int:
             save_to_out: bool,
         ) -> torch.Tensor:
             cpath, crel = _cache_img_info(model_name, sample_name, step)
-            if use_cache_read and cpath is not None and cc.is_valid_png_file(cpath):
+            can_read_png = use_cache_read or (model_name, sample_name, step) in worker_decoded_pngs
+            if can_read_png and cpath is not None and cc.is_valid_png_file(cpath):
                 try:
                     pix_cached = cc.load_png_tensor(cpath, pixel_device)
                 except Exception:
@@ -1311,7 +1470,7 @@ def main(argv=None) -> int:
                     except OSError:
                         pass
                 else:
-                    if crel:
+                    if cache_dir is not None and crel:
                         cache_refs.add(crel)
                     saved_cache_pngs.add((model_name, sample_name, step))
                     if save_to_out and images_out is not None and (model_name, sample_name, step) not in saved_out_pngs:
@@ -1321,7 +1480,7 @@ def main(argv=None) -> int:
                     return pix_cached
 
             pix = decode_pixels(ensure_vae(), latent, pixel_device)
-            if cpath is not None and (model_name, sample_name, step) not in saved_cache_pngs:
+            if cache_dir is not None and cpath is not None and (model_name, sample_name, step) not in saved_cache_pngs:
                 cpath.parent.mkdir(parents=True, exist_ok=True)
                 _save_pixels_png(pix, cpath, writer=png_writer)
                 saved_cache_pngs.add((model_name, sample_name, step))
@@ -1395,10 +1554,11 @@ def main(argv=None) -> int:
                         fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
                         files.append(fn)
                         if (name, sname, step) not in saved_out_pngs:
-                            if use_cache_read and cpath is not None and cc.is_valid_png_file(cpath):
+                            can_copy = use_cache_read or (name, sname, step) in worker_decoded_pngs
+                            if can_copy and cpath is not None and cc.is_valid_png_file(cpath):
                                 shutil.copy2(cpath, images_out / fn)
                                 saved_out_pngs.add((name, sname, step))
-                                if crel:
+                                if cache_dir is not None and crel:
                                     cache_refs.add(crel)
                             else:
                                 img_plan.append((name, sname, step, captured[(name, sname)][step]))
@@ -1433,6 +1593,8 @@ def main(argv=None) -> int:
         active_attention: str | None = None
         if _env_box[0] is not None:
             active_attention = getattr(_env_box[0], "attention_backend", None)
+        elif worker_attn_backend is not None:
+            active_attention = worker_attn_backend
         elif args.attention != "default":
             active_attention = {"ck": "ck_int8", "sdpa": "pytorch"}.get(args.attention, args.attention)
 

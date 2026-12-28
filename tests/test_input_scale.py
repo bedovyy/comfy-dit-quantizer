@@ -269,7 +269,7 @@ def test_async_png_writer_default_compress_level_and_cuda_malloc_check(tmp_path,
     import numpy as np
     from PIL import Image
 
-    from ditquant.cuda_env import is_cuda_malloc_async
+    from ditquant.gpu_env import is_cuda_malloc_async
     from tools._pixel_metrics import AsyncPngWriter
 
     writer = AsyncPngWriter()

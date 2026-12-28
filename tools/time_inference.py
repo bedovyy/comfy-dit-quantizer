@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ditquant.cuda_env import configure_cuda_allocator  # noqa: E402
+from ditquant.gpu_env import configure_cuda_allocator  # noqa: E402
 
 configure_cuda_allocator()
 

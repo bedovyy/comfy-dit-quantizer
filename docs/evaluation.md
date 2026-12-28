@@ -31,6 +31,7 @@ With `--cache-dir output/compare_cache` (enabled automatically in the WebUI), fi
 - Cached models skip diffusion sampling; when all PNGs are also cached, the VAE is never loaded.
 - Pass `--images cache` with `--cache-dir` to avoid duplicating `.images/` folders.
 - Pass `--no-cache` to bypass reads for a fresh timing run (fresh outputs still refresh the cache).
+- **Multi-GPU (`--gpus`)**: pass `--gpus all` or `--gpus 0,1` to shard uncached models (when active models ≥ GPUs) or samples across isolated GPU workers, running diffusion sampling and VAE PNG decoding concurrently into the shared cache with exact latent parity (`1.86×` / `2.90×` on 2/4 GPUs for 4 models × 16 samples on 4× R9700; see [spec_docs/benchmarks.md](../spec_docs/benchmarks.md)).
 
 ## Comparing third-party custom-node formats
 

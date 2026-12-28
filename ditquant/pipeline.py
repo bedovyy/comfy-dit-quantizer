@@ -372,6 +372,7 @@ def _prepare_global_calibration(
     quiet: bool,
     awq_targets: dict[str, tuple[int, ...]] | None = None,
     awq_out: dict[str, Any] | None = None,
+    gpus: list[str] | None = None,
 ) -> tuple[Any, set[str], set[str], bool]:
     """Load, verify, or collect global Hessian bundle (+ overlay) for *src*."""
     from .ptq.calibration import (
@@ -421,12 +422,13 @@ def _prepare_global_calibration(
                     cfg, src, identity, hessian_dir, quiet=quiet,
                     dtype=hessian_dtype, groups=groups,
                     awq_shapes=awq_targets, awq_out=awq_out,
+                    gpus=gpus,
                 )
             elif not base_path.is_file():
                 log(f"calibrating -> {base_path}", quiet)
                 calibrate(cfg, src, base_path, quiet=quiet, dtype=hessian_dtype,
                           groups=groups, identity=identity,
-                          awq_shapes=awq_targets, awq_out=awq_out)
+                          awq_shapes=awq_targets, awq_out=awq_out, gpus=gpus)
             base = load_bundle(base_path)
             verify_bundle(base.meta, identity, quiet=quiet)
         overlay = None
@@ -435,11 +437,12 @@ def _prepare_global_calibration(
                 extra_path = prepare_bundle(
                     cfg, src, extra, hessian_dir, quiet=quiet,
                     dtype=hessian_dtype, groups=groups, extra=True,
+                    gpus=gpus,
                 )
             elif not extra_path.is_file():
                 log(f"calibrating extras -> {extra_path}", quiet)
                 calibrate_extras(cfg, src, extra_path, quiet=quiet,
-                                 dtype=hessian_dtype, groups=groups, identity=extra)
+                                 dtype=hessian_dtype, groups=groups, identity=extra, gpus=gpus)
             overlay = load_bundle(extra_path)
             verify_bundle(overlay.meta, extra, quiet=quiet)
         if calibrate_only:
@@ -617,6 +620,7 @@ def run(
     quiet: bool = False,
     metrics_json: str | None = None,
     save_metadata: bool = True,
+    gpus: list[str] | None = None,
 ) -> int:
     started = time.time()
     plan = Plan(cfg)
@@ -669,6 +673,12 @@ def run(
     tracker = PeakTracker()
 
     if mode == "sequential" and needs_cal:
+        if gpus and len(gpus) >= 2:
+            log(
+                f"  note: --gpus multi-GPU calibration applies to mode: global; "
+                f"sequential mode runs on GPU {gpus[0]}",
+                quiet,
+            )
         if len(srcs) > 1:
             raise ConfigError(
                 f"calibration.mode=sequential takes one SRC checkpoint, got {len(srcs)}: "
@@ -691,6 +701,13 @@ def run(
             save_metadata=save_metadata,
         )
 
+    if gpus and len(gpus) >= 2 and not needs_hessian(cfg):
+        log(
+            f"  note: --gpus multi-GPU calibration applies to global Hessian PTQ; "
+            f"running on GPU {gpus[0]}",
+            quiet,
+        )
+
     nonlinear: set[str] = set()
     unseen: set[str] = set()
     piggyback_awq: dict[str, Any] = {}
@@ -707,10 +724,11 @@ def run(
             quiet=quiet,
             awq_targets=want_awq_targets or None,
             awq_out=piggyback_awq,
+            gpus=gpus,
         )
         cal_elapsed = time.monotonic() - t_cal_start
-        # Record real forward-step throughput when fresh calibration ran (elapsed > 15s filters instant cache hits).
-        if cal_elapsed >= 10.0 and est is not None:
+        # Record real forward-step throughput when single-GPU fresh calibration ran (elapsed >= 10s filters cache hits).
+        if cal_elapsed >= 10.0 and est is not None and not (gpus and len(gpus) >= 2):
             try:
                 from .ptq import inputs as inputsmod
                 from .timing import record_forward_step
@@ -790,7 +808,11 @@ def run(
     had_awq = bool(awq_stats)
 
     total = _count_weights(srcs, requantize)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if gpus and gpus[0].isdigit() and torch.cuda.is_available():
+        gid = int(gpus[0])
+        if gid < torch.cuda.device_count():
+            torch.cuda.set_device(gid)
+    device = torch.device(f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu")
     log(f"input: {len(srcs)} file(s), {total} weights, container={cfg.container}, device={device}", quiet)
 
     rows = []
@@ -1091,7 +1113,7 @@ def run(
                                     if state_cache.get("key") is not None and state_cache["key"][0] == canon:
                                         state_cache.clear()
                                 if device.type == "cuda" and done % 64 == 0:
-                                    from .cuda_env import is_cuda_malloc_async
+                                    from .gpu_env import is_cuda_malloc_async
 
                                     if not is_cuda_malloc_async():
                                         torch.cuda.empty_cache()

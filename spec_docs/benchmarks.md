@@ -622,3 +622,50 @@ Auto-detected two contiguous chains with zero architecture YAML: `[1..5]` (`doub
 | `klein-gptq-nochain` | 138.8 s | 3.06 GiB | 10.87 GiB | 4.47 dB | 1.74 | 23.01 dB | 16.75 | 0.6999 | 0.5597 | 0.2393 | 0.4633 | 0.0777 | 25 full passes |
 | **`klein-gptq-chain`** | **65.4 s** | 3.19 GiB | 12.22 GiB | **4.75 dB** | 1.59 | **23.29 dB** | **17.34** | **0.7266** | 0.5430 | **0.2287** | 0.4369 | **0.0724** | 5 + 20 single-stream |
 | **`klein-gptaq-chain` (α=0.50)** | **120.2 s** | 3.88 GiB | 13.51 GiB | **4.65 dB** | **1.82** | 23.18 dB | 17.15 | **0.7177** | **0.5702** | 0.2388 | **0.4299** | 0.0755 | 77/77 (cap 4%), 5 + 20 dual-stream |
+
+---
+
+## 2026-12-29 — Multi-GPU Scaling & Cross-Vendor Hessian Parity (4× AMD Radeon AI PRO R9700)
+
+Controlled 1-GPU vs 2-GPU vs 4-GPU scaling benchmark for `--gpus` parallel workers (`ditquant/gpu_env.py`, `ditquant/ptq/_cal_worker.py`, `tools/_compare_multigpu.py`). Every 2-GPU run uses the non-zero subset `--gpus 2,3` to simultaneously verify GPU pinning without touching GPUs 0/1.
+
+- **Environment**: `AI-12` (`AMD Ryzen 7 5700X3D`, `121 GiB` RAM, **`4× AMD Radeon AI PRO R9700 32 GiB`**), `PyTorch 2.12.0+rocm7.14.0` (`HIP 7.14.60850`), ComfyUI `f0c5e28f8`.
+- **Model & sampling**: `anima-turbo-v1.2b.safetensors` (1.2B DiT, 280 calibrated layers), `cfg=1.0`, `steps=8`, `euler/simple`, CLIP `qwen_3_06b_base` (`qwen_image`), VAE `qwen_image_vae`. Pixel metrics on `AI-12` use the pure-PyTorch `px_psnr` / `px_cos` path (`torchmetrics` not installed).
+
+### 1. Global Calibration (`--calibrate-only`, 32 prompts multi-res `[1024, 1536]` × `["1:1", "2:3", "3:2"]`, `prompts/default-64.txt`)
+
+| GPUs | Flag & split | Calibration wall | Speedup | Parent peak RAM | End-to-end w/ LDLQ solver (+42.0 s) | Hessian `max_rel` vs 1-GPU (280 layers) |
+|---|---|---:|---:|---:|---:|---:|
+| **1 GPU** | `--gpus 0` (`32p`) | 291.9 s | 1.00× | 4.9 GiB (VRAM 5.2 / 6.5 GiB) | 333.9 s (1.00×) | baseline |
+| **2 GPUs** | `--gpus 2,3` (`16p × 2`) | **169.6 s** | **1.72×** | 14.7 GiB (sequential fold) | 211.6 s (1.58×) | `4.07e-4` (4p parity check) |
+| **4 GPUs** | `--gpus all` (`8p × 4`) | **113.5 s** | **2.57×** | 14.6 GiB (sequential fold) | 155.5 s (2.15×) | `3.57e-4` (4p) / `4.10e-4` (16p) |
+
+- **Cached quantize step** (single-GPU LDLQ solver + streaming write on GPU 0 from the saved bundle): **`42.0 s`** wall (`39.2 s` solver+IO, `VRAM 2.6 GiB alloc / 3.7 GiB res`). Subsequent format/algorithm sweeps reuse the bundle and take `~42 s` regardless of GPU count.
+- **Peak parent RAM is constant with GPU count** (`14.7 GiB` on 2 GPUs, `14.6 GiB` on 4 GPUs ≈ 2× one FP32 bundle): temporary FP32 worker shards live under `hessian_dir` (never `/tmp` tmpfs) and fold sequentially via `cumulative.merge`, unlinking each shard immediately after folding.
+- **Scaling ceiling**: each worker pays ~15–20 s fixed ComfyUI + CLIP + model load plus ~10–15 s for the final FP32 fold/write. At 64 prompts or heavier models (`cfg=5`, `steps=15–30`, 12B+ DiT), fixed startup amortizes further toward `~3.2–3.7×` on 4 GPUs.
+- **Parity**: `max_rel ≈ 3.6–4.1e-4` across all 280 layers matches the FP16 bundle storage quantization floor (each shard accumulates and merges in FP32 before the final FP16 cast).
+
+### 2. `compare` — Model-Sharded & Sample-Sharded (`samples/dit-natural-64.json`, `1024×1024`, `--pixels final`)
+
+- **Model-sharded**: 4 checkpoints (`orig` BF16, `rtn-int8`, `rtn-fp8`, `ldlq-int8`) × 16 samples = **64 fresh images** into an empty `--cache-dir` (`--images cache`).
+- **Sample-sharded**: 1 new checkpoint (`rtn-int8-mse`) × **16 fresh samples** with `orig` already cached (`16/16` latents + PNGs).
+
+| Mode | GPUs | Flag & sharding | Total wall | Worker sample+VAE | Speedup | Latent SNR (dB) | Pixel PSNR (dB) |
+|---|---|---|---:|---:|---:|---|---|
+| **Model-sharded** (4m × 16s = 64 imgs) | **1 GPU** | `--gpus 0` | 197.3 s | 159.8 s (sampling) | 1.00× | `18.1191 / 12.3882 / 19.2777` | `24.97 / 20.11 / 26.14` |
+| | **2 GPUs** | `--gpus 2,3` (2 models/GPU) | **106.0 s** | 99.7 s (`64/64` PNG hit) | **1.86×** | `18.1191 / 12.3882 / 19.2777` | `24.95 / 20.10 / 26.13` |
+| | **4 GPUs** | `--gpus all` (1 model/GPU) | **68.1 s** | 61.8 s (`64/64` PNG hit) | **2.90×** | `18.1191 / 12.3882 / 19.2777` | `24.95 / 20.10 / 26.13` |
+| **Sample-sharded** (1m × 16s, ref cached) | **1 GPU** | `--gpus 0` (`16s`) | 57.3 s | 39.4 s (sampling) | 1.00× | `17.7462` | `24.82` |
+| | **2 GPUs** | `--gpus 2,3` (`8s × 2`) | **36.1 s** | 31.8 s (`32/32` PNG hit) | **1.59×** | `17.7462` | `24.81` |
+| | **4 GPUs** | `--gpus all` (`4s × 4`) | **27.7 s** | 23.4 s (`32/32` PNG hit) | **2.07×** | `17.7462` | `24.81` |
+
+- **Exact latent parity**: Latent SNR matches to **4 decimal places (`0.0000 dB` delta)** across 1, 2, and 4 GPUs on both model-sharded and sample-sharded paths.
+- **Tiny PSNR difference (`0.01–0.02 dB`)**: 2-GPU and 4-GPU match each other identically (`24.95 / 20.10 / 26.13` and `24.81`), and sit `0.01–0.02 dB` below a cold 1-GPU run purely because workers decode and save 8-bit PNGs to `--cache-dir` so the parent skips VAE load and scores from cached PNGs (matching a cached 1-GPU re-run), whereas a cold 1-GPU run scores in-memory float VAE output before 8-bit PNG quantization.
+- **Sample-sharded scaling**: at 16 fast turbo images across 4 GPUs, each worker runs only 4 images (~11 s compute vs ~12 s process/model startup); larger eval sets (64 samples) or 30-step CFG models amortize startup much further.
+
+### 3. Cross-Vendor Hessian Bundle Portability (AMD ROCm → NVIDIA CUDA)
+
+The 16-prompt multi-res Hessian bundle (`15e47432107d9786-e8976c6ad425-cum.safetensors`) collected on `AI-12` (4× AMD R9700) was copied to an NVIDIA CUDA host and fed to `main.py quantize --hessian-dir` with the identical config (`anima-turbo-v1.2b`, `int8_tensorwise`, `ldlq`, `scale: mse`, `actorder: true`):
+
+- **Cache compatibility**: **100% cache hit** (0 warnings, `12.4 s` end-to-end quantized write on NVIDIA) — bundles store only hardware-neutral CPU `.safetensors` tensors + JSON manifest.
+- **Quantization parity**: AMD R9700 (`mean_sqnr=39.71 dB`, `mean_w_err=0.23%`, `max_w_err=0.52%`) vs NVIDIA CUDA (`mean_sqnr=39.72 dB`, `mean_w_err=0.23%`, `max_w_err=0.52%`), with the exact same worst layer (`blocks.4.mlp.layer2`: `sqnr=37.67 dB`, `rel_fro=0.01308`, `w_err=0.00224`).

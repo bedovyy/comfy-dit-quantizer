@@ -12,7 +12,7 @@ import pytest
 torch = pytest.importorskip("torch")
 from safetensors.torch import save_file  # noqa: E402
 
-from ditquant import cli, cuda_env, metrics, provenance  # noqa: E402
+from ditquant import cli, gpu_env, metrics, provenance  # noqa: E402
 from ditquant.config import ConfigError, parse  # noqa: E402
 from ditquant.ptq import comfy_env, hessian  # noqa: E402
 from ditquant.quant_type.base import (  # noqa: E402
@@ -27,29 +27,29 @@ from ditquant.quant_type.w4a8 import W4A8  # noqa: E402
 from tools import compare_latents as cl  # noqa: E402
 
 
-# -- cuda_env -------------------------------------------------------------------
+# -- gpu_env -------------------------------------------------------------------
 
 
 def test_cuda_allocator_respects_disable_and_existing_backend(monkeypatch):
-    monkeypatch.setattr(cuda_env, "_torch_version_noimport", lambda: "2.15.0+cu132")
-    monkeypatch.setattr(cuda_env, "_gpu_supported", lambda: True)
+    monkeypatch.setattr(gpu_env, "_torch_version_noimport", lambda: "2.15.0+cu132")
+    monkeypatch.setattr(gpu_env, "_gpu_supported", lambda: True)
     # Simulate pre-torch state via a filtered copy of sys.modules check.
     fake_mods = {k: v for k, v in sys.modules.items() if k != "torch"}
-    monkeypatch.setattr(cuda_env.sys, "modules", fake_mods)
+    monkeypatch.setattr(gpu_env.sys, "modules", fake_mods)
 
     monkeypatch.setenv("DITQUANT_DISABLE_CUDA_MALLOC", "1")
     monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
-    assert cuda_env.configure_cuda_allocator() is False
-    assert "PYTORCH_CUDA_ALLOC_CONF" not in cuda_env.os.environ
+    assert gpu_env.configure_cuda_allocator() is False
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in gpu_env.os.environ
 
     monkeypatch.delenv("DITQUANT_DISABLE_CUDA_MALLOC", raising=False)
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "backend:native")
-    assert cuda_env.configure_cuda_allocator() is False
-    assert cuda_env.os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "backend:native"
+    assert gpu_env.configure_cuda_allocator() is False
+    assert gpu_env.os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "backend:native"
 
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    assert cuda_env.configure_cuda_allocator() is True
-    assert cuda_env.os.environ["PYTORCH_CUDA_ALLOC_CONF"] == (
+    assert gpu_env.configure_cuda_allocator() is True
+    assert gpu_env.os.environ["PYTORCH_CUDA_ALLOC_CONF"] == (
         "expandable_segments:True,backend:cudaMallocAsync"
     )
 
@@ -59,7 +59,7 @@ def test_cuda_allocator_is_noop_after_torch_import(monkeypatch):
     monkeypatch.delenv("DITQUANT_DISABLE_CUDA_MALLOC", raising=False)
     # `torch` is already imported in this process.
     assert "torch" in sys.modules
-    assert cuda_env.configure_cuda_allocator() is False
+    assert gpu_env.configure_cuda_allocator() is False
 
 
 # -- ComfyEnv FP32 detection and aimdo cleanup ----------------------------------
