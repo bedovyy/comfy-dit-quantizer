@@ -274,6 +274,7 @@ def build_flag_args(flags: dict | None) -> list[str]:
         ("calib_steps", "--calib-steps"),
         ("calib_resolution", "--calib-resolution"),
         ("calib_ratios", "--calib-ratios"),
+        ("gpus", "--gpus"),
         ("metrics", "--metrics"),
     )
     for key, opt in simple:
@@ -403,14 +404,14 @@ def check_dst_status(cfg: BridgeConfig, dst_raw: str) -> dict[str, Any]:
     return {"valid": True, "normalized": norm, "path": str(p), "exists": False}
 
 
-def _config_calibration_hint(
+def _config_calibration_details(
     cfg: BridgeConfig,
     config_name: str,
     *,
     config_path: Path | None = None,
     config_text: str | None = None,
-) -> tuple[bool, str, str | None]:
-    """Return `(needs_hessian, eff_mode, cfg_hessian_dir)` for lightweight default wiring."""
+) -> tuple[str, set[str], bool, str, str | None]:
+    """Return `(top_algo, rule_algos, uses_act_cal, eff_mode, cfg_hessian_dir)`."""
     text = config_text
     suffix = Path(config_name or "config.yaml").suffix or ".yaml"
     if text is None:
@@ -422,28 +423,42 @@ def _config_calibration_hint(
             except OSError:
                 text = None
     if not text:
-        return False, "global", None
+        return "rtn", set(), False, "global", None
     raw, err = _parse_yaml_or_json(text, suffix)
     if err is not None or not isinstance(raw, dict):
-        return False, "global", None
-    algo = str(raw.get("algorithm") or "rtn")
-    algos = {algo}
+        return "rtn", set(), False, "global", None
+    top_algo = str(raw.get("algorithm") or "rtn")
+    rule_algos: set[str] = set()
     uses_act_cal = False
     for r in raw.get("rules") or []:
         if not isinstance(r, dict):
             continue
         if isinstance(r.get("algorithm"), str) and r["algorithm"]:
-            algos.add(r["algorithm"])
+            rule_algos.add(r["algorithm"])
         opts = r.get("options") if isinstance(r.get("options"), dict) else {}
         ins = opts.get("input_scale")
         if opts.get("awq") or (ins is not None and ins is not False):
             uses_act_cal = True
-    needs_cal_cache_dir = any(a != "rtn" for a in algos) or uses_act_cal
     cal = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else {}
     mode = str(cal.get("mode") or "global")
     glob = cal.get("global") if isinstance(cal.get("global"), dict) else {}
     hdir = glob.get("hessian_dir")
-    return needs_cal_cache_dir, mode, (str(hdir).strip() if hdir else None)
+    return top_algo, rule_algos, uses_act_cal, mode, (str(hdir).strip() if hdir else None)
+
+
+def _config_calibration_hint(
+    cfg: BridgeConfig,
+    config_name: str,
+    *,
+    config_path: Path | None = None,
+    config_text: str | None = None,
+) -> tuple[bool, str, str | None]:
+    """Return `(needs_cal_cache_dir, eff_mode, cfg_hessian_dir)` for lightweight default wiring."""
+    top_algo, rule_algos, uses_act_cal, mode, hdir = _config_calibration_details(
+        cfg, config_name, config_path=config_path, config_text=config_text
+    )
+    needs_cal_cache_dir = any(a != "rtn" for a in ({top_algo} | rule_algos)) or uses_act_cal
+    return needs_cal_cache_dir, mode, hdir
 
 
 def _effective_quantize_flags(
@@ -453,23 +468,30 @@ def _effective_quantize_flags(
     config_path: Path | None = None,
     prompt_override_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Merge UI flags with WebUI's default `--hessian-dir` and optional unsaved prompt path."""
+    """Merge UI flags with WebUI's default `--hessian-dir`, auto `--gpus`, and unsaved prompt path."""
     f = dict(payload.get("flags") or payload.get("overrides") or {})
     if prompt_override_path is not None:
         f["prompts"] = str(prompt_override_path)
 
-    if cfg.hessians_dir is not None and not f.get("hessian_dir"):
+    want_hdir = cfg.hessians_dir is not None and not f.get("hessian_dir")
+    want_gpus = len(cfg.gpu_ids) >= 2 and not f.get("gpus") and not f.get("test")
+    if want_hdir or want_gpus:
         cfg_name = str(payload.get("config") or "")
         cfg_text = payload.get("config_text") if isinstance(payload.get("config_text"), str) else None
-        needs_h, cfg_mode, cfg_hdir = _config_calibration_hint(
+        top_algo, rule_algos, uses_act_cal, cfg_mode, cfg_hdir = _config_calibration_details(
             cfg, cfg_name, config_path=config_path, config_text=cfg_text
         )
-        eff_algo = str(f.get("algorithm") or "")
-        if eff_algo and eff_algo != "rtn":
-            needs_h = True
+        eff_top = str(f.get("algorithm") or top_algo or "rtn")
+        eff_algos = {eff_top} | rule_algos
+        needs_cal_dir = any(a != "rtn" for a in eff_algos) or uses_act_cal
         eff_mode = str(f.get("mode") or cfg_mode or "global")
-        if (needs_h or f.get("calibrate_only")) and eff_mode != "sequential" and not cfg_hdir:
+        if want_hdir and (needs_cal_dir or f.get("calibrate_only")) and eff_mode != "sequential" and not cfg_hdir:
             f["hessian_dir"] = str(effective_hessians_dir(cfg))
+        if want_gpus and eff_mode != "sequential":
+            has_global_hess = any(a not in ("rtn", "gptaq") for a in eff_algos)
+            only_gptaq = eff_algos == {"gptaq"}
+            if has_global_hess or (f.get("calibrate_only") and not only_gptaq):
+                f["gpus"] = ",".join(cfg.gpu_ids)
     return f
 
 
@@ -668,6 +690,11 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
             specs.extend(split_loader_specs(raw_loaders))
         for spec in specs:
             argv += ["--loader", spec]
+    gpus_val = payload.get("gpus")
+    if _is_set(gpus_val):
+        argv += ["--gpus", str(gpus_val)]
+    elif len(cfg.gpu_ids) >= 2:
+        argv += ["--gpus", ",".join(cfg.gpu_ids)]
     if payload.get("force"):
         argv.append("--force")
     return argv

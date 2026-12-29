@@ -238,3 +238,46 @@ def test_cli_parsers_accept_and_validate_gpus(capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is False
     assert "invalid --gpus" in out["errors"][0]
+
+
+def test_visible_gpu_ids_and_local_cuda_device_index(monkeypatch):
+    for var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Unset visibility env: maps physical index directly.
+    monkeypatch.setattr(gpu_env, "detect_gpu_count", lambda: 4)
+    assert gpu_env.visible_gpu_ids() == ["0", "1", "2", "3"]
+    assert gpu_env.local_cuda_device_index("2", device_count=4) == 2
+    with pytest.raises(ValueError, match="out of range"):
+        gpu_env.local_cuda_device_index("4", device_count=4)
+
+    # Restricted via HIP_VISIBLE_DEVICES=2,3: physical '2' -> local 0, '3' -> local 1.
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2,3")
+    assert gpu_env.visible_gpu_ids() == ["2", "3"]
+    assert gpu_env.local_cuda_device_index("2", device_count=2) == 0
+    assert gpu_env.local_cuda_device_index("3", device_count=2) == 1
+
+    # Non-numeric UUIDs in CUDA_VISIBLE_DEVICES also map cleanly.
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaa,GPU-bbb")
+    assert gpu_env.visible_gpu_ids() == ["GPU-aaa", "GPU-bbb"]
+    assert gpu_env.local_cuda_device_index("GPU-aaa", device_count=2) == 0
+    assert gpu_env.local_cuda_device_index("GPU-bbb", device_count=2) == 1
+
+    # Empty visibility hides all GPUs without raising.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert gpu_env.visible_gpu_ids() == []
+
+
+def test_sigterm_as_interrupt_raises_and_restores_handler():
+    import os
+    import signal
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable")
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as exc:
+        with gpu_env.sigterm_as_interrupt():
+            os.kill(os.getpid(), signal.SIGTERM)
+    assert exc.value.code == 143
+    assert signal.getsignal(signal.SIGTERM) == before

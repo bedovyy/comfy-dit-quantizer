@@ -17,6 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+metrics = ["torchmetrics>=1.6"]  # perceptual pixel metrics (ms_ssim/lpips/dists); torchvision ships with ComfyUI
 dev = ["pytest>=8", "ruff>=0.6", "import-linter>=2"]
 
 [project.scripts]

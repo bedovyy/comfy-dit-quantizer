@@ -12,6 +12,7 @@ Torch-free by construction so `main.py --help` and `--version` never import torc
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -19,6 +20,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 from typing import Any
 
 # Pre-Turing / Maxwell / Pascal GPUs where cudaMallocAsync is unsupported or
@@ -236,6 +238,55 @@ def detect_gpu_count() -> int:
     return 0
 
 
+def visible_gpu_ids(env: dict[str, str] | None = None) -> list[str]:
+    """Return deduplicated visible GPU IDs (respecting visibility env vars), or `[]` if none."""
+    env_ids = _env_visible_gpu_ids(env)
+    if env_ids is not None:
+        return list(dict.fromkeys(env_ids))
+    count = detect_gpu_count()
+    return [str(i) for i in range(max(0, count))]
+
+
+def local_cuda_device_index(
+    gpu_id: str,
+    device_count: int | None = None,
+    env: dict[str, str] | None = None,
+) -> int | None:
+    """Map a physical GPU ID (or UUID) to this process's local PyTorch CUDA index.
+
+    When `CUDA_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES`
+    is set, PyTorch enumerates only those visible GPUs starting at 0, so physical
+    ID `'2'` under `HIP_VISIBLE_DEVICES=2,3` is local index `0` (not `2`).
+    """
+    gid = str(gpu_id).strip()
+    env_ids = _env_visible_gpu_ids(env)
+    if env_ids is not None:
+        if gid in env_ids:
+            idx = env_ids.index(gid)
+            if device_count is not None and idx >= device_count:
+                raise ValueError(
+                    f"--gpus {gid} maps to local device {idx}, out of range "
+                    f"(detected {device_count} GPU(s))"
+                )
+            return idx
+        if not gid.isdigit():
+            return None
+        idx = int(gid)
+        if device_count is not None and idx >= device_count:
+            raise ValueError(
+                f"--gpus {gid} out of range (detected {device_count} visible GPU(s))"
+            )
+        return idx
+    if not gid.isdigit():
+        return None
+    idx = int(gid)
+    if device_count is not None and idx >= device_count:
+        raise ValueError(
+            f"--gpus {gid} out of range (detected {device_count} GPU(s))"
+        )
+    return idx
+
+
 def resolve_gpu_list(spec: str | None) -> list[str]:
     """Parse `--gpus` (`'0,1,2,3'`, `'0,2'`, `'1'`, `'all'`, or None) into unique GPU IDs."""
     if spec is None:
@@ -331,6 +382,24 @@ def terminate_workers(procs: list[subprocess.Popen[Any]]) -> None:
                 p.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
+
+
+@contextlib.contextmanager
+def sigterm_as_interrupt():
+    """Raise `SystemExit(143)` on SIGTERM in the main thread so worker cleanup runs on cancel."""
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGTERM"):
+        yield
+        return
+    prev = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev)
 
 
 def partition_contiguous[T](items: list[T], n_parts: int) -> list[list[T]]:

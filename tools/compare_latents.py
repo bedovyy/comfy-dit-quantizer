@@ -881,13 +881,13 @@ def main(argv=None) -> int:
         gpu_ids = gpuenv.resolve_gpu_list(args.gpus)
     except ValueError as exc:
         raise SystemExit(f"error: {exc}") from exc
-    if gpu_ids and gpu_ids[0].isdigit() and torch.cuda.is_available():
-        idx = int(gpu_ids[0])
-        if idx >= torch.cuda.device_count():
-            raise SystemExit(
-                f"error: --gpus {gpu_ids[0]} out of range (detected {torch.cuda.device_count()} GPU(s))"
-            )
-        torch.cuda.set_device(idx)
+    if gpu_ids and torch.cuda.is_available():
+        try:
+            idx = gpuenv.local_cuda_device_index(gpu_ids[0], torch.cuda.device_count())
+        except ValueError as exc:
+            raise SystemExit(f"error: {exc}") from exc
+        if idx is not None:
+            torch.cuda.set_device(idx)
     if not args.comfyui:
         args.comfyui = os.environ.get("COMFYUI_PATH") or None
     if not args.comfyui and not args.cache_dir:

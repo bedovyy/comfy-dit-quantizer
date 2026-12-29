@@ -264,8 +264,23 @@ async function refreshCompareCacheBadge(knownData = null) {
 
 function renderEnvStrip(env) {
   const pills = [];
-  if (env.gpu) pills.push(`<span class="env-pill gpu" title="${esc(env.gpu)}">GPU · ${esc(env.gpu)}</span>`);
-  else pills.push(`<span class="env-pill warn">No GPU detected</span>`);
+  if (env.gpu) {
+    const gpus = Array.isArray(env.gpus) ? env.gpus : [];
+    const parts = String(env.gpu).split(" | ").map((s) => s.trim()).filter(Boolean);
+    let label = `GPU · ${env.gpu}`;
+    let tip = String(env.gpu);
+    if (gpus.length >= 2) {
+      const uniq = [...new Set(parts)];
+      const seq = gpus.every((id, idx) => id === String(idx));
+      const tag = seq ? `${gpus.length}×` : `${gpus.length}×: ${gpus.join(",")}`;
+      const body = uniq.length === 1 ? uniq[0] : env.gpu;
+      label = `GPU (${tag}) · ${body}`;
+      tip =
+        `Multi-GPU active (--gpus ${gpus.join(",")} for global Hessian & Compare; ` +
+        `restrict via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES)\n${env.gpu}`;
+    }
+    pills.push(`<span class="env-pill gpu" title="${esc(tip)}">${esc(label)}</span>`);
+  } else pills.push(`<span class="env-pill warn">No GPU detected</span>`);
   if (env.comfyui) {
     const src = env.comfyui_source ? ` (${env.comfyui_source})` : "";
     pills.push(`<span class="env-pill ok" title="${esc(env.comfyui)}">ComfyUI · ok${esc(src)}</span>`);

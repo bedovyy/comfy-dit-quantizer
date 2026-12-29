@@ -1,6 +1,6 @@
 # Studio WebUI
 
-The WebUI is a dependency-free local HTTP/SSE frontend over `main.py` (`quantize`, `plan`, `compare`, `compare-weights`, and `patch`). It invokes the same CLI entry points and validation rules as running commands in a terminal (multi-GPU `--gpus` remains CLI-only).
+The WebUI is a dependency-free local HTTP/SSE frontend over `main.py` (`quantize`, `plan`, `compare`, `compare-weights`, and `patch`). It invokes the same CLI entry points and validation rules as running commands in a terminal. When 2 or more GPUs are visible, the WebUI automatically passes `--gpus <ids>` to `mode: global` Hessian calibration (`quantize`) and `compare` — restrict visible GPUs at launch via `CUDA_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` (or `ROCR_VISIBLE_DEVICES`) if you want a subset or a single GPU.
 
 ## Launching
 
@@ -39,7 +39,7 @@ Run `python main.py webui --help` for additional folder-name overrides (`--model
 
 ## Interface Overview
 
-- **Top bar**: Displays detected GPU, ComfyUI status (`ok` / `unset`), default output directory, and clickable buttons to inspect or prune **Hessians** and **Compare Cache**.
+- **Top bar**: Displays detected GPU (with a compact `GPU (N×)` badge when multi-GPU auto-sharding is active), ComfyUI status (`ok` / `unset`), default output directory, and clickable buttons to inspect or prune **Hessians** and **Compare Cache**.
 - **Collapsible sidebar**: Switch between **Quantize**, **Compare**, **Results & Visual**, **Model Compare**, and **Model Patch**. Click `«` / `»` at the top of the sidebar to collapse it into a compact icon rail (persisted in browser storage) for maximum image comparison space.
 - **Theme & layout**: Switch between **Dark**, **Light**, and **System** at the bottom of the sidebar. Drag vertical splitters between left/right panes to resize (double-click to reset).
 

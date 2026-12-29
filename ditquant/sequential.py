@@ -678,9 +678,14 @@ def run_sequential(
     per_block = resolve_per_block(per_block, prompts)
     if auto:
         log(f"per_block: {per_block} (auto: all prompts in the file)", quiet)
-    if gpus and gpus[0].isdigit() and torch.cuda.is_available():
-        gid = int(gpus[0])
-        if gid < torch.cuda.device_count():
+    if gpus and torch.cuda.is_available():
+        from .gpu_env import local_cuda_device_index
+
+        try:
+            gid = local_cuda_device_index(gpus[0], torch.cuda.device_count())
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        if gid is not None:
             torch.cuda.set_device(gid)
     device = torch.device(f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu")
     gptaq_mod.reset_stats()

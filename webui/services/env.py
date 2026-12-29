@@ -65,6 +65,7 @@ class BridgeConfig:
     clip_dirs: tuple[str, ...] = CLIP_DIRS_DEFAULT
     vae_dirs: tuple[str, ...] = VAE_DIRS_DEFAULT
     gpu: str | None = None
+    gpu_ids: tuple[str, ...] = ()
     _index_cache: dict[str, dict] = field(default_factory=dict)
     _index_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -262,8 +263,53 @@ def resolve_models_dir(
 # ---------------------------------------------------------------------------
 # Environment & dynamic CLI schema discovery
 # ---------------------------------------------------------------------------
+def _visible_gpu_env_ids() -> list[str] | None:
+    try:
+        root = str(Path(__file__).resolve().parents[2])
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from ditquant.gpu_env import _env_visible_gpu_ids
+
+        return _env_visible_gpu_ids()
+    except Exception:
+        return None
+
+
+def _select_visible_gpu_labels(
+    entries: list[tuple[str, str]], env_ids: list[str] | None
+) -> str | None:
+    if not entries:
+        return None
+    if env_ids is None:
+        return " | ".join(label for _, label in entries)
+    if not env_ids:
+        return None
+    dedup = list(dict.fromkeys(env_ids))
+    by_id = {gid: label for gid, label in entries}
+    selected = [by_id[tok] for tok in dedup if tok in by_id]
+    if selected:
+        return " | ".join(selected)
+    return " | ".join(label for _, label in entries[: len(dedup)])
+
+
+def detect_gpu_ids() -> tuple[str, ...]:
+    """Best-effort visible GPU IDs (respecting CUDA/HIP/ROCR_VISIBLE_DEVICES), zero-torch."""
+    try:
+        root = str(Path(__file__).resolve().parents[2])
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from ditquant.gpu_env import visible_gpu_ids
+
+        return tuple(visible_gpu_ids())
+    except Exception:
+        return ()
+
+
 def detect_gpu() -> str | None:
-    """Best-effort GPU name for the env banner (NVIDIA or AMD ROCm); None if unavailable."""
+    """Best-effort visible GPU names for the env banner (NVIDIA or AMD ROCm); None if unavailable."""
+    env_ids = _visible_gpu_env_ids()
+    if env_ids is not None and not env_ids:
+        return None
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
@@ -276,7 +322,9 @@ def detect_gpu() -> str | None:
         if out.returncode == 0 and out.stdout.strip():
             names = [ln.strip() for ln in out.stdout.strip().splitlines() if ln.strip()]
             if names:
-                return " | ".join(names)
+                return _select_visible_gpu_labels(
+                    [(str(i), nm) for i, nm in enumerate(names)], env_ids
+                )
     except (OSError, subprocess.SubprocessError):
         pass
     try:
@@ -292,8 +340,8 @@ def detect_gpu() -> str | None:
             data = json.loads(out.stdout)
             entries = data.get("gpu_data") if isinstance(data, dict) else data
             if isinstance(entries, list):
-                names: list[str] = []
-                for item in entries:
+                labeled: list[tuple[str, str]] = []
+                for idx, item in enumerate(entries):
                     if not isinstance(item, dict):
                         continue
                     asic = item.get("asic") or {}
@@ -302,13 +350,14 @@ def detect_gpu() -> str | None:
                     name = str(asic.get("market_name") or "").strip()
                     if not name:
                         continue
+                    gid = str(item.get("gpu") if item.get("gpu") is not None else idx)
                     if isinstance(size, dict) and size.get("value") not in (None, "N/A"):
                         unit = str(size.get("unit") or "MB").strip()
-                        names.append(f"{name}, {size['value']} {unit}")
+                        labeled.append((gid, f"{name}, {size['value']} {unit}"))
                     else:
-                        names.append(name)
-                if names:
-                    return " | ".join(names)
+                        labeled.append((gid, name))
+                if labeled:
+                    return _select_visible_gpu_labels(labeled, env_ids)
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     try:
@@ -322,13 +371,13 @@ def detect_gpu() -> str | None:
         )
         if out.returncode == 0 and out.stdout.strip():
             lines = [ln.strip() for ln in out.stdout.strip().splitlines() if ln.strip()]
-            names = []
-            for ln in lines[1:]:
+            labeled = []
+            for idx, ln in enumerate(lines[1:]):
                 parts = [p.strip() for p in ln.split(",") if p.strip()]
                 if len(parts) >= 2:
-                    names.append(parts[1])
-            if names:
-                return " | ".join(names)
+                    labeled.append((str(idx), parts[1]))
+            if labeled:
+                return _select_visible_gpu_labels(labeled, env_ids)
     except (OSError, subprocess.SubprocessError):
         pass
     return None

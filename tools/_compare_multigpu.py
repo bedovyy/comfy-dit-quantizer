@@ -27,6 +27,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from ditquant.gpu_env import (  # noqa: E402
     partition_contiguous,
+    sigterm_as_interrupt,
     spawn_worker_popen_kwargs,
     terminate_workers,
     worker_gpu_env,
@@ -134,105 +135,106 @@ def run_compare_multigpu(
     worker_script = str(Path(__file__).resolve())
 
     try:
-        for w_idx, sh in enumerate(shards):
-            spec_path = tmp_dir / f"worker_{w_idx}_spec.json"
-            out_path = tmp_dir / f"worker_{w_idx}_out.json"
-            worker_out_paths.append(out_path)
-            spec = {
-                "worker_idx": w_idx,
-                "gpu_id": sh["gpu_id"],
-                "models": [
-                    {
-                        "idx": m_idx,
-                        "name": models[m_idx][0],
-                        "path": models[m_idx][1],
-                        "model_id": model_ids[models[m_idx][0]],
-                        "loader_id": loader_ids.get(models[m_idx][0]),
-                        "is_ref": m_idx == 0,
-                        "sample_indices": sidxs,
-                    }
-                    for m_idx, sidxs in sh["tasks"]
-                ],
-                "samples": [
-                    {"idx": i, "sample": samples[i], "key": sample_keys[samples[i]["name"]]}
-                    for i in sorted({si for _, sidxs in sh["tasks"] for si in sidxs})
-                ],
-                "clip_spec": clip_spec,
-                "vae_spec": vae_spec,
-                "vae_id": vae_id,
-                "cache_dir": str(work_cache_dir),
-                "need_all_steps": bool(need_all_steps),
-                "decode_pngs": bool(decode_pngs),
-                "decode_all_steps": bool(decode_all_steps),
-                "use_cache_read": bool(use_cache_read),
-                "attention": attention,
-                "comfyui": comfyui,
-                "loader_args": list(loader_args),
-                "result_out": str(out_path),
-                "quiet": bool(quiet),
-            }
-            spec_path.write_text(json.dumps(spec), encoding="utf-8")
-            env = worker_gpu_env(sh["gpu_id"])
-            proc = subprocess.Popen(
-                [sys.executable, worker_script, str(spec_path)],
-                **spawn_worker_popen_kwargs(_REPO_ROOT, env),
-            )
-            procs.append(proc)
+        with sigterm_as_interrupt():
+            for w_idx, sh in enumerate(shards):
+                spec_path = tmp_dir / f"worker_{w_idx}_spec.json"
+                out_path = tmp_dir / f"worker_{w_idx}_out.json"
+                worker_out_paths.append(out_path)
+                spec = {
+                    "worker_idx": w_idx,
+                    "gpu_id": sh["gpu_id"],
+                    "models": [
+                        {
+                            "idx": m_idx,
+                            "name": models[m_idx][0],
+                            "path": models[m_idx][1],
+                            "model_id": model_ids[models[m_idx][0]],
+                            "loader_id": loader_ids.get(models[m_idx][0]),
+                            "is_ref": m_idx == 0,
+                            "sample_indices": sidxs,
+                        }
+                        for m_idx, sidxs in sh["tasks"]
+                    ],
+                    "samples": [
+                        {"idx": i, "sample": samples[i], "key": sample_keys[samples[i]["name"]]}
+                        for i in sorted({si for _, sidxs in sh["tasks"] for si in sidxs})
+                    ],
+                    "clip_spec": clip_spec,
+                    "vae_spec": vae_spec,
+                    "vae_id": vae_id,
+                    "cache_dir": str(work_cache_dir),
+                    "need_all_steps": bool(need_all_steps),
+                    "decode_pngs": bool(decode_pngs),
+                    "decode_all_steps": bool(decode_all_steps),
+                    "use_cache_read": bool(use_cache_read),
+                    "attention": attention,
+                    "comfyui": comfyui,
+                    "loader_args": list(loader_args),
+                    "result_out": str(out_path),
+                    "quiet": bool(quiet),
+                }
+                spec_path.write_text(json.dumps(spec), encoding="utf-8")
+                env = worker_gpu_env(sh["gpu_id"])
+                proc = subprocess.Popen(
+                    [sys.executable, worker_script, str(spec_path)],
+                    **spawn_worker_popen_kwargs(_REPO_ROOT, env),
+                )
+                procs.append(proc)
 
-            def _pump(idx: int, p: subprocess.Popen[str]) -> None:
+                def _pump(idx: int, p: subprocess.Popen[str]) -> None:
+                    try:
+                        assert p.stdout is not None
+                        for raw in p.stdout:
+                            ev_q.put((idx, raw.rstrip("\r\n")))
+                    finally:
+                        ev_q.put((idx, None))
+
+                t = threading.Thread(target=_pump, args=(w_idx, proc), daemon=True)
+                t.start()
+
+            alive_readers = len(procs)
+            done = done_start
+            while alive_readers > 0:
                 try:
-                    assert p.stdout is not None
-                    for raw in p.stdout:
-                        ev_q.put((idx, raw.rstrip("\r\n")))
-                finally:
-                    ev_q.put((idx, None))
-
-            t = threading.Thread(target=_pump, args=(w_idx, proc), daemon=True)
-            t.start()
-
-        alive_readers = len(procs)
-        done = done_start
-        while alive_readers > 0:
-            try:
-                w_idx, line = ev_q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if line is None:
-                alive_readers -= 1
-                continue
-            if line.startswith(_WORKER_PREFIX):
-                try:
-                    ev = json.loads(line[len(_WORKER_PREFIX) :])
-                except json.JSONDecodeError:
+                    w_idx, line = ev_q.get(timeout=0.5)
+                except queue.Empty:
                     continue
-                done += 1
-                mname = str(ev.get("model") or "")
-                sname = str(ev.get("sample") or "")
-                dt = ev.get("seconds")
-                gid = shards[w_idx]["gpu_id"]
-                bars.set_desc(f"[gpu{gid}] {mname}/{sname}")
-                bars.outer()
-                if not bars.enabled and not bars.json_progress:
-                    print(
-                        "PROGRESS "
-                        + json.dumps({
-                            "done": done,
-                            "total": total,
-                            "model": mname,
-                            "sample": sname,
-                            "seconds": dt,
-                            "gpu": gid,
-                        }),
-                        flush=True,
-                    )
-            else:
-                worker_tails[w_idx].append(line)
+                if line is None:
+                    alive_readers -= 1
+                    continue
+                if line.startswith(_WORKER_PREFIX):
+                    try:
+                        ev = json.loads(line[len(_WORKER_PREFIX) :])
+                    except json.JSONDecodeError:
+                        continue
+                    done += 1
+                    mname = str(ev.get("model") or "")
+                    sname = str(ev.get("sample") or "")
+                    dt = ev.get("seconds")
+                    gid = shards[w_idx]["gpu_id"]
+                    bars.set_desc(f"[gpu{gid}] {mname}/{sname}")
+                    bars.outer()
+                    if not bars.enabled and not bars.json_progress:
+                        print(
+                            "PROGRESS "
+                            + json.dumps({
+                                "done": done,
+                                "total": total,
+                                "model": mname,
+                                "sample": sname,
+                                "seconds": dt,
+                                "gpu": gid,
+                            }),
+                            flush=True,
+                        )
+                else:
+                    worker_tails[w_idx].append(line)
 
-        failed: list[tuple[int, int]] = []
-        for w_idx, p in enumerate(procs):
-            rc = p.wait()
-            if rc != 0:
-                failed.append((w_idx, rc))
+            failed: list[tuple[int, int]] = []
+            for w_idx, p in enumerate(procs):
+                rc = p.wait()
+                if rc != 0:
+                    failed.append((w_idx, rc))
         if failed:
             w_idx, rc = failed[0]
             gid = shards[w_idx]["gpu_id"]

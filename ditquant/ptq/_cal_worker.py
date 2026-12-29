@@ -30,6 +30,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from ditquant.gpu_env import (  # noqa: E402
     partition_contiguous,
+    sigterm_as_interrupt,
     spawn_worker_popen_kwargs,
     terminate_workers,
     worker_gpu_env,
@@ -128,89 +129,90 @@ def collect_multigpu(
 
     bar = Bar(len(prompts), desc="prompts", enabled=not quiet)
     try:
-        for w_idx, (gid, shard_idxs) in enumerate(shards):
-            spec_path = tmp_dir / f"worker_{w_idx}_spec.json"
-            bundle_out = tmp_dir / f"shard_{w_idx}.safetensors"
-            meta_out = tmp_dir / f"shard_{w_idx}_meta.json"
-            awq_shard_out = (tmp_dir / f"awq_{w_idx}.safetensors") if awq_shapes else None
-            shard_paths.append((bundle_out, meta_out, awq_shard_out, len(shard_idxs)))
-            spec = {
-                "worker_idx": w_idx,
-                "gpu_id": gid,
-                "cfg_dict": cfg_dict,
-                "cfg_source": cfg.source,
-                "src": str(src),
-                "shapes": {k: list(v) for k, v in shapes.items()},
-                "identity": identity,
-                "prompts": [idx_to_prompt[i] for i in shard_idxs],
-                "prompt_indices": list(shard_idxs),
-                "groups": groups,
-                "extra": bool(extra),
-                "comfyui": comfyui,
-                "out_bundle": str(bundle_out),
-                "out_meta": str(meta_out),
-                "awq_shapes": ({k: list(v) for k, v in awq_shapes.items()} if awq_shapes else None),
-                "out_awq": (str(awq_shard_out) if awq_shard_out is not None else None),
-            }
-            spec_path.write_text(json.dumps(spec), encoding="utf-8")
-            env = worker_gpu_env(gid)
-            env["DITQUANT_PROGRESS_JSON"] = "1"
-            proc = subprocess.Popen(
-                [sys.executable, worker_script, str(spec_path)],
-                **spawn_worker_popen_kwargs(_REPO_ROOT, env),
-            )
-            procs.append(proc)
+        with sigterm_as_interrupt():
+            for w_idx, (gid, shard_idxs) in enumerate(shards):
+                spec_path = tmp_dir / f"worker_{w_idx}_spec.json"
+                bundle_out = tmp_dir / f"shard_{w_idx}.safetensors"
+                meta_out = tmp_dir / f"shard_{w_idx}_meta.json"
+                awq_shard_out = (tmp_dir / f"awq_{w_idx}.safetensors") if awq_shapes else None
+                shard_paths.append((bundle_out, meta_out, awq_shard_out, len(shard_idxs)))
+                spec = {
+                    "worker_idx": w_idx,
+                    "gpu_id": gid,
+                    "cfg_dict": cfg_dict,
+                    "cfg_source": cfg.source,
+                    "src": str(src),
+                    "shapes": {k: list(v) for k, v in shapes.items()},
+                    "identity": identity,
+                    "prompts": [idx_to_prompt[i] for i in shard_idxs],
+                    "prompt_indices": list(shard_idxs),
+                    "groups": groups,
+                    "extra": bool(extra),
+                    "comfyui": comfyui,
+                    "out_bundle": str(bundle_out),
+                    "out_meta": str(meta_out),
+                    "awq_shapes": ({k: list(v) for k, v in awq_shapes.items()} if awq_shapes else None),
+                    "out_awq": (str(awq_shard_out) if awq_shard_out is not None else None),
+                }
+                spec_path.write_text(json.dumps(spec), encoding="utf-8")
+                env = worker_gpu_env(gid)
+                env["DITQUANT_PROGRESS_JSON"] = "1"
+                proc = subprocess.Popen(
+                    [sys.executable, worker_script, str(spec_path)],
+                    **spawn_worker_popen_kwargs(_REPO_ROOT, env),
+                )
+                procs.append(proc)
 
-            def _pump(idx: int, p: subprocess.Popen[str]) -> None:
+                def _pump(idx: int, p: subprocess.Popen[str]) -> None:
+                    try:
+                        assert p.stdout is not None
+                        for raw in p.stdout:
+                            ev_q.put((idx, raw.rstrip("\r\n")))
+                    finally:
+                        ev_q.put((idx, None))
+
+                t = threading.Thread(target=_pump, args=(w_idx, proc), daemon=True)
+                t.start()
+
+            worker_done = [0] * w_count
+            last_total = 0
+            alive = w_count
+            while alive > 0:
                 try:
-                    assert p.stdout is not None
-                    for raw in p.stdout:
-                        ev_q.put((idx, raw.rstrip("\r\n")))
-                finally:
-                    ev_q.put((idx, None))
-
-            t = threading.Thread(target=_pump, args=(w_idx, proc), daemon=True)
-            t.start()
-
-        worker_done = [0] * w_count
-        last_total = 0
-        alive = w_count
-        while alive > 0:
-            try:
-                w_idx, line = ev_q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if line is None:
-                alive -= 1
-                continue
-            if line.startswith("PROGRESS "):
-                try:
-                    ev = json.loads(line[len("PROGRESS ") :])
-                except json.JSONDecodeError:
+                    w_idx, line = ev_q.get(timeout=0.5)
+                except queue.Empty:
                     continue
-                if ev.get("phase") == "prompts":
-                    n_w = int(ev.get("n") or 1)
-                    i_w = min(int(ev.get("i") or 0), n_w)
-                    # Convert multi-pass counts back to prompt units if passes > 1.
-                    shard_n = len(shards[w_idx][1])
-                    scaled = int(round(i_w * shard_n / max(1, n_w)))
-                    if scaled > worker_done[w_idx]:
-                        worker_done[w_idx] = min(shard_n, scaled)
-                        new_total = sum(worker_done)
-                        if new_total > last_total:
-                            gid = shards[w_idx][0]
-                            bar.set_desc(f"prompts [gpu{gid}]")
-                            for _ in range(new_total - last_total):
-                                bar.step()
-                            last_total = new_total
-            else:
-                worker_tails[w_idx].append(line)
+                if line is None:
+                    alive -= 1
+                    continue
+                if line.startswith("PROGRESS "):
+                    try:
+                        ev = json.loads(line[len("PROGRESS ") :])
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("phase") == "prompts":
+                        n_w = int(ev.get("n") or 1)
+                        i_w = min(int(ev.get("i") or 0), n_w)
+                        # Convert multi-pass counts back to prompt units if passes > 1.
+                        shard_n = len(shards[w_idx][1])
+                        scaled = int(round(i_w * shard_n / max(1, n_w)))
+                        if scaled > worker_done[w_idx]:
+                            worker_done[w_idx] = min(shard_n, scaled)
+                            new_total = sum(worker_done)
+                            if new_total > last_total:
+                                gid = shards[w_idx][0]
+                                bar.set_desc(f"prompts [gpu{gid}]")
+                                for _ in range(new_total - last_total):
+                                    bar.step()
+                                last_total = new_total
+                else:
+                    worker_tails[w_idx].append(line)
 
-        failed: list[tuple[int, int]] = []
-        for w_idx, p in enumerate(procs):
-            rc = p.wait()
-            if rc != 0:
-                failed.append((w_idx, rc))
+            failed: list[tuple[int, int]] = []
+            for w_idx, p in enumerate(procs):
+                rc = p.wait()
+                if rc != 0:
+                    failed.append((w_idx, rc))
         if failed:
             w_idx, rc = failed[0]
             gid = shards[w_idx][0]

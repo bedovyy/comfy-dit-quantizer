@@ -3160,5 +3160,152 @@ def test_http_compare_image_serves_webp_and_png_with_correct_mime(tmp_path):
         httpd.server_close()
 
 
+def test_detect_gpu_respects_visible_devices_env(monkeypatch):
+    """detect_gpu() filters reported GPUs by CUDA/HIP/ROCR_VISIBLE_DEVICES."""
+    import subprocess as sp
+
+    from webui.services import env as env_mod
+
+    for var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        monkeypatch.delenv(var, raising=False)
+
+    amd_json = json.dumps({
+        "gpu_data": [
+            {"gpu": i, "asic": {"market_name": f"R9700-{i}"}, "vram": {"size": {"value": 32624, "unit": "MB"}}}
+            for i in range(4)
+        ]
+    })
+
+    def fake_run(cmd, **kw):
+        if cmd[0] == "nvidia-smi":
+            raise FileNotFoundError("nvidia-smi")
+        if cmd[0] == "amd-smi":
+            return sp.CompletedProcess(cmd, 0, stdout=amd_json, stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(env_mod.subprocess, "run", fake_run)
+
+    assert env_mod.detect_gpu() == " | ".join(f"R9700-{i}, 32624 MB" for i in range(4))
+
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2,3")
+    assert env_mod.detect_gpu() == "R9700-2, 32624 MB | R9700-3, 32624 MB"
+    assert env_mod.detect_gpu_ids() == ("2", "3")
+
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert env_mod.detect_gpu() == "R9700-1, 32624 MB"
+    assert env_mod.detect_gpu_ids() == ("1",)
+
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "")
+    assert env_mod.detect_gpu() is None
+    assert env_mod.detect_gpu_ids() == ()
+
+
+def test_webui_auto_gpus_for_hessian_and_compare(tmp_path):
+    """When >=2 GPUs are visible, WebUI emits --gpus for global Hessian PTQ and compare only."""
+    br = _bridge()
+    comfy = tmp_path / "ComfyUI"
+    comfy.mkdir()
+    models_dir = tmp_path / "models"
+    (models_dir / "diffusion_models").mkdir(parents=True)
+    m_ref = models_dir / "diffusion_models" / "ref.safetensors"
+    m_cand = models_dir / "diffusion_models" / "cand.safetensors"
+    m_ref.write_bytes(b"")
+    m_cand.write_bytes(b"")
+    hess_dir = tmp_path / "hessians"
+    hess_dir.mkdir()
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+
+    def _cfg(gpu_ids: tuple[str, ...]):
+        return br.BridgeConfig(
+            repo_root=REPO,
+            models_dir=models_dir,
+            results_dir=res_dir,
+            comfyui=comfy,
+            hessians_dir=hess_dir,
+            compare_cache_dir=tmp_path / "cmp_cache",
+            gpu_ids=gpu_ids,
+        )
+
+    ldlq_yaml = "algorithm: ldlq\nrules:\n  - {match: [\"\"], policy: int8_tensorwise}\n"
+    gptq_yaml = "algorithm: gptq\nrules:\n  - {match: [\"\"], policy: int8_tensorwise}\n"
+    seq_yaml = "algorithm: ldlq\ncalibration:\n  mode: sequential\nrules:\n  - {match: [\"\"], policy: int8_tensorwise}\n"
+    gptaq_yaml = "algorithm: gptaq\nrules:\n  - {match: [\"\"], policy: int8_tensorwise}\n"
+    rtn_yaml = "algorithm: rtn\nrules:\n  - {match: [\"\"], policy: int8_tensorwise}\n"
+    rtn_awq_yaml = "algorithm: rtn\nrules:\n  - {match: [\"\"], policy: nvfp4, options: {awq: true}}\n"
+
+    # Multi-GPU (4 GPUs): global LDLQ / GPTQ -> emits --gpus 0,1,2,3
+    c4 = _cfg(("0", "1", "2", "3"))
+    argv = br.preview_quantize_argv(c4, {"config": "a.yaml", "config_text": ldlq_yaml, "src": ["ref.safetensors"], "dst": "out.safetensors"})
+    assert "--gpus" in argv and argv[argv.index("--gpus") + 1] == "0,1,2,3"
+
+    argv_g = br.preview_quantize_argv(c4, {"config": "a.yaml", "config_text": gptq_yaml, "src": ["ref.safetensors"], "dst": "out.safetensors"})
+    assert "--gpus" in argv_g and argv_g[argv_g.index("--gpus") + 1] == "0,1,2,3"
+
+    # Subset of GPUs (e.g. HIP_VISIBLE_DEVICES=2,3) -> emits --gpus 2,3
+    c2 = _cfg(("2", "3"))
+    argv_2 = br.preview_quantize_argv(c2, {"config": "a.yaml", "config_text": ldlq_yaml, "src": ["ref.safetensors"], "dst": "out.safetensors"})
+    assert "--gpus" in argv_2 and argv_2[argv_2.index("--gpus") + 1] == "2,3"
+
+    # Single GPU -> no --gpus emitted
+    c1 = _cfg(("0",))
+    argv_1 = br.preview_quantize_argv(c1, {"config": "a.yaml", "config_text": ldlq_yaml, "src": ["ref.safetensors"], "dst": "out.safetensors"})
+    assert "--gpus" not in argv_1
+
+    # Non-global-Hessian quantize modes -> no --gpus emitted even with 4 GPUs
+    for label, text, flags in (
+        ("rtn", rtn_yaml, {}),
+        ("rtn+awq", rtn_awq_yaml, {}),
+        ("sequential", seq_yaml, {}),
+        ("gptaq", gptaq_yaml, {}),
+        ("ldlq overridden to rtn", ldlq_yaml, {"algorithm": "rtn"}),
+        ("ldlq overridden to sequential", ldlq_yaml, {"mode": "sequential"}),
+        ("ldlq --test", ldlq_yaml, {"test": True}),
+    ):
+        a = br.preview_quantize_argv(c4, {"config": "a.yaml", "config_text": text, "src": ["ref.safetensors"], "dst": "out.safetensors", "flags": flags})
+        assert "--gpus" not in a, f"{label} should not emit --gpus: {a}"
+
+    # RTN config overridden to --algorithm ldlq -> emits --gpus
+    argv_ovr = br.preview_quantize_argv(c4, {"config": "a.yaml", "config_text": rtn_yaml, "src": ["ref.safetensors"], "dst": "out.safetensors", "flags": {"algorithm": "ldlq"}})
+    assert "--gpus" in argv_ovr and argv_ovr[argv_ovr.index("--gpus") + 1] == "0,1,2,3"
+
+    # --calibrate-only on global LDLQ -> emits --gpus
+    argv_cal = br.preview_quantize_argv(c4, {"config": "a.yaml", "config_text": ldlq_yaml, "src": ["ref.safetensors"], "flags": {"calibrate_only": True}})
+    assert "--gpus" in argv_cal and argv_cal[argv_cal.index("--gpus") + 1] == "0,1,2,3"
+
+    # Compare: >=2 GPUs emits --gpus, 1 GPU does not
+    cmp_4 = br.preview_compare_argv(c4, {"models": ["ref.safetensors", "cand.safetensors"], "input": "samples/natural-32.json"})
+    assert "--gpus" in cmp_4 and cmp_4[cmp_4.index("--gpus") + 1] == "0,1,2,3"
+
+    cmp_2 = br.preview_compare_argv(c2, {"models": ["ref.safetensors", "cand.safetensors"], "input": "samples/natural-32.json"})
+    assert "--gpus" in cmp_2 and cmp_2[cmp_2.index("--gpus") + 1] == "2,3"
+
+    cmp_1 = br.preview_compare_argv(c1, {"models": ["ref.safetensors", "cand.safetensors"], "input": "samples/natural-32.json"})
+    assert "--gpus" not in cmp_1
+
+    # /api/env exposes gpus list
+    srv_mod = _server()
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=models_dir,
+        results_dir=res_dir,
+        comfyui=comfy,
+        gpu="R9700, 32624 MB | R9700, 32624 MB",
+        gpu_ids=("2", "3"),
+        _bridge=c2,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/api/env") as r:
+            env_data = json.loads(r.read().decode("utf-8"))
+        assert env_data["gpus"] == ["2", "3"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 
 

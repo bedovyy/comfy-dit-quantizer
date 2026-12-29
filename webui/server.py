@@ -104,6 +104,7 @@ def _bridge_cfg() -> bridge.BridgeConfig:
         model_dirs=MODEL_DIRS,
         clip_dirs=CLIP_DIRS,
         gpu=getattr(CFG, "gpu", None),
+        gpu_ids=tuple(getattr(CFG, "gpu_ids", ()) or ()),
     )
     CFG._bridge = b
     return b
@@ -250,6 +251,7 @@ class Handler(BaseHTTPRequestHandler):
                 "default_prompt_count": bridge.count_prompts(b.repo_root),
                 "python": sys.executable,
                 "gpu": b.gpu,
+                "gpus": list(b.gpu_ids),
                 "results_dir": str(b.results_dir),
                 "prompts": bridge.list_prompts(b),
                 "samples": bridge.list_samples(b),
@@ -1207,6 +1209,7 @@ def main(argv: list[str] | None = None) -> int:
     args.hessians_dir.mkdir(parents=True, exist_ok=True)
     args.compare_cache_dir.mkdir(parents=True, exist_ok=True)
     args.gpu = bridge.detect_gpu()
+    args.gpu_ids = bridge.detect_gpu_ids()
     MODEL_DIRS = tuple(s.strip() for s in args.model_dirs.split(",") if s.strip())
     CLIP_DIRS = tuple(s.strip() for s in args.clip_dirs.split(",") if s.strip())
     args._bridge = bridge.BridgeConfig(
@@ -1224,6 +1227,7 @@ def main(argv: list[str] | None = None) -> int:
         model_dirs=MODEL_DIRS,
         clip_dirs=CLIP_DIRS,
         gpu=args.gpu,
+        gpu_ids=args.gpu_ids,
     )
     CFG = args
 
@@ -1235,11 +1239,12 @@ def main(argv: list[str] | None = None) -> int:
     addr = getattr(httpd, "server_address", None)
     bound_port = addr[1] if isinstance(addr, tuple) and len(addr) >= 2 else args.port
     comfy_desc = f"{args.comfyui} ({comfy_src})" if args.comfyui else "none (RTN-only mode)"
+    mgpu_note = f", multi_gpu={','.join(args.gpu_ids)}" if len(args.gpu_ids) >= 2 else ""
     print(
         f"comfy-dit-quantizer WebUI on http://{args.host}:{bound_port} "
         f"(repo={args.repo_root}, user={args.user_dir}, comfyui={comfy_desc}, "
         f"save={args.save_dir}, hessians={args.hessians_dir}, "
-        f"compare_cache={args.compare_cache_dir}, gpu={args.gpu})"
+        f"compare_cache={args.compare_cache_dir}, gpu={args.gpu}{mgpu_note})"
     )
     if args.auto_launch:
         _schedule_browser_open(args.host, bound_port)

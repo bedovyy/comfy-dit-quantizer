@@ -19,7 +19,7 @@ from .env import (
     resolve_sample_spec,
 )
 
-_GPU_MIB_RE = re.compile(r"(\d+(?:\.\d+)?)\s*MiB", re.I)
+_GPU_MIB_RE = re.compile(r"(\d+(?:\.\d+)?)\s*Mi?B", re.I)
 
 
 def _gpu_vram_bytes(gpu_str: str | None) -> int | None:

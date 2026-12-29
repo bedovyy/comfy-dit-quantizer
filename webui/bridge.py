@@ -47,6 +47,7 @@ from .services.env import (  # noqa: F401
     count_prompts,
     delete_user_asset,
     detect_gpu,
+    detect_gpu_ids,
     discover_comfyui_clip_info,
     effective_compare_cache_dir,
     effective_hessians_dir,

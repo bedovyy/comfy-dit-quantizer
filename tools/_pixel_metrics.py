@@ -17,6 +17,7 @@ Key speedups over calling `torchmetrics` naively per image pair:
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import threading
@@ -186,6 +187,12 @@ class PixelMetricEngine:
         return out
 
 
+def _install_metrics_hint() -> str:
+    if importlib.util.find_spec("torchvision") is not None:
+        return "install torchmetrics for full pixel metrics"
+    return "install torchmetrics torchvision for full pixel metrics"
+
+
 def build_engine_with_fallback(
     keys: Iterable[str], device: torch.device | str
 ) -> tuple[list[str], PixelMetricEngine]:
@@ -212,7 +219,7 @@ def build_engine_with_fallback(
                 or "'torchmetrics'" in str(exc)
             ):
                 print(
-                    f"note: skipping ssim/ms_ssim/lpips/dists (install torchmetrics torchvision for full pixel metrics): "
+                    f"note: skipping ssim/ms_ssim/lpips/dists ({_install_metrics_hint()}): "
                     f"{type(exc).__name__}: {exc}",
                     file=sys.stderr,
                 )
@@ -227,7 +234,7 @@ def build_engine_with_fallback(
             return base_keys, PixelMetricEngine(base_keys, device)
         except Exception as exc:  # noqa: BLE001 - torchmetrics not installed
             print(
-                f"note: skipping ssim/ms_ssim (install torchmetrics torchvision for full pixel metrics): "
+                f"note: skipping ssim/ms_ssim ({_install_metrics_hint()}): "
                 f"{type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )

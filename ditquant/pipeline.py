@@ -662,9 +662,14 @@ def run(
             "merging multiple sharded sources (SRC...) is supported for data-free RTN only"
         )
 
-    if gpus and gpus[0].isdigit() and torch.cuda.is_available():
-        gid = int(gpus[0])
-        if gid < torch.cuda.device_count():
+    if gpus and torch.cuda.is_available():
+        from .gpu_env import local_cuda_device_index
+
+        try:
+            gid = local_cuda_device_index(gpus[0], torch.cuda.device_count())
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        if gid is not None:
             torch.cuda.set_device(gid)
 
     est = _announce_memory(
