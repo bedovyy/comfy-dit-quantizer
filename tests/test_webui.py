@@ -3085,4 +3085,80 @@ def test_webui_auto_plan_never_inherits_preset_clip_vae():
     assert 'const curVae = resetFields ? "" : ($("planVae")?.value || "");' in plan_js
 
 
+def test_http_compare_image_serves_webp_and_png_with_correct_mime(tmp_path):
+    """WebUI /api/compare/image and /api/compare-cache seamlessly serve & list both PNG and WebP."""
+    srv_mod = _server()
+    br = _bridge()
+
+    res_dir = tmp_path / "results"
+    cache_dir = tmp_path / "compare_cache"
+    res_dir.mkdir()
+    cache_dir.mkdir()
+
+    rel_png = "aaaa1111bbbb2222/images/11223344__sample000001__s008.png"
+    rel_webp = "cccc3333dddd4444/images/11223344__sample000001__s008.webp"
+    p_png = cache_dir / rel_png
+    p_webp = cache_dir / rel_webp
+    p_png.parent.mkdir(parents=True, exist_ok=True)
+    p_webp.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (16, 16), (40, 120, 200)).save(p_png, format="PNG")
+    Image.new("RGB", (16, 16), (200, 120, 40)).save(p_webp, format="WEBP", lossless=True)
+
+    (res_dir / "mixed.json").write_text(json.dumps({
+        "reference": "orig",
+        "models": [
+            {"name": "orig", "sha16": "aaaa1111bbbb2222"},
+            {"name": "cand", "sha16": "cccc3333dddd4444"},
+        ],
+        "samples": [{"name": "s0", "steps": 8}],
+        "images_storage": "cache",
+        "images": {"orig": {"s0": [rel_png]}, "cand": {"s0": [rel_webp]}},
+        "cache_refs": [rel_png, rel_webp],
+    }), encoding="utf-8")
+
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=res_dir,
+        compare_cache_dir=cache_dir,
+        comfyui=None,
+        gpu=None,
+        _bridge=br.BridgeConfig(
+            repo_root=REPO,
+            models_dir=tmp_path,
+            results_dir=res_dir,
+            compare_cache_dir=cache_dir,
+        ),
+    )
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urlopen(f"{base}/api/compare/image?run=mixed&file={rel_png}") as r:
+            assert r.status == 200
+            assert r.headers.get("Content-Type") == "image/png"
+            assert r.read()[:4] == b"\x89PNG"
+
+        with urlopen(f"{base}/api/compare/image?run=mixed&file={rel_webp}") as r:
+            assert r.status == 200
+            assert r.headers.get("Content-Type") == "image/webp"
+            body = r.read()
+            assert body[:4] == b"RIFF" and body[8:12] == b"WEBP"
+
+        with urlopen(f"{base}/api/compare-cache") as r:
+            cc = json.loads(r.read().decode("utf-8"))
+        assert cc["count"] == 2
+        assert cc["unused_files"] == 0
+        by_sha = {m["sha16"]: m for m in cc["models"]}
+        assert by_sha["aaaa1111bbbb2222"]["image_count"] == 1
+        assert by_sha["cccc3333dddd4444"]["image_count"] == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+
 

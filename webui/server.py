@@ -56,6 +56,7 @@ _MIME = {
     ".svg": "image/svg+xml",
     ".json": "application/json; charset=utf-8",
     ".png": "image/png",
+    ".webp": "image/webp",
 }
 
 # Re-exported thin shims so callers/tests importing server.py stay valid.
@@ -328,7 +329,8 @@ class Handler(BaseHTTPRequestHandler):
             p = bridge.resolve_compare_image(b, q.get("run", [""])[0], q.get("file", [""])[0])
             if p is None:
                 return self._json({"error": "image not found"}, 404)
-            return self._bytes(p.read_bytes(), "image/png", cache="max-age=3600")
+            ctype = _MIME.get(p.suffix.lower(), "image/png")
+            return self._bytes(p.read_bytes(), ctype, cache="max-age=3600")
         if url.path == "/api/model-compare/weights/result":
             return self._api_weight_compare_result(q)
         if url.path == "/api/plan/result":
@@ -1155,7 +1157,7 @@ def main(argv: list[str] | None = None) -> int:
         "--compare-cache-dir",
         type=Path,
         default=None,
-        help="where shared comparison latents & PNGs are cached/reused (default $DITQUANT_COMPARE_CACHE_DIR or <work-dir>/compare_cache)",
+        help="where shared comparison latents & images are cached/reused (default $DITQUANT_COMPARE_CACHE_DIR or <work-dir>/compare_cache)",
     )
     ap.add_argument("--repo-root", type=Path, default=_WEBUI_DIR.parent)
     args = ap.parse_args(argv)

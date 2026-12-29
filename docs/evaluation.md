@@ -25,13 +25,13 @@ Always prefer `--pixels final` over `--pixels none`: final-step decoded images a
 
 ## Shared compare cache
 
-With `--cache-dir output/compare_cache` (enabled automatically in the WebUI), final-step `fp32` latents, decoded PNGs, and timings are cached under `<cache_dir>/<model_sha16>/`:
+With `--cache-dir output/compare_cache` (enabled automatically in the WebUI), final-step `fp32` latents, decoded images (PNG by default; lossless WebP with `DITQUANT_COMPARE_WEBP=1`), and timings are cached under `<cache_dir>/<model_sha16>/`:
 
 - Content-addressed by checkpoint SHA-256 (plus normalized `--loader` ID when a custom loader is active, keeping native cache keys unchanged), canonical prompt/sampling/CLIP hash, and VAE ID.
-- Cached models skip diffusion sampling; when all PNGs are also cached, the VAE is never loaded.
+- Cached models skip diffusion sampling; when all images are also cached, the VAE is never loaded.
 - Pass `--images cache` with `--cache-dir` to avoid duplicating `.images/` folders.
 - Pass `--no-cache` to bypass reads for a fresh timing run (fresh outputs still refresh the cache).
-- **Multi-GPU (`--gpus`)**: pass `--gpus all` or `--gpus 0,1` to shard uncached models (when active models ≥ GPUs) or samples across isolated GPU workers, running diffusion sampling and VAE PNG decoding concurrently into the shared cache with exact latent parity (`1.86×` / `2.90×` on 2/4 GPUs for 4 models × 16 samples on 4× R9700; see [spec_docs/benchmarks.md](../spec_docs/benchmarks.md)).
+- **Multi-GPU (`--gpus`)**: pass `--gpus all` or `--gpus 0,1` to shard uncached models (when active models ≥ GPUs) or samples across isolated GPU workers, running diffusion sampling and VAE decoding concurrently into the shared cache with exact latent parity (`1.86×` / `2.90×` on 2/4 GPUs for 4 models × 16 samples on 4× R9700; see [spec_docs/benchmarks.md](../spec_docs/benchmarks.md)).
 
 ## Comparing third-party custom-node formats
 
@@ -82,7 +82,7 @@ python main.py contact-sheet \
     --json eval_res.json --images eval_images/ \
     --worst 4 --sort-by patch_lpips --diff --out worst4.png
 
-# Re-score an existing PNG directory on GPU without resampling
+# Re-score an existing image directory (PNG/WebP) on GPU without resampling
 python main.py compare-images eval_images/ --at final --json img_res.json
 
 # Weight/Hessian-space comparison across checkpoints

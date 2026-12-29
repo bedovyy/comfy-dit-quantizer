@@ -635,13 +635,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--images",
         metavar="DIR",
-        help="decode latents to PNG here (needs 'vae'; pass 'cache' with --cache-dir to store in shared cache)",
+        help="decode latents to images here (needs 'vae'; PNG by default or lossless WebP with DITQUANT_COMPARE_WEBP=1; pass 'cache' with --cache-dir to store in shared cache)",
     )
     ap.add_argument(
         "--images-steps",
         choices=("auto", "final", "all"),
         default="auto",
-        help="which denoising steps to save as PNGs with --images (auto: 'all' when --pixels all, else 'final')",
+        help="which denoising steps to save as images with --images (auto: 'all' when --pixels all, else 'final')",
     )
     ap.add_argument(
         "--pixels",
@@ -677,7 +677,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--cache-dir",
         metavar="DIR",
-        help="shared content-addressed per-model cache directory (reuses latents & PNGs across runs)",
+        help="shared content-addressed per-model cache directory (reuses latents & images across runs)",
     )
     ap.add_argument(
         "--no-cache",
@@ -1361,23 +1361,31 @@ def main(argv=None) -> int:
         if images_out is not None:
             images_out.mkdir(parents=True, exist_ok=True)
 
-        def _cache_img_info(model_name: str, sample_name: str, step: int) -> tuple[Path | None, str | None]:
+        def _target_cache_img(model_name: str, sample_name: str, step: int) -> tuple[Path | None, str | None]:
             if work_cache_dir is None:
                 return None, None
             rel = cc.image_rel_path(model_ids[model_name], vae_id, sample_keys[sample_name], step)
             return work_cache_dir / rel, rel
 
-        def _has_cached_png(model_name: str, sample_name: str, step: int) -> bool:
+        def _find_cached_img(model_name: str, sample_name: str, step: int) -> tuple[Path | None, str | None]:
+            if work_cache_dir is None:
+                return None, None
+            rel, cpath = cc.find_cached_image_rel(
+                work_cache_dir, model_ids[model_name], vae_id, sample_keys[sample_name], step
+            )
+            return cpath, rel
+
+        def _has_cached_img(model_name: str, sample_name: str, step: int) -> bool:
             if work_cache_dir is None:
                 return False
             from_worker = (model_name, sample_name, step) in worker_decoded_pngs
             if not use_cache_read and not from_worker:
                 return False
-            cpath, _ = _cache_img_info(model_name, sample_name, step)
-            return cpath is not None and cc.is_valid_png_file(cpath)
+            cpath, _ = _find_cached_img(model_name, sample_name, step)
+            return cpath is not None
 
         # Plan pixel pairs & image exports first so we can skip loading the VAE
-        # entirely when every required PNG is already present in compare_cache.
+        # entirely when every required image is already present in compare_cache.
         sample_plans: list[tuple[dict, list[tuple[int, list[str]]]]] = []
         total_pixel_pairs = 0
         needed_image_triples: set[tuple[str, str, int]] = set()
@@ -1436,20 +1444,22 @@ def main(argv=None) -> int:
             return vae_box[0]
 
         if args.pixels != "none" or args.images:
-            cached_png_hits = sum(
-                1 for (m, sn, st) in needed_image_triples if _has_cached_png(m, sn, st)
+            cached_img_hits = sum(
+                1 for (m, sn, st) in needed_image_triples if _has_cached_img(m, sn, st)
             )
-            missing_pngs = len(needed_image_triples) - cached_png_hits
-            if cached_png_hits:
-                log(f"[images] PNG cache hit: {cached_png_hits}/{len(needed_image_triples)}")
-            if missing_pngs > 0:
+            missing_imgs = len(needed_image_triples) - cached_img_hits
+            if cc.use_webp_images() and needed_image_triples:
+                log(f"[images] encoding new images as lossless WebP ({cc.WEBP_ENV}=1)")
+            if cached_img_hits:
+                log(f"[images] image cache hit: {cached_img_hits}/{len(needed_image_triples)}")
+            if missing_imgs > 0:
                 ensure_vae()
             elif needed_image_triples:
-                log("[vae] all required PNGs cached — skipping VAE load")
+                log("[vae] all required images cached — skipping VAE load")
 
-        saved_cache_pngs: set[tuple[str, str, int]] = set()
-        saved_out_pngs: set[tuple[str, str, int]] = set()
-        png_writer = AsyncPngWriter() if (images_out is not None or cache_dir is not None) else None
+        saved_cache_rels: dict[tuple[str, str, int], str] = {}
+        saved_out_names: dict[tuple[str, str, int], str] = {}
+        img_writer = AsyncPngWriter() if (images_out is not None or cache_dir is not None) else None
 
         def _obtain_pixels(
             model_name: str,
@@ -1458,38 +1468,40 @@ def main(argv=None) -> int:
             latent: torch.Tensor,
             save_to_out: bool,
         ) -> torch.Tensor:
-            cpath, crel = _cache_img_info(model_name, sample_name, step)
-            can_read_png = use_cache_read or (model_name, sample_name, step) in worker_decoded_pngs
-            if can_read_png and cpath is not None and cc.is_valid_png_file(cpath):
-                try:
-                    pix_cached = cc.load_png_tensor(cpath, pixel_device)
-                except Exception:
-                    # Corrupted PNG payload despite intact header/IEND: drop and re-decode.
+            key = (model_name, sample_name, step)
+            can_read_img = use_cache_read or key in worker_decoded_pngs
+            if can_read_img:
+                cpath, crel = _find_cached_img(model_name, sample_name, step)
+                if cpath is not None and crel is not None:
                     try:
-                        cpath.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                else:
-                    if cache_dir is not None and crel:
-                        cache_refs.add(crel)
-                    saved_cache_pngs.add((model_name, sample_name, step))
-                    if save_to_out and images_out is not None and (model_name, sample_name, step) not in saved_out_pngs:
-                        fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}.png"
-                        shutil.copy2(cpath, images_out / fn)
-                        saved_out_pngs.add((model_name, sample_name, step))
-                    return pix_cached
+                        pix_cached = cc.load_image_tensor(cpath, pixel_device)
+                    except Exception:
+                        # Corrupted image payload despite intact container header: drop and re-decode.
+                        try:
+                            cpath.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    else:
+                        if cache_dir is not None:
+                            cache_refs.add(crel)
+                        saved_cache_rels[key] = crel
+                        if save_to_out and images_out is not None and key not in saved_out_names:
+                            fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}{cpath.suffix.lower()}"
+                            shutil.copy2(cpath, images_out / fn)
+                            saved_out_names[key] = fn
+                        return pix_cached
 
             pix = decode_pixels(ensure_vae(), latent, pixel_device)
-            if cache_dir is not None and cpath is not None and (model_name, sample_name, step) not in saved_cache_pngs:
+            cpath, crel = _target_cache_img(model_name, sample_name, step)
+            if cache_dir is not None and cpath is not None and crel is not None and key not in saved_cache_rels:
                 cpath.parent.mkdir(parents=True, exist_ok=True)
-                _save_pixels_png(pix, cpath, writer=png_writer)
-                saved_cache_pngs.add((model_name, sample_name, step))
-                if crel:
-                    cache_refs.add(crel)
-            if save_to_out and images_out is not None and (model_name, sample_name, step) not in saved_out_pngs:
-                fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}.png"
-                _save_pixels_png(pix, images_out / fn, writer=png_writer)
-                saved_out_pngs.add((model_name, sample_name, step))
+                _save_pixels_png(pix, cpath, writer=img_writer)
+                saved_cache_rels[key] = crel
+                cache_refs.add(crel)
+            if save_to_out and images_out is not None and key not in saved_out_names:
+                fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}{cc.compare_image_ext()}"
+                _save_pixels_png(pix, images_out / fn, writer=img_writer)
+                saved_out_names[key] = fn
             return pix
 
         try:
@@ -1540,51 +1552,68 @@ def main(argv=None) -> int:
             if args.images:
                 img_plan: list[tuple[str, str, int, torch.Tensor]] = []
                 for name, sname, step in export_image_triples:
+                    key = (name, sname, step)
                     files = images.setdefault(name, {}).setdefault(sname, [])
-                    cpath, crel = _cache_img_info(name, sname, step)
-                    if images_in_cache and crel is not None:
-                        files.append(crel)
-                        cache_refs.add(crel)
-                        if (name, sname, step) not in saved_cache_pngs:
-                            if use_cache_read and cpath is not None and cc.is_valid_png_file(cpath):
-                                saved_cache_pngs.add((name, sname, step))
-                            else:
-                                img_plan.append((name, sname, step, captured[(name, sname)][step]))
+                    if images_in_cache and work_cache_dir is not None:
+                        existing_rel = saved_cache_rels.get(key)
+                        if existing_rel is not None:
+                            files.append(existing_rel)
+                            cache_refs.add(existing_rel)
+                            continue
+                        can_read_img = use_cache_read or key in worker_decoded_pngs
+                        hit_path, hit_rel = _find_cached_img(name, sname, step) if can_read_img else (None, None)
+                        if hit_path is not None and hit_rel is not None:
+                            files.append(hit_rel)
+                            cache_refs.add(hit_rel)
+                            saved_cache_rels[key] = hit_rel
+                        else:
+                            _, tgt_rel = _target_cache_img(name, sname, step)
+                            assert tgt_rel is not None
+                            files.append(tgt_rel)
+                            cache_refs.add(tgt_rel)
+                            img_plan.append((name, sname, step, captured[(name, sname)][step]))
                     elif images_out is not None:
-                        fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
-                        files.append(fn)
-                        if (name, sname, step) not in saved_out_pngs:
-                            can_copy = use_cache_read or (name, sname, step) in worker_decoded_pngs
-                            if can_copy and cpath is not None and cc.is_valid_png_file(cpath):
-                                shutil.copy2(cpath, images_out / fn)
-                                saved_out_pngs.add((name, sname, step))
-                                if cache_dir is not None and crel:
-                                    cache_refs.add(crel)
-                            else:
-                                img_plan.append((name, sname, step, captured[(name, sname)][step]))
+                        existing_fn = saved_out_names.get(key)
+                        if existing_fn is not None:
+                            files.append(existing_fn)
+                            continue
+                        can_copy = use_cache_read or key in worker_decoded_pngs
+                        hit_path, hit_rel = _find_cached_img(name, sname, step) if can_copy else (None, None)
+                        if hit_path is not None:
+                            fn = f"{safe(name)}__{safe(sname)}__s{step:03d}{hit_path.suffix.lower()}"
+                            shutil.copy2(hit_path, images_out / fn)
+                            saved_out_names[key] = fn
+                            files.append(fn)
+                            if cache_dir is not None and hit_rel:
+                                cache_refs.add(hit_rel)
+                        else:
+                            fn = f"{safe(name)}__{safe(sname)}__s{step:03d}{cc.compare_image_ext()}"
+                            files.append(fn)
+                            img_plan.append((name, sname, step, captured[(name, sname)][step]))
                 if img_plan:
                     ibar = Bar(len(img_plan), desc="images")
                     try:
                         for name, sname, step, lat in img_plan:
+                            key = (name, sname, step)
                             ibar.set_desc(f"{name}/{sname} s{step}")
                             pix = _decode(ensure_vae(), lat, pixel_device)
-                            cpath, crel = _cache_img_info(name, sname, step)
-                            if cpath is not None and (name, sname, step) not in saved_cache_pngs:
+                            cpath, crel = _target_cache_img(name, sname, step)
+                            if cpath is not None and crel is not None and key not in saved_cache_rels:
                                 cpath.parent.mkdir(parents=True, exist_ok=True)
-                                _save_pixels_png(pix, cpath, writer=png_writer)
-                                saved_cache_pngs.add((name, sname, step))
-                                if crel:
+                                _save_pixels_png(pix, cpath, writer=img_writer)
+                                saved_cache_rels[key] = crel
+                                if cache_dir is not None:
                                     cache_refs.add(crel)
-                            if images_out is not None and (name, sname, step) not in saved_out_pngs:
-                                fn = f"{safe(name)}__{safe(sname)}__s{step:03d}.png"
-                                _save_pixels_png(pix, images_out / fn, writer=png_writer)
-                                saved_out_pngs.add((name, sname, step))
+                            if images_out is not None and key not in saved_out_names:
+                                fn = f"{safe(name)}__{safe(sname)}__s{step:03d}{cc.compare_image_ext()}"
+                                _save_pixels_png(pix, images_out / fn, writer=img_writer)
+                                saved_out_names[key] = fn
                             ibar.step()
                     finally:
                         ibar.close()
         finally:
-            if png_writer is not None:
-                png_writer.close()
+            if img_writer is not None:
+                img_writer.close()
         if vae_box[0] is not None:
             vae_box[0] = None
             if _env_box[0] is not None:

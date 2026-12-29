@@ -42,11 +42,11 @@ from tools.compare_latents import (  # noqa: E402
     print_pixel_table,
 )
 
-NAME = re.compile(r"^(?P<model>.+?)__(?P<sample>.+?)__s(?P<step>\d+)\.png$")
+NAME = re.compile(r"^(?P<model>.+?)__(?P<sample>.+?)__s(?P<step>\d+)\.(?:png|webp)$", re.IGNORECASE)
 
 
 def load_tensor(path: Path) -> torch.Tensor:
-    """Load RGB PNG as `[1, 3, H, W]` float32 CPU tensor in `[0, 1]`."""
+    """Load an RGB image (PNG or WebP) as `[1, 3, H, W]` float32 CPU tensor in `[0, 1]`."""
     arr = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32) * (1.0 / 255.0)
     return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).contiguous()
 
@@ -93,10 +93,14 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     files: dict[tuple[str, str, int], Path] = {}
-    for p in sorted(Path(args.images).glob("*.png")):
-        m = NAME.match(p.name)
-        if m:
-            files[(m["model"], m["sample"], int(m["step"]))] = p
+    img_root = Path(args.images)
+    if img_root.is_dir():
+        for p in sorted(img_root.iterdir()):
+            if not p.is_file():
+                continue
+            m = NAME.match(p.name)
+            if m:
+                files[(m["model"], m["sample"], int(m["step"]))] = p
     if not files:
         raise SystemExit(f"no compare_latents images in {args.images}")
 

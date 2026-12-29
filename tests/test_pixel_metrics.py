@@ -279,3 +279,33 @@ def test_contact_sheet_worst_selection_and_diff_panel(tmp_path):
     im = Image.open(out_png)
     # 3 columns: orig + m1 + m1_diff = 3 * 64 = 192px wide; 2 worst rows (s1, s2)
     assert im.size == (192, 2 * (64 + cs.LABEL_H))
+
+
+def test_compare_images_and_contact_sheet_accept_webp_and_mixed_formats(tmp_path):
+    """compare_images and contact_sheet must transparently read lossless WebP and mixed PNG/WebP dirs."""
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(1)
+    ref = rng.integers(30, 220, size=(176, 176, 3), dtype=np.uint8)
+    good = np.clip(ref.astype(np.int16) + rng.integers(-6, 7, size=ref.shape), 0, 255).astype(np.uint8)
+    bad = np.clip(ref.astype(np.int16) + rng.integers(-30, 31, size=ref.shape), 0, 255).astype(np.uint8)
+
+    # Mix PNG for ref and lossless WebP for candidates
+    pm.save_image_atomic(ref, img_dir / "orig__s0__s003.png")
+    pm.save_image_atomic(good, img_dir / "good__s0__s003.webp")
+    pm.save_image_atomic(bad, img_dir / "bad__s0__s003.webp")
+
+    out_json = tmp_path / "img_webp.json"
+    rc = ci.main([str(img_dir), "--at", "final", "--no-perceptual", "--json", str(out_json)])
+    assert rc == 0
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    by_m = {r["model"]: r for r in data["pixel_summary"]}
+    assert by_m["good"]["px_psnr"] > by_m["bad"]["px_psnr"]
+
+    sheet_png = tmp_path / "sheet_webp.png"
+    assert cs.main([
+        "--json", str(out_json), "--images", str(img_dir),
+        "--worst", "1", "--sort-by", "psnr", "--diff", "--width", "64", "--out", str(sheet_png),
+    ]) == 0
+    assert sheet_png.is_file()
+

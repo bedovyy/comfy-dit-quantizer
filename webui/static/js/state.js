@@ -182,7 +182,7 @@ export function fmtBytes(bytes) {
 }
 
 export function stepOf(filename) {
-  const m = /s(\d+)\.png$/i.exec(String(filename || ""));
+  const m = /s(\d+)\.(?:png|webp)$/i.exec(String(filename || ""));
   return m ? Number(m[1]) : -1;
 }
 

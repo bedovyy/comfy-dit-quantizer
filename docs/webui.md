@@ -33,7 +33,7 @@ pause
 | `--work-dir DIR` | `$DITQUANT_WORK_DIR` or `<repo>/output` | Base directory for `results/`, `hessians/`, and `compare_cache/` |
 | `--results-dir DIR` | `<work-dir>/results` | Where comparison JSON results are stored |
 | `--hessians-dir DIR` | `<work-dir>/hessians` | Where Hessian calibration bundles are cached and reused |
-| `--compare-cache-dir DIR` | `$DITQUANT_COMPARE_CACHE_DIR` or `<work-dir>/compare_cache` | Where shared comparison latents, PNGs, and `_sha_index.json` are stored |
+| `--compare-cache-dir DIR` | `$DITQUANT_COMPARE_CACHE_DIR` or `<work-dir>/compare_cache` | Where shared comparison latents, images, and `_sha_index.json` are stored |
 
 Run `python main.py webui --help` for additional folder-name overrides (`--model-dirs`, `--clip-dirs`).
 

@@ -12,7 +12,7 @@ All workflows go through the unified entry point `python main.py <command>` (als
 | `compare-weights` | — | Weight-space SQNR / Rel L2 / Max Abs / Cosine (+ optional Hessian NMSE) across checkpoints |
 | `inspect-models` | — | Zero-torch checkpoint layer inspector & multi-model metadata compare |
 | `patch` | — | Inspect modifiability & patch safetensors checkpoints without re-quantizing |
-| `compare-images` | — | Score already-rendered PNG directories on GPU |
+| `compare-images` | — | Score already-rendered image directories (PNG / WebP) on GPU |
 | `contact-sheet` | — | Build side-by-side contact sheets (with optional 5× diff heatmaps) |
 | `inspect-bundle` | — | Inspect a saved Hessian calibration bundle |
 | `fetch-captions` | — | Fetch Danbooru tag calibration/eval prompt sets |
@@ -97,8 +97,8 @@ Evaluate one or more quantized checkpoints against a reference checkpoint (`ORIG
 | `--comfyui DIR` | ComfyUI checkout path (default: `COMFYUI_PATH`). |
 | `--clip FILE` / `--clip-type TYPE` / `--vae FILE` | Override CLIP / CLIP type / VAE (omittable when recorded in quantized checkpoint metadata). |
 | `--pixels {none,final,all}` | Compute decoded pixel metrics (`psnr`, `ms_ssim`, `lpips`, `dists`, `patch_lp`; default `none`). Prefer `final`. |
-| `--cache-dir DIR` / `--no-cache` | Reuse content-addressed per-model latents and PNGs; `--no-cache` forces fresh sampling. |
-| `--images DIR` / `--images-steps {auto,final,all}` | Save decoded PNGs to `DIR` (or `cache` with `--cache-dir`) for selected steps. |
+| `--cache-dir DIR` / `--no-cache` | Reuse content-addressed per-model latents and images; `--no-cache` forces fresh sampling. |
+| `--images DIR` / `--images-steps {auto,final,all}` | Save decoded images (PNG by default; lossless WebP with `DITQUANT_COMPARE_WEBP=1`) to `DIR` (or `cache` with `--cache-dir`). |
 | `--calib-prompts FILE` | Warn if any evaluation prompt also appears in this calibration prompt file. |
 | `--json FILE` / `--force` | Write the full comparison report JSON (`--force` overwrites an existing file). |
 | `--max-samples N` / `--sample-order {sequential,random}` / `--samples NAMES` | Select a subset of samples from the spec. |
@@ -216,6 +216,7 @@ python main.py time-inference orig.safetensors model-Q4_K_M.gguf \
 | `DITQUANT_USER_DIR` | Directory for user-owned `configs/`, `prompts/`, `samples/`, `loaders/`, and `architectures/` (default `<repo>/user`; bare preset names check `user/<kind>/` before built-in `<kind>/`). |
 | `DITQUANT_WORK_DIR` | Base directory for runtime outputs (`results/`, `hessians/`, `compare_cache/`) and local self-calibrating `timing_history.json` (default `<repo>/output`; also used as `--work-dir` fallback by `webui`; override timing path directly via `DITQUANT_TIMING_FILE`). |
 | `DITQUANT_COMPARE_CACHE_DIR` | Override directory for shared comparison cache and `_sha_index.json` checkpoint fingerprint index (default `<work-dir>/compare_cache`; also used as `--compare-cache-dir` fallback by `webui`). |
+| `DITQUANT_COMPARE_WEBP=1` | Save newly decoded `compare` images as lossless WebP instead of PNG (existing cached PNGs/WebPs are read seamlessly in either mode). |
 | `DITQUANT_LOADERS` | Default `--loader` specs (`;`-separated) for `compare`, `check-load`, and `time-inference` (CLI `--loader` flags take precedence; unset = zero custom-node imports). |
 | `DITQUANT_DISABLE_CUDA_MALLOC=1` | Disable automatic `cudaMallocAsync` allocator (fallback to PyTorch's default caching allocator on driver/GPU issues; mirrors ComfyUI's `--disable-cuda-malloc`). |
 | `DITQUANT_DISABLE_TRITON=1` | Force PyTorch fallback for Triton SYRK and PTQ block kernels (troubleshooting or verifying numerical parity without Triton). |

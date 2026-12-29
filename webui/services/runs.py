@@ -135,17 +135,20 @@ def load_compare_result(cfg: BridgeConfig, name: str) -> tuple[dict | None, str 
         return None, f"unreadable result: {exc}"
 
 
+_COMPARE_IMAGE_EXTS = (".png", ".webp")
+
+
 def resolve_compare_image(cfg: BridgeConfig, run: str, file: str) -> Path | None:
     if not file:
         return None
     cache_p = resolve_under(effective_compare_cache_dir(cfg), file)
-    if cache_p is not None and cache_p.suffix.lower() == ".png" and cache_p.is_file():
+    if cache_p is not None and cache_p.suffix.lower() in _COMPARE_IMAGE_EXTS and cache_p.is_file():
         return cache_p
     if not run:
         return None
     for rel in (f"{run}.images/{file}", f"{run}/images/{file}"):
         p = resolve_under(cfg.results_dir, rel)
-        if p is not None and p.suffix.lower() == ".png" and p.is_file():
+        if p is not None and p.suffix.lower() in _COMPARE_IMAGE_EXTS and p.is_file():
             return p
     return None
 

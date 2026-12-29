@@ -8,13 +8,13 @@ Layout under `<cache_dir>` (WebUI default: `output/compare_cache`):
         ├── latents/
         │   └── <sample_key>.safetensors          # final step in fp32 (all steps when requested)
         └── images/
-            └── <vae_id>__<sample_key>__sNNN.png  # decoded PNG shared across runs
+            └── <vae_id>__<sample_key>__sNNN.{png,webp}  # decoded image shared across runs
 
 Design goals:
 - Zero torch imports at module load time so `webui/bridge.py` and `webui/server.py`
   can inspect cache state, compute refcounts, and prune unused files instantly.
 - Content-addressed keys (`file_sha16` for checkpoints, canonical SHA-256 for
-  sample prompt+params+CLIP, separate `vae_id` on PNGs) eliminate stale hits
+  sample prompt+params+CLIP, separate `vae_id` on images) eliminate stale hits
   while letting VAE changes still reuse cached latents.
 - Logical reference counting scans `results/*.json` (`cache_refs` and
   `images_storage == "cache"`) so deleting a run never breaks images used by
@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import statistics
+import struct
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +53,19 @@ _STEP_KEY_RE = re.compile(r"^s(\d+)$")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
 _SHA16_RE = re.compile(r"^[0-9a-f]{16}$")
 _SHA_INDEX_NAME = "_sha_index.json"
+
+WEBP_ENV = "DITQUANT_COMPARE_WEBP"
+IMAGE_EXTS: tuple[str, ...] = (".png", ".webp")
+
+
+def use_webp_images() -> bool:
+    """Return True when `DITQUANT_COMPARE_WEBP` opts into lossless WebP output (default: PNG)."""
+    return os.environ.get(WEBP_ENV, "").strip().lower() in ("1", "true", "yes")
+
+
+def compare_image_ext() -> str:
+    """Preferred extension for newly saved comparison images (`'.webp'` or `'.png'`)."""
+    return ".webp" if use_webp_images() else ".png"
 
 
 # ---------------------------------------------------------------------------
@@ -269,8 +283,37 @@ def latent_rel_path(model_id: str, sample_key: str) -> str:
     return f"{model_id}/latents/{sample_key}.safetensors"
 
 
-def image_rel_path(model_id: str, vae_id: str, sample_key: str, step: int) -> str:
-    return f"{model_id}/images/{vae_id}__{sample_key}__s{int(step):03d}.png"
+def image_rel_path(
+    model_id: str,
+    vae_id: str,
+    sample_key: str,
+    step: int,
+    *,
+    ext: str | None = None,
+) -> str:
+    suffix = ext if ext is not None else compare_image_ext()
+    if not suffix.startswith("."):
+        suffix = "." + suffix
+    return f"{model_id}/images/{vae_id}__{sample_key}__s{int(step):03d}{suffix}"
+
+
+def find_cached_image_rel(
+    cache_dir: Path,
+    model_id: str,
+    vae_id: str,
+    sample_key: str,
+    step: int,
+) -> tuple[str | None, Path | None]:
+    """Return `(rel, path)` for an existing valid cached image (`.webp` or `.png`), checking preferred format first."""
+    pref = compare_image_ext()
+    order = (pref, *(e for e in IMAGE_EXTS if e != pref))
+    base = Path(cache_dir)
+    for ext in order:
+        rel = image_rel_path(model_id, vae_id, sample_key, step, ext=ext)
+        cand = base / rel
+        if is_valid_image_file(cand):
+            return rel, cand
+    return None, None
 
 
 def meta_file_path(cache_dir: Path, model_id: str) -> Path:
@@ -395,7 +438,7 @@ def lookup_cached_timing_records(
 
 
 # ---------------------------------------------------------------------------
-# Latent & PNG tensor I/O (lazy torch / safetensors / PIL imports)
+# Latent & image tensor I/O (lazy torch / safetensors / PIL imports)
 # ---------------------------------------------------------------------------
 def load_cached_latents(
     cache_dir: Path,
@@ -477,30 +520,50 @@ def save_cached_latents(
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _PNG_IEND = b"IEND\xae\x42\x60\x82"
+_WEBP_CHUNKS = (b"VP8 ", b"VP8L", b"VP8X")
 
 
-def is_valid_png_file(path: Path) -> bool:
-    """Fast structural PNG check (signature + IEND trailer) without decoding pixels.
+def is_valid_image_file(path: Path) -> bool:
+    """Fast structural PNG/WebP check without decoding pixels.
 
-    Catches 0-byte or mid-write truncated PNG files left behind by interrupted
-    runs in a few microseconds while keeping this module stdlib-only.
+    Catches 0-byte or mid-write truncated files left behind by interrupted runs
+    in a few microseconds while keeping this module stdlib-only.
     """
+    ext = path.suffix.lower()
+    if ext not in IMAGE_EXTS:
+        return False
     try:
         st = path.stat()
-        if not path.is_file() or st.st_size < 33:
+        if not path.is_file():
+            return False
+        if ext == ".png":
+            if st.st_size < 33:
+                return False
+            with path.open("rb") as f:
+                if f.read(8) != _PNG_SIG:
+                    return False
+                tail_len = min(st.st_size, 64)
+                f.seek(-tail_len, os.SEEK_END)
+                return _PNG_IEND in f.read(tail_len)
+        # WebP: RIFF header (12 bytes) + chunk FourCC (4 bytes) + chunk size (4 bytes)
+        if st.st_size < 20:
             return False
         with path.open("rb") as f:
-            if f.read(8) != _PNG_SIG:
-                return False
-            tail_len = min(st.st_size, 64)
-            f.seek(-tail_len, os.SEEK_END)
-            return _PNG_IEND in f.read(tail_len)
+            head = f.read(16)
+        if len(head) < 16 or head[:4] != b"RIFF" or head[8:12] != b"WEBP" or head[12:16] not in _WEBP_CHUNKS:
+            return False
+        riff_size = struct.unpack("<I", head[4:8])[0]
+        return riff_size >= 12 and (riff_size + 8 == st.st_size)
     except OSError:
         return False
 
 
-def load_png_tensor(path: Path, device) -> Any:
-    """Load a cached RGB PNG to `[1, 3, H, W]` `float32` in `[0, 1]` on *device*."""
+# Backward-compatible alias for callers/tests importing the original name.
+is_valid_png_file = is_valid_image_file
+
+
+def load_image_tensor(path: Path, device) -> Any:
+    """Load a cached RGB image (PNG or WebP) to `[1, 3, H, W]` `float32` in `[0, 1]` on *device*."""
     import numpy as np
     import torch
     from PIL import Image
@@ -509,6 +572,9 @@ def load_png_tensor(path: Path, device) -> Any:
         arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
     t = torch.from_numpy(arr.copy()).permute(2, 0, 1).unsqueeze(0)
     return t.to(device=device, dtype=torch.float32, non_blocking=True).div_(255.0)
+
+
+load_png_tensor = load_image_tensor
 
 
 # ---------------------------------------------------------------------------
@@ -681,8 +747,8 @@ def list_compare_cache(results_dir: Path, cache_dir: Path) -> dict[str, Any]:
                         mod_unused_bytes += sz
 
             if img_dir.is_dir():
-                for f in img_dir.glob("*.png"):
-                    if not f.is_file():
+                for f in img_dir.iterdir():
+                    if not f.is_file() or f.suffix.lower() not in IMAGE_EXTS:
                         continue
                     try:
                         st = f.stat()
@@ -803,12 +869,12 @@ def delete_compare_cache(
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             model_id = entry.name
-            for sub_name, pat in (("latents", "*.safetensors"), ("images", "*.png")):
+            for sub_name, exts in (("latents", (".safetensors",)), ("images", IMAGE_EXTS)):
                 sub = entry / sub_name
                 if not sub.is_dir():
                     continue
-                for f in sub.glob(pat):
-                    if not f.is_file():
+                for f in sub.iterdir():
+                    if not f.is_file() or f.suffix.lower() not in exts:
                         continue
                     rel = f"{model_id}/{sub_name}/{f.name}"
                     if rel in file_to_runs:
@@ -857,7 +923,7 @@ def delete_compare_cache(
                 if f.is_file():
                     try:
                         dir_bytes += int(f.stat().st_size)
-                        if f.suffix.lower() in (".safetensors", ".png"):
+                        if f.suffix.lower() in (".safetensors", *IMAGE_EXTS):
                             dir_files += 1
                     except OSError:
                         pass

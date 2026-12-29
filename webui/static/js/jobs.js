@@ -13,7 +13,7 @@ const PHASE_LABELS = {
   quantize: ["quantizing weights", "accent"],
   samples: ["sampling latents", "cyan"],
   pixels: ["scoring pixels (GPU)", "violet"],
-  images: ["saving PNGs", "accent"],
+  images: ["saving images", "accent"],
   compare_weights: ["scoring weights", "cyan"],
   patch: ["patching checkpoint", "accent"],
   plan: ["auto-planning", "cyan"],

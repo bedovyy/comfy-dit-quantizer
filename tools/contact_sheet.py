@@ -251,15 +251,17 @@ def main(argv=None) -> int:
             path = None
             listed = ((meta_images.get(m) or {}).get(sample)) or []
             if isinstance(listed, list) and listed:
-                suffix = f"s{step:03d}.png"
-                chosen = next((f for f in listed if str(f).endswith(suffix)), listed[-1])
+                suffixes = (f"s{step:03d}.png", f"s{step:03d}.webp")
+                chosen = next((f for f in listed if str(f).lower().endswith(suffixes)), listed[-1])
                 cand = images_root / str(chosen)
                 if cand.is_file():
                     path = cand
             if path is None:
-                fallback = images_root / f"{safe(m)}__{safe(sample)}__s{step:03d}.png"
-                if fallback.is_file():
-                    path = fallback
+                for ext in (".png", ".webp"):
+                    fallback = images_root / f"{safe(m)}__{safe(sample)}__s{step:03d}{ext}"
+                    if fallback.is_file():
+                        path = fallback
+                        break
             if path is not None:
                 paths_to_load.append((m, sample, path))
 

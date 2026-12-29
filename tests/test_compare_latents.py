@@ -797,3 +797,185 @@ def test_compare_incremental_meta_timings_survive_mid_model_cancel(tmp_path, mon
     res = json.loads(out_json.read_text(encoding="utf-8"))
     assert res["timing"]["orig"]["n_samples"] == 2
     assert set(res["timing"]["orig"]["per_sample"].keys()) == {"s0", "s1"}
+
+
+def test_compare_webp_env_atomic_validation_and_cross_format_cache(tmp_path, monkeypatch):
+    """DITQUANT_COMPARE_WEBP=1 writes lossless WebP while reusing existing PNG/WebP caches seamlessly."""
+    import numpy as np
+    from PIL import Image
+    from tools import compare_cache as cc
+    from tools._pixel_metrics import AsyncPngWriter, save_image_atomic
+
+    monkeypatch.delenv(cc.WEBP_ENV, raising=False)
+    assert cc.use_webp_images() is False
+    assert cc.compare_image_ext() == ".png"
+
+    monkeypatch.setenv(cc.WEBP_ENV, "1")
+    assert cc.use_webp_images() is True
+    assert cc.compare_image_ext() == ".webp"
+
+    # Bit-exact lossless WebP save + load + structural validation
+    rng = np.random.default_rng(42)
+    arr = rng.integers(0, 256, size=(48, 48, 3), dtype=np.uint8)
+    wp = tmp_path / "sample.webp"
+    save_image_atomic(arr, wp)
+    assert cc.is_valid_image_file(wp)
+    assert np.array_equal(np.asarray(Image.open(wp).convert("RGB")), arr)
+
+    t_loaded = cc.load_image_tensor(wp, torch.device("cpu"))
+    arr_loaded = t_loaded[0].permute(1, 2, 0).mul(255.0).round().to(torch.uint8).numpy()
+    assert np.array_equal(arr_loaded, arr)
+
+    # AsyncPngWriter also writes valid lossless WebP when suffix is .webp
+    wp_async = tmp_path / "async.webp"
+    t_in = torch.from_numpy(arr.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0)
+    with AsyncPngWriter(max_workers=2) as w:
+        w.submit(t_in, wp_async)
+    assert cc.is_valid_image_file(wp_async)
+    assert np.array_equal(np.asarray(Image.open(wp_async).convert("RGB")), arr)
+
+    # Reject 0-byte, garbage, truncated WebP, and PNG-bytes-in-.webp
+    (tmp_path / "empty.webp").write_bytes(b"")
+    assert not cc.is_valid_image_file(tmp_path / "empty.webp")
+
+    (tmp_path / "garbage.webp").write_bytes(b"RIFF\x10\x00\x00\x00XXXX" + b"0" * 16)
+    assert not cc.is_valid_image_file(tmp_path / "garbage.webp")
+
+    raw_wp = wp.read_bytes()
+    (tmp_path / "trunc.webp").write_bytes(raw_wp[: len(raw_wp) // 2])
+    assert not cc.is_valid_image_file(tmp_path / "trunc.webp")
+
+    png_p = tmp_path / "real.png"
+    save_image_atomic(arr, png_p)
+    wrong_ext = tmp_path / "png_inside.webp"
+    wrong_ext.write_bytes(png_p.read_bytes())
+    assert not cc.is_valid_image_file(wrong_ext)
+
+    # Cross-format cache hit + preference + GC/listing for both .png and .webp
+    cache_dir = tmp_path / "compare_cache"
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    mid, vid, skey = "0123456789abcdef", "aabbccdd", "112233445566"
+
+    png_rel = cc.image_rel_path(mid, vid, skey, 7, ext=".png")
+    save_image_atomic(arr, cache_dir / png_rel)
+
+    # Even with DITQUANT_COMPARE_WEBP=1, existing cached PNG hits without re-decoding
+    hit_rel, hit_path = cc.find_cached_image_rel(cache_dir, mid, vid, skey, 7)
+    assert hit_rel == png_rel and hit_path == cache_dir / png_rel
+
+    # If a WebP also exists, WebP mode prefers .webp while default mode prefers .png
+    webp_rel = cc.image_rel_path(mid, vid, skey, 7, ext=".webp")
+    save_image_atomic(arr, cache_dir / webp_rel)
+    assert cc.find_cached_image_rel(cache_dir, mid, vid, skey, 7)[0] == webp_rel
+    monkeypatch.delenv(cc.WEBP_ENV, raising=False)
+    assert cc.find_cached_image_rel(cache_dir, mid, vid, skey, 7)[0] == png_rel
+
+    # When only .webp exists, default PNG mode still hits cached .webp
+    (cache_dir / png_rel).unlink()
+    assert cc.find_cached_image_rel(cache_dir, mid, vid, skey, 7)[0] == webp_rel
+
+    # list_compare_cache and prune_unused handle .webp and .png alike
+    png_rel2 = cc.image_rel_path(mid, vid, skey, 8, ext=".png")
+    save_image_atomic(arr, cache_dir / png_rel2)
+    listing = cc.list_compare_cache(results_dir, cache_dir)
+    assert listing["count"] == 1
+    assert listing["models"][0]["image_count"] == 2
+    assert listing["unused_files"] == 2
+
+    pruned = cc.delete_compare_cache(results_dir, cache_dir, prune_unused=True)
+    assert pruned["ok"] and pruned["deleted_files"] == 2
+    assert cc.list_compare_cache(results_dir, cache_dir)["count"] == 0
+
+
+def test_compare_latents_webp_env_reuses_png_and_writes_webp(tmp_path, monkeypatch):
+    """With DITQUANT_COMPARE_WEBP=1, compare hits existing cached PNGs and writes new images as WebP."""
+    import numpy as np
+    from tools import compare_cache as cc
+    from tools import compare_latents as cl
+    from tools import _pixel_metrics as pm
+
+    monkeypatch.setenv(cc.WEBP_ENV, "1")
+    cache_dir = tmp_path / "compare_cache"
+    orig_p = tmp_path / "orig.safetensors"
+    cand_p = tmp_path / "cand.safetensors"
+    orig_p.write_bytes(b"orig-webp-test")
+    cand_p.write_bytes(b"cand-webp-test")
+
+    sample = {
+        "name": "s0", "prompt": "a forest", "negative": "",
+        "seed": 3, "steps": 1, "cfg": 1.0, "sampler": "euler", "scheduler": "simple",
+        "width": 64, "height": 64,
+    }
+    vae_spec = {"path": "fake_vae.safetensors"}
+    spec_p = tmp_path / "spec.json"
+    spec_p.write_text(json.dumps({"vae": vae_spec, "samples": [sample]}), encoding="utf-8")
+
+    skey = cc.sample_cache_key(sample, {})
+    vid = cc.vae_cache_id(vae_spec)
+    id_orig = cc.model_cache_id(orig_p)
+    id_cand = cc.model_cache_id(cand_p)
+    cc.save_cached_latents(cache_dir, id_orig, skey, {1: torch.ones(1, 4, 8, 8)})
+    cc.save_cached_latents(cache_dir, id_cand, skey, {1: torch.full((1, 4, 8, 8), 1.05)})
+
+    # Seed orig with an older .png cache entry; leave cand uncached
+    orig_png_rel = cc.image_rel_path(id_orig, vid, skey, 1, ext=".png")
+    pm.save_image_atomic(np.full((64, 64, 3), 120, dtype=np.uint8), cache_dir / orig_png_rel)
+
+    decode_calls = 0
+
+    class _FakeVAE:
+        def decode(self, lat):
+            nonlocal decode_calls
+            decode_calls += 1
+            return torch.full((1, 64, 64, 3), 0.5, dtype=torch.float32)
+
+    class _FakeEnv:
+        attention_backend = "pytorch"
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def load_vae(self, path):
+            return _FakeVAE()
+
+        def unload(self):
+            pass
+
+    monkeypatch.setattr(cl, "ComfyEnv", _FakeEnv)
+    monkeypatch.setattr(
+        cl,
+        "_build_pixel_metrics_with_fallback",
+        lambda keys, dev: (["px_psnr", "px_cos"], pm.PixelMetricEngine(["px_psnr", "px_cos"], dev)),
+    )
+
+    comfy_dir = tmp_path / "comfy"
+    comfy_dir.mkdir()
+    out_json = tmp_path / "webp_run.json"
+    rc = cl.main([
+        str(orig_p), str(cand_p),
+        "--input", str(spec_p),
+        "--comfyui", str(comfy_dir),
+        "--cache-dir", str(cache_dir),
+        "--pixels", "final",
+        "--images", "cache",
+        "--json", str(out_json),
+        "-q",
+    ])
+    assert rc == 0
+    # Only cand needed VAE decode; orig reused its cached .png
+    assert decode_calls == 1
+    res = json.loads(out_json.read_text(encoding="utf-8"))
+    orig_img = res["images"]["orig"]["s0"][0]
+    cand_img = res["images"]["cand"]["s0"][0]
+    assert orig_img == orig_png_rel and orig_img.endswith(".png")
+    assert cand_img.endswith(".webp")
+    assert cc.is_valid_image_file(cache_dir / cand_img)
+    assert orig_img in res["cache_refs"] and cand_img in res["cache_refs"]
+

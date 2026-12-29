@@ -860,7 +860,7 @@ export function updateCompareUI() {
   if (state.sampleDirty) warns.push("Sample spec has unsaved edits (Run will ask to Save or Run Temporary).");
   const hasVae = Boolean(effectiveCompareVae() || (state.cmpModelHints && state.cmpModelHints.vae));
   if (($("cmpPixels").value !== "none" || $("cmpImages").checked) && !hasVae) {
-    warns.push("No VAE selected (and none found in candidate metadata) — select a VAE for pixel metrics & PNG saving.");
+    warns.push("No VAE selected (and none found in candidate metadata) — select a VAE for pixel metrics & image saving.");
   }
   const loaderMode = $("cmpLoaderMode").value || "auto";
   const detItems = (state.cmpDetectedLoaders && Array.isArray(state.cmpDetectedLoaders.items))

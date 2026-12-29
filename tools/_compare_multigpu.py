@@ -388,13 +388,15 @@ def _run_worker(spec_path: Path) -> int:
             pixel_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
             pending_dec: list[tuple[str, str, str, str, int, torch.Tensor, Path, str]] = []
             for mname, mid, sname, skey, st, lat in to_decode:
+                if use_cache_read:
+                    hit_rel, _hit_path = cc.find_cached_image_rel(cache_dir, mid, vae_id, skey, st)
+                    if hit_rel is not None:
+                        cache_refs.add(hit_rel)
+                        decoded_pngs.append([mname, sname, st])
+                        continue
                 rel = cc.image_rel_path(mid, vae_id, skey, st)
                 cpath = cache_dir / rel
-                if use_cache_read and cc.is_valid_png_file(cpath):
-                    cache_refs.add(rel)
-                    decoded_pngs.append([mname, sname, st])
-                else:
-                    pending_dec.append((mname, mid, sname, skey, st, lat, cpath, rel))
+                pending_dec.append((mname, mid, sname, skey, st, lat, cpath, rel))
             if pending_dec:
                 vae = env.load_vae(vae_spec["path"])
                 if pixel_device.type == "cuda" and hasattr(vae, "output_device"):

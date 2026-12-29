@@ -249,10 +249,16 @@ def tensor_to_uint8_hwc(pixels: torch.Tensor):
     return t.mul(255.0).round().to(torch.uint8).cpu().numpy()
 
 
-def save_png_atomic(array, path: Path, *, compress_level: int = 4) -> None:
-    """Write an RGB uint8 HWC array to *path* via temp file + atomic `os.replace`.
+def save_image_atomic(
+    array,
+    path: Path,
+    *,
+    compress_level: int = 4,
+    webp_method: int = 4,
+) -> None:
+    """Write an RGB uint8 HWC array to *path* (PNG or lossless WebP) via temp file + atomic `os.replace`.
 
-    Prevents zero-byte or truncated PNGs from remaining in the cache if the
+    Prevents zero-byte or truncated images from remaining in the cache if the
     process is interrupted (SIGTERM / SIGKILL) mid-compression.
     """
     from PIL import Image
@@ -261,7 +267,11 @@ def save_png_atomic(array, path: Path, *, compress_level: int = 4) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
-        Image.fromarray(array).save(tmp, format="PNG", compress_level=compress_level)
+        im = Image.fromarray(array)
+        if dest.suffix.lower() == ".webp":
+            im.save(tmp, format="WEBP", lossless=True, method=webp_method)
+        else:
+            im.save(tmp, format="PNG", compress_level=compress_level)
         os.replace(tmp, dest)
     except BaseException:
         try:
@@ -271,17 +281,23 @@ def save_png_atomic(array, path: Path, *, compress_level: int = 4) -> None:
         raise
 
 
-class AsyncPngWriter:
-    """Overlap Pillow PNG compression across background CPU threads so GPU never stalls."""
+save_png_atomic = save_image_atomic
 
-    def __init__(self, max_workers: int = 4, compress_level: int = 4):
+
+class AsyncPngWriter:
+    """Overlap Pillow PNG/WebP compression across background CPU threads so GPU never stalls."""
+
+    def __init__(self, max_workers: int = 4, compress_level: int = 4, webp_method: int = 4):
         self._pool = ThreadPoolExecutor(max_workers=max_workers)
         self._futures: list[Future] = []
         self._compress_level = compress_level
+        self._webp_method = webp_method
 
     @staticmethod
-    def _write(array, path: Path, compress_level: int) -> None:
-        save_png_atomic(array, path, compress_level=compress_level)
+    def _write(array, path: Path, compress_level: int, webp_method: int) -> None:
+        save_image_atomic(
+            array, path, compress_level=compress_level, webp_method=webp_method
+        )
 
     def submit(self, pixels: torch.Tensor, path: Path) -> None:
         array = tensor_to_uint8_hwc(pixels)
@@ -289,7 +305,9 @@ class AsyncPngWriter:
         if len(self._futures) >= 16:
             self._futures.pop(0).result()
         self._futures.append(
-            self._pool.submit(self._write, array, path, self._compress_level)
+            self._pool.submit(
+                self._write, array, path, self._compress_level, self._webp_method
+            )
         )
 
     def flush(self) -> None:

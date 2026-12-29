@@ -200,7 +200,7 @@ export function confirmDeleteRuns(names, orphanPreview = null) {
       $("delRunPruneCache").checked = readDeletePrunePref();
       const parts = [];
       if (lCount > 0) parts.push(`${lCount} latent${lCount === 1 ? "" : "s"}`);
-      if (iCount > 0) parts.push(`${iCount} PNG${iCount === 1 ? "" : "s"}`);
+      if (iCount > 0) parts.push(`${iCount} image${iCount === 1 ? "" : "s"}`);
       const detail = parts.length ? parts.join(" + ") : `${oCount} file${oCount === 1 ? "" : "s"}`;
       $("delRunCacheInfo").textContent =
         `${detail} (${fmtBytes(oBytes)}) will no longer be referenced by any remaining run. ` +
@@ -383,7 +383,7 @@ function renderCompareCacheList() {
       : "";
     const parts = [
       `${m.latent_count || 0} latent${m.latent_count === 1 ? "" : "s"} (${fmtBytes(m.latent_bytes)})`,
-      `${m.image_count || 0} PNG${m.image_count === 1 ? "" : "s"} (${fmtBytes(m.image_bytes)})`,
+      `${m.image_count || 0} image${m.image_count === 1 ? "" : "s"} (${fmtBytes(m.image_bytes)})`,
     ];
     if (m.mtime) parts.push(m.mtime);
     return `<div class="hess-row">
