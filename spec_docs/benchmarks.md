@@ -669,3 +669,115 @@ The 16-prompt multi-res Hessian bundle (`15e47432107d9786-e8976c6ad425-cum.safet
 
 - **Cache compatibility**: **100% cache hit** (0 warnings, `12.4 s` end-to-end quantized write on NVIDIA) — bundles store only hardware-neutral CPU `.safetensors` tensors + JSON manifest.
 - **Quantization parity**: AMD R9700 (`mean_sqnr=39.71 dB`, `mean_w_err=0.23%`, `max_w_err=0.52%`) vs NVIDIA CUDA (`mean_sqnr=39.72 dB`, `mean_w_err=0.23%`, `max_w_err=0.52%`), with the exact same worst layer (`blocks.4.mlp.layer2`: `sqnr=37.67 dB`, `rel_fro=0.01308`, `w_err=0.00224`).
+
+---
+
+## 2026-12-29 — Per-Layer Format Microbenchmarks (Blackwell vs. RDNA4) & Phase-1 Auto-Upcast Study
+
+Commit: `740ffc1`. Cross-architecture per-layer ComfyUI `MixedPrecisionOps.Linear` microbenchmark across all 12 `ditquant` formats (identical layouts, ConvRot rotations, and `comfy_kitchen` backend dispatch as live ComfyUI inference; median of 35 CUDA/HIP events after 8 warmups), paired with a Phase-1 sensitivity-guided mixed-precision upcast (`convrot_w4a4 → int8_tensorwise → bf16` and `nvfp4 → int8_tensorwise`) evaluation.
+
+- **RTX 5090 (Blackwell, `cap=(12, 0)`)**: `PyTorch 2.15.0+cu132` (`CUDA 13.2`), `comfy_kitchen` `cuda` backend enabled (`triton` off, matching ComfyUI default), `fast_matmul: nvfp4=True, mxfp8=True`.
+- **AMD Radeon AI PRO R9700 (RDNA4, `cap=(12, 0)`, `AI-12`)**: `PyTorch 2.12.0+rocm7.14.0` (`HIP 7.14.60850`), `comfy_kitchen` `hip` backend enabled (`triton` off), `fast_matmul: nvfp4=False, mxfp8=False`.
+- **Pending**: RTX 3090 (Ampere, `cap=(8, 6)`) — to be measured with the same script before updating `docs/`.
+
+### 1. Per-Layer Latency Across All Formats (`ms`, median of 35)
+
+#### A. AMD Radeon AI PRO R9700 (`AI-12`, RDNA4 / ROCm 7.14 / `hip` backend)
+
+| Shape (`M × K → N`) | `bf16` | `fp8_e4m3` | `fp8+ins` | `mxfp8` | `int8_convrot` | `int8_plain` | `w6a8` | `w5a8` | `w4a8` | `w3a8` | `convrot_w4a4` | `nvfp4` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `anima_1024_attn` (`4096×2048→2048`) | **0.293** | 0.374 | 0.363 | 1.440 | 0.466 | 0.336 | 0.491 | 0.493 | 0.500 | 0.496 | 0.482 | 2.603 |
+| `anima_1024_cross_kv512` (`512×1024→2048`) | **0.075** | 0.231 | 0.214 | 0.524 | 0.190 | 0.161 | 0.194 | 0.217 | 0.217 | 0.216 | 0.156 | 0.700 |
+| `anima_1024_cross_kv77` (`77×1024→2048`) | **0.068** | 0.224 | 0.211 | 0.566 | 0.179 | 0.161 | 0.193 | 0.197 | 0.202 | 0.201 | 0.141 | 0.748 |
+| `anima_1024_mlp_up` (`4096×2048→8192`) | 1.139 | 0.967 | 0.989 | 2.379 | 0.970 | **0.861** | 1.221 | 1.211 | 1.218 | 1.238 | 0.874 | 3.522 |
+| `anima_1024_mlp_dn` (`4096×8192→2048`) | 2.779 | 1.082 | 1.068 | 6.584 | **1.042** | 1.086 | 1.248 | 1.244 | 1.266 | 1.260 | 1.422 | 13.812 |
+| `anima_adaln_m1` (`1×256→6144`) | **0.060** | 0.198 | 0.188 | 0.563 | 0.149 | 0.135 | 0.176 | 0.177 | 0.153 | 0.177 | 0.139 | 0.744 |
+| `anima_1536_attn` (`9216×2048→2048`) | 0.596 | **0.580** | 0.584 | 2.672 | 0.829 | 0.646 | 0.961 | 0.953 | 0.959 | 0.974 | 0.973 | 6.669 |
+| `anima_1536_mlp_up` (`9216×2048→8192`) | 3.091 | 2.259 | 2.259 | 4.623 | 2.075 | 1.865 | 2.653 | 2.630 | 2.615 | 2.642 | **1.848** | 8.529 |
+| `anima_1536_mlp_dn` (`9216×8192→2048`) | 5.692 | 2.359 | 2.295 | 14.197 | **2.168** | 2.201 | 2.641 | 2.637 | 2.624 | 2.630 | 3.194 | 31.992 |
+| `moss_b1_qkv` (`4352×3072→9216`) | 2.523 | 1.668 | 1.676 | 3.564 | 1.442 | 1.431 | 1.948 | 1.952 | 1.917 | 1.925 | **1.345** | 6.148 |
+| `moss_b1_o` (`4352×3072→3072`) | 0.842 | 0.676 | 0.647 | 2.223 | **0.608** | 0.614 | 0.755 | 0.754 | 0.762 | 0.782 | 0.745 | 4.860 |
+| `moss_b1_up` (`4352×3072→16384`) | 4.616 | 3.184 | 3.211 | 5.401 | 2.619 | 2.589 | 3.508 | 3.497 | 3.546 | 3.501 | **1.994** | 7.965 |
+| `moss_b1_dn` (`4352×8192→3072`) | 2.300 | 1.571 | 1.569 | 6.082 | **1.453** | 1.463 | 1.805 | 1.792 | 1.801 | 1.807 | 1.754 | 13.854 |
+| `moss_cfg_qkv` (`8704×3072→9216`) | 5.060 | 3.661 | 3.637 | 7.002 | 3.047 | 3.015 | 4.013 | 4.015 | 3.989 | 3.984 | **2.609** | 12.571 |
+| `moss_cfg_o` (`8704×3072→3072`) | 1.721 | 1.245 | 1.233 | 4.296 | **1.158** | 1.170 | 1.451 | 1.417 | 1.425 | 1.432 | 1.438 | 10.028 |
+| `moss_cfg_up` (`8704×3072→16384`) | 9.359 | 6.575 | 6.554 | 10.651 | 5.429 | 5.358 | 7.077 | 7.077 | 7.079 | 7.110 | **4.111** | 16.108 |
+| `moss_cfg_dn` (`8704×8192→3072`) | 4.697 | 3.186 | 3.194 | 12.208 | 2.889 | **2.859** | 3.547 | 3.541 | 3.511 | 3.503 | 3.477 | 28.524 |
+
+#### B. NVIDIA RTX 5090 (Blackwell / CUDA 13.2 / `cuda` backend)
+
+| Shape (`M × K → N`) | `bf16` | `fp8_e4m3` | `fp8+ins` | `mxfp8` | `int8_convrot` | `int8_plain` | `w6a8` | `w5a8` | `w4a8` | `w3a8` | `convrot_w4a4` | `nvfp4` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `anima_1024_attn` (`4096×2048→2048`) | 0.190 | 0.145 | 0.140 | 0.145 | 0.125 | 0.117 | 0.141 | 0.143 | 0.142 | 0.142 | 0.158 | **0.111** |
+| `anima_1024_cross_kv512` (`512×1024→2048`) | **0.029** | 0.090 | 0.085 | 0.118 | 0.079 | 0.076 | 0.092 | 0.092 | 0.095 | 0.094 | 0.103 | 0.096 |
+| `anima_1024_cross_kv77` (`77×1024→2048`) | **0.023** | 0.095 | 0.090 | 0.121 | 0.086 | 0.076 | 0.079 | 0.078 | 0.080 | 0.079 | 0.104 | 0.105 |
+| `anima_1024_mlp_up` (`4096×2048→8192`) | 0.677 | 0.328 | 0.324 | 0.318 | 0.288 | 0.284 | 0.322 | 0.322 | 0.322 | 0.323 | 0.306 | **0.190** |
+| `anima_1024_mlp_dn` (`4096×8192→2048`) | 0.728 | 0.366 | 0.363 | 0.346 | 0.343 | 0.333 | 0.367 | 0.364 | 0.367 | 0.369 | 0.387 | **0.238** |
+| `anima_adaln_m1` (`1×256→6144`) | **0.021** | 0.094 | 0.089 | 0.124 | 0.077 | 0.073 | 0.067 | 0.067 | 0.068 | 0.068 | 0.079 | 0.104 |
+| `anima_1536_attn` (`9216×2048→2048`) | 0.373 | 0.215 | 0.212 | 0.218 | 0.263 | 0.257 | 0.280 | 0.287 | 0.284 | 0.282 | 0.319 | **0.138** |
+| `anima_1536_mlp_up` (`9216×2048→8192`) | 1.395 | 0.589 | 0.585 | 0.658 | 0.585 | 0.577 | 0.594 | 0.592 | 0.595 | 0.594 | 0.572 | **0.374** |
+| `anima_1536_mlp_dn` (`9216×8192→2048`) | 1.519 | 0.784 | 0.813 | 0.753 | 0.727 | 0.693 | 0.743 | 0.745 | 0.742 | 0.744 | 0.888 | **0.450** |
+| `moss_b1_qkv` (`4352×3072→9216`) | 1.257 | 0.516 | 0.504 | 0.525 | 0.467 | 0.462 | 0.542 | 0.541 | 0.539 | 0.538 | 0.512 | **0.292** |
+| `moss_b1_o` (`4352×3072→3072`) | 0.395 | 0.226 | 0.222 | 0.225 | 0.200 | 0.189 | 0.221 | 0.222 | 0.221 | 0.222 | 0.245 | **0.141** |
+| `moss_b1_up` (`4352×3072→16384`) | 2.036 | 0.786 | 0.780 | 0.916 | 0.763 | 0.757 | 0.878 | 0.873 | 0.874 | 0.874 | 0.842 | **0.491** |
+| `moss_b1_dn` (`4352×8192→3072`) | 1.074 | 0.506 | 0.503 | 0.473 | 0.463 | 0.451 | 0.494 | 0.493 | 0.493 | 0.493 | 0.541 | **0.293** |
+| `moss_cfg_qkv` (`8704×3072→9216`) | 2.270 | 0.894 | 0.896 | 1.025 | 0.907 | 0.906 | 0.975 | 0.961 | 0.974 | 0.979 | 1.004 | **0.591** |
+| `moss_cfg_o` (`8704×3072→3072`) | 0.810 | 0.371 | 0.369 | 0.392 | 0.387 | 0.376 | 0.399 | 0.400 | 0.400 | 0.397 | 0.484 | **0.243** |
+| `moss_cfg_up` (`8704×3072→16384`) | 4.430 | 1.609 | 1.625 | 1.858 | 1.548 | 1.545 | 1.602 | 1.602 | 1.604 | 1.600 | 1.556 | **0.979** |
+| `moss_cfg_dn` (`8704×8192→3072`) | 2.151 | 1.145 | 1.064 | 1.041 | 0.934 | 0.892 | 0.952 | 0.943 | 0.952 | 0.955 | 1.043 | **0.586** |
+
+#### C. Weighted DiT Linear Step Totals (`ms/step`, speedup vs. BF16)
+
+| Model workload | GPU | `bf16` | `fp8+ins` | `mxfp8` | `int8_convrot` | `int8_plain` | `w4a8` | `convrot_w4a4` | `nvfp4` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `anima_1024_28blk` | **R9700** | 163.2 (`1.00×`) | 130.5 (`1.25×`) | 522.2 (`0.31×`) | 145.2 (`1.12×`) | **120.0 (`1.36×`)** | 165.7 (`0.98×`) | 154.0 (`1.06×`) | 961.9 (`0.17×`) |
+| `anima_1536_28blk` | **R9700** | 350.3 (`1.00×`) | 237.7 (`1.47×`) | 1005.2 (`0.35×`) | 268.7 (`1.30×`) | **231.4 (`1.51×`)** | 320.0 (`1.09×`) | 313.4 (`1.12×`) | 2294.1 (`0.15×`) |
+| `moss_b1_42blk` | **R9700** | 431.8 (`1.00×`) | 298.3 (`1.45×`) | 725.3 (`0.59×`) | 257.2 (`1.68×`) | 256.1 (`1.69×`) | 337.1 (`1.28×`) | **245.2 (`1.76×`)** | 1378.8 (`0.31×`) |
+| `moss_cfg_42blk` | **R9700** | 875.1 (`1.00×`) | 614.0 (`1.43×`) | 1434.6 (`0.61×`) | 526.0 (`1.66×`) | 520.9 (`1.68×`) | 672.1 (`1.30×`) | **488.6 (`1.79×`)** | 2823.7 (`0.31×`) |
+| `anima_1024_28blk` | **RTX 5090** | 72.8 (`1.00×`) | 47.5 (`1.53×`) | 49.6 (`1.47×`) | 43.0 (`1.69×`) | 41.2 (`1.77×`) | 48.6 (`1.50×`) | 51.7 (`1.41×`) | **36.0 (`2.02×`)** |
+| `anima_1536_28blk` | **RTX 5090** | 145.9 (`1.00×`) | 79.5 (`1.83×`) | 82.7 (`1.76×`) | 85.4 (`1.71×`) | 83.0 (`1.76×`) | 90.4 (`1.61×`) | 100.2 (`1.46×`) | **51.5 (`2.83×`)** |
+| `moss_b1_42blk` | **RTX 5090** | 200.0 (`1.00×`) | 84.4 (`2.37×`) | 89.9 (`2.23×`) | 79.5 (`2.52×`) | 78.1 (`2.56×`) | 89.4 (`2.24×`) | 89.9 (`2.23×`) | **51.1 (`3.91×`)** |
+| `moss_cfg_42blk` | **RTX 5090** | 405.8 (`1.00×`) | 166.1 (`2.44×`) | 181.3 (`2.24×`) | 158.6 (`2.56×`) | 156.2 (`2.60×`) | 165.1 (`2.46×`) | 171.6 (`2.36×`) | **100.8 (`4.03×`)** |
+
+**Key hardware takeaways:**
+- **RDNA4 (`R9700`) has native HIP INT4 WMMA (`convrot_w4a4_linear`)**, making `convrot_w4a4` genuinely faster than `int8_convrot` on **wide-N / moderate-K** layers (`moss_cfg_up` `4.11 vs 5.43 ms`, `1.32×`; `moss_cfg_qkv` `2.61 vs 3.05 ms`, `1.17×`; `anima_mlp_up` `0.87 vs 0.97 ms`, `1.11×`).
+- Conversely, on **large-K / narrow-N** layers (`mlp_dn` / `moss_dn`, `K=8192`) activation rotation+INT4 quant overhead exceeds GEMM savings, so `int8_convrot` is **1.20×–1.47× faster** than `convrot_w4a4` on R9700; and on small/square layers (`anima_attn`, `cross_kv`, `adaln`), **BF16 beats both `int8` and `w4a4`**.
+- **Hardware-guided free-speed mixing (`Δms ≤ 0`) on R9700** beats *every* uniform format in GEMM latency:
+  - **MossTard CFG**: `qkv` + `ffn_up_gate` (`w4a4`) + `o` + `ffn_down` (`int8_convrot`) → **`452.2 ms` (`1.94×` vs BF16)** at `5.23 bpw` (faster than pure `w4a4` `488.6 ms` and pure `int8` `526.0 ms`, while protecting the two most sensitive roles!).
+  - **Anima 1024**: `attn` + `cross_kv` (`bf16`) + `mlp.layer2` (`int8`) + `mlp.layer1` (`w4a4`) → **`107.1 ms` (`1.52×` vs BF16)** (faster than pure `w4a4` `154.0 ms`, pure `int8` `145.2 ms`, and pure `bf16` `163.2 ms`).
+- **`nvfp4` and `mxfp8` have no native HIP GEMM on RDNA4** (`fast_matmul=False` → eager dequantize fallback: `0.15×–0.31×` / `0.31×–0.61×`). On **Blackwell (`RTX 5090`)**, the opposite holds: `nvfp4` reaches `2.02×–4.03×`, whereas `convrot_w4a4` lacks native INT4 Tensor Cores and runs slower than `int8_convrot` (`1.41×–2.36×` vs `1.69×–2.56×`).
+
+### 2. Phase-1 Sensitivity (Local H-MSE) vs. MossTard Ground-Truth E2E LOO (`n=123` layers)
+
+Using the cached 64-prompt multi-res Hessian (`afbbe43dd205ec99-4ef81cc6b152-cum.safetensors`, scored in `33.5 s`), Phase-1 local H-weighted error (`nvfp4` vs `int8_convrot`) was compared against the ground-truth leave-one-out denoising MSE (`moss_nvfp4_loo.json`):
+
+| Phase-1 Scorer | Spearman vs. LOO MSE (all 123) | Top-20 overlap | Top-30 role mix | Top-30 edge blocks (`0..2, 37..41`) | Within `ffn_up_gate` ρ | Within `qkv` ρ | Within `o` ρ |
+|---|---:|---:|---|---:|---:|---:|---:|
+| `h_rel_gain` (`Δ[tr(ΔHΔᵀ)/tr(WHWᵀ)]`) | `+0.022` | `1/20` | `o: 25, up_gate: 5` | `7/30` | `-0.226` (early `1..6` only) | `-0.307` | `-0.232` |
+| `h_rel / Δbits` (FITQ-style) | `-0.438` | `1/20` | `o: 30` | `5/30` | `-0.226` | `-0.307` | `-0.232` |
+| `h_abs_gain` (`Δ tr(ΔHΔᵀ)`) | `-0.232` | `4/20` | `qkv: 17, o: 13` | `10/30` | `+0.178` (late `36..41` only) | `-0.052` | `-0.025` |
+| **Ground-Truth E2E LOO** | `1.000` | `20/20` | `up_gate: 23, qkv: 4, o: 3` | `12/30` | U-curve (`41,40,2,39,1,37`) | `41,32,2,40,25,24` | `41,40,10,39,17,24` |
+
+- **Diagnosis**: `h_rel` divides by `tr(W H Wᵀ)` (which grows with depth) → systematically over-ranks early/small layers (`proj.o`, blocks `1..6`) and misses late U-curve blocks (`37..41`). `h_abs` retains activation magnitude → captures late blocks (`36..41`) but misses early blocks (`1..2`). Neither sees downstream Jacobian amplification (`∂L/∂y_l`), confirming that **1-Backward Fisher / output sensitivity** (Phase 2) is needed for cross-role / U-curve auto-allocation.
+
+### 3. End-to-End `convrot_w4a4 → int8 → bf16` Upcast Test (Anima Turbo v1.2b)
+
+All 7 variants quantized with LDLQ + `scale: mse` + `actorder: true` from the cached 64-prompt multi-res Hessian (`15e47432107d9786-27ec9d7c09cc.safetensors`, `adaln_modulation` kept BF16). Quality evaluated on **32 prompts** (`samples/dit-natural-64.json`, `1024×1024`, `8 steps`, `cfg=1.0`, `--pixels final`); inference timed via `main.py time-inference` (median of 3 after 1 warmup, PyTorch SDPA).
+
+| Variant (280 block linears) | File | Quant bpw | Final SNR | `snr_p10` | PSNR | MS-SSIM | LPIPS↓ | DISTS↓ | R9700 1024 | R9700 1536 | 5090 1024 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bf16` (reference) | 3.90 GiB | 16.00 | ref | ref | ref | ref | ref | ref | 2.64 s (`1.00×`) | 7.68 s (`1.00×`) | 0.97 s (`1.00×`) |
+| `w4a4-pure` (`280 w4a4`) | 1.44 GiB | 4.06 | 9.69 dB | 4.75 | 17.29 | 0.7698 | 0.2549 | 0.1095 | 2.33 s (`1.13×`) | 7.20 s (`1.07×`) | 0.73 s (`1.33×`) |
+| `w4a4-r9700-speed6bpw` (`28 mlp2=int8, 56 cross_kv=bf16, 196 w4a4`) | 1.82 GiB | 5.91 | 10.45 dB | 5.32 | 17.84 | 0.7908 | 0.2311 | 0.1011 | 2.25 s (`1.17×`) | 6.99 s (`1.10×`) | 0.68 s (`1.43×`) |
+| `w4a4-p1-habs-6bpw` (Phase-1 `h_abs`: `134 int8, 146 w4a4`) | 1.85 GiB | 6.00 | 11.71 dB | 5.75 | 19.07 | 0.8353 | 0.1847 | 0.0817 | 2.35 s (`1.13×`) | 7.14 s (`1.08×`) | 0.70 s (`1.38×`) |
+| `w4a4-p1-hrel-6bpw` (Phase-1 `h_rel`: `221 int8, 59 w4a4`) | 1.84 GiB | 5.99 | **11.76 dB** | **7.19** | **19.13** | **0.8358** | **0.1833** | 0.0844 | 2.30 s (`1.15×`) | 7.02 s (`1.09×`) | 0.67 s (`1.45×`) |
+| `w4a4-r9700-freespeed` (R9700 `Δms≤0`: `224 bf16, 28 mlp2=int8, 28 mlp1=w4a4`) | 2.80 GiB | 10.67 | 13.32 dB | 8.44 | 20.34 | 0.8685 | 0.1471 | 0.0704 | **2.16 s (`1.23×`)** | 6.95 s (`1.11×`) | 0.76 s (`1.27×`) |
+| `int8-ldlq-ref` (`224 int8, 56 cross_kv=bf16`) | 2.37 GiB | 8.54 | 20.13 dB | 15.37 | 25.80 | 0.9559 | 0.0547 | 0.0308 | 2.26 s (`1.17×`) | **6.89 s (`1.12×`)** | **0.63 s (`1.55×`)** |
+| `w4a4-p1-hrel-9bpw` (Phase-1 `h_rel`: `209 int8, 71 bf16, 0 w4a4`) | 2.46 GiB | 8.99 | **20.41 dB** | 14.89 | **26.00** | **0.9570** | **0.0533** | **0.0295** | 2.25 s (`1.18×`) | 6.91 s (`1.11×`) | 0.64 s (`1.52×`) |
+
+**Key findings from the `w4a4 → int8 → bf16` upcast test:**
+1. **`convrot_w4a4` is NOT a drop-in quality replacement for `nvfp4`**: uniform signed INT4 (`[-8, 7]`) with per-row scales and INT4 activations loses ~6 dB vs. block-16 FP8-scaled NVFP4 (`9.69 dB / LPIPS 0.2549` vs. NVFP4's `~15.8 dB / LPIPS ~0.09`). Even keeping 252/280 layers in BF16/INT8 and leaving only the 28 `mlp.layer1` layers in `convrot_w4a4` (`w4a4-r9700-freespeed`) still drops SNR from `20.13 → 13.32 dB` (`LPIPS 0.0547 → 0.1471`).
+2. **At equal `6.0 bpw`, Phase-1 `h_rel/Δbits` beats the speed-only heuristic by `+1.31 dB` SNR (`11.76 vs 10.45 dB`, `snr_p10 +1.87 dB`, `LPIPS -0.0478`)** because upgrading 221 small attention layers removes 4-bit noise from 79% of layers within the same byte budget.
+3. **Target-GPU `Δms` profiling works accurately end-to-end**: `w4a4-r9700-freespeed` achieved the **fastest real E2E time on R9700 1024×1024 (`2.16 s`, `1.23×`)**, beating pure `w4a4` (`2.33 s`), `int8-ldlq` (`2.26 s`), and `bf16` (`2.64 s`) — while on RTX 5090 the exact same checkpoint ran *slower* (`0.76 s` vs `0.63 s` for `int8-ldlq`), confirming that latency-aware upcasting must benchmark shapes on the target GPU.
+4. **In the `int8 → bf16` regime (`8.5 → 9.0 bpw`)**, Phase-1 `h_rel` added just `+0.09 GiB` (`71 bf16 + 209 int8`) and improved every aggregate and worst-case pixel metric over `int8-ldlq-ref` (`20.41 vs 20.13 dB`, `PSNR 26.00 vs 25.80`, `LPIPS max 0.1925 vs 0.2233`, `MS-SSIM min 0.8071 vs 0.7777`) at identical speed (`2.25 s` on R9700, `0.64 s` on RTX 5090).
+

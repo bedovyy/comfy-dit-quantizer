@@ -72,6 +72,7 @@ tools/check_matrix.py      format x algorithm x scale on a small tensor (GPU)
 tools/inspect_bundle.py    zero-torch Hessian calibration bundle inspector (`main.py inspect-bundle`)
 tools/fetch_captions.py    fetch Danbooru tag calibration/eval prompt sets (`main.py fetch-captions`)
 tools/profile_quantize.py  profile quantization kernels on synthetic layers (`main.py profile`)
+tools/bench_formats.py     per-layer ComfyUI MixedPrecisionOps.Linear microbenchmark across all formats (NVIDIA/AMD)
 tools/quant_fixtures.py    golden per-layer (w, H) quantization regression fixtures (--write / --check)
 tools/sampling.py          shared CLI sampling-override arguments for `compare` and `time-inference`
 tests/                 pytest (no model needed, torch required)
