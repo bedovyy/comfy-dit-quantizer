@@ -2943,3 +2943,146 @@ def test_webui_quantize_clears_stale_clip_vae_on_rtn_and_algo_switch():
     assert 'fillNamedFileSelect($("cfgClipType"), clipTypes, $("cfgClipType").value' not in main_js
 
 
+def test_bridge_build_plan_argv_validation_and_full_args(tmp_path):
+    """build_plan_argv validates inputs, resolves paths safely, and emits exact CLI flags."""
+    br = _bridge()
+    comfy_dir = tmp_path / "ComfyUI"
+    comfy_dir.mkdir()
+    models_dir = tmp_path / "models"
+    (models_dir / "diffusion_models").mkdir(parents=True)
+    model_p = models_dir / "diffusion_models" / "anima.safetensors"
+    model_p.write_bytes(b"")
+    gguf_p = models_dir / "diffusion_models" / "bad.gguf"
+    gguf_p.write_bytes(b"")
+    hess_dir = tmp_path / "hessians"
+    hess_dir.mkdir()
+    hess_p = hess_dir / "h.safetensors"
+    hess_p.write_bytes(b"")
+    json_out = tmp_path / "plan-1.json"
+
+    cfg_no_comfy = br.BridgeConfig(repo_root=REPO, models_dir=models_dir, results_dir=tmp_path)
+    argv, err = br.build_plan_argv(cfg_no_comfy, {"model": str(model_p), "clip": "c.safetensors"}, json_out=json_out)
+    assert argv is None and "ComfyUI" in err["error"]
+
+    cfg = br.BridgeConfig(
+        repo_root=REPO, models_dir=models_dir, results_dir=tmp_path, comfyui=comfy_dir, hessians_dir=hess_dir
+    )
+    # Missing clip / bad extension / negative max_slowdown
+    argv, err = br.build_plan_argv(cfg, {"model": str(model_p)}, json_out=json_out)
+    assert argv is None and "CLIP" in err["error"]
+    argv, err = br.build_plan_argv(cfg, {"model": str(gguf_p), "clip": "c.safetensors"}, json_out=json_out)
+    assert argv is None and ".safetensors" in err["error"]
+    argv, err = br.build_plan_argv(
+        cfg, {"model": str(model_p), "clip": "c.safetensors", "max_slowdown": -0.1}, json_out=json_out
+    )
+    assert argv is None and "max_slowdown" in err["error"]
+
+    # Valid full payload
+    argv, err = br.build_plan_argv(
+        cfg,
+        {
+            "model": str(model_p),
+            "clip": "qwen_3_06b_base.safetensors",
+            "clip_type": "qwen_image",
+            "vae": "qwen_image_vae.safetensors",
+            "profile": "both",
+            "algorithm": "rtn",
+            "max_slowdown": 0.05,
+            "resolution": [1024, 1536],
+            "aspect_ratios": ["1:1", "2:3"],
+            "cfg": 1.0,
+            "steps": 8,
+            "attention": "ck",
+            "target_bpw": 8.5,
+            "max_vram_gb": 4.0,
+            "hessian": "h.safetensors",
+        },
+        json_out=json_out,
+    )
+    assert err is None and argv is not None
+    assert argv[2] == "plan"
+    assert "--comfyui" in argv and str(comfy_dir) in argv
+    assert "--resolution" in argv and "1024,1536" in argv
+    assert "--aspect-ratios" in argv and "1:1,2:3" in argv
+    assert "--algorithm" in argv and "rtn" in argv
+    assert "--attention" in argv and "ck" in argv
+    assert "--target-bpw" in argv and "8.5" in argv
+    assert "--max-vram-gb" in argv and "4.0" in argv
+    assert "--hessian" in argv and str(hess_p) in argv
+    assert "--json" in argv and str(json_out) in argv
+
+
+def test_http_api_plan_and_result_endpoints(tmp_path):
+    """HTTP `/api/plan` rejects invalid payloads and `/api/plan/result` serves saved JSON safely."""
+    srv = _server()
+    work_dir = tmp_path / "work"
+    cache_dir = work_dir / "inspect_cache"
+    cache_dir.mkdir(parents=True)
+    srv.CFG = argparse.Namespace(repo_root=REPO, comfyui=None, work_dir=str(work_dir))
+
+    sample_report = {
+        "model": "anima.safetensors",
+        "gpu": "Test GPU",
+        "nvfp4_fast_matmul": True,
+        "profiles": {
+            "quality": {"summary": {"profile": "quality", "num_layers": 2}, "yaml": "scale: mse\nrules: []\n"},
+        },
+    }
+    (cache_dir / "plan-20261229-abc123.json").write_text(json.dumps(sample_report), encoding="utf-8")
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        # POST /api/plan without comfyui -> 400
+        req = Request(
+            f"http://127.0.0.1:{port}/api/plan",
+            data=json.dumps({"model": "x.safetensors", "clip": "c.safetensors"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as ei:
+            urlopen(req)
+        assert ei.value.code == 400
+
+        # GET /api/plan/result with invalid id -> 400
+        with pytest.raises(HTTPError) as ei:
+            urlopen(f"http://127.0.0.1:{port}/api/plan/result?id=../secret")
+        assert ei.value.code == 400
+
+        # GET /api/plan/result with missing id -> 404
+        with pytest.raises(HTTPError) as ei:
+            urlopen(f"http://127.0.0.1:{port}/api/plan/result?id=plan-missing")
+        assert ei.value.code == 404
+
+        # GET /api/plan/result with valid id -> 200
+        with urlopen(f"http://127.0.0.1:{port}/api/plan/result?id=plan-20261229-abc123") as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+            assert data["gpu"] == "Test GPU"
+            assert "scale: mse" in data["profiles"]["quality"]["yaml"]
+
+        # Index HTML exposes Auto-Plan button & modal cleanly
+        with urlopen(f"http://127.0.0.1:{port}/") as resp:
+            html = resp.read().decode("utf-8")
+            assert 'id="openAutoPlanBtn"' in html
+            assert 'id="autoPlanModal"' in html
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_webui_auto_plan_never_inherits_preset_clip_vae():
+    """Auto-Plan modal must never inherit CLIP/VAE from `1 · Config` or leak stale selections."""
+    plan_js = (REPO / "webui" / "static" / "js" / "plan_modal.js").read_text(encoding="utf-8")
+    assert "cfgClipPath" not in plan_js
+    assert "cfgClipType" not in plan_js
+    assert "cfgVaePath" not in plan_js
+    assert "getQuantizePlanDefaults" not in plan_js
+    assert 'const curClip = resetFields ? "" : ($("planClip")?.value || "");' in plan_js
+    assert 'const curClipType = resetFields ? "" : ($("planClipType")?.value || "");' in plan_js
+    assert 'const curVae = resetFields ? "" : ($("planVae")?.value || "");' in plan_js
+
+
+

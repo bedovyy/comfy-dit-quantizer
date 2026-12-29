@@ -55,7 +55,7 @@ webui/services/        env.py, config_cli.py, timing.py, runs.py, inspect.py, pa
 webui/jobs.py          reconnectable background JobManager + SSE event ring buffer
 webui/server.py        thin stdlib HTTP + SSE transport delegating to bridge.py & jobs.py
 webui/index.html       UI shell (links static assets)
-webui/static/          api.js, style.css, js/{main,state,modals,jobs,quantize,layers,compare,results,ab_viewer,ab_export,inspector,patch}.js
+webui/static/          api.js, style.css, js/{main,state,modals,jobs,quantize,layers,plan_modal,compare,results,ab_viewer,ab_export,inspector,patch}.js
 tools/_compare_multigpu.py multi-GPU model/sample-sharded compare worker & orchestrator (`--gpus`)
 tools/_pixel_metrics.py    shared persistent GPU pixel metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS + ref feature cache) & AsyncPngWriter
 tools/compare_cache.py     shared content-addressed compare latent/PNG cache + refcount cleanup
@@ -73,6 +73,7 @@ tools/inspect_bundle.py    zero-torch Hessian calibration bundle inspector (`mai
 tools/fetch_captions.py    fetch Danbooru tag calibration/eval prompt sets (`main.py fetch-captions`)
 tools/profile_quantize.py  profile quantization kernels on synthetic layers (`main.py profile`)
 tools/bench_formats.py     per-layer ComfyUI MixedPrecisionOps.Linear microbenchmark across all formats (NVIDIA/AMD)
+tools/plan_mixed.py        auto mixed-precision YAML planner (`main.py plan`): 1-Backward Fisher + target-GPU latency
 tools/quant_fixtures.py    golden per-layer (w, H) quantization regression fixtures (--write / --check)
 tools/sampling.py          shared CLI sampling-override arguments for `compare` and `time-inference`
 tests/                 pytest (no model needed, torch required)

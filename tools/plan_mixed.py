@@ -1,0 +1,1424 @@
+#!/usr/bin/env python3
+"""Auto-plan mixed-precision YAML configs via 1-Backward Fisher sensitivity and target-GPU latency.
+
+Measures on the target GPU:
+  1. Exact runtime `(M, N, K)` shapes of every quantizable linear at the requested
+     `--resolution`, `--aspect-ratios`, `--cfg`, and real prompt lengths.
+  2. Per-shape ComfyUI `MixedPrecisionOps.Linear` latencies across candidate formats
+     (`bf16`, `int8_tensorwise`, and 4-bit formats `nvfp4` / `convrot_w4a4`).
+  3. 1-Backward Hutchinson output sensitivity (`ω_l`) + diagonal input energy (`a_l`)
+     using `comfy.model_management.in_training = True` (zero weight `.grad` VRAM,
+     automatic block-level activation checkpointing fallback on OOM).
+
+Produces ready-to-run `ditquant` YAML configs for:
+  - `quality`: `int8_tensorwise` + `bf16` at INT8-class speed (`--max-slowdown`, default `0.05`)
+  - `speed`:   hardware-fastest 4-bit (`nvfp4` on Blackwell, `convrot_w4a4` on INT4 GPUs)
+               + `int8_tensorwise` + `bf16` at predicted peak speed (`--max-slowdown`, default `0.05`)
+  - `both`:    emits both `-quality.yaml` and `-speed.yaml` from a single measurement pass.
+
+Works for both PTQ (`ldlq`/`gptq`/`gptaq`) and `rtn` target algorithms.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import gc
+import heapq
+import json
+import math
+import os
+import re
+import statistics
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+_REPO = Path(__file__).resolve().parents[1]
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
+
+import torch
+import yaml
+
+from ditquant.config import CALIBRATION_DEFAULTS, parse as parse_config
+from ditquant.metrics import storage_bits
+from ditquant.policy import Plan
+from ditquant.ptq.comfy_env import ComfyEnv, normalize_attention
+from ditquant.ptq.hessian import Bundle
+from ditquant.ptq.hooks import (
+    ModuleIndex,
+    disable_force_forward,
+    enable_force_forward,
+    linear_like,
+)
+from ditquant.ptq.inputs import empty_latent, encode
+from ditquant.quant_type import QuantContext, get as get_qt
+from ditquant.safetensors_meta import (
+    DEFAULT_ASPECT_RATIO,
+    normalize_resolutions,
+    parse_aspect_ratios_arg,
+    parse_resolutions_arg,
+    resolution_buckets,
+)
+from ditquant.sample_input import load_prompts
+from ditquant.selection import rejected
+from ditquant.source import Source
+from tools import custom_loaders as cl
+
+
+# ---------------------------------------------------------------------------
+# Tensor-tree helpers for forward capture & autograd activation probing
+# ---------------------------------------------------------------------------
+def _clone_to_cpu(obj: Any) -> Any:
+    if torch.is_tensor(obj):
+        return obj.detach().cpu()
+    if isinstance(obj, tuple):
+        return tuple(_clone_to_cpu(x) for x in obj)
+    if isinstance(obj, list):
+        return [_clone_to_cpu(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _clone_to_cpu(v) for k, v in obj.items()}
+    return obj
+
+
+def _move_to_dev_grad_safe(obj: Any, device: torch.device) -> Any:
+    """Move tensors to *device* and `.clone()` outside inference_mode so autograd can save them."""
+    if torch.is_tensor(obj):
+        return obj.to(device=device).clone()
+    if isinstance(obj, tuple):
+        return tuple(_move_to_dev_grad_safe(x, device) for x in obj)
+    if isinstance(obj, list):
+        return [_move_to_dev_grad_safe(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _move_to_dev_grad_safe(v, device) for k, v in obj.items()}
+    return obj
+
+
+def _mark_floats_requires_grad(args: Any, kwargs: Any) -> tuple[Any, Any, bool]:
+    """Attach `requires_grad_(True)` to every >=2D floating-point input tensor (latent + conditioning).
+
+    Marking both the noisy latent (`x`) and text/pooled conditioning tensors (`context`, `y`)
+    ensures cross-attention K/V projections (`k_proj(context)`, `v_proj(context)`) stay attached
+    to the autograd graph while all model parameters keep `requires_grad=False` (zero weight grad VRAM).
+    """
+    marked = 0
+
+    def _mark(obj: Any, min_ndim: int) -> Any:
+        nonlocal marked
+        if torch.is_tensor(obj) and obj.is_floating_point() and obj.ndim >= min_ndim:
+            marked += 1
+            return obj.detach().requires_grad_(True)
+        if isinstance(obj, tuple):
+            return tuple(_mark(x, min_ndim) for x in obj)
+        if isinstance(obj, list):
+            return [_mark(x, min_ndim) for x in obj]
+        if isinstance(obj, dict):
+            return {k: _mark(v, min_ndim) for k, v in obj.items()}
+        return obj
+
+    new_args = _mark(args, 2)
+    new_kwargs = _mark(kwargs, 2)
+    if marked == 0:
+        new_args = _mark(args, 0)
+        new_kwargs = _mark(kwargs, 0)
+    return new_args, new_kwargs, marked > 0
+
+
+def _select_probe_indices(total: int, max_probes: int) -> list[int]:
+    """Pick up to *max_probes* evenly spaced indices spanning [0, total - 1]."""
+    if total <= 0:
+        return []
+    if max_probes <= 0 or total <= max_probes:
+        return list(range(total))
+    if max_probes == 1:
+        return [total // 2]
+    idxs = [round(i * (total - 1) / (max_probes - 1)) for i in range(max_probes)]
+    return sorted(set(idxs))
+
+
+_DIFF_CK_OPS: tuple[tuple[str, str], ...] = (
+    ("apply_rope", "apply_rope"),
+    ("apply_rope1", "apply_rope1"),
+    ("apply_rope_", "apply_rope"),
+    ("apply_rope1_", "apply_rope1"),
+    ("apply_rope_split_half", "apply_rope_split_half"),
+    ("apply_rope_split_half1", "apply_rope_split_half1"),
+    ("apply_rope_split_half_", "apply_rope_split_half"),
+    ("apply_rope_split_half1_", "apply_rope_split_half1"),
+    ("rms_rope", "rms_rope"),
+    ("rms_rope1", "rms_rope1"),
+    ("rms_rope_", "rms_rope"),
+    ("rms_rope1_", "rms_rope1"),
+    ("rms_rope_split_half", "rms_rope_split_half"),
+    ("rms_rope_split_half1", "rms_rope_split_half1"),
+    ("rms_rope_split_half_", "rms_rope_split_half"),
+    ("rms_rope_split_half1_", "rms_rope_split_half1"),
+    ("rms_adaln", "rms_adaln"),
+    ("rms_gated_residual", "rms_gated_residual"),
+)
+
+
+@contextmanager
+def _differentiable_comfy_kitchen():
+    """Temporarily route non-differentiable fused `comfy_kitchen` ops to pure-PyTorch eager ops.
+
+    Many ComfyUI DiTs (Cosmos/Anima, Flux, Qwen-Image, Lumina, MOSS, etc.) call
+    `comfy_kitchen.rms_rope*` / `rms_adaln` / `rms_gated_residual` custom ops that
+    register no autograd formula. Swapping them to `comfy_kitchen.backends.eager`
+    strictly during the backward Fisher pass makes every architecture differentiable
+    without modifying ComfyUI and restores the fused ops immediately afterward.
+    """
+    saved: list[tuple[Any, str, Any]] = []
+    try:
+        import comfy_kitchen as ck
+        import comfy_kitchen.backends.eager as ck_eager
+    except ImportError:
+        yield
+        return
+    try:
+        for attr, eager_attr in _DIFF_CK_OPS:
+            fn = getattr(ck_eager, eager_attr, None)
+            if fn is not None and hasattr(ck, attr):
+                saved.append((ck, attr, getattr(ck, attr)))
+                setattr(ck, attr, fn)
+        yield
+    finally:
+        for mod, attr, orig in reversed(saved):
+            setattr(mod, attr, orig)
+
+
+def _find_checkpointable_blocks(dm: torch.nn.Module) -> list[torch.nn.Module]:
+    """Find repeated transformer block modules (`ModuleList`/`ModuleDict`) for OOM grad-checkpointing."""
+    blocks: list[torch.nn.Module] = []
+    for mod in dm.modules():
+        if isinstance(mod, torch.nn.ModuleList) and len(mod) >= 4:
+            first = mod[0]
+            n_lin = sum(
+                1 for sub in first.modules()
+                if getattr(sub, "weight", None) is not None
+                and torch.is_tensor(sub.weight)
+                and sub.weight.ndim == 2
+            )
+            if n_lin >= 2:
+                blocks.extend(list(mod))
+        elif isinstance(mod, torch.nn.ModuleDict) and len(mod) >= 4 and all(k.isdigit() for k in mod.keys()):
+            first = next(iter(mod.values()))
+            n_lin = sum(
+                1 for sub in first.modules()
+                if getattr(sub, "weight", None) is not None
+                and torch.is_tensor(sub.weight)
+                and sub.weight.ndim == 2
+            )
+            if n_lin >= 2:
+                blocks.extend(mod[k] for k in sorted(mod.keys(), key=int))
+    return blocks
+
+
+# ---------------------------------------------------------------------------
+# Step 1: Real ComfyUI per-shape latency microbenchmark
+# ---------------------------------------------------------------------------
+def _fmt_specs(*, use_nvfp4_input_scale: bool) -> dict[str, tuple[str, dict[str, Any]]]:
+    return {
+        "bf16": ("bf16", {}),
+        "int8_tensorwise": ("int8_tensorwise", {"convrot": True, "convrot_groupsize": 256}),
+        "convrot_w4a4": ("convrot_w4a4", {"convrot_groupsize": 256}),
+        "nvfp4": ("nvfp4", {"input_scale": True} if use_nvfp4_input_scale else {}),
+    }
+
+
+def _build_comfy_linear(
+    ops_cls,
+    fmt_key: str,
+    n: int,
+    k: int,
+    device: torch.device,
+    specs: dict[str, tuple[str, dict[str, Any]]],
+):
+    pol, opts = specs[fmt_key]
+    torch.manual_seed(42)
+    w = (torch.randn((n, k), device=device, dtype=torch.bfloat16) * 0.04).contiguous()
+    lin = ops_cls.Linear(k, n, bias=False, device="cpu", dtype=torch.bfloat16)
+    if pol == "bf16":
+        lin.weight = torch.nn.Parameter(w.to(device=device, dtype=torch.bfloat16), requires_grad=False)
+        return lin
+    qt = get_qt(pol)
+    ctx = QuantContext(scale="amax", algorithm="rtn", options=dict(opts))
+    qt.check(ctx)
+    if not qt.supports_shape(n, k, ctx):
+        raise ValueError(f"unsupported shape ({n}, {k}) for {fmt_key}")
+    q = qt.quantize(w, ctx, orig_dtype=torch.bfloat16)
+    sd = {sk: sv.to(device="cpu") for sk, sv in qt.state_dict(q, "weight").items()}
+    if opts.get("input_scale"):
+        sd["input_scale"] = torch.tensor(0.05, dtype=torch.float32)
+    cq = qt.comfy_conf(q)
+    sd["comfy_quant"] = torch.tensor(
+        list(json.dumps(cq, separators=(",", ":")).encode("utf-8")),
+        dtype=torch.uint8,
+    )
+    lin.load_state_dict(sd, strict=False)
+    lin.to(device=device)
+    if hasattr(lin, "weight") and lin.weight is not None and lin.weight.device != device:
+        lin.weight = torch.nn.Parameter(lin.weight.to(device), requires_grad=False)
+    return lin
+
+
+@torch.inference_mode()
+def _time_linear_ms(lin, m: int, k: int, device: torch.device, warmup: int = 6, iters: int = 25) -> float:
+    """Measure pipelined per-call wall-clock latency (ms), capturing GPU compute + dispatch overhead."""
+    x = (torch.randn((1, m, k), device=device, dtype=torch.bfloat16) * 0.5).contiguous()
+    out = lin(x)
+    if not torch.isfinite(out).all():
+        raise RuntimeError("non-finite output")
+    for _ in range(warmup):
+        out = lin(x)
+    torch.cuda.synchronize(device)
+    n_trials = 5
+    per_trial = max(1, (iters + n_trials - 1) // n_trials)
+    trials: list[float] = []
+    for _ in range(n_trials):
+        torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        for _ in range(per_trial):
+            out = lin(x)
+        torch.cuda.synchronize(device)
+        trials.append((time.perf_counter() - t0) * 1000.0 / per_trial)
+    return float(statistics.median(trials))
+
+
+def benchmark_unique_shapes(
+    unique_shapes: set[tuple[int, int, int]],
+    candidate_formats: list[str],
+    device: torch.device,
+    *,
+    specs: dict[str, tuple[str, dict[str, Any]]],
+    warmup: int = 6,
+    iters: int = 25,
+) -> dict[tuple[int, int, int], dict[str, float | None]]:
+    """Measure median latency (ms) for each unique ``(M, N, K)`` across *candidate_formats*."""
+    import comfy.ops as comfy_ops
+
+    ops_cls = comfy_ops.mixed_precision_ops()
+    out: dict[tuple[int, int, int], dict[str, float | None]] = {}
+    for m, n, k in sorted(unique_shapes):
+        row: dict[str, float | None] = {}
+        for fmt in candidate_formats:
+            try:
+                lin = _build_comfy_linear(ops_cls, fmt, n, k, device, specs)
+                row[fmt] = round(_time_linear_ms(lin, m, k, device, warmup=warmup, iters=iters), 4)
+                del lin
+            except Exception:
+                row[fmt] = None
+            torch.cuda.empty_cache()
+        out[(m, n, k)] = row
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Step 2: Dual-profile latency + Fisher sensitivity allocator (pure logic)
+# ---------------------------------------------------------------------------
+def select_fastest_4bit_format(
+    rows: list[dict[str, Any]],
+    *,
+    nvfp4_fast_matmul: bool,
+) -> tuple[str | None, str]:
+    """Choose the best hardware-accelerated 4-bit format for this GPU and model.
+
+    Returns ``(format_name | None, reason_note)``. A 4-bit format is only eligible
+    if it actually beats ``int8_tensorwise`` (and ``bf16``) in measured latency on
+    at least one quantizable layer shape (and for ``nvfp4``, ``supports_fast_matmul()``
+    is True).
+    """
+    candidates: list[str] = []
+    if nvfp4_fast_matmul:
+        candidates.append("nvfp4")
+    candidates.append("convrot_w4a4")
+
+    best_fmt: str | None = None
+    best_total_ms = float("inf")
+    int8_bf16_ms = sum(
+        min(v for f, v in r["ms"].items() if f in ("int8_tensorwise", "bf16") and v is not None)
+        for r in rows
+        if any(r["ms"].get(f) is not None for f in ("int8_tensorwise", "bf16"))
+    )
+
+    for fmt in candidates:
+        wins = 0
+        tot = 0.0
+        for r in rows:
+            m_f = r["ms"].get(fmt)
+            m_i8 = r["ms"].get("int8_tensorwise")
+            m_bf = r["ms"].get("bf16")
+            avail = [v for v in (m_f, m_i8, m_bf) if v is not None]
+            if not avail:
+                continue
+            tot += min(avail)
+            if (
+                m_f is not None
+                and m_i8 is not None
+                and m_f < m_i8 - 1e-3
+                and (m_bf is None or m_f < m_bf - 1e-3)
+            ):
+                wins += 1
+        if wins > 0 and tot < best_total_ms - 1e-3:
+            best_total_ms = tot
+            best_fmt = fmt
+
+    if best_fmt is None:
+        return None, (
+            "no 4-bit format beat int8_tensorwise on any layer shape on this GPU; "
+            "falling back to int8_tensorwise + bf16"
+        )
+    if best_fmt == "nvfp4":
+        return "nvfp4", (
+            f"selected nvfp4 (native fast_matmul, peak GEMM {best_total_ms:.1f} ms "
+            f"vs int8+bf16 {int8_bf16_ms:.1f} ms)"
+        )
+    return "convrot_w4a4", (
+        f"selected convrot_w4a4 (nvfp4 fast_matmul={nvfp4_fast_matmul}, peak GEMM "
+        f"{best_total_ms:.1f} ms vs int8+bf16 {int8_bf16_ms:.1f} ms; "
+        f"note: uniform INT4 has larger quality drop than NVFP4)"
+    )
+
+
+def allocate_profile(
+    rows: list[dict[str, Any]],
+    *,
+    profile: str,
+    max_slowdown: float = 0.05,
+    nvfp4_fast_matmul: bool = False,
+    target_bpw: float | None = None,
+    max_vram_gb: float | None = None,
+    non_quant_bytes: int = 0,
+    free_eps_ms: float = 1e-3,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Allocate per-layer formats for ``profile`` in ``{'quality', 'speed'}``.
+
+    Each entry in *rows* must contain:
+      - ``layer``: str
+      - ``numel``: int
+      - ``bits``: dict[fmt -> float | None]
+      - ``ms``: dict[fmt -> float | None]
+      - ``score``: dict[fmt -> float | None]   (lower is better; ``bf16`` == 0.0)
+    """
+    if profile not in ("quality", "speed"):
+        raise ValueError(f"unknown profile {profile!r} (expected 'quality' or 'speed')")
+    if max_slowdown < 0.0:
+        raise ValueError(f"max_slowdown must be >= 0, got {max_slowdown}")
+
+    low4_note = ""
+    if profile == "quality":
+        ladder = ["int8_tensorwise", "bf16"]
+        low4_fmt = None
+    else:
+        low4_fmt, low4_note = select_fastest_4bit_format(rows, nvfp4_fast_matmul=nvfp4_fast_matmul)
+        ladder = [low4_fmt, "int8_tensorwise", "bf16"] if low4_fmt else ["int8_tensorwise", "bf16"]
+
+    by_name = {r["layer"]: r for r in rows}
+    total_params = sum(int(r["numel"]) for r in rows)
+
+    def _supported(r: dict[str, Any], fmt: str) -> bool:
+        return (
+            r["ms"].get(fmt) is not None
+            and r["bits"].get(fmt) is not None
+            and r["score"].get(fmt) is not None
+        )
+
+    # Step 1: Free-speed baseline — for each layer, pick the highest-precision format
+    # in *ladder* whose measured latency is within *free_eps_ms* of the minimum latency
+    # across *ladder* (handles non-monotonic ladders like R9700 cross_kv: w4a4 < int8, bf16 < w4a4).
+    idx_map: dict[str, int] = {}
+    free_promoted: dict[str, int] = defaultdict(int)
+    for r in rows:
+        avail = [i for i, f in enumerate(ladder) if _supported(r, f)]
+        if not avail:
+            idx_map[r["layer"]] = len(ladder) - 1  # bf16 fallback
+            continue
+        min_ms = min(float(r["ms"][ladder[i]]) for i in avail)
+        best_i = max(i for i in avail if float(r["ms"][ladder[i]]) <= min_ms + free_eps_ms)
+        idx_map[r["layer"]] = best_i
+        if best_i > avail[0]:
+            free_promoted[f"{ladder[avail[0]]}->{ladder[best_i]}"] += 1
+
+    def _sum_ms(imap: dict[str, int]) -> float:
+        return sum(float(by_name[n]["ms"][ladder[i]]) for n, i in imap.items())
+
+    def _sum_bits(imap: dict[str, int]) -> float:
+        return sum(int(by_name[n]["numel"]) * float(by_name[n]["bits"][ladder[i]]) for n, i in imap.items())
+
+    base_fast_ms = _sum_ms(idx_map)
+    used_ms = base_fast_ms
+    used_bits = _sum_bits(idx_map)
+
+    budget_ms = base_fast_ms * (1.0 + float(max_slowdown))
+    budget_bits = float("inf")
+    if target_bpw is not None:
+        budget_bits = min(budget_bits, float(target_bpw) * float(total_params))
+    if max_vram_gb is not None:
+        avail_quant_bytes = max(0.0, float(max_vram_gb) * (1024 ** 3) - float(non_quant_bytes))
+        budget_bits = min(budget_bits, avail_quant_bytes * 8.0)
+
+    # Step 2: Sensitivity-guided promotion within latency (+ optional bit/VRAM) budget.
+    # Prioritized by marginal Fisher-error reduction per added millisecond (ΔS / Δms).
+    heap: list[tuple[float, str, int]] = []
+
+    def _next_supported(r: dict[str, Any], cur_i: int) -> int | None:
+        for j in range(cur_i + 1, len(ladder)):
+            if _supported(r, ladder[j]):
+                return j
+        return None
+
+    def _push_next(name: str, cur_i: int) -> None:
+        r = by_name[name]
+        nxt_i = _next_supported(r, cur_i)
+        if nxt_i is None:
+            return
+        f0, f1 = ladder[cur_i], ladder[nxt_i]
+        dgain = max(0.0, float(r["score"][f0]) - float(r["score"][f1]))
+        if dgain <= 0.0:
+            return
+        dms = max(float(r["ms"][f1]) - float(r["ms"][f0]), 1e-4)
+        heapq.heappush(heap, (-(dgain / dms), name, nxt_i))
+
+    if max_slowdown > 0.0:
+        for r in rows:
+            _push_next(r["layer"], idx_map[r["layer"]])
+
+    sens_promoted: dict[str, int] = defaultdict(int)
+    while heap:
+        _, name, nxt_i = heapq.heappop(heap)
+        cur_i = idx_map[name]
+        if nxt_i <= cur_i:
+            continue
+        r = by_name[name]
+        f0, f1 = ladder[cur_i], ladder[nxt_i]
+        dms = max(0.0, float(r["ms"][f1]) - float(r["ms"][f0]))
+        dbits = int(r["numel"]) * (float(r["bits"][f1]) - float(r["bits"][f0]))
+        if used_ms + dms <= budget_ms + 1e-6 and used_bits + dbits <= budget_bits + 1e-6:
+            idx_map[name] = nxt_i
+            used_ms += dms
+            used_bits += dbits
+            sens_promoted[f"{f0}->{f1}"] += 1
+            _push_next(name, nxt_i)
+
+    alloc = {name: ladder[i] for name, i in idx_map.items()}
+
+    def _uniform_ms(fmt: str) -> float | None:
+        if rows and all(r["ms"].get(fmt) is not None for r in rows):
+            return round(sum(float(r["ms"][fmt]) for r in rows), 2)
+        return None
+
+    bf16_ms = _uniform_ms("bf16")
+    int8_ms = _uniform_ms("int8_tensorwise")
+    low4_ms = _uniform_ms(low4_fmt) if low4_fmt else None
+
+    hist: dict[str, int] = defaultdict(int)
+    for f in alloc.values():
+        hist[f] += 1
+    quant_bytes = used_bits / 8.0
+    est_file_gib = (quant_bytes + non_quant_bytes) / (1024 ** 3)
+    achieved_bpw = used_bits / total_params if total_params else 0.0
+
+    summary = {
+        "profile": profile,
+        "ladder": ladder,
+        "low4_format": low4_fmt,
+        "low4_note": low4_note,
+        "max_slowdown": float(max_slowdown),
+        "num_layers": len(rows),
+        "total_quant_params": total_params,
+        "achieved_quant_bpw": round(achieved_bpw, 3),
+        "est_file_gib": round(est_file_gib, 2),
+        "histogram": dict(hist),
+        "free_promoted": dict(free_promoted),
+        "sensitivity_promoted": dict(sens_promoted),
+        "pred_gemm_ms": {
+            "planned": round(used_ms, 2),
+            "peak_free_speed": round(base_fast_ms, 2),
+            "bf16": bf16_ms,
+            "int8_tensorwise": int8_ms,
+            **({low4_fmt: low4_ms} if low4_fmt and low4_ms is not None else {}),
+            "speedup_vs_bf16": round(bf16_ms / used_ms, 3) if (bf16_ms and used_ms > 0) else None,
+            "slowdown_vs_peak_pct": (
+                round(100.0 * (used_ms - base_fast_ms) / base_fast_ms, 2) if base_fast_ms > 0 else 0.0
+            ),
+            "ratio_vs_int8": round(used_ms / int8_ms, 3) if (int8_ms and int8_ms > 0) else None,
+        },
+    }
+    return alloc, summary
+
+
+# ---------------------------------------------------------------------------
+# Step 3: Compact, validated YAML config emission
+# ---------------------------------------------------------------------------
+def _role_suffix(layer: str) -> str:
+    """Extract architecture-agnostic role suffix after the block index.
+
+    e.g. ``net.blocks.0.self_attn.q_proj`` -> ``self_attn.q_proj``
+         ``layers.12.proj.ffn_down`` -> ``proj.ffn_down``
+    """
+    parts = layer.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if part.isdigit():
+            return ".".join(parts[i + 1 :])
+    return parts[-1]
+
+
+def _block_prefix(layer: str) -> str | None:
+    """Extract enclosing indexed block prefix with trailing dot, e.g. ``layers.0.``."""
+    parts = layer.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if part.isdigit():
+            return ".".join(parts[: i + 1]) + "."
+    return None
+
+
+def _nat_key(text: str) -> list[int | str]:
+    return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", text)]
+
+
+def _compact_match_list(
+    selected: set[str],
+    remaining_layers: set[str],
+    *,
+    avoid_extra: set[str] | None = None,
+) -> list[str]:
+    """Collapse full role groups and full blocks into concise patterns; guarantee zero false matches.
+
+    A substring pattern ``p`` is emitted only when it matches zero layers in
+    ``(remaining_layers - selected) | avoid_extra``. If even a full layer name is a
+    substring of another layer in ``forbidden``, an anchored inline regex ``/...$/``
+    is emitted so every layer resolves deterministically.
+    """
+    forbidden = (remaining_layers - selected) | (avoid_extra or set())
+    patterns: list[str] = []
+    covered: set[str] = set()
+
+    # 1. Collapse complete role suffixes (e.g. cross_attn.k_proj, proj.ffn_down)
+    roles = sorted({_role_suffix(ln) for ln in selected})
+    for role in roles:
+        if any(role in f for f in forbidden):
+            continue
+        matched = {ln for ln in selected if role in ln}
+        if len(matched) >= 2 and not (matched <= covered):
+            patterns.append(role)
+            covered |= matched
+
+    # 2. Collapse complete blocks (e.g. layers.0., net.blocks.0.) when >= 2 uncovered layers
+    rem_after_roles = selected - covered
+    blk_groups: dict[str, set[str]] = defaultdict(set)
+    for ln in rem_after_roles:
+        bp = _block_prefix(ln)
+        if bp:
+            blk_groups[bp].add(ln)
+    for bp in sorted(blk_groups, key=_nat_key):
+        if len(blk_groups[bp]) < 2:
+            continue
+        if any(bp in f for f in forbidden):
+            continue
+        patterns.append(bp)
+        covered |= blk_groups[bp]
+
+    # 3. Emit remaining individual layers safely (shortening model.diffusion_model. if unambiguous)
+    for ln in sorted(selected - covered, key=_nat_key):
+        short = ln.removeprefix("model.diffusion_model.")
+        cand = short if (short != ln and not any(short in f for f in forbidden)) else ln
+        if any(cand in f for f in forbidden):
+            patterns.append(f"/{re.escape(ln)}$/")
+        else:
+            patterns.append(cand)
+    return patterns
+
+
+def build_yaml_config(
+    alloc: dict[str, str],
+    summary: dict[str, Any],
+    *,
+    algorithm: str,
+    avoid_layers: set[str] | None = None,
+    clip_path: str | None = None,
+    clip_type: str | None = None,
+    vae_path: str | None = None,
+    resolutions: list[int] | None = None,
+    aspect_ratios: list[str] | None = None,
+    cfg_scale: float = 1.0,
+    steps: int = 8,
+    sampler: str = "euler",
+    scheduler: str = "simple",
+    negative: str | None = None,
+    prompts_path: str | None = None,
+    gpu_name: str = "",
+    model_name: str = "",
+) -> tuple[dict[str, Any], str]:
+    """Build a compact, `ditquant.config.parse` + `Plan.resolve`-verified YAML config."""
+    all_layers = set(alloc.keys())
+    counts: dict[str, int] = defaultdict(int)
+    for fmt in alloc.values():
+        counts[fmt] += 1
+
+    quant_fmts = [f for f in ("nvfp4", "convrot_w4a4", "int8_tensorwise") if counts.get(f, 0) > 0]
+    catch_all = max(quant_fmts, key=lambda f: counts[f]) if quant_fmts else "bf16"
+    uses_nvfp4 = counts.get("nvfp4", 0) > 0
+
+    # Top-level scale: `mse` benefits INT8 & W4A4; NVFP4 uses `amax`
+    top_scale = "mse" if (not uses_nvfp4 or counts.get("int8_tensorwise", 0) > 0 or counts.get("convrot_w4a4", 0) > 0) else "amax"
+
+    def _rule_entry(match_list: list[str], fmt: str) -> dict[str, Any]:
+        if fmt == "bf16":
+            return {"match": match_list, "policy": "keep"}
+        if fmt == "nvfp4":
+            entry: dict[str, Any] = {"match": match_list, "policy": "nvfp4"}
+            if top_scale != "amax":
+                entry["scale"] = "amax"
+            if algorithm != "rtn":
+                entry["options"] = {"input_scale": True}
+            return entry
+        return {"match": match_list, "policy": fmt}
+
+    rules: list[dict[str, Any]] = []
+    remaining_layers = set(all_layers)
+    extra_avoid = set(avoid_layers or ())
+
+    for fmt in ("bf16", "int8_tensorwise", "convrot_w4a4", "nvfp4"):
+        if fmt == catch_all or counts.get(fmt, 0) == 0:
+            continue
+        sel = {ln for ln, f in alloc.items() if f == fmt}
+        # Only avoid non-block rejected layers on non-keep rules so keep stays extra concise
+        pats = _compact_match_list(
+            sel,
+            remaining_layers,
+            avoid_extra=extra_avoid if fmt != "bf16" else set(),
+        )
+        if pats:
+            rules.append(_rule_entry(pats, fmt))
+            remaining_layers -= sel
+
+    rules.append(_rule_entry([""], catch_all))
+
+    raw: dict[str, Any] = {
+        "scale": top_scale,
+        "rules": rules,
+    }
+    if algorithm != "rtn":
+        raw["algorithm"] = algorithm
+        cal: dict[str, Any] = {}
+        if clip_path:
+            cal["clip"] = {"path": clip_path}
+            if clip_type:
+                cal["clip"]["type"] = clip_type
+        if vae_path:
+            cal["vae"] = {"path": vae_path}
+        if int(steps) != int(CALIBRATION_DEFAULTS["steps"]):
+            cal["steps"] = int(steps)
+        if abs(float(cfg_scale) - float(CALIBRATION_DEFAULTS["cfg"])) > 1e-6:
+            cal["cfg"] = float(cfg_scale)
+        if sampler and sampler != CALIBRATION_DEFAULTS["sampler"]:
+            cal["sampler"] = sampler
+        if scheduler and scheduler != CALIBRATION_DEFAULTS["scheduler"]:
+            cal["scheduler"] = scheduler
+        if negative is not None and float(cfg_scale) > 1.0 and negative != CALIBRATION_DEFAULTS["negative"]:
+            cal["negative"] = negative
+        if resolutions:
+            res_val: int | list[int] = resolutions[0] if len(resolutions) == 1 else list(resolutions)
+            if res_val != CALIBRATION_DEFAULTS["resolution"]:
+                cal["resolution"] = res_val
+        if aspect_ratios and list(aspect_ratios) != [DEFAULT_ASPECT_RATIO]:
+            cal["aspect_ratios"] = list(aspect_ratios)
+        if prompts_path and prompts_path != "prompts/default-64.txt":
+            cal["prompts"] = prompts_path
+        cal["max_ram_gb"] = 16
+        cal["ptq"] = {"actorder": "group" if uses_nvfp4 else True}
+        raw["calibration"] = cal
+
+    # Validate syntax/options AND prove every allocated layer resolves to its exact planned policy!
+    parsed = parse_config(raw)
+    plan = Plan(parsed)
+    for ln, want_fmt in alloc.items():
+        qt, _ctx, _named = plan.resolve(ln)
+        got_fmt = "bf16" if qt is None else qt.name
+        if got_fmt != want_fmt:
+            raise RuntimeError(
+                f"internal config mismatch for {ln!r}: planned {want_fmt!r} but emitted YAML resolves to {got_fmt!r}"
+            )
+
+    pm = summary["pred_gemm_ms"]
+    sp_txt = f"{pm['speedup_vs_bf16']:.2f}x vs bf16" if pm.get("speedup_vs_bf16") else "n/a"
+    i8_txt = f", {pm['ratio_vs_int8']:.2f}x int8 time" if pm.get("ratio_vs_int8") else ""
+    hist_txt = ", ".join(f"{k}={v}" for k, v in summary["histogram"].items())
+    rat_txt = f", ratios={aspect_ratios}" if (aspect_ratios and list(aspect_ratios) != [DEFAULT_ASPECT_RATIO]) else ""
+    hdr_lines = [
+        f"# Auto-planned by `main.py plan --profile {summary['profile']}`",
+        f"# Model: {model_name or 'unknown'} | Target GPU: {gpu_name or 'unknown'}",
+        f"# Workload: res={resolutions or [1024]}{rat_txt}, cfg={cfg_scale}, steps={steps}, algo={algorithm}",
+        f"# Allocation ({summary['num_layers']} layers): {hist_txt}",
+        f"# Predicted GEMM: {pm['planned']:.1f} ms/step ({sp_txt}{i8_txt}; peak={pm['peak_free_speed']:.1f} ms, max_slowdown={summary['max_slowdown']:.2f})",
+        f"# Estimated size: ~{summary['est_file_gib']:.2f} GiB (quantized layers avg {summary['achieved_quant_bpw']:.2f} bpw)",
+    ]
+    if summary.get("low4_note"):
+        hdr_lines.append(f"# Note: {summary['low4_note']}")
+    body = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True, default_flow_style=False)
+    return raw, "\n".join(hdr_lines) + "\n" + body
+
+
+# ---------------------------------------------------------------------------
+# End-to-end measurement pipeline (ComfyUI + Fisher + Latency)
+# ---------------------------------------------------------------------------
+def _emit_progress(i: int, n: int, label: str, *, t0: float | None = None) -> None:
+    if os.environ.get("DITQUANT_PROGRESS_JSON", "").strip() != "1":
+        return
+    payload: dict[str, Any] = {"phase": "plan", "i": int(i), "n": int(n), "label": str(label)}
+    if t0 is not None:
+        payload["elapsed_s"] = round(max(0.0, time.perf_counter() - t0), 2)
+    print("PROGRESS " + json.dumps(payload, separators=(",", ":")), flush=True)
+
+
+def _run_plan(args: argparse.Namespace) -> int:
+    t_start = time.perf_counter()
+    model_path = Path(args.model).expanduser().resolve()
+    if not model_path.is_file():
+        raise SystemExit(f"error: model checkpoint not found: {model_path}")
+    comfy_path = Path(args.comfyui).expanduser().resolve() if args.comfyui else None
+    if comfy_path is None or not comfy_path.is_dir():
+        raise SystemExit("error: --comfyui PATH or COMFYUI_PATH is required for `main.py plan`")
+
+    res_list = normalize_resolutions(parse_resolutions_arg(args.resolution))
+    ratio_list = parse_aspect_ratios_arg(args.aspect_ratios)
+    buckets = resolution_buckets(res_list, ratio_list)
+    prompt_lines = load_prompts(args.prompts)
+    sel_prompts = prompt_lines[: max(1, int(args.num_prompts))]
+    probe_res = int(args.probe_resolution)
+    probe_steps = max(1, int(args.probe_steps))
+    steps = max(1, int(args.steps))
+    cfg_scale = float(args.cfg)
+    max_slowdown = float(args.max_slowdown)
+    if max_slowdown < 0.0:
+        raise SystemExit(f"error: --max-slowdown must be >= 0 (e.g. 0.05), got {max_slowdown}")
+
+    # Note: GPU selection uses CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES (same as other CLI tools).
+
+    # Header-only scan of checkpoint weights: reject already-quantized files, collect candidates + byte counts
+    src = Source(model_path)
+    total_ckpt_bytes = 0
+    quant_layer_bytes_bf16 = 0
+    ckpt_candidates: dict[str, tuple[int, int]] = {}
+    ckpt_wkey: dict[str, str] = {}
+    rejected_non_deny_2d: set[str] = set()
+    if src.conf:
+        src.close()
+        raise SystemExit(
+            f"error: {model_path.name} is already quantized; `main.py plan` requires an unquantized "
+            f"BF16/FP16/FP32 source checkpoint"
+        )
+    for k in src.weights():
+        sh = tuple(src.shape(k))
+        numel = math.prod(sh)
+        dt = src.dtype(k)
+        bpe = 4 if dt == torch.float32 else (
+            1 if dt in (torch.int8, torch.uint8, torch.float8_e4m3fn, torch.float8_e5m2) else 2
+        )
+        total_ckpt_bytes += numel * bpe
+        lname = k[:-7] if k.endswith(".weight") else k
+        why = rejected(lname, sh)
+        if why is None:
+            if dt not in (torch.bfloat16, torch.float16, torch.float32):
+                src.close()
+                raise SystemExit(
+                    f"error: {model_path.name} has non-float weight {k} ({dt}); `main.py plan` requires "
+                    f"an unquantized BF16/FP16/FP32 source checkpoint"
+                )
+            quant_layer_bytes_bf16 += numel * bpe
+            ckpt_candidates[lname] = (int(sh[0]), int(sh[1]))
+            ckpt_wkey[lname] = k
+        elif len(sh) == 2 and why != "denylist":
+            rejected_non_deny_2d.add(lname)
+    non_quant_bytes = max(0, total_ckpt_bytes - quant_layer_bytes_bf16)
+    src.close()
+    if not ckpt_candidates:
+        raise SystemExit(f"error: no quantizable 2D linear weights found in {model_path.name}")
+
+    bundle: Bundle | None = None
+    if args.hessian:
+        hp = Path(args.hessian).expanduser().resolve()
+        if not hp.is_file():
+            raise SystemExit(f"error: Hessian bundle not found: {hp}")
+        bundle = Bundle(hp)
+
+    attn_backend = normalize_attention(args.attention)
+    loaders = cl.registry_from_args(args)
+    specs = _fmt_specs(use_nvfp4_input_scale=(args.algorithm != "rtn"))
+
+    # Phase A: ComfyUI load, target-resolution shape capture, and 1-Backward Fisher
+    omega_cpu: dict[str, torch.Tensor] = {}
+    in_cpu: dict[str, torch.Tensor] = {}
+    # layer -> list over A1 runs of list of (M, N, K) calls observed during 1 denoising step
+    step_calls_by_layer: dict[str, list[list[tuple[int, int, int]]]] = defaultdict(list)
+    layer_shapes: dict[str, tuple[int, int]] = {}
+    gpu_name = ""
+    nvfp4_fast_matmul = False
+    used_checkpointing = False
+    t_bwd = 0.0
+    peak_vram_gib = 0.0
+
+    with ComfyEnv(comfy_path, dynamic=False, attention=attn_backend) as env:
+        if args.triton:
+            import comfy.cli_args
+            comfy.cli_args.args.enable_triton_backend = True
+        import comfy.model_management as mm
+        import comfy.quant_ops as qo
+        import comfy.sample as cs
+
+        dev = env.device()
+        gpu_name = torch.cuda.get_device_name(dev) if torch.cuda.is_available() else "CPU"
+        nvfp4_fast_matmul = bool(
+            hasattr(qo.TensorCoreNVFP4Layout, "supports_fast_matmul")
+            and qo.TensorCoreNVFP4Layout.supports_fast_matmul()
+        )
+        print(f"[plan] GPU: {gpu_name} | nvfp4_fast_matmul={nvfp4_fast_matmul}", flush=True)
+
+        t0 = time.perf_counter()
+        if not args.clip:
+            raise SystemExit("error: --clip is required to run real forward/backward probing")
+        _emit_progress(0, 7, f"Encoding {len(sel_prompts)} prompt(s) with CLIP…", t0=t_start)
+        clip = env.load_clip(args.clip, args.clip_type or "stable_diffusion")
+        conds = [encode(clip, p) for p in sel_prompts]
+        neg_text = args.negative if args.negative is not None else str(CALIBRATION_DEFAULTS["negative"])
+        neg = encode(clip, neg_text if cfg_scale > 1.0 else "")
+        env.unload_clip(clip)
+        torch.cuda.empty_cache()
+        print(f"[plan] encoded {len(conds)} prompt(s) in {time.perf_counter() - t0:.1f}s", flush=True)
+
+        t0 = time.perf_counter()
+        _emit_progress(1, 7, f"Loading {model_path.name}…", t0=t_start)
+        model = cl.load_model(env, model_path, loaders)
+        dm = model.model.diffusion_model
+        print(f"[plan] loaded {model_path.name} in {time.perf_counter() - t0:.1f}s", flush=True)
+
+        # Map exact checkpoint layer names -> live ComfyUI linear modules via ModuleIndex
+        mod_index = ModuleIndex(model)
+        target_mods: dict[str, torch.nn.Module] = {}
+        skipped_unresolved = 0
+        for lname, sh in ckpt_candidates.items():
+            try:
+                mod = mod_index.resolve(lname, sh)
+            except KeyError:
+                skipped_unresolved += 1
+                continue
+            if not linear_like(mod):
+                continue
+            target_mods[lname] = mod
+            layer_shapes[lname] = sh
+        if not target_mods:
+            raise SystemExit("error: no checkpoint layers resolved to live linear modules in diffusion_model")
+        print(
+            f"[plan] mapped {len(target_mods)} quantizable layers "
+            f"(skipped {skipped_unresolved} non-active)",
+            flush=True,
+        )
+
+        # Ensure ComfyUI CombinedLinear / linear_input_act execute forward() so hooks fire
+        forced_mods = [mod for mod in target_mods.values() if enable_force_forward(mod)]
+        try:
+            # A1. Capture exact runtime (M, N, K) call lists across target buckets & prompts
+            t0 = time.perf_counter()
+            n_a1_runs = max(len(buckets), len(conds))
+            _emit_progress(2, 7, f"Capturing runtime shapes ({len(buckets)} bucket(s), cfg={cfg_scale})…", t0=t_start)
+            for run_i in range(n_a1_runs):
+                wh = buckets[run_i % len(buckets)]
+                pos = conds[run_i % len(conds)]
+                run_calls: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+                sh_handles = []
+
+                def _mk_sh(name: str, shape_nk: tuple[int, int]):
+                    n_l, k_l = shape_nk
+
+                    def _fn(_m, inp, _out):
+                        if inp and torch.is_tensor(inp[0]):
+                            x = inp[0]
+                            m_tok = int(x.numel() // x.shape[-1])
+                            if m_tok > 0:
+                                run_calls[name].append((m_tok, n_l, k_l))
+
+                    return _fn
+
+                for lname, mod in target_mods.items():
+                    sh_handles.append(mod.register_forward_hook(_mk_sh(lname, layer_shapes[lname])))
+                try:
+                    with torch.no_grad():
+                        lat = empty_latent(model, wh)
+                        noise = cs.prepare_noise(lat, int(args.seed) + run_i)
+                        cs.sample(
+                            model, noise, 1, cfg_scale, args.sampler, args.scheduler,
+                            pos, neg, lat, denoise=1.0, disable_pbar=True,
+                        )
+                finally:
+                    for h in sh_handles:
+                        h.remove()
+                for lname, calls in run_calls.items():
+                    step_calls_by_layer[lname].append(calls)
+
+            unique_shapes = {
+                sh
+                for runs in step_calls_by_layer.values()
+                for call_list in runs
+                for sh in call_list
+            }
+            print(
+                f"[plan] captured {len(unique_shapes)} unique (M,N,K) shapes across "
+                f"{len(buckets)} bucket(s) {buckets}, cfg={cfg_scale} in {time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+
+            # A2. Capture forward inputs across the actual `--steps` schedule at `probe_res`
+            t0 = time.perf_counter()
+            _emit_progress(3, 7, f"Capturing denoising trajectory ({steps} steps @ {probe_res}px)…", t0=t_start)
+            captured_calls: list[tuple[Any, Any]] = []
+            for p_idx, pos in enumerate(conds):
+                prompt_calls: list[tuple[Any, Any]] = []
+                h_cap = dm.register_forward_pre_hook(
+                    lambda _m, a, kw, buf=prompt_calls: buf.append((_clone_to_cpu(a), _clone_to_cpu(kw))),
+                    with_kwargs=True,
+                )
+                try:
+                    with torch.no_grad():
+                        lat = empty_latent(model, probe_res)
+                        noise = cs.prepare_noise(lat, int(args.seed) + p_idx)
+                        cs.sample(
+                            model, noise, steps, cfg_scale, args.sampler, args.scheduler,
+                            pos, neg, lat, denoise=1.0, disable_pbar=True,
+                        )
+                finally:
+                    h_cap.remove()
+                keep_idxs = _select_probe_indices(len(prompt_calls), probe_steps)
+                for ki in keep_idxs:
+                    captured_calls.append(prompt_calls[ki])
+            print(
+                f"[plan] captured {len(captured_calls)} probe states ({len(conds)}p x "
+                f"<={probe_steps}/{steps} steps @ {probe_res}px) in {time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+
+            # A3. 1-Backward Hutchinson output sensitivity (auto block checkpointing fallback on OOM)
+            _emit_progress(4, 7, f"Measuring 1-Backward Fisher sensitivity ({len(captured_calls)} probes)…", t0=t_start)
+            mm.load_models_gpu([model])
+            for p in dm.parameters():
+                if p.is_inference():
+                    p.data = p.data.clone()
+                p.requires_grad_(False)
+            for b in dm.buffers():
+                if b.is_inference():
+                    b.data = b.data.clone()
+
+            def _run_backward_probes(*, use_ckpt: bool) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
+                om_acc: dict[str, torch.Tensor] = {}
+                ia_acc: dict[str, torch.Tensor] = {}
+                handles = []
+                state = {"in_backward": False}
+
+                def _mk_fwd(name: str):
+                    def _fn(_m, inp, _out):
+                        # Ignore activation-checkpoint recomputation passes during backward
+                        if state["in_backward"]:
+                            return
+                        if not inp or not torch.is_tensor(inp[0]):
+                            return
+                        x = inp[0].detach()
+                        x2 = x.reshape(-1, x.shape[-1])
+                        e = (
+                            torch.linalg.vector_norm(x2, ord=2, dim=0, dtype=torch.float32)
+                            .double()
+                            .square()
+                            .cpu()
+                            / max(1, x2.shape[0])
+                        )
+                        ia_acc[name] = ia_acc[name].add_(e) if name in ia_acc else e
+
+                    return _fn
+
+                def _mk_bwd(name: str):
+                    def _fn(_m, _gi, go):
+                        if not go or not torch.is_tensor(go[0]):
+                            return
+                        g = go[0].detach()
+                        g2 = g.reshape(-1, g.shape[-1])
+                        e = (
+                            torch.linalg.vector_norm(g2, ord=2, dim=0, dtype=torch.float32)
+                            .double()
+                            .square()
+                            .cpu()
+                        )
+                        om_acc[name] = om_acc[name].add_(e) if name in om_acc else e
+
+                    return _fn
+
+                for lname, mod in target_mods.items():
+                    handles.append(mod.register_forward_hook(_mk_fwd(lname)))
+                    handles.append(mod.register_full_backward_hook(_mk_bwd(lname)))
+
+                orig_forwards: list[tuple[torch.nn.Module, Any]] = []
+                if use_ckpt:
+                    from torch.utils.checkpoint import checkpoint as _ckpt
+
+                    for blk in _find_checkpointable_blocks(dm):
+                        orig_fwd = blk.forward
+                        orig_forwards.append((blk, orig_fwd))
+
+                        def _wrap(fn):
+                            def _wrapped(*a, **kw):
+                                if torch.is_grad_enabled() and any(
+                                    torch.is_tensor(t) and t.requires_grad
+                                    for t in (*a, *kw.values())
+                                ):
+                                    return _ckpt(fn, *a, use_reentrant=False, **kw)
+                                return fn(*a, **kw)
+
+                            return _wrapped
+
+                        blk.forward = _wrap(orig_fwd)  # type: ignore[method-assign]
+
+                prev_tr = getattr(mm, "in_training", False)
+                mm.in_training = True
+                gen = torch.Generator(device=dev).manual_seed(1234)
+                torch.cuda.reset_peak_memory_stats(dev)
+                t_b0 = time.perf_counter()
+                n_done = 0
+                try:
+                    with _differentiable_comfy_kitchen(), torch.enable_grad():
+                        for c_args, c_kwargs in captured_calls:
+                            ma = _move_to_dev_grad_safe(c_args, dev)
+                            mkw = _move_to_dev_grad_safe(c_kwargs, dev)
+                            ma, mkw, ok = _mark_floats_requires_grad(ma, mkw)
+                            if not ok:
+                                raise RuntimeError("no floating-point input tensor found for diffusion_model")
+                            state["in_backward"] = False
+                            out = dm(*ma, **mkw)
+                            ot = out[0] if isinstance(out, (tuple, list)) else out
+                            rms = ot.detach().float().pow(2).mean().sqrt().clamp(min=1e-6)
+                            v = torch.randint(0, 2, ot.shape, device=dev, generator=gen, dtype=torch.float32) * 2.0 - 1.0
+                            loss = ((ot.float() / rms) * v).sum() / math.sqrt(ot.numel())
+                            state["in_backward"] = True
+                            loss.backward()
+                            state["in_backward"] = False
+                            n_done += 1
+                            del ma, mkw, out, ot, v, loss
+                    torch.cuda.synchronize(dev)
+                    elapsed = time.perf_counter() - t_b0
+                    peak = torch.cuda.max_memory_allocated(dev) / (1024 ** 3)
+                finally:
+                    state["in_backward"] = False
+                    mm.in_training = prev_tr
+                    for blk, ofn in orig_forwards:
+                        blk.forward = ofn  # type: ignore[method-assign]
+                    for h in handles:
+                        h.remove()
+                om_norm = {k: (val / max(1, n_done)).float() for k, val in om_acc.items()}
+                ia_norm = {k: (val / max(1, n_done)).float() for k, val in ia_acc.items()}
+                return om_norm, ia_norm, elapsed, peak
+
+            oom = False
+            try:
+                omega_cpu, in_cpu, t_bwd, peak_vram_gib = _run_backward_probes(use_ckpt=False)
+            except torch.OutOfMemoryError:
+                oom = True
+            if oom:
+                # Exit the `except` block first so the failed frame's autograd graph is released.
+                gc.collect()
+                torch.cuda.empty_cache()
+                print(
+                    "[plan] OOM during backward probe; retrying with block-level activation checkpointing...",
+                    flush=True,
+                )
+                used_checkpointing = True
+                omega_cpu, in_cpu, t_bwd, peak_vram_gib = _run_backward_probes(use_ckpt=True)
+
+            print(
+                f"[plan] Fisher backward ({len(captured_calls)} probes, ckpt={used_checkpointing}): "
+                f"{t_bwd:.2f}s | peak VRAM {peak_vram_gib:.2f} GiB | layers={len(omega_cpu)}/{len(target_mods)}",
+                flush=True,
+            )
+        finally:
+            for mod in forced_mods:
+                disable_force_forward(mod)
+
+        # Unload model before shape microbenchmark so VRAM is clean & fast
+        env.unload()
+        torch.cuda.empty_cache()
+
+        # Phase B: Target-GPU microbenchmark on the exact unique (M, N, K) shapes
+        cand_fmts = ["bf16", "int8_tensorwise"]
+        if args.profile in ("speed", "both"):
+            if nvfp4_fast_matmul:
+                cand_fmts.append("nvfp4")
+            cand_fmts.append("convrot_w4a4")
+        t0 = time.perf_counter()
+        _emit_progress(5, 7, f"Benchmarking {len(unique_shapes)} shape(s) on {gpu_name}…", t0=t_start)
+        shape_timings = benchmark_unique_shapes(
+            unique_shapes,
+            cand_fmts,
+            dev,
+            specs=specs,
+            warmup=6,
+            iters=int(args.bench_iters),
+        )
+        t_bench = time.perf_counter() - t0
+        print(
+            f"[plan] benchmarked {len(unique_shapes)} unique shapes x {len(cand_fmts)} formats in {t_bench:.2f}s",
+            flush=True,
+        )
+        for sh_key, tmap in sorted(shape_timings.items()):
+            m_s, n_s, k_s = sh_key
+            parts = " | ".join(f"{f}={v:.3f}ms" if v is not None else f"{f}=n/a" for f, v in tmap.items())
+            print(f"  shape ({m_s:5d}x{k_s:4d}->{n_s:5d}): {parts}", flush=True)
+
+    # Phase C: Score every layer across candidate formats with 1-Backward Fisher
+    t0 = time.perf_counter()
+    _emit_progress(6, 7, f"Scoring {len(target_mods)} layers & allocating profiles…", t0=t_start)
+    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    src = Source(model_path)
+    bun_keys = set(bundle.keys()) if bundle is not None else set()
+
+    qts = {}
+    for fmt in cand_fmts:
+        if fmt == "bf16":
+            qts[fmt] = (None, None)
+        else:
+            pol, opts = specs[fmt]
+            qts[fmt] = (get_qt(pol), QuantContext(scale="amax", algorithm="rtn", options=dict(opts)))
+
+    rows: list[dict[str, Any]] = []
+    with torch.no_grad():
+        for lname in sorted(target_mods):
+            if lname not in omega_cpu or lname not in in_cpu:
+                continue
+            wkey = ckpt_wkey[lname]
+            w = src.get_on_device(wkey, dev).float()
+            n, k = w.shape
+            om = omega_cpu[lname].to(dev)
+            ain = in_cpu[lname].to(dev)
+            H = None
+            if bundle is not None:
+                hkey = lname if lname in bun_keys else lname.removeprefix("model.diffusion_model.")
+                if hkey in bun_keys:
+                    H = bundle.get_on_device(hkey, device=dev).float()
+                    H = 0.5 * (H + H.T)
+
+            # Expected latency per denoising step: mean across A1 runs of sum(call latencies in step)
+            runs_calls = step_calls_by_layer.get(lname) or []
+            ms_map: dict[str, float | None] = {}
+            for fmt in cand_fmts:
+                run_totals: list[float] = []
+                ok_all = bool(runs_calls)
+                for call_list in runs_calls:
+                    tot_step = 0.0
+                    for sh in call_list:
+                        val = shape_timings.get(sh, {}).get(fmt)
+                        if val is None:
+                            ok_all = False
+                            break
+                        tot_step += float(val)
+                    if not ok_all:
+                        break
+                    run_totals.append(tot_step)
+                ms_map[fmt] = round(sum(run_totals) / len(run_totals), 4) if ok_all and run_totals else None
+
+            bits_map: dict[str, float | None] = {}
+            score_map: dict[str, float | None] = {}
+            for fmt in cand_fmts:
+                if fmt == "bf16":
+                    bits_map[fmt] = 16.0
+                    score_map[fmt] = 0.0
+                    continue
+                qt, ctx = qts[fmt]
+                if not qt.supports_shape(n, k, ctx):
+                    bits_map[fmt] = None
+                    score_map[fmt] = None
+                    continue
+                q = qt.quantize(w.to(torch.bfloat16), ctx, orig_dtype=torch.bfloat16)
+                d = w - q.dequantize().float()
+                if H is not None:
+                    row_err = (d * (d @ H)).sum(dim=1).clamp(min=0.0)
+                else:
+                    row_err = (d.pow(2) * ain[None, :]).sum(dim=1)
+                score_map[fmt] = float((om * row_err).sum(dtype=torch.float64).item())
+                bits_map[fmt] = round(storage_bits(q, n * k), 4)
+                del q, d
+
+            rows.append({
+                "layer": lname,
+                "N": n,
+                "K": k,
+                "numel": int(n * k),
+                "ms": ms_map,
+                "bits": bits_map,
+                "score": score_map,
+            })
+            del w, H
+
+    src.close()
+    if bundle is not None:
+        bundle.close()
+    print(f"[plan] scored {len(rows)} layers in {time.perf_counter() - t0:.2f}s", flush=True)
+
+    # Phase D: Allocate requested profile(s) and emit validated YAML(s)
+    profiles_to_run = ["quality", "speed"] if args.profile == "both" else [args.profile]
+    reports: dict[str, Any] = {
+        "model": model_path.name,
+        "gpu": gpu_name,
+        "nvfp4_fast_matmul": nvfp4_fast_matmul,
+        "resolutions": res_list,
+        "aspect_ratios": ratio_list,
+        "buckets": [list(b) for b in buckets],
+        "cfg": cfg_scale,
+        "steps": steps,
+        "algorithm": args.algorithm,
+        "used_hessian_bundle": bundle is not None,
+        "used_checkpointing": used_checkpointing,
+        "elapsed_seconds": round(time.perf_counter() - t_start, 2),
+        "peak_vram_gib": round(peak_vram_gib, 2),
+        "shape_timings_ms": {f"{m}x{k}->{n}": v for (m, n, k), v in sorted(shape_timings.items())},
+        "profiles": {},
+    }
+
+    for prof in profiles_to_run:
+        alloc, summary = allocate_profile(
+            rows,
+            profile=prof,
+            max_slowdown=max_slowdown,
+            nvfp4_fast_matmul=nvfp4_fast_matmul,
+            target_bpw=args.target_bpw,
+            max_vram_gb=args.max_vram_gb,
+            non_quant_bytes=non_quant_bytes,
+        )
+        _, yaml_text = build_yaml_config(
+            alloc,
+            summary,
+            algorithm=args.algorithm,
+            avoid_layers=rejected_non_deny_2d,
+            clip_path=args.clip,
+            clip_type=args.clip_type,
+            vae_path=args.vae,
+            resolutions=res_list,
+            aspect_ratios=ratio_list,
+            cfg_scale=cfg_scale,
+            steps=steps,
+            sampler=args.sampler,
+            scheduler=args.scheduler,
+            negative=args.negative,
+            prompts_path=args.prompts,
+            gpu_name=gpu_name,
+            model_name=model_path.name,
+        )
+
+        pm = summary["pred_gemm_ms"]
+        print(
+            f"\n=== PROFILE: {prof} ===\n"
+            f"  histogram  : {summary['histogram']}\n"
+            f"  free_speed : {summary['free_promoted']} | fisher_upcast: {summary['sensitivity_promoted']}\n"
+            f"  pred GEMM  : {pm['planned']:.2f} ms/step (peak {pm['peak_free_speed']:.2f} ms, "
+            f"+{pm['slowdown_vs_peak_pct']:.1f}%, {pm['speedup_vs_bf16']}x vs bf16, "
+            f"{pm['ratio_vs_int8']}x int8 time)\n"
+            f"  est size   : ~{summary['est_file_gib']:.2f} GiB (quant {summary['achieved_quant_bpw']:.2f} bpw)",
+            flush=True,
+        )
+        if summary.get("low4_note"):
+            print(f"  note       : {summary['low4_note']}", flush=True)
+
+        out_path: Path | None = None
+        if args.out:
+            base = Path(args.out)
+            if args.profile == "both":
+                stem = base.stem
+                suf = base.suffix or ".yaml"
+                out_path = base.with_name(f"{stem}-{prof}{suf}")
+            else:
+                out_path = base
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(yaml_text, encoding="utf-8")
+            print(f"  wrote      : {out_path}", flush=True)
+        else:
+            print("\n" + yaml_text, flush=True)
+
+        reports["profiles"][prof] = {
+            "summary": summary,
+            "out_yaml": str(out_path) if out_path else None,
+            "yaml": yaml_text,
+            "alloc": alloc,
+        }
+
+    reports["elapsed_seconds"] = round(time.perf_counter() - t_start, 2)
+    if args.json:
+        jp = Path(args.json)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(reports, indent=2), encoding="utf-8")
+        print(f"\n[plan] wrote report: {jp}", flush=True)
+
+    _emit_progress(7, 7, "Auto-plan complete", t0=t_start)
+    print(f"[plan] total elapsed: {time.perf_counter() - t_start:.1f}s", flush=True)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="main.py plan",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("model", help="Source BF16/FP16/FP32 safetensors diffusion model")
+    ap.add_argument(
+        "--profile",
+        choices=("quality", "speed", "both"),
+        default="both",
+        help="Target profile: quality (int8+bf16), speed (4bit+int8+bf16), or both (default: both)",
+    )
+    ap.add_argument(
+        "--algorithm",
+        choices=("ldlq", "gptq", "gptaq", "rtn"),
+        default="ldlq",
+        help="Target quantization algorithm written to emitted YAML (default: ldlq; supports rtn)",
+    )
+    ap.add_argument(
+        "--max-slowdown",
+        type=float,
+        default=0.05,
+        help="Allowed fractional GEMM slowdown above free-speed baseline (e.g. 0.05 = 5%%, 0 = raw peak speed)",
+    )
+    ap.add_argument("--target-bpw", type=float, default=None, help="Optional quantized-layer average bpw cap")
+    ap.add_argument("--max-vram-gb", type=float, default=None, help="Optional estimated checkpoint size/VRAM cap (GiB)")
+    ap.add_argument(
+        "--comfyui",
+        default=os.environ.get("COMFYUI_PATH", ""),
+        help="ComfyUI checkout path (default: $COMFYUI_PATH)",
+    )
+    ap.add_argument("--clip", required=True, help="CLIP / text encoder filename or path for probing")
+    ap.add_argument("--clip-type", default="", help="ComfyUI CLIP type (e.g. qwen_image, moss_image, flux2)")
+    ap.add_argument("--vae", default="", help="Optional VAE filename to record in emitted calibration YAML")
+    ap.add_argument("--prompts", default=None, help="Prompt file for probing (default: prompts/default-64.txt)")
+    ap.add_argument("--num-prompts", type=int, default=2, help="Number of prompts for Fisher probing (default: 2)")
+    ap.add_argument("--negative", default=None, help="Negative prompt for CFG > 1 probing (default: calibration default)")
+    ap.add_argument("--resolution", default="1024", help="Target resolution(s) for latency profiling, e.g. 1024 or 1024,1536")
+    ap.add_argument("--aspect-ratios", default="1:1", help="Target aspect ratio(s), e.g. 1:1 or 1:1,2:3,3:2 (default: 1:1)")
+    ap.add_argument("--probe-resolution", type=int, default=512, help="Spatial resolution for backward Fisher probe (default: 512)")
+    ap.add_argument("--steps", type=int, default=8, help="Denoising step schedule for probing (default: 8)")
+    ap.add_argument("--probe-steps", type=int, default=4, help="Evenly spaced timesteps per prompt to backprop (default: 4)")
+    ap.add_argument("--cfg", type=float, default=1.0, help="CFG scale for shape & trajectory probing (default: 1.0)")
+    ap.add_argument("--sampler", default="euler", help="Sampler name (default: euler)")
+    ap.add_argument("--scheduler", default="simple", help="Scheduler name (default: simple)")
+    ap.add_argument("--seed", type=int, default=39, help="Base seed (default: 39)")
+    ap.add_argument("--hessian", default=None, help="Optional cached Hessian bundle .safetensors to refine Fisher scoring")
+    ap.add_argument("--bench-iters", type=int, default=25, help="Microbenchmark iterations per unique shape (default: 25)")
+    ap.add_argument("--attention", default="default", help="ComfyUI attention backend (default|sdpa|flash|ck|sage)")
+    cl.add_loader_args(ap)
+    ap.add_argument("--triton", action="store_true", help="Enable comfy_kitchen Triton backend during shape benchmark")
+    ap.add_argument("-o", "--out", default="", help="Output YAML path (with --profile both, writes <stem>-quality.yaml and <stem>-speed.yaml)")
+    ap.add_argument("--json", default="", help="Optional JSON report path with full timings & per-layer scores")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return _run_plan(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

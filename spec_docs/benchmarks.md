@@ -781,3 +781,63 @@ All 7 variants quantized with LDLQ + `scale: mse` + `actorder: true` from the ca
 3. **Target-GPU `Δms` profiling works accurately end-to-end**: `w4a4-r9700-freespeed` achieved the **fastest real E2E time on R9700 1024×1024 (`2.16 s`, `1.23×`)**, beating pure `w4a4` (`2.33 s`), `int8-ldlq` (`2.26 s`), and `bf16` (`2.64 s`) — while on RTX 5090 the exact same checkpoint ran *slower* (`0.76 s` vs `0.63 s` for `int8-ldlq`), confirming that latency-aware upcasting must benchmark shapes on the target GPU.
 4. **In the `int8 → bf16` regime (`8.5 → 9.0 bpw`)**, Phase-1 `h_rel` added just `+0.09 GiB` (`71 bf16 + 209 int8`) and improved every aggregate and worst-case pixel metric over `int8-ldlq-ref` (`20.41 vs 20.13 dB`, `PSNR 26.00 vs 25.80`, `LPIPS max 0.1925 vs 0.2233`, `MS-SSIM min 0.8071 vs 0.7777`) at identical speed (`2.25 s` on R9700, `0.64 s` on RTX 5090).
 
+### 4. Phase-2 Auto-Planner (`main.py plan`): 1-Backward Fisher + Target-GPU Latency Validation
+
+`tools/plan_mixed.py` (`main.py plan`) combines **1-Backward Hutchinson output sensitivity** (`ω_l = E[(∂L/∂y_l)²]`, zero weight `.grad` VRAM, automatic block-level activation checkpointing fallback on OOM, pure-PyTorch `comfy_kitchen.backends.eager` swap for non-differentiable fused `rms_rope*`/`rms_adaln` ops during backward) with **pipelined wall-clock per-shape `MixedPrecisionOps.Linear` microbenchmarking** at the user's exact `--resolution` / `--aspect-ratios` / `--cfg` / `--steps` / `--prompts` workload.
+
+#### A. MossTard v1 (5B DiT, 168 layers) — Fisher vs. Ground-Truth E2E LOO (`n=123`) & Plan Runtime
+
+- **1-Backward Fisher correlation vs. `moss_nvfp4_loo.json`**:
+  - With cached Hessian `H_l` (`fish_H`): Spearman `+0.391`, `loo/ms +0.727`, top-20 overlap **`9/20`** (vs. Phase-1 `h_rel` `+0.022`, `1/20`), top-30 edge blocks `16/30`.
+  - RTN-only without Hessian (`fish_rtn`): Spearman **`+0.432`**, `loo/ms +0.692`, top-20 overlap **`9/20`**, top-30 edge blocks `15/30`.
+- **`main.py plan --profile both --resolution 1024,1536 --cfg 5.0 --steps 16 --max-slowdown 0.05` on RTX 5090**:
+  - Runtime: **`36.1 s`** total (including `12.3 s` Qwen 3.5 9B CLIP load + `2.35 s` 8-probe backward with automatic block checkpointing at **`10.05 GiB`** peak VRAM on a 9.7 GiB BF16 model, `168/168` layers).
+  - Emits validated `quality` (`157 int8 + 11 bf16`, `2.46×` vs BF16, `8.29 bpw`, `~5.35 GiB`) and `speed` (`152 nvfp4 + 16 int8`, `3.85×` vs BF16, `4.80 bpw`, `~3.42 GiB`, auto-collapsing `layers.41.` + `layers.36..40` tail blocks).
+
+#### B. Anima Turbo v1.2b — End-to-End Verification on RTX 5090 (Blackwell) & `ai-12` AMD R9700 (ROCm 7.14)
+
+**`main.py plan` execution cost & workload-adaptive allocations (`--max-slowdown 0.05` unless noted):**
+
+| Target GPU | Workload (`--resolution`, `--algorithm`) | Total Time | Backward VRAM | `quality` (`int8 + bf16`) | `speed` (`4bit + int8 + bf16`) |
+|---|---|---:|---:|---|---|
+| **RTX 5090** | `1024`, `ldlq` | **9.3 s** | 5.93 GiB | `66 bf16, 214 int8` (`0.96×` int8 GEMM) | `56 bf16, 179 int8, 45 nvfp4` (`0.76×` int8 GEMM) |
+| **RTX 5090** | `1536`, `ldlq` | **18.7 s** | 5.93 GiB | `67 bf16, 213 int8` (`1.00×` int8 GEMM) | `56 bf16, 14 int8, 210 nvfp4` (`0.59×` int8 GEMM) |
+| **RTX 5090** | `1024,1536` (`1:1,2:3,3:2`), `rtn` | **11.0 s** | 5.93 GiB | `75 bf16, 205 int8` | `56 bf16, 211 int8, 13 nvfp4` (dynamic `nvfp4` slower on small attn) |
+| **AMD R9700** | `1024`, `ldlq` | **17.1 s** | 6.30 GiB | `231 bf16, 49 int8` (`0.84×` int8 GEMM) | `228 bf16, 52 int8` (`+5%` upgrades all 28 `w4a4` mlp1 → `int8`) |
+| **AMD R9700** | `1024`, `rtn` (`--max-slowdown 0.0`, `HIP_VISIBLE_DEVICES=2`) | **16.1 s** | 6.30 GiB | — | `224 bf16, 28 int8, 28 convrot_w4a4` (`0.76×` int8 GEMM, peak speed) |
+| **AMD R9700** | `1536`, `ldlq` | **18.5 s** | 6.30 GiB | `231 bf16, 49 int8` (`0.88×` int8 GEMM) | `228 bf16, 52 int8` (`0.86×` int8 GEMM) |
+
+**Measured 16-sample Quality (`samples/anime-danbooru-64.json`, 1024×1024, 8 steps, `cfg=1.0`, `--pixels final`) & E2E ComfyUI Speed (`time-inference`, median of 3, SDPA & `--attention ck`):**
+
+*RTX 5090 (Blackwell, `nvfp4_fast_matmul=True`):*
+
+| Model | Algorithm | Allocation (280 block layers) | Final SNR | `snr_min` | PSNR | MS-SSIM | LPIPS↓ | SDPA 1024 | CK-attn 1024 | SDPA 1536 | CK-attn 1536 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bf16` (ref) | — | `280 bf16` | ref | ref | ref | ref | ref | 0.97 s (`1.00×`) | 0.87 s (`1.00×`) | 2.41 s (`1.00×`) | 1.97 s (`1.00×`) |
+| `anima-int8` (hand-tuned best) | LDLQ | `56 bf16, 224 int8` | 17.72 dB | 8.70 | 24.14 | 0.9409 | 0.0605 | **0.63 s (`1.54×`)** | **0.65 s (`1.35×`)** | 1.71 s (`1.40×`) | 1.27 s (`1.55×`) |
+| **`plan --profile quality`** | **LDLQ** | `66–77 bf16, 203–214 int8` | **18.19 dB** | **12.20** | **24.56** | **0.9460** | **0.0576** | 0.64 s (`1.52×`) | **0.65 s (`1.34×`)** | 1.75 s (`1.37×`) | 1.30 s (`1.52×`) |
+| **`plan --profile speed` (1024 wall)** | **LDLQ** | `56 bf16, 179 int8, 45 nvfp4` | **10.15 dB** | **4.25** | **17.41** | **0.7827** | **0.2118** | **0.65 s (`1.51×`)** | 0.68 s (`1.29×`) | — | 1.15 s (`1.71×`) |
+| **`plan --profile speed` (1536 wall)** | **LDLQ** | `56 bf16, 14 int8, 210 nvfp4` | — | — | — | — | — | — | 0.71 s (`1.22×`) | — | **1.03 s (`1.91×`)** |
+| **`plan --profile speed` (1024+1536)** | **LDLQ** | `56 bf16, 37 int8, 187 nvfp4` | 8.60 dB | 4.31 | 16.06 | 0.7271 | 0.2700 | 0.68 s (`1.42×`) | — | **1.49 s (`1.62×`)** | — |
+| `all-nvfp4-ldlq` (uniform) | LDLQ | `280 nvfp4` | 8.19 dB | 2.59 | 15.60 | 0.7073 | 0.2857 | 0.73 s (`1.33×`) | 0.75 s (`1.16×`) | 1.45 s (`1.66×`) | 1.02 s (`1.94×`) |
+| `all-int8-rtn` (uniform) | RTN | `280 int8` | 15.74 dB | 11.27 | 22.27 | 0.9206 | 0.0825 | 0.67 s (`1.45×`) | 0.68 s (`1.27×`) | 1.71 s (`1.41×`) | 1.27 s (`1.56×`) |
+| **`plan --profile quality`** | **RTN** | `75 bf16, 205 int8` | **17.21 dB** | 9.46 | **23.68** | **0.9345** | **0.0685** | **0.64 s (`1.52×`)** | 0.65 s (`1.34×`) | 1.75 s (`1.37×`) | 1.30 s (`1.52×`) |
+| **`plan --profile speed`** | **RTN** | `56 bf16, 211 int8, 13 nvfp4` | 11.35 dB | 3.69 | 18.56 | 0.8292 | 0.1780 | 0.66 s (`1.47×`) | — | **1.69 s (`1.43×`)** | — |
+
+*AMD Radeon AI PRO R9700 (`ai-12`, ROCm 7.14, `nvfp4_fast_matmul=False`, pure RTN):*
+
+| Model | Allocation (280 block layers) | Final SNR | `snr_min` | PSNR | SDPA 1024 | CK-attn 1024 | SDPA 1536 | CK-attn 1536 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `bf16` (ref) | `280 bf16` | ref | ref | ref | 2.66 s (`1.00×`) | 2.15 s (`1.00×`) | 7.69 s (`1.00×`) | 5.14 s (`1.00×`) |
+| `all-int8` (uniform RTN) | `280 int8` | 16.57 dB | 10.10 | 22.85 | 2.25 s (`1.18×`) | 1.76 s (`1.22×`) | **6.88 s (`1.12×`)** | **4.33 s (`1.19×`)** |
+| `all-w4a4` (uniform RTN) | `280 convrot_w4a4` | 5.08 dB | 2.09 | 13.46 | 2.36 s (`1.13×`) | 1.86 s (`1.16×`) | 7.21 s (`1.07×`) | 4.69 s (`1.10×`) |
+| **`plan --profile speed --max-slowdown 0.0`** | `224 bf16, 28 int8, 28 w4a4` | 7.95 dB | 5.12 | 15.49 | **2.16 s (`1.23×`)** | **1.67 s (`1.29×`)** | 6.92 s (`1.11×`) | 4.37 s (`1.18×`) |
+| **`plan --profile quality --max-slowdown 0.05`** | `231–233 bf16, 47–49 int8` | **18.40 dB** | **11.58** | **24.86** | **2.24 s (`1.19×`)** | **1.74 s (`1.23×`)** | 7.10 s (`1.08×`) | 4.51 s (`1.14×`) |
+
+**Key findings from `main.py plan` validation:**
+- **Pipelined wall-clock benchmarking** (`5` back-to-back batches per unique `(M, N, K)` shape) captures both GPU compute and Python/CUDA dispatch overhead: on RTX 5090 at `1024px`, it detects that `int8_tensorwise` (`0.087 ms`) beats `nvfp4` (`0.094 ms`) on `4096×2048→2048` attention layers (lifting `plan --profile speed` from `8.19 → 10.15 dB` SNR while cutting 1024px time `0.73 → 0.65 s`), whereas at `1536px` `nvfp4` (`0.104 ms`) beats `int8` (`0.188 ms`) by `1.8×` and reaches `1.49 s` (`1.62×` SDPA) / **`1.03 s` (`1.91×` `--attention ck`)**.
+- **`--attention ck` amplifies GEMM speedups identically across both GPUs**: shrinking quadratic attention overhead (`-0.49 s` / `-2.55 s` on R9700, `-0.44 s` @ 1536px on RTX 5090) keeps the exact same optimal format ranking while raising E2E speedups to **`1.91×`** on RTX 5090 1536px (`1.03 s`, within `0.01 s` of `all-nvfp4`), **`1.29×`** on R9700 1024px (`1.67 s` for `plan speed`, `1.74 s` for `plan quality` — both faster than `all-int8` `1.76 s`), and **`1.18×`** on R9700 1536px (`4.37 s`).
+- **Auto-planned `quality` beats hand-tuned & uniform INT8 on both GPUs**: `+0.47 dB` SNR / `+3.50 dB` `snr_min` over hand-tuned `anima-int8` on RTX 5090 (`0.64 vs 0.63 s` SDPA, tied `0.65 s` CK-attn); `+1.47 dB` (RTX 5090) and `+1.84 dB` / `+2.00 dB PSNR` (R9700, `2.24 vs 2.25 s` SDPA and `1.74 vs 1.76 s` CK-attn) over uniform `all-int8-rtn` with zero calibration.
+- **Cross-vendor hardware safety**: R9700 automatically sets `nvfp4_fast_matmul=False`, promotes all 224 attention layers to lossless BF16 for free (`0.76×–0.84×` of all-INT8 GEMM), and cleanly uses `convrot_w4a4` on `mlp.layer1` when `--max-slowdown 0.0` (achieving `2.16 s` SDPA / `1.67 s` CK-attn, fastest of all tested formats on R9700 1024px) while protecting `mlp.layer1` in INT8 under `--max-slowdown 0.05`.
+
+

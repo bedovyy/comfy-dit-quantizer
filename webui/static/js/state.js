@@ -57,6 +57,12 @@ export const state = {
     selected: null,   // layer name shown in detail drawer
     lastSaved: null,  // {src, dstPath, dstNorm}
   },
+  plan: {
+    resultId: null,
+    data: null,
+    modelPath: "",
+    savedNames: {},
+  },
   sampleSpec: null,
   sampleDirty: false,
   sampleParseErr: null,
@@ -123,6 +129,11 @@ export const hooks = {
   updatePatchUI: () => {},
   openInPatch: () => {},
   openConfigInQuantize: async () => {},
+  openAutoPlanModal: () => {},
+  updatePlanUI: () => {},
+  onPlanJobDone: async () => {},
+  refreshPlanBundles: () => {},
+  renderConfigSelect: () => {},
   refreshPatchBundles: async () => {},
   handoffToCompare: () => {},
 };
@@ -353,7 +364,7 @@ export function renderTimeEstBox(box, timing) {
 // ---------------------------------------------------------------------------
 // Console output helpers
 // ---------------------------------------------------------------------------
-const stickMap = { quantize: true, compare: true, "weight-compare": true, patch: true };
+const stickMap = { quantize: true, compare: true, "weight-compare": true, patch: true, plan: true };
 
 export function bindConsoleScroll(el, key) {
   el.addEventListener("scroll", () => {
@@ -369,7 +380,9 @@ export function appendLog(kind, text, cls = "") {
         ? $("insConsole")
         : kind === "patch"
           ? $("patchConsole")
-          : $("console");
+          : kind === "plan"
+            ? $("planConsole")
+            : $("console");
   const div = document.createElement("div");
   let lineCls = cls;
   if (!lineCls) {
@@ -408,5 +421,145 @@ export async function copyTextToClipboard(text) {
     return Boolean(ok);
   } catch (_) {
     return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared resolution & aspect-ratio chip control (Config Editor + Auto-Plan)
+// ---------------------------------------------------------------------------
+export const DEFAULT_RATIO_PRESETS = ["1:1", "2:3", "3:2", "4:3", "3:4", "16:9", "9:16"];
+
+export function parseResolutionInput(raw) {
+  if (Array.isArray(raw)) {
+    const out = [];
+    for (const x of raw) {
+      const n = Number(x);
+      if (!Number.isInteger(n) || n < 16) return null;
+      if (!out.includes(n)) out.push(n);
+    }
+    return out.length ? out : null;
+  }
+  const s = String(raw ?? "").trim();
+  if (!s) return [1024];
+  const parts = s.split(",").map((p) => p.trim()).filter(Boolean);
+  if (!parts.length) return [1024];
+  const out = [];
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    const n = Number.parseInt(p, 10);
+    if (n < 16) return null;
+    if (!out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+export function normalizeRatiosClient(raw) {
+  const arr = Array.isArray(raw) ? raw : (typeof raw === "string" ? raw.split(",") : []);
+  const out = [];
+  for (const item of arr) {
+    const t = String(item || "").trim();
+    const m = /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/.exec(t);
+    if (!m) continue;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (!(a > 0 && b > 0)) continue;
+    const canon = a === b ? "1:1" : `${Number.isInteger(a) ? a : a}:${Number.isInteger(b) ? b : b}`;
+    if (!out.includes(canon)) out.push(canon);
+  }
+  return out.length ? out : ["1:1"];
+}
+
+export function computeClientBuckets(resList, ratios) {
+  const buckets = [];
+  const seen = new Set();
+  for (const r of resList) {
+    const step = r >= 128 ? 64 : 16;
+    for (const ratio of ratios) {
+      const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(ratio);
+      if (!m) continue;
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      let w = r;
+      let h = r;
+      if (a !== b) {
+        const sc = Math.sqrt(a / b);
+        w = Math.max(step, Math.round((r * sc) / step) * step);
+        h = Math.max(step, Math.round((r / sc) / step) * step);
+      }
+      const key = `${w}x${h}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        buckets.push([w, h]);
+      }
+    }
+  }
+  return buckets.length ? buckets : [[1024, 1024]];
+}
+
+export function renderRatioChipsControl(box, previewEl, {
+  ratios,
+  resolution,
+  promptCount = 0,
+  onChange = null,
+} = {}) {
+  if (!box) return;
+  const presets = (state.schema && state.schema.aspect_ratio_presets) || DEFAULT_RATIO_PRESETS;
+  const active = normalizeRatiosClient(ratios);
+  const allRatios = [...presets];
+  for (const r of active) {
+    if (!allRatios.includes(r)) allRatios.push(r);
+  }
+  box.innerHTML = allRatios.map((r) => {
+    const on = active.includes(r);
+    return `<button type="button" class="ratio-chip${on ? " active" : ""}" data-ratio="${esc(r)}">${esc(r)}</button>`;
+  }).join("");
+
+  if (typeof onChange === "function") {
+    box.querySelectorAll(".ratio-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const r = btn.dataset.ratio;
+        let next;
+        if (active.includes(r)) {
+          if (active.length <= 1) return; // keep at least one ratio active
+          next = active.filter((x) => x !== r);
+        } else {
+          next = [...active, r];
+        }
+        next.sort((a, b) => {
+          const ia = allRatios.indexOf(a);
+          const ib = allRatios.indexOf(b);
+          return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+        });
+        onChange(next);
+      });
+    });
+  }
+
+  if (previewEl) {
+    const resList = parseResolutionInput(resolution);
+    if (!resList) {
+      previewEl.textContent = "invalid resolution (enter int >= 16, e.g. 1024 or 1024, 1536)";
+      return;
+    }
+    const buckets = computeClientBuckets(resList, active);
+    if (buckets.length === 1 && buckets[0][0] === buckets[0][1]) {
+      previewEl.textContent = "";
+      return;
+    }
+    if (promptCount > 0) {
+      const counts = new Map(buckets.map(([w, h]) => [`${w}x${h}`, 0]));
+      const b = buckets.length;
+      for (let i = 0; i < promptCount; i++) {
+        const [w, h] = buckets[(i + Math.floor(i / b)) % b];
+        const k = `${w}x${h}`;
+        counts.set(k, (counts.get(k) || 0) + 1);
+      }
+      const parts = buckets
+        .map(([w, h]) => `${w}×${h} (${counts.get(`${w}x${h}`) || 0})`)
+        .filter((x) => !x.endsWith("(0)"));
+      previewEl.textContent = `${buckets.length} buckets (${promptCount}p): ${parts.join(", ")}`;
+    } else {
+      previewEl.textContent = `${buckets.length} buckets: ${buckets.map(([w, h]) => `${w}×${h}`).join(", ")}`;
+    }
   }
 }

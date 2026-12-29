@@ -21,6 +21,9 @@ import {
 import { initResults, loadCompareRuns, selectCompareRun } from "./results.js";
 import { initInspector, refreshInspector, renderInspectorModels } from "./inspector.js";
 import { initPatch, openInPatch, refreshPatchBundles, renderPatchModels } from "./patch.js";
+import {
+  initPlanModal, onPlanJobDone, openAutoPlanModal, refreshPlanBundles, updatePlanUI,
+} from "./plan_modal.js";
 
 // ---------------------------------------------------------------------------
 // Theme (Dark / Light / System radio)
@@ -234,6 +237,7 @@ async function refreshHessiansBadge(knownData = null) {
     const data = knownData || await api.listHessians();
     updateHessianPillText({ count: data.count || 0, total_bytes: data.total_bytes || 0 });
     hooks.refreshPatchBundles(data);
+    hooks.refreshPlanBundles(data);
   } catch (_) {}
 }
 
@@ -417,6 +421,11 @@ hooks.refreshCompareCacheBadge = refreshCompareCacheBadge;
 hooks.openCompareCacheModal = openCompareCacheModal;
 hooks.openInPatch = openInPatch;
 hooks.openConfigInQuantize = openConfigInQuantize;
+hooks.openAutoPlanModal = openAutoPlanModal;
+hooks.updatePlanUI = updatePlanUI;
+hooks.onPlanJobDone = onPlanJobDone;
+hooks.refreshPlanBundles = refreshPlanBundles;
+hooks.renderConfigSelect = renderConfigSelect;
 hooks.refreshPatchBundles = refreshPatchBundles;
 hooks.handoffToCompare = handoffFromQuantize;
 
@@ -429,7 +438,9 @@ bindConsoleScroll($("console"), "quantize");
 bindConsoleScroll($("cmpConsole"), "compare");
 bindConsoleScroll($("insConsole"), "weight-compare");
 bindConsoleScroll($("patchConsole"), "patch");
+bindConsoleScroll($("planConsole"), "plan");
 initQuantize({ onHandoffToCompare: handoffFromQuantize });
+initPlanModal();
 initCompare();
 initInspector();
 initPatch();

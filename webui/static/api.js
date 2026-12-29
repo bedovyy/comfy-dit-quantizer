@@ -165,6 +165,8 @@ export const api = {
   previewQuantize: (payload) => postJSON("/api/preview", payload),
   validateQuantize: (payload) => postJSON("/api/validate", payload),
   runQuantize: (payload, handlers) => startAndStreamJob("/api/run", payload, handlers),
+  runPlan: (payload, handlers) => startAndStreamJob("/api/plan", payload, handlers),
+  getPlanResult: (id) => requestJSON("/api/plan/result?id=" + encodeURIComponent(id)),
   previewCompare: (payload) => postJSON("/api/compare/preview", payload),
   detectLoaders: (models) => postJSON("/api/compare/detect-loaders", { models }),
   runCompare: (payload, handlers) => startAndStreamJob("/api/compare", payload, handlers),

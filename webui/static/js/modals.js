@@ -462,13 +462,30 @@ export function isAnyModalOpen() {
 }
 
 // ---------------------------------------------------------------------------
+/**
+ * Close a modal on backdrop click ONLY when the press (`pointerdown`) also started
+ * directly on the backdrop — prevents drag-selecting text inside inputs/textareas
+ * and releasing outside the modal from accidentally dismissing it.
+ */
+export function bindBackdropClose(modalEl, onClose) {
+  if (!modalEl) return;
+  let pressedBackdrop = false;
+  modalEl.addEventListener("pointerdown", (e) => {
+    pressedBackdrop = e.target === modalEl;
+  });
+  modalEl.addEventListener("click", (e) => {
+    if (pressedBackdrop && e.target === modalEl) onClose();
+    pressedBackdrop = false;
+  });
+}
+
 // Init all modal listeners
 // ---------------------------------------------------------------------------
 export function initModals() {
   // Error modal
   $("modalCloseX").addEventListener("click", closeErrorModal);
   $("modalOk").addEventListener("click", closeErrorModal);
-  $("errorModal").addEventListener("click", (e) => { if (e.target === $("errorModal")) closeErrorModal(); });
+  bindBackdropClose($("errorModal"), closeErrorModal);
   const canCopy = Boolean(navigator.clipboard && window.isSecureContext);
   $("modalCopy").classList.toggle("hidden", !canCopy);
   if (canCopy) {
@@ -493,7 +510,7 @@ export function initModals() {
   $("owCloseX").addEventListener("click", () => closeOverwriteModal("cancel"));
   $("owRename").addEventListener("click", () => closeOverwriteModal("rename"));
   $("owConfirm").addEventListener("click", () => closeOverwriteModal("overwrite"));
-  $("overwriteModal").addEventListener("click", (e) => { if (e.target === $("overwriteModal")) closeOverwriteModal("cancel"); });
+  bindBackdropClose($("overwriteModal"), () => closeOverwriteModal("cancel"));
 
   // Delete runs modal
   $("delRunCancel").addEventListener("click", () => closeDeleteRunModal(false));
@@ -503,20 +520,20 @@ export function initModals() {
     saveDeletePrunePref($("delRunPruneCache").checked);
     syncDeleteRunConfirmLabel();
   });
-  $("deleteRunModal").addEventListener("click", (e) => { if (e.target === $("deleteRunModal")) closeDeleteRunModal(false); });
+  bindBackdropClose($("deleteRunModal"), () => closeDeleteRunModal(false));
 
   // Unsaved edits modal
   $("usCancel").addEventListener("click", () => closeUnsavedModal("cancel"));
   $("usCloseX").addEventListener("click", () => closeUnsavedModal("cancel"));
   $("usRunTemp").addEventListener("click", () => closeUnsavedModal("temp"));
   $("usSaveAndRun").addEventListener("click", () => closeUnsavedModal("save"));
-  $("unsavedModal").addEventListener("click", (e) => { if (e.target === $("unsavedModal")) closeUnsavedModal("cancel"); });
+  bindBackdropClose($("unsavedModal"), () => closeUnsavedModal("cancel"));
 
   // Hessian cache modal
   $("hessCloseX").addEventListener("click", closeHessianModal);
   $("hessDone").addEventListener("click", closeHessianModal);
   $("hessRefresh").addEventListener("click", refreshHessianModal);
-  $("hessianModal").addEventListener("click", (e) => { if (e.target === $("hessianModal")) closeHessianModal(); });
+  bindBackdropClose($("hessianModal"), closeHessianModal);
   $("hessSelectAll").addEventListener("change", () => {
     _hessChecked.clear();
     if ($("hessSelectAll").checked) {
@@ -564,7 +581,7 @@ export function initModals() {
   $("cmpCacheCloseX").addEventListener("click", closeCompareCacheModal);
   $("cmpCacheDone").addEventListener("click", closeCompareCacheModal);
   $("cmpCacheRefresh").addEventListener("click", refreshCompareCacheModal);
-  $("compareCacheModal").addEventListener("click", (e) => { if (e.target === $("compareCacheModal")) closeCompareCacheModal(); });
+  bindBackdropClose($("compareCacheModal"), closeCompareCacheModal);
   $("cmpCacheSelectAll").addEventListener("change", () => {
     _ccChecked.clear();
     if ($("cmpCacheSelectAll").checked) {
@@ -616,12 +633,12 @@ export function initModals() {
   $("pcCloseX")?.addEventListener("click", () => closePatchConfirmModal(false));
   $("pcCancel")?.addEventListener("click", () => closePatchConfirmModal(false));
   $("pcConfirm")?.addEventListener("click", () => closePatchConfirmModal(true));
-  $("patchConfirmModal")?.addEventListener("click", (e) => { if (e.target === $("patchConfirmModal")) closePatchConfirmModal(false); });
+  bindBackdropClose($("patchConfirmModal"), () => closePatchConfirmModal(false));
 
   // Markdown copy fallback modal
   $("mdCopyCloseX").addEventListener("click", closeMarkdownFallbackModal);
   $("mdCopyOk").addEventListener("click", closeMarkdownFallbackModal);
-  $("mdCopyModal").addEventListener("click", (e) => { if (e.target === $("mdCopyModal")) closeMarkdownFallbackModal(); });
+  bindBackdropClose($("mdCopyModal"), closeMarkdownFallbackModal);
 
   // Global Escape dismissal
   document.addEventListener("keydown", (e) => {

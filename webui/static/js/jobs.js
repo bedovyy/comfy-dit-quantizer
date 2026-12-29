@@ -16,6 +16,7 @@ const PHASE_LABELS = {
   images: ["saving PNGs", "accent"],
   compare_weights: ["scoring weights", "cyan"],
   patch: ["patching checkpoint", "accent"],
+  plan: ["auto-planning", "cyan"],
 };
 
 export function setGlobalRunning(on, kind = null) {
@@ -26,8 +27,9 @@ export function setGlobalRunning(on, kind = null) {
   $("globalStatus").textContent = statusText;
   const stEl = $("sidebarStatus");
   if (stEl) stEl.title = `Status: ${statusText}`;
-  $("badgeQuantize").classList.toggle("hidden", !(on && kind === "quantize"));
-  $("badgeQuantize").classList.toggle("live", on && kind === "quantize");
+  const qLive = on && (kind === "quantize" || kind === "plan");
+  $("badgeQuantize").classList.toggle("hidden", !qLive);
+  $("badgeQuantize").classList.toggle("live", qLive);
   $("badgeCompare").classList.toggle("hidden", !(on && kind === "compare"));
   $("badgeCompare").classList.toggle("live", on && kind === "compare");
   const badgeIns = $("badgeInspector");
@@ -46,6 +48,8 @@ export function setGlobalRunning(on, kind = null) {
   if (insCancel) insCancel.disabled = !on;
   const patchCancel = $("patchCancel");
   if (patchCancel) patchCancel.disabled = !on;
+  const planCancel = $("planCancelBtn");
+  if (planCancel) planCancel.disabled = !(on && kind === "plan");
   $("config").disabled = on;
   const cfgFilter = $("cfgFilter");
   if (cfgFilter) cfgFilter.disabled = on;
@@ -53,6 +57,7 @@ export function setGlobalRunning(on, kind = null) {
   hooks.updateCompareUI();
   hooks.updateInspectorUI();
   hooks.updatePatchUI();
+  hooks.updatePlanUI();
 }
 
 function startElapsedTimer(elId, initialSec = 0) {
@@ -495,6 +500,94 @@ export async function runPatchJob(payload, { checkedDst = null } = {}) {
   }
 }
 
+export function resetPlanOutput(phaseText = "starting", label = "Preparing Auto-Plan…") {
+  if ($("planPhasePill")) {
+    $("planPhasePill").textContent = phaseText;
+    $("planPhasePill").className = "pill cyan";
+  }
+  if ($("planProgLabel")) $("planProgLabel").textContent = label;
+  if ($("planPct")) $("planPct").textContent = "0%";
+  if ($("planCount")) $("planCount").textContent = "0/7";
+  if ($("planElapsed")) $("planElapsed").textContent = "0.0s";
+  if ($("planEta")) { $("planEta").textContent = "–"; $("planEta").title = ""; }
+  if ($("planProgFill")) { $("planProgFill").style.width = "0%"; $("planProgFill").className = "progfill"; }
+  if ($("planConsole")) $("planConsole").innerHTML = "";
+}
+
+function makePlanHandlers({ modelPath = "" } = {}) {
+  let resultId = null;
+  let metaModel = modelPath;
+  return {
+    onCmd: ({ argv }) => {
+      state.lastRunCmd = (argv || []).join(" ");
+      appendLog("plan", "$ " + state.lastRunCmd, "sys");
+    },
+    onMeta: (m) => {
+      if (m && m.result_id) resultId = m.result_id;
+      if (m && m.model) metaModel = m.model;
+    },
+    onProgress: (p) => updateProgressUI("plan", p),
+    onLog: (line) => {
+      state.lastLogTail.push(line);
+      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+      appendLog("plan", line);
+    },
+    onDone: async ({ exit_code, status, result_id, model }) => {
+      const rid = result_id || resultId;
+      const mPath = model || metaModel;
+      const cancelled = status === "cancelled";
+      appendLog(
+        "plan",
+        cancelled ? "── cancelled" : `── finished (exit ${exit_code})`,
+        cancelled ? "warn" : exit_code === 0 ? "ok" : "err"
+      );
+      if (cancelled) {
+        if ($("planPhasePill")) { $("planPhasePill").textContent = "cancelled"; $("planPhasePill").className = "pill warn"; }
+        if ($("planProgLabel")) $("planProgLabel").textContent = "Cancelled by user";
+        await hooks.onPlanJobDone({ ok: false, cancelled: true });
+      } else if (exit_code === 0 && rid) {
+        if ($("planPhasePill")) { $("planPhasePill").textContent = "done"; $("planPhasePill").className = "pill ok"; }
+        if ($("planProgLabel")) $("planProgLabel").textContent = "Auto-Plan complete";
+        if ($("planPct")) $("planPct").textContent = "100%";
+        if ($("planProgFill")) $("planProgFill").style.width = "100%";
+        await hooks.onPlanJobDone({ ok: true, resultId: rid, modelPath: mPath });
+      } else {
+        if ($("planPhasePill")) { $("planPhasePill").textContent = "error"; $("planPhasePill").className = "pill err"; }
+        if ($("planProgLabel")) $("planProgLabel").textContent = `Exited with status ${exit_code}`;
+        const errLines = state.lastLogTail.filter((l) => /^error:|Error:|Traceback/i.test(l));
+        await hooks.onPlanJobDone({ ok: false, exitCode: exit_code });
+        showErrorModal({
+          title: "Auto-Plan failed",
+          code: exit_code,
+          errors: errLines.length ? errLines.slice(-6) : [`CLI exited with status ${exit_code}`],
+          cmd: state.lastRunCmd,
+          detail: state.lastLogTail.join("\n"),
+        });
+      }
+    },
+  };
+}
+
+export async function runPlanJob(payload) {
+  resetPlanOutput("starting", "Starting Auto-Plan…");
+  setGlobalRunning(true, "plan");
+  state.lastLogTail = [];
+  state.lastRunCmd = "";
+  const stopTimer = startElapsedTimer("planElapsed");
+  updateProgressUI("plan", { phase: "plan", i: 0, n: 7, pct: 0, label: "Starting Auto-Plan…" });
+  appendLog("plan", "── starting main.py plan", "sys");
+  try {
+    await api.runPlan(payload, makePlanHandlers({ modelPath: payload.model || "" }));
+  } catch (err) {
+    appendLog("plan", `error: ${err.message}`, "err");
+    await hooks.onPlanJobDone({ ok: false, error: err.message });
+    showErrorModal({ title: "Auto-Plan request failed", errors: [err.message], cmd: state.lastRunCmd });
+  } finally {
+    stopTimer();
+    setGlobalRunning(false);
+  }
+}
+
 /**
  * Re-attach to an in-flight server job if the browser tab was refreshed or reopened mid-run.
  */
@@ -514,9 +607,20 @@ export async function reconnectActiveJob() {
         ? "weight-compare"
         : st.kind === "patch"
           ? "patch"
-          : "quantize";
-  const prefix = kind === "compare" ? "cmp" : kind === "weight-compare" ? "ins" : kind === "patch" ? "patch" : "q";
-  hooks.showView(kind === "weight-compare" ? "inspector" : kind);
+          : st.kind === "plan"
+            ? "plan"
+            : "quantize";
+  const prefix =
+    kind === "compare"
+      ? "cmp"
+      : kind === "weight-compare"
+        ? "ins"
+        : kind === "patch"
+          ? "patch"
+          : kind === "plan"
+            ? "plan"
+            : "q";
+  hooks.showView(kind === "weight-compare" ? "inspector" : kind === "plan" ? "quantize" : kind);
   if (kind === "compare") {
     hooks.showCompareRightTab("output");
     resetCompareOutput();
@@ -525,6 +629,9 @@ export async function reconnectActiveJob() {
     hooks.restoreInspectorSelection(st.meta || {});
   } else if (kind === "patch") {
     resetPatchOutput("running", "Reconnected to running patch job…");
+  } else if (kind === "plan") {
+    resetPlanOutput("running", "Reconnected to running Auto-Plan…");
+    hooks.openAutoPlanModal({ reopenRunning: true });
   } else {
     hooks.showQuantizeRightTab("output");
     resetQuantizeOutput("running", "Reconnected to running job…");
@@ -546,7 +653,9 @@ export async function reconnectActiveJob() {
         ? "insElapsed"
         : kind === "patch"
           ? "patchElapsed"
-          : "qElapsed";
+          : kind === "plan"
+            ? "planElapsed"
+            : "qElapsed";
   const stopTimer = startElapsedTimer(elapId, initElapsed);
 
   const kpis = {};
@@ -557,7 +666,9 @@ export async function reconnectActiveJob() {
         ? makeWeightCompareHandlers()
         : kind === "patch"
           ? makePatchHandlers({ dstNorm: (st.meta && st.meta.dst) || "", srcPath: (st.meta && st.meta.src) || "" })
-          : makeQuantizeHandlers(kpis, { dstNorm: (st.meta && st.meta.dst) || "" });
+          : kind === "plan"
+            ? makePlanHandlers({ modelPath: (st.meta && st.meta.model) || "" })
+            : makeQuantizeHandlers(kpis, { dstNorm: (st.meta && st.meta.dst) || "" });
 
   try {
     await api.streamJob(0, handlers, { jobId: st.id != null ? st.id : null });

@@ -68,7 +68,10 @@
         <section class="card card-accent">
           <div class="card-head">
             <h2>1 · Config</h2>
-            <button class="xs" id="openCfgEditorBtn" type="button">Edit Config →</button>
+            <div class="flex-row row-tight">
+              <button class="xs accent-btn" id="openAutoPlanBtn" type="button" title="Auto-plan mixed-precision Quality &amp; Speed YAML configs for this GPU">✦ Auto-Plan…</button>
+              <button class="xs" id="openCfgEditorBtn" type="button">Edit Config →</button>
+            </div>
           </div>
           <input id="cfgFilter" class="filter-input" placeholder="filter configs…" spellcheck="false">
           <select id="config"></select>
@@ -1299,6 +1302,200 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
       <button class="sm warn-btn" id="cmpCachePruneUnused" disabled>Prune Unused</button>
       <button class="sm danger" id="cmpCacheDeleteSel" disabled>Delete Selected</button>
       <button class="sm primary" id="cmpCacheDone">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== AUTO-PLAN MIXED-PRECISION MODAL ==================== -->
+<div class="modal-backdrop" id="autoPlanModal" role="dialog" aria-modal="true" aria-labelledby="planModalTitle">
+  <div class="modal wide modal-plan">
+    <div class="modal-head">
+      <div class="flex-row">
+        <h3 id="planModalTitle">✦ Auto-Plan Mixed Precision</h3>
+        <span class="pill violet" id="planModePill">GPU probe</span>
+      </div>
+      <button class="xs" id="planCloseX" type="button" title="Close (background job keeps running)">✕</button>
+    </div>
+
+    <div class="modal-body">
+      <div id="planFormSection" class="stack">
+        <div class="muted-sm">
+          Probes <strong>1-Backward Fisher sensitivity</strong> and <strong>target-GPU per-shape latency</strong> in ~10–35s to generate validated <strong>Quality</strong> (INT8+BF16) and <strong>Speed</strong> (4-bit+INT8+BF16) configs.
+        </div>
+
+        <div class="grid2">
+          <div>
+            <label class="field-lbl"><span>Source model (.safetensors)</span></label>
+            <select id="planModel" autocomplete="off"></select>
+          </div>
+          <div>
+            <label class="field-lbl"><span>Profile</span></label>
+            <select id="planProfile">
+              <option value="both" selected>Both (Quality + Speed, 1 probe)</option>
+              <option value="quality">Quality only (INT8 + BF16)</option>
+              <option value="speed">Speed only (4-bit + INT8 + BF16)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid3">
+          <div>
+            <label class="field-lbl">
+              <span>CLIP / Text encoder</span>
+              <button class="tip-btn" id="planClipRecipeTip" type="button" title="Common model CLIP / VAE recipes">?</button>
+            </label>
+            <select id="planClip" autocomplete="off"></select>
+          </div>
+          <div>
+            <label class="field-lbl"><span>CLIP type (ComfyUI)</span></label>
+            <select id="planClipType" autocomplete="off"></select>
+          </div>
+          <div>
+            <label class="field-lbl"><span>VAE (recorded in YAML)</span></label>
+            <select id="planVae" autocomplete="off"></select>
+          </div>
+        </div>
+        <pre class="recipe-pop hidden" id="planRecipeBox"></pre>
+
+        <div class="grid3">
+          <div>
+            <label class="field-lbl"><span>Target algorithm</span></label>
+            <select id="planAlgo">
+              <option value="ldlq" selected>ldlq (PTQ)</option>
+              <option value="gptq">gptq (PTQ)</option>
+              <option value="gptaq">gptaq (PTQ)</option>
+              <option value="rtn">rtn (data-free)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-lbl">
+              <span>Max slowdown</span>
+              <span class="plan-chip-row">
+                <button class="xs plan-ms-chip" type="button" data-ms="0">0%</button>
+                <button class="xs plan-ms-chip active-toggle" type="button" data-ms="0.05">5%</button>
+                <button class="xs plan-ms-chip" type="button" data-ms="0.1">10%</button>
+              </span>
+            </label>
+            <input id="planMaxSlowdown" type="number" min="0" max="2" step="0.01" value="0.05">
+          </div>
+          <div>
+            <label class="field-lbl"><span>Target resolution(s)</span></label>
+            <input id="planRes" placeholder="1024 or 1024, 1536" value="1024" spellcheck="false">
+          </div>
+        </div>
+
+        <div class="grid3">
+          <div>
+            <label class="field-lbl"><span>CFG</span></label>
+            <input id="planCfg" type="number" min="0" step="0.5" value="1.0">
+          </div>
+          <div>
+            <label class="field-lbl"><span>Steps</span></label>
+            <input id="planSteps" type="number" min="1" value="8">
+          </div>
+          <div>
+            <label class="field-lbl"><span>Attention</span></label>
+            <select id="planAttn">
+              <option value="default" selected>default</option>
+              <option value="sdpa">sdpa</option>
+              <option value="flash">flash</option>
+              <option value="ck">ck (INT8)</option>
+              <option value="sage">sage</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="ratio-bar">
+          <span class="ratio-lbl">Aspect ratios</span>
+          <div class="ratio-chips" id="planRatioChips"></div>
+          <span class="hint" id="planBucketPreview"></span>
+        </div>
+
+        <details class="drawer plain" id="planAdvDrawer">
+          <summary>Advanced (BPW / VRAM caps, Probe settings, Prompts, Cached Hessian)</summary>
+          <div class="drawer-body stack">
+            <div class="grid4">
+              <div>
+                <label class="field-lbl"><span>Target BPW cap</span></label>
+                <input id="planTargetBpw" type="number" min="2" max="16" step="0.25" placeholder="optional">
+              </div>
+              <div>
+                <label class="field-lbl"><span>Max VRAM (GiB)</span></label>
+                <input id="planMaxVram" type="number" min="0.5" step="0.5" placeholder="optional">
+              </div>
+              <div>
+                <label class="field-lbl"><span>Num prompts</span></label>
+                <input id="planNumPrompts" type="number" min="1" max="16" value="2">
+              </div>
+              <div>
+                <label class="field-lbl"><span>Probe steps</span></label>
+                <input id="planProbeSteps" type="number" min="1" max="16" value="4">
+              </div>
+            </div>
+            <div class="grid3">
+              <div>
+                <label class="field-lbl"><span>Prompt preset</span></label>
+                <select id="planPrompts"></select>
+              </div>
+              <div>
+                <label class="field-lbl"><span>Probe resolution (px)</span></label>
+                <input id="planProbeRes" type="number" min="128" step="64" value="512">
+              </div>
+              <div>
+                <label class="field-lbl"><span>Cached Hessian (optional)</span></label>
+                <select id="planHessian"></select>
+              </div>
+            </div>
+            <div>
+              <label class="field-lbl"><span>Negative prompt (used when CFG &gt; 1)</span></label>
+              <input id="planNegative" placeholder="optional (uses calibration default)" spellcheck="false">
+            </div>
+          </div>
+        </details>
+
+        <div class="preflight ok" id="planPreflight">Ready</div>
+      </div>
+
+      <div id="planRunSection" class="stack hidden">
+        <div class="card telemetry">
+          <div class="tel-top">
+            <div class="flex-row">
+              <span class="pill cyan" id="planPhasePill">starting</span>
+              <span class="proglabel" id="planProgLabel">Preparing Auto-Plan…</span>
+            </div>
+            <div class="tel-stats">
+              <span><strong id="planPct">0%</strong> (<span id="planCount">0/7</span>)</span>
+              <span>elapsed <strong id="planElapsed">0.0s</strong></span>
+              <span class="hidden">eta <strong id="planEta">–</strong></span>
+            </div>
+          </div>
+          <div class="progbar"><div class="progfill" id="planProgFill"></div></div>
+        </div>
+
+        <details class="drawer plain" id="planLogDrawer" open>
+          <summary>Live probe log</summary>
+          <div class="drawer-body">
+            <div class="console plan-console" id="planConsole"></div>
+          </div>
+        </details>
+      </div>
+
+      <div id="planResultSection" class="stack hidden">
+        <div class="card" id="planResBanner"></div>
+        <div class="plan-cards" id="planResCards"></div>
+        <div id="planResShapes"></div>
+      </div>
+    </div>
+
+    <div class="modal-foot plan-foot">
+      <div class="flex-row row-tight">
+        <button class="sm danger hidden" id="planCancelBtn" type="button" disabled>Cancel</button>
+        <button class="sm hidden" id="planBackBtn" type="button">← Adjust Settings</button>
+      </div>
+      <div class="flex-row row-tight">
+        <button class="sm" id="planCloseBtn" type="button">Close</button>
+        <button class="sm primary" id="planRunBtn" type="button">✦ Run Auto-Plan</button>
+      </div>
     </div>
   </div>
 </div>

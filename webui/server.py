@@ -331,6 +331,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._bytes(p.read_bytes(), "image/png", cache="max-age=3600")
         if url.path == "/api/model-compare/weights/result":
             return self._api_weight_compare_result(q)
+        if url.path == "/api/plan/result":
+            return self._api_plan_result(q)
         return self._json({"error": "not found"}, 404)
 
     def _serve_file(self, path: Path) -> None:
@@ -428,6 +430,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_validate()
         if url.path == "/api/run":
             return self._api_run()
+        if url.path == "/api/plan":
+            return self._api_plan()
         if url.path == "/api/compare/preview":
             return self._api_compare_preview()
         if url.path == "/api/compare/detect-loaders":
@@ -835,6 +839,56 @@ class Handler(BaseHTTPRequestHandler):
         dst_norm = bridge.normalize_dst(str(payload.get("dst") or ""))
         meta = {"dst": dst_norm} if dst_norm else {}
         return self._start_job("quantize", argv, meta=meta, cleanup=td)
+
+    def _api_plan(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        b = _bridge_cfg()
+        td, _, prompt_p, _ = self._prepare_temp_overrides(payload)
+        cache_dir = bridge.effective_inspect_cache_dir(b)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            if td is not None:
+                td.cleanup()
+            return self._json({"error": f"cannot create plan cache dir: {exc}"}, 500)
+        result_id = f"plan-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
+        json_out = cache_dir / f"{result_id}.json"
+        argv, verr = bridge.build_plan_argv(
+            b, payload, json_out=json_out, prompt_override_path=prompt_p
+        )
+        if argv is None:
+            if td is not None:
+                td.cleanup()
+            return self._json(verr or {"error": "invalid plan request"}, 400)
+        meta = {
+            "result_id": result_id,
+            "model": str(payload.get("model") or ""),
+            "profile": str(payload.get("profile") or "both"),
+            "algorithm": str(payload.get("algorithm") or "ldlq"),
+        }
+        return self._start_job(
+            "plan", argv, meta=meta, extra={"result_id": result_id}, cleanup=td
+        )
+
+    def _api_plan_result(self, q: dict) -> None:
+        """Return the parsed `main.py plan --json` output (including YAML strings)."""
+        b = _bridge_cfg()
+        result_id = str(q.get("id", [""])[0] or "").strip()
+        if not result_id or not result_id.startswith("plan-") or not all(
+            c.isalnum() or c in "-_" for c in result_id
+        ):
+            return self._json({"error": "invalid plan result id"}, 400)
+        cache_dir = bridge.effective_inspect_cache_dir(b)
+        path = bridge.resolve_under(cache_dir, f"{result_id}.json")
+        if path is None or not path.is_file():
+            return self._json({"error": "plan result not found"}, 404)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return self._json({"error": f"could not read plan result: {exc}"}, 500)
+        return self._json(data)
 
     def _api_compare_preview(self) -> None:
         payload, err = self._read_json_body()

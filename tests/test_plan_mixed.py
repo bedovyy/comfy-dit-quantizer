@@ -1,0 +1,189 @@
+"""Unit tests for `tools/plan_mixed.py` (dual-profile mixed-precision auto-planner)."""
+from __future__ import annotations
+
+import pytest
+
+from ditquant.config import parse as parse_config
+from ditquant.policy import Plan
+from tools.plan_mixed import (
+    _compact_match_list,
+    _select_probe_indices,
+    allocate_profile,
+    build_yaml_config,
+    select_fastest_4bit_format,
+)
+
+
+def _mk_row(
+    layer: str,
+    *,
+    numel: int = 1024 * 1024,
+    ms: dict[str, float | None],
+    score: dict[str, float | None],
+    bits: dict[str, float | None] | None = None,
+) -> dict:
+    default_bits = {
+        "bf16": 16.0,
+        "int8_tensorwise": 8.05,
+        "convrot_w4a4": 4.05,
+        "nvfp4": 4.5,
+    }
+    if bits is not None:
+        default_bits.update(bits)
+    return {
+        "layer": layer,
+        "N": 1024,
+        "K": 1024,
+        "numel": numel,
+        "ms": ms,
+        "score": score,
+        "bits": {k: default_bits.get(k) for k in ms},
+    }
+
+
+def test_select_fastest_4bit_blackwell_rdna4_and_fallback() -> None:
+    # Blackwell: nvfp4 native fast_matmul beats int8 and w4a4
+    rows_5090 = [
+        _mk_row("layers.0.proj.ffn_up", ms={"bf16": 1.0, "int8_tensorwise": 0.6, "nvfp4": 0.4, "convrot_w4a4": 0.7}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "nvfp4": 5.0, "convrot_w4a4": 8.0}),
+        _mk_row("layers.0.proj.ffn_dn", ms={"bf16": 1.0, "int8_tensorwise": 0.6, "nvfp4": 0.45, "convrot_w4a4": 0.75}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "nvfp4": 5.0, "convrot_w4a4": 8.0}),
+    ]
+    fmt, note = select_fastest_4bit_format(rows_5090, nvfp4_fast_matmul=True)
+    assert fmt == "nvfp4"
+    assert "nvfp4" in note
+
+    # RDNA4: nvfp4_fast_matmul=False -> must NEVER pick nvfp4; picks convrot_w4a4 on wide-N win
+    rows_r9700 = [
+        _mk_row("layers.0.mlp.layer1", ms={"bf16": 1.5, "int8_tensorwise": 0.97, "convrot_w4a4": 0.87, "nvfp4": 0.1}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "convrot_w4a4": 10.0, "nvfp4": 5.0}),
+        _mk_row("layers.0.mlp.layer2", ms={"bf16": 1.5, "int8_tensorwise": 0.97, "convrot_w4a4": 1.09, "nvfp4": 0.1}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "convrot_w4a4": 10.0, "nvfp4": 5.0}),
+    ]
+    fmt, note = select_fastest_4bit_format(rows_r9700, nvfp4_fast_matmul=False)
+    assert fmt == "convrot_w4a4"
+    assert "convrot_w4a4" in note
+
+    # Fallback: neither 4-bit beats int8 on any shape
+    rows_no4 = [
+        _mk_row("layers.0.mlp.layer1", ms={"bf16": 1.0, "int8_tensorwise": 0.6, "convrot_w4a4": 0.7}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "convrot_w4a4": 10.0}),
+    ]
+    fmt, note = select_fastest_4bit_format(rows_no4, nvfp4_fast_matmul=False)
+    assert fmt is None
+    assert "falling back" in note
+
+
+def test_allocate_quality_free_speed_and_budget() -> None:
+    rows = [
+        # cross_kv: BF16 is strictly faster than INT8 -> always promoted even at max_slowdown=0.0
+        _mk_row("net.blocks.0.cross_attn.k_proj", ms={"bf16": 0.03, "int8_tensorwise": 0.10}, score={"bf16": 0.0, "int8_tensorwise": 2.0}),
+        # High sensitivity / low latency delta -> should be promoted first within budget
+        _mk_row("net.blocks.0.self_attn.q_proj", ms={"bf16": 1.10, "int8_tensorwise": 1.00}, score={"bf16": 0.0, "int8_tensorwise": 100.0}),
+        # Low sensitivity / high latency delta -> stays int8
+        _mk_row("net.blocks.0.mlp.layer1", ms={"bf16": 4.00, "int8_tensorwise": 2.00}, score={"bf16": 0.0, "int8_tensorwise": 10.0}),
+    ]
+    # Free-speed baseline = 0.03 + 1.00 + 2.00 = 3.03 ms
+    alloc0, sum0 = allocate_profile(rows, profile="quality", max_slowdown=0.0)
+    assert alloc0["net.blocks.0.cross_attn.k_proj"] == "bf16"
+    assert alloc0["net.blocks.0.self_attn.q_proj"] == "int8_tensorwise"
+    assert alloc0["net.blocks.0.mlp.layer1"] == "int8_tensorwise"
+    assert sum0["pred_gemm_ms"]["planned"] == pytest.approx(3.03, abs=1e-2)
+
+    # 5% slowdown budget = 3.03 * 1.05 = 3.1815 ms -> +0.10 ms for q_proj fits!
+    alloc5, sum5 = allocate_profile(rows, profile="quality", max_slowdown=0.05)
+    assert alloc5["net.blocks.0.cross_attn.k_proj"] == "bf16"
+    assert alloc5["net.blocks.0.self_attn.q_proj"] == "bf16"
+    assert alloc5["net.blocks.0.mlp.layer1"] == "int8_tensorwise"
+    assert sum5["pred_gemm_ms"]["planned"] == pytest.approx(3.13, abs=1e-2)
+    assert sum5["pred_gemm_ms"]["slowdown_vs_peak_pct"] <= 5.0
+
+
+def test_allocate_speed_non_monotonic_rdna4_and_bpw_cap() -> None:
+    rows = [
+        # Wide-N MLP up: w4a4 fastest (0.87 < 0.97 < 1.50)
+        _mk_row("net.blocks.0.mlp.layer1", numel=1000, ms={"bf16": 1.50, "int8_tensorwise": 0.97, "convrot_w4a4": 0.87}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "convrot_w4a4": 50.0}),
+        _mk_row("net.blocks.1.mlp.layer1", numel=1000, ms={"bf16": 1.50, "int8_tensorwise": 0.97, "convrot_w4a4": 0.87}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "convrot_w4a4": 5.0}),
+        # Large-K MLP down: int8 fastest (0.97 < 1.09 < 1.50)
+        _mk_row("net.blocks.0.mlp.layer2", numel=1000, ms={"bf16": 1.50, "int8_tensorwise": 0.97, "convrot_w4a4": 1.09}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "convrot_w4a4": 20.0}),
+        # Non-monotonic cross_kv: bf16 < w4a4 < int8 -> free-speed picks bf16 directly!
+        _mk_row("net.blocks.0.cross_attn.k_proj", numel=1000, ms={"bf16": 0.08, "int8_tensorwise": 0.25, "convrot_w4a4": 0.20}, score={"bf16": 0.0, "int8_tensorwise": 2.0, "convrot_w4a4": 10.0}),
+    ]
+    alloc, summary = allocate_profile(rows, profile="speed", max_slowdown=0.05, nvfp4_fast_matmul=False)
+    assert summary["low4_format"] == "convrot_w4a4"
+    assert alloc["net.blocks.0.cross_attn.k_proj"] == "bf16"
+    assert alloc["net.blocks.0.mlp.layer2"] == "int8_tensorwise"
+    # Peak = 0.87 + 0.87 + 0.97 + 0.08 = 2.79 ms -> 5% budget = +0.1395 ms -> blocks.0.mlp.layer1 (+0.10ms) upgrades w4a4->int8!
+    assert alloc["net.blocks.0.mlp.layer1"] == "int8_tensorwise"
+    assert alloc["net.blocks.1.mlp.layer1"] == "convrot_w4a4"
+    assert summary["pred_gemm_ms"]["peak_free_speed"] < summary["pred_gemm_ms"]["convrot_w4a4"]
+    assert summary["pred_gemm_ms"]["peak_free_speed"] < summary["pred_gemm_ms"]["int8_tensorwise"]
+
+    # Tight target_bpw cap prevents the sensitivity promotion
+    alloc_cap, _ = allocate_profile(rows, profile="speed", max_slowdown=0.20, nvfp4_fast_matmul=False, target_bpw=8.1)
+    assert alloc_cap["net.blocks.0.mlp.layer1"] == "convrot_w4a4"
+
+
+def test_compact_match_list_and_prefix_collision_safety() -> None:
+    all_layers = {
+        "layers.0.proj",
+        "layers.0.proj_out",
+        "layers.1.proj",
+        "layers.1.proj_out",
+        "layers.2.proj",
+        "layers.2.proj_out",
+    }
+    # Selecting only layers.0.proj (a substring of layers.0.proj_out!) must use anchored regex
+    pats = _compact_match_list({"layers.0.proj"}, all_layers)
+    assert pats == [r"/layers\.0\.proj$/"]
+
+    # Full block collapse when both layers in block 0 are selected
+    pats_blk = _compact_match_list({"layers.0.proj", "layers.0.proj_out"}, all_layers)
+    assert pats_blk == ["layers.0."]
+
+
+@pytest.mark.parametrize("algorithm", ["ldlq", "rtn"])
+@pytest.mark.parametrize("profile", ["quality", "speed"])
+def test_build_yaml_config_validates_and_resolves_exact_allocation(algorithm: str, profile: str) -> None:
+    rows = []
+    for b in range(4):
+        rows.append(_mk_row(f"layers.{b}.proj.qkv", ms={"bf16": 2.0, "int8_tensorwise": 1.0, "nvfp4": 0.6, "convrot_w4a4": 1.1}, score={"bf16": 0.0, "int8_tensorwise": 2.0, "nvfp4": 20.0 if b == 0 else 4.0, "convrot_w4a4": 30.0}))
+        rows.append(_mk_row(f"layers.{b}.proj.ffn_down", ms={"bf16": 2.0, "int8_tensorwise": 0.9, "nvfp4": 0.95, "convrot_w4a4": 1.1}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "nvfp4": 10.0, "convrot_w4a4": 20.0}))
+        rows.append(_mk_row(f"layers.{b}.proj.tiny", ms={"bf16": 0.05, "int8_tensorwise": 0.15, "nvfp4": 0.20, "convrot_w4a4": 0.20}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "nvfp4": 5.0, "convrot_w4a4": 8.0}))
+
+    alloc, summary = allocate_profile(rows, profile=profile, max_slowdown=0.10, nvfp4_fast_matmul=True)
+    raw, text = build_yaml_config(
+        alloc,
+        summary,
+        algorithm=algorithm,
+        avoid_layers={"extra_head.proj.tiny"},
+        clip_path="clip.safetensors",
+        clip_type="moss_image",
+        vae_path="vae.safetensors",
+        resolutions=[1024, 1536],
+        aspect_ratios=["1:1", "2:3"],
+        cfg_scale=1.0,
+        steps=16,
+        gpu_name="Test GPU",
+        model_name="test.safetensors",
+    )
+    cfg = parse_config(raw)
+    plan = Plan(cfg)
+    for ln, want in alloc.items():
+        qt, _ctx, _named = plan.resolve(ln)
+        assert ("bf16" if qt is None else qt.name) == want
+    if algorithm == "rtn":
+        assert "calibration" not in raw
+        assert "algorithm" not in raw
+    else:
+        assert raw["algorithm"] == "ldlq"
+        assert raw["calibration"]["resolution"] == [1024, 1536]
+        assert raw["calibration"]["aspect_ratios"] == ["1:1", "2:3"]
+        assert raw["calibration"]["cfg"] == 1.0
+        assert raw["calibration"]["steps"] == 16
+        if profile == "speed":
+            assert raw["calibration"]["ptq"]["actorder"] == "group"
+    assert "# Auto-planned by `main.py plan" in text
+
+
+def test_select_probe_indices() -> None:
+    assert _select_probe_indices(0, 4) == []
+    assert _select_probe_indices(3, 4) == [0, 1, 2]
+    assert _select_probe_indices(8, 4) == [0, 2, 5, 7]
+    assert _select_probe_indices(16, 4) == [0, 5, 10, 15]
+    assert _select_probe_indices(16, 1) == [8]

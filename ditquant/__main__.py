@@ -25,6 +25,7 @@ _COMMANDS: dict[str, tuple[str, str, bool, bool, str]] = {
     "fetch-captions": ("tools.fetch_captions", "main", True, False, "Fetch Danbooru tag calibration/eval prompt sets"),
     "check-load": ("tools.check_comfy_load", "main", True, True, "Verify ComfyUI can load a quantized checkpoint"),
     "time-inference": ("tools.time_inference", "main", True, True, "Benchmark end-to-end denoising throughput"),
+    "plan": ("tools.plan_mixed", "main", True, True, "Auto-plan mixed-precision YAML from Fisher sensitivity & GPU latency"),
     "profile": ("tools.profile_quantize", "main", True, True, "Profile quantization kernels on synthetic layers"),
 }
 

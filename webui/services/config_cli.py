@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -22,6 +23,7 @@ from .env import (
     get_schema,
     resolve_config,
     resolve_model_path,
+    resolve_prompt_file,
     resolve_sample_spec,
     resolve_under,
     slug,
@@ -764,6 +766,175 @@ def build_weight_compare_argv(
         argv += ["--bundle", str(bundle)]
     argv += ["--ckpts", *[str(c) for c in ckpts], "--json", str(json_out)]
     return argv
+
+
+_PLAN_PROFILES = ("quality", "speed", "both")
+_PLAN_ALGORITHMS = ("ldlq", "gptq", "gptaq", "rtn")
+_PLAN_ATTENTIONS = ("default", "sdpa", "flash", "ck", "sage")
+
+
+def build_plan_argv(
+    cfg: BridgeConfig,
+    payload: dict[str, Any],
+    *,
+    json_out: Path,
+    prompt_override_path: Path | None = None,
+) -> tuple[list[str] | None, dict[str, Any] | None]:
+    """Validate WebUI `/api/plan` payload and build `main.py plan` CLI argv."""
+    if cfg.comfyui is None or not cfg.comfyui.is_dir():
+        return None, {"error": "ComfyUI path is not configured (required for Auto-Plan)"}
+
+    model_raw = str(payload.get("model") or "").strip()
+    if not model_raw:
+        return None, {"error": "select a source model checkpoint"}
+    model_path = resolve_model_path(cfg, model_raw)
+    if model_path is None or not model_path.is_file():
+        return None, {"error": f"model checkpoint not found: {model_raw}"}
+    if model_path.suffix.lower() != ".safetensors":
+        return None, {"error": f"Auto-Plan requires a .safetensors diffusion checkpoint: {model_path.name}"}
+    from ditquant.safetensors_meta import read_safetensors_header_safe
+
+    hdr = read_safetensors_header_safe(model_path)
+    meta_hdr = hdr.get("__metadata__") if isinstance(hdr, dict) else None
+    if (isinstance(meta_hdr, dict) and "_quantization_metadata" in meta_hdr) or any(
+        isinstance(k, str) and k.endswith(".comfy_quant") for k in (hdr or {})
+    ):
+        return None, {
+            "error": (
+                f"{model_path.name} is already quantized — select an unquantized "
+                "BF16/FP16/FP32 source checkpoint for Auto-Plan"
+            )
+        }
+
+    clip_raw = str(payload.get("clip") or "").strip()
+    if not clip_raw:
+        return None, {"error": "select a CLIP / text encoder for Auto-Plan probing"}
+
+    profile = str(payload.get("profile") or "both").strip().lower()
+    if profile not in _PLAN_PROFILES:
+        return None, {"error": f"invalid profile {profile!r} (expected quality|speed|both)"}
+
+    algorithm = str(payload.get("algorithm") or "ldlq").strip().lower()
+    if algorithm not in _PLAN_ALGORITHMS:
+        return None, {"error": f"invalid algorithm {algorithm!r}"}
+
+    attention = str(payload.get("attention") or "default").strip().lower()
+    if attention not in _PLAN_ATTENTIONS:
+        return None, {"error": f"invalid attention backend {attention!r}"}
+
+    try:
+        max_slowdown = float(payload.get("max_slowdown", 0.05))
+    except (TypeError, ValueError):
+        return None, {"error": "max_slowdown must be a number >= 0"}
+    if not math.isfinite(max_slowdown) or max_slowdown < 0.0:
+        return None, {"error": "max_slowdown must be >= 0"}
+
+    try:
+        cfg_scale = float(payload.get("cfg", 1.0))
+        steps = int(payload.get("steps", 8))
+        num_prompts = int(payload.get("num_prompts", 2))
+        probe_res = int(payload.get("probe_resolution", 512))
+        probe_steps = int(payload.get("probe_steps", 4))
+    except (TypeError, ValueError):
+        return None, {"error": "invalid numeric workload setting (cfg/steps/prompts/probe)"}
+    if cfg_scale < 0.0 or steps < 1 or num_prompts < 1 or probe_res < 64 or probe_steps < 1:
+        return None, {"error": "workload numbers out of valid range"}
+
+    res_raw = payload.get("resolution", "1024")
+    if isinstance(res_raw, (list, tuple)):
+        res_str = ",".join(str(x).strip() for x in res_raw if str(x).strip()) or "1024"
+    else:
+        res_str = str(res_raw or "1024").strip() or "1024"
+    ratios_raw = payload.get("aspect_ratios", "1:1")
+    if isinstance(ratios_raw, (list, tuple)):
+        ratios_str = ",".join(str(x).strip() for x in ratios_raw if str(x).strip()) or "1:1"
+    else:
+        ratios_str = str(ratios_raw or "1:1").strip() or "1:1"
+
+    argv = [
+        sys.executable,
+        str(cfg.repo_root / "main.py"),
+        "plan",
+        str(model_path),
+        "--comfyui",
+        str(cfg.comfyui),
+        "--clip",
+        clip_raw,
+        "--profile",
+        profile,
+        "--algorithm",
+        algorithm,
+        "--max-slowdown",
+        str(max_slowdown),
+        "--resolution",
+        res_str,
+        "--aspect-ratios",
+        ratios_str,
+        "--cfg",
+        str(cfg_scale),
+        "--steps",
+        str(steps),
+        "--num-prompts",
+        str(num_prompts),
+        "--probe-resolution",
+        str(probe_res),
+        "--probe-steps",
+        str(probe_steps),
+        "--attention",
+        attention,
+        "--json",
+        str(json_out),
+    ]
+
+    clip_type = str(payload.get("clip_type") or "").strip()
+    if clip_type:
+        argv += ["--clip-type", clip_type]
+    vae_raw = str(payload.get("vae") or "").strip()
+    if vae_raw:
+        argv += ["--vae", vae_raw]
+    sampler = str(payload.get("sampler") or "").strip()
+    if sampler:
+        argv += ["--sampler", sampler]
+    scheduler = str(payload.get("scheduler") or "").strip()
+    if scheduler:
+        argv += ["--scheduler", scheduler]
+    if payload.get("negative") is not None and str(payload.get("negative")) != "":
+        argv += ["--negative", str(payload.get("negative"))]
+    if payload.get("seed") is not None and str(payload.get("seed")).strip() != "":
+        try:
+            argv += ["--seed", str(int(payload["seed"]))]
+        except (TypeError, ValueError):
+            return None, {"error": "seed must be an integer"}
+
+    for opt_key, flag in (("target_bpw", "--target-bpw"), ("max_vram_gb", "--max-vram-gb")):
+        raw_v = payload.get(opt_key)
+        if raw_v is not None and str(raw_v).strip() != "":
+            try:
+                fv = float(raw_v)
+            except (TypeError, ValueError):
+                return None, {"error": f"{opt_key} must be a positive number"}
+            if not math.isfinite(fv) or fv <= 0.0:
+                return None, {"error": f"{opt_key} must be > 0"}
+            argv += [flag, str(fv)]
+
+    if prompt_override_path is not None:
+        argv += ["--prompts", str(prompt_override_path)]
+    else:
+        prompts_raw = str(payload.get("prompts") or "").strip()
+        if prompts_raw:
+            pp = resolve_prompt_file(cfg, prompts_raw)
+            if pp is None or not pp.is_file():
+                return None, {"error": f"prompt preset not found: {prompts_raw}"}
+            argv += ["--prompts", str(pp)]
+
+    hess_raw = str(payload.get("hessian") or "").strip()
+    if hess_raw:
+        hp = resolve_under(effective_hessians_dir(cfg), hess_raw)
+        if hp is None or not hp.is_file():
+            return None, {"error": f"hessian bundle not found: {hess_raw}"}
+        argv += ["--hessian", str(hp)]
+
+    return argv, None
 
 
 # ---------------------------------------------------------------------------

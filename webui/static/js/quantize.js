@@ -4,8 +4,9 @@
  */
 import { api } from "../api.js";
 import {
-  $, appendLog, esc, fillGroupedAssetSelect, fillNamedFileSelect, fix, hooks, isNil,
-  isUserAsset, renderPreflight, renderTimeEstBox, state, stripUserPrefix,
+  $, appendLog, computeClientBuckets, esc, fillGroupedAssetSelect, fillNamedFileSelect,
+  fix, hooks, isNil, isUserAsset, normalizeRatiosClient, parseResolutionInput,
+  renderPreflight, renderRatioChipsControl, renderTimeEstBox, state, stripUserPrefix,
 } from "./state.js";
 import {
   confirmOverwrite, confirmUnsavedAction, openHessianModal, showErrorModal,
@@ -172,7 +173,11 @@ let loadConfigSeq = 0;
 let inspectTimer = null;
 let dumpTimer = null;
 
-export async function openConfigInQuantize(yamlText, modelName = "") {
+export async function openConfigInQuantize(
+  yamlText,
+  modelName = "",
+  { draftLabel = "from metadata", selectModelPath = "" } = {}
+) {
   if (!yamlText || !String(yamlText).trim()) return;
   if (state.cfgDirty && !window.confirm("Replace current unsaved config in Quantize Editor?")) return;
   ++loadConfigSeq;
@@ -189,13 +194,17 @@ export async function openConfigInQuantize(yamlText, modelName = "") {
   for (let n = 2; existing.has(draftName); n++) {
     draftName = `user/${rawStem}-${n}.yaml`;
   }
+  if (selectModelPath && state.models.some((m) => m.path === selectModelPath)) {
+    state.qSelectedModel = selectModelPath;
+    renderQuantizeModelList();
+  }
   hooks.showView("quantize");
   hooks.showQuantizeRightTab("editor");
   renderConfigSelect({ selectName: draftName });
   const text = String(yamlText).endsWith("\n") ? String(yamlText) : String(yamlText) + "\n";
   $("configText").value = text;
   state.cfgDirty = true;
-  $("cfgDirtyHint").textContent = "• unsaved (from metadata)";
+  $("cfgDirtyHint").textContent = `• unsaved (${draftLabel})`;
   await inspectConfigText(draftName, text, { syncGui: true });
   renderPromptPresetSelect();
   await loadPromptPreset(resolveSelectedPromptName());
@@ -237,75 +246,6 @@ function scheduleInspect() {
   );
 }
 
-const DEFAULT_RATIO_PRESETS = ["1:1", "2:3", "3:2", "4:3", "3:4", "16:9", "9:16"];
-
-function parseResolutionInput(raw) {
-  if (Array.isArray(raw)) {
-    const out = [];
-    for (const x of raw) {
-      const n = Number(x);
-      if (!Number.isInteger(n) || n < 16) return null;
-      if (!out.includes(n)) out.push(n);
-    }
-    return out.length ? out : null;
-  }
-  const s = String(raw ?? "").trim();
-  if (!s) return [1024];
-  const parts = s.split(",").map((p) => p.trim()).filter(Boolean);
-  if (!parts.length) return [1024];
-  const out = [];
-  for (const p of parts) {
-    if (!/^\d+$/.test(p)) return null;
-    const n = Number.parseInt(p, 10);
-    if (n < 16) return null;
-    if (!out.includes(n)) out.push(n);
-  }
-  return out;
-}
-
-function normalizeRatiosClient(raw) {
-  const arr = Array.isArray(raw) ? raw : (typeof raw === "string" ? raw.split(",") : []);
-  const out = [];
-  for (const item of arr) {
-    const t = String(item || "").trim();
-    const m = /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/.exec(t);
-    if (!m) continue;
-    const a = Number(m[1]);
-    const b = Number(m[2]);
-    if (!(a > 0 && b > 0)) continue;
-    const canon = a === b ? "1:1" : `${Number.isInteger(a) ? a : a}:${Number.isInteger(b) ? b : b}`;
-    if (!out.includes(canon)) out.push(canon);
-  }
-  return out.length ? out : ["1:1"];
-}
-
-function computeClientBuckets(resList, ratios) {
-  const buckets = [];
-  const seen = new Set();
-  for (const r of resList) {
-    const step = r >= 128 ? 64 : 16;
-    for (const ratio of ratios) {
-      const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(ratio);
-      if (!m) continue;
-      const a = Number(m[1]);
-      const b = Number(m[2]);
-      let w = r;
-      let h = r;
-      if (a !== b) {
-        const sc = Math.sqrt(a / b);
-        w = Math.max(step, Math.round((r * sc) / step) * step);
-        h = Math.max(step, Math.round((r / sc) / step) * step);
-      }
-      const key = `${w}x${h}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        buckets.push([w, h]);
-      }
-    }
-  }
-  return buckets.length ? buckets : [[1024, 1024]];
-}
-
 function formatResSummary(resVal, ratiosVal) {
   const resList = parseResolutionInput(resVal) || [1024];
   const ratios = normalizeRatiosClient(ratiosVal);
@@ -315,36 +255,11 @@ function formatResSummary(resVal, ratiosVal) {
 }
 
 function renderRatioChipsAndPreview(s) {
-  const box = $("cfgRatioChips");
-  const prev = $("cfgBucketPreview");
-  if (!box) return;
-  const presets = (state.schema && state.schema.aspect_ratio_presets) || DEFAULT_RATIO_PRESETS;
-  const active = normalizeRatiosClient(s.effCal && s.effCal.aspect_ratios);
-  const allRatios = [...presets];
-  for (const r of active) {
-    if (!allRatios.includes(r)) allRatios.push(r);
-  }
-  box.innerHTML = allRatios.map((r) => {
-    const on = active.includes(r);
-    return `<button type="button" class="ratio-chip${on ? " active" : ""}" data-ratio="${esc(r)}">${esc(r)}</button>`;
-  }).join("");
-  box.querySelectorAll(".ratio-chip").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const r = btn.dataset.ratio;
-      const cur = normalizeRatiosClient(effectiveQuantizeState().effCal.aspect_ratios);
-      let next;
-      if (cur.includes(r)) {
-        if (cur.length <= 1) return; // keep at least one ratio active
-        next = cur.filter((x) => x !== r);
-      } else {
-        next = [...cur, r];
-      }
-      // Order standard presets first for clean YAML
-      next.sort((a, b) => {
-        const ia = allRatios.indexOf(a);
-        const ib = allRatios.indexOf(b);
-        return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
-      });
+  renderRatioChipsControl($("cfgRatioChips"), $("cfgBucketPreview"), {
+    ratios: s.effCal && s.effCal.aspect_ratios,
+    resolution: s.effCal && s.effCal.resolution,
+    promptCount: s.effPromptCount || 0,
+    onChange: (next) => {
       if (!state.cfgObj) return;
       if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") state.cfgObj.calibration = {};
       if (next.length === 1 && next[0] === "1:1") delete state.cfgObj.calibration.aspect_ratios;
@@ -353,37 +268,8 @@ function renderRatioChipsAndPreview(s) {
       commitCfgGuiChange({ rerenderGui: false });
       updatePromptCountDisplays();
       renderRatioChipsAndPreview(effectiveQuantizeState());
-    });
+    },
   });
-
-  if (prev) {
-    const resList = parseResolutionInput(s.effCal && s.effCal.resolution);
-    if (!resList) {
-      prev.textContent = "invalid resolution (enter int >= 16, e.g. 1024 or 1024, 1536)";
-      return;
-    }
-    const buckets = computeClientBuckets(resList, active);
-    if (buckets.length === 1 && buckets[0][0] === buckets[0][1]) {
-      prev.textContent = "";
-      return;
-    }
-    const nP = s.effPromptCount || 0;
-    if (nP > 0) {
-      const counts = new Map(buckets.map(([w, h]) => [`${w}x${h}`, 0]));
-      const b = buckets.length;
-      for (let i = 0; i < nP; i++) {
-        const [w, h] = buckets[(i + Math.floor(i / b)) % b];
-        const k = `${w}x${h}`;
-        counts.set(k, (counts.get(k) || 0) + 1);
-      }
-      const parts = buckets
-        .map(([w, h]) => `${w}×${h} (${counts.get(`${w}x${h}`) || 0})`)
-        .filter((x) => !x.endsWith("(0)"));
-      prev.textContent = `${buckets.length} buckets (${nP}p): ${parts.join(", ")}`;
-    } else {
-      prev.textContent = `${buckets.length} buckets: ${buckets.map(([w, h]) => `${w}×${h}`).join(", ")}`;
-    }
-  }
 }
 
 function updatePromptCountDisplays() {
@@ -1659,6 +1545,19 @@ export function updateQuantizeUI() {
   else $("dstAutoHint").textContent = "custom path";
 
   const selectedSrcs = state.qSelectedModel ? [state.qSelectedModel] : [];
+  const planBtn = $("openAutoPlanBtn");
+  if (planBtn) {
+    const hasComfy = Boolean(state.env && state.env.comfyui);
+    const planRunning = Boolean(state.running && state.runningKind === "plan");
+    const otherRunning = Boolean(state.running && state.runningKind !== "plan");
+    planBtn.disabled = !hasComfy || otherRunning;
+    planBtn.textContent = planRunning ? "✦ Auto-Plan (running…)" : "✦ Auto-Plan…";
+    planBtn.title = !hasComfy
+      ? "Requires --comfyui / COMFYUI_PATH (probes real forward/backward + GPU latency)"
+      : planRunning
+        ? "Reopen running Auto-Plan progress"
+        : "Auto-plan mixed-precision Quality & Speed YAML configs for this GPU";
+  }
   updateConfigActionButtons();
   updatePromptActionButtons();
   runQuantizePreflight(s, selectedSrcs);

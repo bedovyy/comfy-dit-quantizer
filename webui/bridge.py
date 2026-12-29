@@ -15,6 +15,7 @@ from .services.config_cli import (  # noqa: F401
     _parse_yaml_or_json,
     build_compare_argv,
     build_flag_args,
+    build_plan_argv,
     build_quantize_argv,
     build_validate_argv,
     build_weight_compare_argv,
