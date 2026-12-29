@@ -645,6 +645,20 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
         clean_sel = [str(s).strip() for s in selected_samples if str(s).strip()]
         if clean_sel:
             argv += ["--samples", ",".join(clean_sel)]
+    raw_res = payload.get("resolution")
+    if isinstance(raw_res, (list, tuple)):
+        res_str = ",".join(str(x).strip() for x in raw_res if str(x).strip())
+    else:
+        res_str = str(raw_res).strip() if _is_set(raw_res) else ""
+    raw_ar = payload.get("aspect_ratios")
+    if isinstance(raw_ar, (list, tuple)):
+        ar_items = [str(x).strip() for x in raw_ar if str(x).strip()]
+    elif _is_set(raw_ar):
+        ar_items = [x.strip() for x in str(raw_ar).split(",") if x.strip()]
+    else:
+        ar_items = []
+    ar_str = ",".join(ar_items)
+    has_buckets = bool(res_str or ar_str)
     for key, opt in (
         ("clip", "--clip"),
         ("clip_type", "--clip-type"),
@@ -661,11 +675,17 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
     ):
         if isinstance(selected_samples, list) and selected_samples and key in ("max_samples", "sample_order"):
             continue
+        if has_buckets and key in ("width", "height"):
+            continue
         val = payload.get(key)
         if _is_set(val):
             if key == "sample_order" and str(val) in ("sequential", "custom"):
                 continue
             argv += [opt, str(val)]
+    if res_str:
+        argv += ["--resolution", res_str]
+    if ar_str and not (res_str and ar_items == ["1:1"]):
+        argv += ["--aspect-ratios", ar_str]
     attn = str(payload.get("attention") or "").strip().lower()
     if attn in ("sdpa", "flash", "ck", "sage"):
         argv += ["--attention", attn]

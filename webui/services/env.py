@@ -516,6 +516,7 @@ def discover_comfyui_clip_info(comfyui: Path | None) -> tuple[list[str], str]:
     # Also include `sdxl` if DualCLIPLoader supports it
     if "sdxl" not in types:
         types.append("sdxl")
+    types = sorted(set(types))
     recipes = _MODEL_CLIP_VAE_GUIDE
     if comfy_desc:
         recipes = f"{_MODEL_CLIP_VAE_GUIDE}\n\nComfyUI CLIPLoader:\n{comfy_desc}"
@@ -564,14 +565,30 @@ def read_model_hints(cfg: BridgeConfig, model_values: list[str]) -> dict[str, An
                 sampling["cfg"] = float(cal["cfg"])
             except (TypeError, ValueError):
                 pass
+        res_list: list[int] = []
         if cal.get("resolution") is not None:
             try:
                 raw_r = cal["resolution"]
-                res = int(raw_r[0]) if isinstance(raw_r, list) and raw_r else int(raw_r)
-                sampling["width"] = res
-                sampling["height"] = res
+                res_list = [int(x) for x in raw_r] if isinstance(raw_r, list) else [int(raw_r)]
+                res_list = [x for x in res_list if x >= 16]
+                if res_list:
+                    sampling["width"] = res_list[0]
+                    sampling["height"] = res_list[0]
             except (TypeError, ValueError):
-                pass
+                res_list = []
+        ar_list: list[str] = []
+        if cal.get("aspect_ratios") is not None:
+            raw_ar = cal["aspect_ratios"]
+            if isinstance(raw_ar, list):
+                ar_list = [str(x).strip() for x in raw_ar if str(x).strip()]
+            elif isinstance(raw_ar, str):
+                ar_list = [x.strip() for x in raw_ar.split(",") if x.strip()]
+        has_non_square = any(r != "1:1" for r in ar_list)
+        if len(res_list) > 1 or has_non_square:
+            if res_list:
+                sampling["resolution"] = res_list
+            if ar_list:
+                sampling["aspect_ratios"] = ar_list
         if cal.get("sampler"):
             sampling["sampler"] = str(cal["sampler"])
         if cal.get("scheduler"):

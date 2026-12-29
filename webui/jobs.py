@@ -164,23 +164,71 @@ class JobManager:
                 except queue.Empty:
                     pass
 
+    def _emit_log_locked(self, job: JobRecord, line: str, *, replace: bool = False) -> None:
+        seq = job.next_seq
+        job.next_seq += 1
+        data = json.dumps(line)
+        if replace:
+            for idx in range(len(job.events) - 1, -1, -1):
+                if job.events[idx][1] == "log":
+                    job.events[idx] = (seq, "log", data)
+                    break
+            else:
+                job.events.append((seq, "log", data))
+            live_item = (seq, "log_replace", data)
+        else:
+            live_item = (seq, "log", data)
+            job.events.append(live_item)
+        for q in list(job.subscribers):
+            try:
+                q.put_nowait(live_item)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(live_item)
+                except queue.Empty:
+                    pass
+
     def _pump(self, job: JobRecord) -> None:
         exit_code = -1
         try:
-            for raw in job.proc.stdout or []:
+            stream = job.proc.stdout
+            if stream is not None and hasattr(stream, "reconfigure"):
+                try:
+                    stream.reconfigure(newline="")
+                except Exception:
+                    pass
+            pending_cr = False
+            for raw in stream or []:
+                ends_cr = raw.endswith("\r") and not raw.endswith("\r\n")
                 line = raw.rstrip("\r\n")
                 if line.startswith("PROGRESS "):
                     try:
                         obj = json.loads(line[len("PROGRESS "):])
                         norm = bridge.normalize_progress(obj)
+                        pending_cr = False
                         with self._lock:
                             job.progress = norm
                             self._emit_locked(job, "progress", json.dumps(norm))
                         continue
                     except json.JSONDecodeError:
                         pass
+                if ends_cr:
+                    if not line:
+                        continue
+                    with self._lock:
+                        self._emit_log_locked(job, line, replace=pending_cr)
+                    pending_cr = True
+                    continue
+                if pending_cr:
+                    pending_cr = False
+                    if not line:
+                        continue
+                    with self._lock:
+                        self._emit_log_locked(job, line, replace=True)
+                    continue
                 with self._lock:
-                    self._emit_locked(job, "log", json.dumps(line))
+                    self._emit_log_locked(job, line, replace=False)
             exit_code = job.proc.wait()
         except Exception as exc:
             with self._lock:

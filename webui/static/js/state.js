@@ -37,6 +37,8 @@ export const state = {
   cmpDetectedLoaders: null,
   cmpRightTab: "editor",
   cmpSpecMode: "gui",  // "gui" | "raw"
+  cmpSizeMode: "fixed", // "fixed" | "buckets"
+  cmpAspectRatios: ["1:1"],
   inspector: {
     ref: "",
     candidates: [],   // array of model paths (1..N)
@@ -372,7 +374,7 @@ export function bindConsoleScroll(el, key) {
   });
 }
 
-export function appendLog(kind, text, cls = "") {
+export function appendLog(kind, text, cls = "", { replace = false } = {}) {
   const box =
     kind === "compare"
       ? $("cmpConsole")
@@ -383,12 +385,18 @@ export function appendLog(kind, text, cls = "") {
           : kind === "plan"
             ? $("planConsole")
             : $("console");
-  const div = document.createElement("div");
   let lineCls = cls;
   if (!lineCls) {
     if (/^(error:|traceback|.*Error:)/i.test(text)) lineCls = "err";
     else if (/^\s*(warning:|note:|fallbacks?:)/i.test(text)) lineCls = "warn";
   }
+  if (replace && box.lastElementChild) {
+    box.lastElementChild.className = "ln " + lineCls;
+    box.lastElementChild.textContent = text;
+    if (stickMap[kind]) box.scrollTop = box.scrollHeight;
+    return;
+  }
+  const div = document.createElement("div");
   div.className = "ln " + lineCls;
   div.textContent = text;
   box.appendChild(div);

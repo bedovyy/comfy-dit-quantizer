@@ -5,8 +5,9 @@
  */
 import { api } from "../api.js";
 import {
-  $, appendLog, esc, fillGroupedAssetSelect, fillNamedFileSelect, fillSelectOptions,
-  hooks, isUserAsset, renderPreflight, renderTimeEstBox, state, stripUserPrefix,
+  $, appendLog, computeClientBuckets, esc, fillGroupedAssetSelect, fillNamedFileSelect,
+  fillSelectOptions, hooks, isUserAsset, normalizeRatiosClient, parseResolutionInput,
+  renderPreflight, renderRatioChipsControl, renderTimeEstBox, state, stripUserPrefix,
 } from "./state.js";
 import { confirmUnsavedAction, showErrorModal } from "./modals.js";
 import { handleCancel, runCompareJob } from "./jobs.js";
@@ -24,6 +25,110 @@ function readSavedRuntime() {
   }
 }
 
+function setCompareSizeMode(mode) {
+  state.cmpSizeMode = mode === "buckets" ? "buckets" : "fixed";
+  const isBuckets = state.cmpSizeMode === "buckets";
+  $("cmpSizeFixed")?.classList.toggle("active-toggle", !isBuckets);
+  $("cmpSizeBuckets")?.classList.toggle("active-toggle", isBuckets);
+  $("cmpSizeFixed")?.setAttribute("aria-checked", String(!isBuckets));
+  $("cmpSizeBuckets")?.setAttribute("aria-checked", String(isBuckets));
+  $("cmpFixedSizeWrap")?.classList.toggle("hidden", isBuckets);
+  $("cmpBucketSizeWrap")?.classList.toggle("hidden", !isBuckets);
+}
+
+function effectiveCompareBuckets() {
+  if (state.cmpSizeMode !== "buckets") {
+    return { active: false, valid: true, buckets: null, resStr: "", ratios: ["1:1"], error: null };
+  }
+  const resStr = ($("cmpResolution")?.value || "").trim();
+  const ratios = normalizeRatiosClient(state.cmpAspectRatios);
+  const nonDefaultRatios = !(ratios.length === 1 && ratios[0] === "1:1");
+  if (resStr) {
+    const resList = parseResolutionInput(resStr);
+    if (!resList) {
+      return {
+        active: true,
+        valid: false,
+        buckets: null,
+        resStr,
+        ratios,
+        error: "Invalid resolution (enter integer >= 16, e.g. 1024 or 1024, 1536).",
+      };
+    }
+    return {
+      active: true,
+      valid: true,
+      buckets: computeClientBuckets(resList, ratios),
+      resStr,
+      ratios,
+      error: null,
+    };
+  }
+  if (!nonDefaultRatios) {
+    return { active: false, valid: true, buckets: null, resStr: "", ratios, error: null };
+  }
+  const sp = state.sampleSpec || {};
+  const dw = Number(sp.width) || 1024;
+  const dh = Number(sp.height) || 1024;
+  const baseRes = Math.max(16, Math.round(Math.sqrt(dw * dh)));
+  return {
+    active: true,
+    valid: true,
+    buckets: computeClientBuckets([baseRes], ratios),
+    resStr: "",
+    ratios,
+    error: null,
+  };
+}
+
+function renderCompareRatioChips() {
+  const box = $("cmpRatioChips");
+  const prev = $("cmpBucketPreview");
+  if (!box) return;
+  const eff = effectiveCompareBuckets();
+  renderRatioChipsControl(box, null, {
+    ratios: state.cmpAspectRatios,
+    resolution: ($("cmpResolution")?.value || "").trim() || "1024",
+    onChange: (next) => {
+      state.cmpAspectRatios = next;
+      saveRuntimeSelection();
+      updateCompareUI();
+    },
+  });
+  if (!prev) return;
+  if (!eff.valid) {
+    prev.textContent = eff.error || "invalid resolution";
+    return;
+  }
+  if (!eff.active || !eff.buckets) {
+    prev.textContent = "Enter base resolution(s) or toggle aspect ratios";
+    return;
+  }
+  const buckets = eff.buckets;
+  const samples = (state.sampleSpec && Array.isArray(state.sampleSpec.samples)) ? state.sampleSpec.samples : [];
+  const activeSet = activeSampleNameSet();
+  const activeIdxs = [];
+  for (let i = 0; i < samples.length; i++) {
+    const sname = samples[i].name ?? `s${i}`;
+    if (activeSet === null || activeSet.has(sname)) activeIdxs.push(i);
+  }
+  if (activeIdxs.length > 0 && buckets.length > 1) {
+    const b = buckets.length;
+    const counts = new Map(buckets.map(([w, h]) => [`${w}x${h}`, 0]));
+    for (const origIdx of activeIdxs) {
+      const [w, h] = buckets[(origIdx + Math.floor(origIdx / b)) % b];
+      const k = `${w}x${h}`;
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    const parts = buckets
+      .map(([w, h]) => `${w}×${h} (${counts.get(`${w}x${h}`) || 0})`)
+      .filter((x) => !x.endsWith("(0)"));
+    prev.textContent = `${buckets.length} buckets (${activeIdxs.length}s): ${parts.join(", ")}`;
+  } else {
+    prev.textContent = `${buckets.length} bucket${buckets.length === 1 ? "" : "s"}: ${buckets.map(([w, h]) => `${w}×${h}`).join(", ")}`;
+  }
+}
+
 function saveRuntimeSelection() {
   try {
     localStorage.setItem(RUNTIME_STORAGE_KEY, JSON.stringify({
@@ -32,8 +137,11 @@ function saveRuntimeSelection() {
       vae: $("cmpVaePath").value.trim(),
       steps: $("cmpSteps").value.trim(),
       cfg: $("cmpCfg").value.trim(),
+      size_mode: state.cmpSizeMode,
       width: $("cmpWidth").value.trim(),
       height: $("cmpHeight").value.trim(),
+      resolution: ($("cmpResolution")?.value || "").trim(),
+      aspect_ratios: normalizeRatiosClient(state.cmpAspectRatios),
       sampler: $("cmpSampler").value.trim(),
       scheduler: $("cmpScheduler").value.trim(),
       attention: $("cmpAttention").value || "default",
@@ -67,15 +175,23 @@ export function restoreSavedCompareRuntime() {
   if (saved.loader_mode && ["auto", "native", "custom"].includes(saved.loader_mode)) {
     $("cmpLoaderMode").value = saved.loader_mode;
   }
+  if (saved.size_mode === "buckets" || saved.size_mode === "fixed") {
+    setCompareSizeMode(saved.size_mode);
+  }
+  if (saved.aspect_ratios) {
+    state.cmpAspectRatios = normalizeRatiosClient(saved.aspect_ratios);
+  }
   for (const [id, key] of [
     ["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpWidth", "width"],
-    ["cmpHeight", "height"], ["cmpSampler", "sampler"], ["cmpScheduler", "scheduler"],
+    ["cmpHeight", "height"], ["cmpResolution", "resolution"],
+    ["cmpSampler", "sampler"], ["cmpScheduler", "scheduler"],
     ["cmpLoaders", "loaders"],
   ]) {
-    if (!$(id).value && saved[key] != null && String(saved[key]).trim()) {
+    if ($(id) && !$(id).value && saved[key] != null && String(saved[key]).trim()) {
       $(id).value = String(saved[key]).trim();
     }
   }
+  renderCompareRatioChips();
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +499,8 @@ function syncSampleCardHighlights() {
   const sp = state.sampleSpec;
   const samples = sp && Array.isArray(sp.samples) ? sp.samples : [];
   const activeSet = activeSampleNameSet();
+  const effBuckets = effectiveCompareBuckets();
+  const buckets = effBuckets.active && effBuckets.valid ? effBuckets.buckets : null;
   $("cmpSampleCards").querySelectorAll(".sample-card[data-sidx]").forEach((card) => {
     const idx = Number(card.dataset.sidx);
     const s = samples[idx];
@@ -400,6 +518,17 @@ function syncSampleCardHighlights() {
     const badge = card.querySelector(".sample-run-pill");
     if (badge) {
       badge.classList.toggle("hidden", isRandom || !isActive);
+    }
+    const bPill = card.querySelector(".sample-bucket-pill");
+    if (bPill) {
+      if (buckets && buckets.length) {
+        const b = buckets.length;
+        const [bw, bh] = buckets[(idx + Math.floor(idx / b)) % b];
+        bPill.textContent = `${bw}×${bh}`;
+        bPill.classList.remove("hidden");
+      } else {
+        bPill.classList.add("hidden");
+      }
     }
   });
 }
@@ -446,7 +575,15 @@ function renderSamplingHintBar() {
   const bits = [];
   if (samp.steps != null) bits.push(`${samp.steps} steps`);
   if (samp.cfg != null) bits.push(`cfg ${samp.cfg}`);
-  if (samp.width != null && samp.height != null) bits.push(`${samp.width}×${samp.height}`);
+  const resArr = Array.isArray(samp.resolution) ? samp.resolution : [];
+  const arArr = Array.isArray(samp.aspect_ratios) ? normalizeRatiosClient(samp.aspect_ratios) : [];
+  const isMultiBucket = resArr.length > 1 || arArr.some((r) => r !== "1:1");
+  if (isMultiBucket && resArr.length) {
+    const arBit = arArr.length ? ` (${arArr.join(",")})` : "";
+    bits.push(`${resArr.join(",")}${arBit}`);
+  } else if (samp.width != null && samp.height != null) {
+    bits.push(`${samp.width}×${samp.height}`);
+  }
   if (samp.sampler) bits.push(samp.sampler);
   if (samp.scheduler && samp.scheduler !== "simple") bits.push(samp.scheduler);
   txt.textContent = `meta: ${bits.join(" · ")}`;
@@ -617,6 +754,7 @@ function renderSpecGui() {
         <input type="checkbox" class="sample-chk" data-s-chk="${idx}"${isActive ? " checked" : ""} title="Include this sample in the comparison run">
         <span class="pill">#${idx + 1}</span>
         <span class="pill ok sample-run-pill${(!isRandom && isActive) ? "" : " hidden"}">RUN</span>
+        <span class="pill cyan sample-bucket-pill hidden" title="Bucket size override (from original spec index)"></span>
         <input data-sf="name" value="${esc(sname)}" placeholder="sample name" spellcheck="false">
         <div class="flex-row push-right">
           <button class="xs" data-dup="${idx}" type="button">Duplicate</button>
@@ -771,9 +909,21 @@ function comparePayload() {
   }
   const rn = $("cmpRunName").value.trim();
   if (rn) p.run = rn;
-  for (const [elId, key] of [["cmpSteps", "steps"], ["cmpWidth", "width"], ["cmpHeight", "height"], ["cmpCfg", "cfg"], ["cmpSeed", "seed"]]) {
+  const numKeys = state.cmpSizeMode === "buckets"
+    ? [["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpSeed", "seed"]]
+    : [["cmpSteps", "steps"], ["cmpWidth", "width"], ["cmpHeight", "height"], ["cmpCfg", "cfg"], ["cmpSeed", "seed"]];
+  for (const [elId, key] of numKeys) {
     const v = $(elId).value.trim();
     if (v) p[key] = Number(v);
+  }
+  if (state.cmpSizeMode === "buckets") {
+    const eff = effectiveCompareBuckets();
+    if (eff.valid) {
+      if (eff.resStr) p.resolution = eff.resStr;
+      if (!(eff.ratios.length === 1 && eff.ratios[0] === "1:1")) {
+        p.aspect_ratios = eff.ratios;
+      }
+    }
   }
   for (const [elId, key] of [["cmpSampler", "sampler"], ["cmpScheduler", "scheduler"]]) {
     const v = $(elId).value.trim();
@@ -812,6 +962,7 @@ function scheduleComparePreview() {
           state.cmpRandomSelected = null;
         }
         syncSampleCardHighlights();
+        renderCompareRatioChips();
         state.cmpTimeEst = res.timing || null;
         renderTimeEstBox($("cmpTimeEstBox"), state.cmpTimeEst);
       }
@@ -833,6 +984,7 @@ export function updateCompareUI() {
   renderDetectedLoaders();
   updateSampleActionButtons();
   updateSampleCounters();
+  renderCompareRatioChips();
 
   const errs = [];
   const warns = [];
@@ -840,6 +992,13 @@ export function updateCompareUI() {
   $("cmpCandList").classList.remove("invalid");
   $("cmpSamples").classList.remove("invalid");
   $("cmpMaxSamples").classList.remove("invalid");
+  $("cmpResolution")?.classList.remove("invalid");
+
+  const effBuckets = effectiveCompareBuckets();
+  if (!effBuckets.valid && effBuckets.error) {
+    errs.push(effBuckets.error);
+    $("cmpResolution")?.classList.add("invalid");
+  }
 
   const { used, total, sliced, error: limitErr } = effectiveCompareSampleCount();
   if (state.env && !state.env.comfyui) errs.push("Model comparison requires --comfyui or COMFYUI_PATH when starting server.");
@@ -1066,20 +1225,52 @@ export function initCompare() {
     if (!samp) return;
     if (samp.steps != null) $("cmpSteps").value = String(samp.steps);
     if (samp.cfg != null) $("cmpCfg").value = String(samp.cfg);
-    if (samp.width != null) $("cmpWidth").value = String(samp.width);
-    if (samp.height != null) $("cmpHeight").value = String(samp.height);
+    const resArr = Array.isArray(samp.resolution) ? samp.resolution : [];
+    const arArr = Array.isArray(samp.aspect_ratios) ? normalizeRatiosClient(samp.aspect_ratios) : ["1:1"];
+    const isMultiBucket = resArr.length > 1 || arArr.some((r) => r !== "1:1");
+    if (isMultiBucket) {
+      setCompareSizeMode("buckets");
+      $("cmpResolution").value = resArr.length ? resArr.join(", ") : (samp.width != null ? String(samp.width) : "");
+      state.cmpAspectRatios = arArr;
+      $("cmpWidth").value = "";
+      $("cmpHeight").value = "";
+    } else {
+      setCompareSizeMode("fixed");
+      if (samp.width != null) $("cmpWidth").value = String(samp.width);
+      if (samp.height != null) $("cmpHeight").value = String(samp.height);
+      $("cmpResolution").value = "";
+      state.cmpAspectRatios = ["1:1"];
+    }
     if (samp.sampler) $("cmpSampler").value = String(samp.sampler);
     if (samp.scheduler) $("cmpScheduler").value = String(samp.scheduler);
     saveRuntimeSelection();
     updateCompareUI();
   });
   $("cmpClearSampling").addEventListener("click", () => {
-    for (const id of ["cmpSteps", "cmpCfg", "cmpWidth", "cmpHeight", "cmpSampler", "cmpScheduler"]) {
-      $(id).value = "";
+    for (const id of ["cmpSteps", "cmpCfg", "cmpWidth", "cmpHeight", "cmpResolution", "cmpSampler", "cmpScheduler"]) {
+      if ($(id)) $(id).value = "";
+    }
+    state.cmpAspectRatios = ["1:1"];
+    setCompareSizeMode("fixed");
+    saveRuntimeSelection();
+    updateCompareUI();
+  });
+  $("cmpSizeFixed")?.addEventListener("click", () => {
+    setCompareSizeMode("fixed");
+    saveRuntimeSelection();
+    updateCompareUI();
+  });
+  $("cmpSizeBuckets")?.addEventListener("click", () => {
+    setCompareSizeMode("buckets");
+    if (!$("cmpResolution").value.trim()) {
+      const w = $("cmpWidth").value.trim();
+      const h = $("cmpHeight").value.trim();
+      if (w && w === h) $("cmpResolution").value = w;
     }
     saveRuntimeSelection();
     updateCompareUI();
   });
+  renderCompareRatioChips();
 
   $("cmpMaxDropBtn").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -1104,7 +1295,7 @@ export function initCompare() {
   // Persist user's manual CLIP/VAE, sampling overrides, and custom loaders to localStorage
   for (const id of [
     "cmpClipPath", "cmpClipType", "cmpVaePath",
-    "cmpSteps", "cmpWidth", "cmpHeight", "cmpCfg", "cmpSampler", "cmpScheduler",
+    "cmpSteps", "cmpWidth", "cmpHeight", "cmpResolution", "cmpCfg", "cmpSampler", "cmpScheduler",
     "cmpAttention", "cmpLoaderMode", "cmpLoaders",
   ]) {
     const persist = () => {

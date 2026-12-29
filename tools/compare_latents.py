@@ -719,6 +719,7 @@ def _file_size(p: str) -> int | None:
 def _resolve_run_inputs(args):
     """Resolve sample list, models, CLIP/VAE specs, and cache flags from CLI args."""
     spec, all_samples = load_spec(args.input)
+    spec_indices = {s["name"]: i for i, s in enumerate(all_samples)}
     seed_val = getattr(args, "seed", None)
     only_names = [s.strip() for s in args.samples.split(",") if s.strip()] if args.samples else None
     samples = select_samples(
@@ -728,7 +729,7 @@ def _resolve_run_inputs(args):
         seed=int(seed_val) if seed_val is not None else 0,
         only_names=only_names,
     )
-    samples = apply_overrides(samples, args)
+    samples = apply_overrides(samples, args, spec_indices=spec_indices)
     if args.calib_prompts:
         check_leak(samples, args.calib_prompts)
     models = [("orig", args.orig)] + [(Path(p).stem, p) for p in args.quant]
@@ -1294,7 +1295,20 @@ def main(argv=None) -> int:
                         try:
                             from ditquant.timing import record_compare_model
 
-                            s0 = missing[0] if missing else samples[0]
+                            measured_s = missing if missing else samples
+                            s0 = measured_s[0]
+                            mean_area = sum(
+                                int(x.get("width") or 1024) * int(x.get("height") or 1024)
+                                for x in measured_s
+                            ) / max(1, len(measured_s))
+                            distinct_wh = {
+                                (int(x.get("width") or 1024), int(x.get("height") or 1024))
+                                for x in measured_s
+                            }
+                            if len(distinct_wh) == 1:
+                                rec_w, rec_h = next(iter(distinct_wh))
+                            else:
+                                rec_w = rec_h = max(64, int(round(math.sqrt(mean_area))))
                             vram_tot = (
                                 int(torch.cuda.get_device_properties(0).total_memory)
                                 if torch.cuda.is_available()
@@ -1307,8 +1321,8 @@ def main(argv=None) -> int:
                                 model_bytes=sz_b,
                                 steady_sec_per_img=float(s_sec),
                                 steps=int(s0.get("steps") or 8),
-                                width=int(s0.get("width") or 1024),
-                                height=int(s0.get("height") or 1024),
+                                width=rec_w,
+                                height=rec_h,
                                 cfg=float(s0.get("cfg") if s0.get("cfg") is not None else 1.0),
                                 model_sha=model_ids.get(name),
                                 offload=off,

@@ -175,10 +175,13 @@ function makeQuantizeHandlers(kpis, { srcPath = "", dstInfo = null, dstNorm = ""
       $("cmdpreview").textContent = state.lastRunCmd;
     },
     onProgress: (p) => updateProgressUI("q", p),
-    onLog: (line) => {
-      appendLog("quantize", line);
-      state.lastLogTail.push(line);
-      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+    onLog: (line, replace = false) => {
+      appendLog("quantize", line, "", { replace });
+      if (replace && state.lastLogTail.length) state.lastLogTail[state.lastLogTail.length - 1] = line;
+      else {
+        state.lastLogTail.push(line);
+        if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+      }
       extractBuildKpis(line, kpis);
       renderKpis(kpis);
     },
@@ -230,10 +233,13 @@ function makeCompareHandlers() {
       if (run) state.cmpLastFinishedRun = run;
     },
     onProgress: (p) => updateProgressUI("cmp", p),
-    onLog: (line) => {
-      appendLog("compare", line);
-      state.lastLogTail.push(line);
-      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+    onLog: (line, replace = false) => {
+      appendLog("compare", line, "", { replace });
+      if (replace && state.lastLogTail.length) state.lastLogTail[state.lastLogTail.length - 1] = line;
+      else {
+        state.lastLogTail.push(line);
+        if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+      }
     },
     onDone: async ({ exit_code, run }) => {
       const ok = exit_code === 0;
@@ -352,10 +358,13 @@ function makeWeightCompareHandlers() {
       if (m && m.result_id) state.inspector.resultId = m.result_id;
     },
     onProgress: (p) => updateProgressUI("ins", p),
-    onLog: (line) => {
-      appendLog("weight-compare", line);
-      state.lastLogTail.push(line);
-      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+    onLog: (line, replace = false) => {
+      appendLog("weight-compare", line, "", { replace });
+      if (replace && state.lastLogTail.length) state.lastLogTail[state.lastLogTail.length - 1] = line;
+      else {
+        state.lastLogTail.push(line);
+        if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+      }
     },
     onDone: async ({ exit_code }) => {
       const ok = exit_code === 0;
@@ -433,10 +442,13 @@ function makePatchHandlers({ srcPath = "", dstInfo = null, dstNorm = "" } = {}) 
       if (el) el.textContent = state.lastRunCmd;
     },
     onProgress: (p) => updateProgressUI("patch", p),
-    onLog: (line) => {
-      appendLog("patch", line);
-      state.lastLogTail.push(line);
-      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+    onLog: (line, replace = false) => {
+      appendLog("patch", line, "", { replace });
+      if (replace && state.lastLogTail.length) state.lastLogTail[state.lastLogTail.length - 1] = line;
+      else {
+        state.lastLogTail.push(line);
+        if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+      }
     },
     onDone: async ({ exit_code, dst, dst_path, src }) => {
       const ok = exit_code === 0;
@@ -527,10 +539,13 @@ function makePlanHandlers({ modelPath = "" } = {}) {
       if (m && m.model) metaModel = m.model;
     },
     onProgress: (p) => updateProgressUI("plan", p),
-    onLog: (line) => {
-      state.lastLogTail.push(line);
-      if (state.lastLogTail.length > 40) state.lastLogTail.shift();
-      appendLog("plan", line);
+    onLog: (line, replace = false) => {
+      if (replace && state.lastLogTail.length) state.lastLogTail[state.lastLogTail.length - 1] = line;
+      else {
+        state.lastLogTail.push(line);
+        if (state.lastLogTail.length > 40) state.lastLogTail.shift();
+      }
+      appendLog("plan", line, "", { replace });
     },
     onDone: async ({ exit_code, status, result_id, model }) => {
       const rid = result_id || resultId;

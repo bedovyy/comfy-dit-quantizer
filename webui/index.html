@@ -520,9 +520,25 @@
               <div><label class="field-lbl"><span>Steps</span></label><input id="cmpSteps" type="number" min="1" placeholder="spec"></div>
               <div><label class="field-lbl"><span>CFG</span></label><input id="cmpCfg" type="number" min="0" step="0.5" placeholder="spec"></div>
             </div>
-            <div class="grid2 mt-sm">
+            <div class="flex-between mt-sm">
+              <span class="muted-sm">Resolution</span>
+              <div class="seg-toggle" role="radiogroup" aria-label="Compare resolution mode">
+                <button type="button" class="xs active-toggle" id="cmpSizeFixed" role="radio" aria-checked="true">W×H</button>
+                <button type="button" class="xs" id="cmpSizeBuckets" role="radio" aria-checked="false">Buckets</button>
+              </div>
+            </div>
+            <div class="grid2 mt-sm" id="cmpFixedSizeWrap">
               <div><label class="field-lbl"><span>Width</span></label><input id="cmpWidth" type="number" min="64" step="64" placeholder="spec"></div>
               <div><label class="field-lbl"><span>Height</span></label><input id="cmpHeight" type="number" min="64" step="64" placeholder="spec"></div>
+            </div>
+            <div class="hidden mt-sm" id="cmpBucketSizeWrap">
+              <label class="field-lbl" title="Single px (e.g. 1024) or comma-separated list (e.g. 1024, 1536); blank uses spec size"><span>Base resolution(s)</span></label>
+              <input id="cmpResolution" placeholder="1024 or 1024, 1536" spellcheck="false">
+              <div class="ratio-bar mt-sm">
+                <span class="ratio-lbl">Ratios</span>
+                <div class="ratio-chips" id="cmpRatioChips"></div>
+              </div>
+              <div class="hint mt-sm" id="cmpBucketPreview"></div>
             </div>
             <div class="grid2 mt-sm">
               <div><label class="field-lbl"><span>Sampler</span></label><input id="cmpSampler" placeholder="spec (euler)" spellcheck="false"></div>

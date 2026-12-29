@@ -93,7 +93,14 @@ function streamJobEventSource(afterSeq = 0, handlers = {}, { jobId = null } = {}
       trackSeq(ev);
       if (handlers.onLog) {
         const parsed = parseEventData(ev.data);
-        handlers.onLog(parsed !== null ? String(parsed) : String(ev.data ?? ""));
+        handlers.onLog(parsed !== null ? String(parsed) : String(ev.data ?? ""), false);
+      }
+    });
+    es.addEventListener("log_replace", (ev) => {
+      trackSeq(ev);
+      if (handlers.onLog) {
+        const parsed = parseEventData(ev.data);
+        handlers.onLog(parsed !== null ? String(parsed) : String(ev.data ?? ""), true);
       }
     });
     es.addEventListener("done", (ev) => {

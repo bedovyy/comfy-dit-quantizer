@@ -802,10 +802,10 @@ def test_bridge_discovers_comfyui_clip_types_and_recipes(tmp_path):
         encoding="utf-8",
     )
     types, recipes = br.discover_comfyui_clip_info(comfy)
-    assert "flux2" in types and "custom_next" in types and "sdxl" in types
+    assert types == ["custom_next", "flux2", "sdxl", "stable_diffusion"]
     assert "custom_next: gemma 9B" in recipes
     schema = br.get_schema(REPO, comfy)
-    assert "custom_next" in schema["clip_types"]
+    assert schema["clip_types"] == ["custom_next", "flux2", "sdxl", "stable_diffusion"]
 
 
 def test_http_validate_supports_unsaved_config_text(tmp_path):
@@ -3305,6 +3305,164 @@ def test_webui_auto_gpus_for_hessian_and_compare(tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_webui_compare_buckets_argv_hints_and_cache_timing(tmp_path):
+    """Compare WebUI supports --resolution / --aspect-ratios, multi-bucket hints, and cache hits."""
+    from safetensors.torch import save_file
+    import torch
+
+    from ditquant.safetensors_meta import bucket_for_prompt, resolution_buckets
+    from tools import compare_cache as cc
+
+    br = _bridge()
+    comfy = tmp_path / "ComfyUI"
+    comfy.mkdir()
+    models_dir = tmp_path / "models"
+    diff_dir = models_dir / "diffusion_models"
+    diff_dir.mkdir(parents=True)
+    m_ref = diff_dir / "ref.safetensors"
+    m_cand = diff_dir / "cand.safetensors"
+    save_file({"w": torch.zeros(2, 2)}, str(m_ref))
+    save_file(
+        {"w": torch.zeros(2, 2)},
+        str(m_cand),
+        metadata={
+            "ditquant": json.dumps({
+                "calibration": {
+                    "clip": {"name": "qwen.safetensors"},
+                    "clip_type": "qwen_image",
+                    "vae": {"name": "vae.safetensors"},
+                    "steps": 8,
+                    "cfg": 5.0,
+                    "resolution": [1024, 1536],
+                    "aspect_ratios": ["1:1", "2:3", "3:2"],
+                    "sampler": "euler",
+                    "scheduler": "simple",
+                }
+            })
+        },
+    )
+    user_dir = tmp_path / "user"
+    (user_dir / "samples").mkdir(parents=True)
+    spec_p = user_dir / "samples" / "s.json"
+    spec_obj = {
+        "steps": 8,
+        "width": 1024,
+        "height": 1024,
+        "cfg": 5.0,
+        "sampler": "euler",
+        "samples": [{"name": f"s{i}", "prompt": f"p{i}", "seed": i} for i in range(6)],
+    }
+    spec_p.write_text(json.dumps(spec_obj), encoding="utf-8")
+    cmp_cache = tmp_path / "cmp_cache"
+    cfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=models_dir,
+        results_dir=tmp_path / "results",
+        comfyui=comfy,
+        user_dir=user_dir,
+        compare_cache_dir=cmp_cache,
+    )
+
+    # 1. read_model_hints exposes multi-bucket resolution & aspect_ratios alongside width/height
+    hints = br.read_model_hints(cfg, [str(m_cand)])
+    assert hints["sampling"]["width"] == 1024
+    assert hints["sampling"]["height"] == 1024
+    assert hints["sampling"]["resolution"] == [1024, 1536]
+    assert hints["sampling"]["aspect_ratios"] == ["1:1", "2:3", "3:2"]
+
+    # 2. preview_compare_argv emits --resolution / --aspect-ratios and suppresses --width/--height
+    argv = br.preview_compare_argv(cfg, {
+        "models": ["ref.safetensors", "cand.safetensors"],
+        "input": "user/samples/s.json",
+        "width": 512,
+        "height": 512,
+        "resolution": "1024, 1536",
+        "aspect_ratios": ["1:1", "2:3", "3:2"],
+    })
+    assert "--resolution" in argv and argv[argv.index("--resolution") + 1] == "1024, 1536"
+    assert "--aspect-ratios" in argv and argv[argv.index("--aspect-ratios") + 1] == "1:1,2:3,3:2"
+    assert "--width" not in argv and "--height" not in argv
+
+    # Square-only ratio with explicit resolution omits redundant --aspect-ratios 1:1
+    argv_sq = br.preview_compare_argv(cfg, {
+        "models": ["ref.safetensors", "cand.safetensors"],
+        "input": "user/samples/s.json",
+        "resolution": "1024,1536",
+        "aspect_ratios": ["1:1"],
+    })
+    assert "--resolution" in argv_sq and "--aspect-ratios" not in argv_sq
+
+    # 3. estimate_compare_preview matches bucketed sample_cache_key hits
+    ref_sha = cc.model_cache_id(m_ref, cache_dir=cmp_cache)
+    buckets = resolution_buckets([1024, 1536], ["1:1", "2:3", "3:2"])
+    bw, bh = bucket_for_prompt(buckets, 4)
+    s4_key = cc.sample_cache_key(
+        {
+            "name": "s4", "prompt": "p4", "negative": "", "seed": 4,
+            "steps": 8, "width": bw, "height": bh, "cfg": 5.0,
+            "sampler": "euler", "scheduler": "simple",
+        },
+        {"path": "qwen.safetensors", "type": "qwen_image"},
+    )
+    lat_p = cmp_cache / ref_sha / "latents" / f"{s4_key}.safetensors"
+    lat_p.parent.mkdir(parents=True, exist_ok=True)
+    lat_p.write_bytes(b"")
+    est = br.estimate_compare_preview(cfg, {
+        "models": [str(m_ref), str(m_cand)],
+        "input": "user/samples/s.json",
+        "samples_selected": ["s4"],
+        "clip": "qwen.safetensors",
+        "clip_type": "qwen_image",
+        "resolution": "1024,1536",
+        "aspect_ratios": ["1:1", "2:3", "3:2"],
+    })
+    assert est is not None
+    assert est["cache_hits"] == 1
+    assert est["total_pairs"] == 2
+
+
+def test_job_manager_collapses_carriage_return_progress_lines(tmp_path):
+    """tqdm-style \\r updates emit log_replace live and collapse to one line in replay backlog."""
+    import os
+
+    from webui.jobs import JobManager
+
+    jm = JobManager()
+    script = (
+        "import sys, time\n"
+        "time.sleep(0.08)\n"
+        "sys.stderr.write('Downloading weights...\\n'); sys.stderr.flush()\n"
+        "for pct in (10, 50, 100):\n"
+        "    sys.stderr.write(f'\\r{pct:3d}%|####| {pct}M/100M'); sys.stderr.flush()\n"
+        "    time.sleep(0.01)\n"
+        "sys.stderr.write('\\n'); sys.stderr.flush()\n"
+        "sys.stderr.write('step 1/2\\r'); sys.stderr.flush()\n"
+        "sys.stderr.write('step 2/2\\r'); sys.stderr.flush()\n"
+        "sys.stderr.write('\\nDone\\n'); sys.stderr.flush()\n"
+    )
+    job = jm.start("compare", [sys.executable, "-c", script], tmp_path, dict(os.environ))
+    backlog, q = jm.subscribe(job, after_seq=0)
+    live_events = list(backlog)
+    if q is not None:
+        while True:
+            item = q.get(timeout=10.0)
+            if item is None:
+                break
+            live_events.append(item)
+
+    assert job.status == "done" and job.exit_code == 0
+    # Replay buffer contains only the 4 clean final lines (no spam frames, no blank overwrite)
+    replay_logs = [json.loads(data) for _, ev, data in job.events if ev == "log"]
+    assert replay_logs == [
+        "Downloading weights...",
+        "100%|####| 100M/100M",
+        "step 2/2",
+        "Done",
+    ]
+    # Live stream used log_replace for the overwritten carriage-return updates
+    assert any(ev == "log_replace" for _, ev, _ in live_events)
 
 
 

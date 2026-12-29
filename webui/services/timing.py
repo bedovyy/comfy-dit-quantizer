@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import sys
@@ -323,6 +324,39 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
         "type": str(payload.get("clip_type") or (spec_obj.get("clip") or {}).get("type") or "stable_diffusion"),
     }
 
+    from ditquant.safetensors_meta import (
+        bucket_for_prompt,
+        parse_aspect_ratios_arg,
+        parse_resolutions_arg,
+        resolution_buckets,
+    )
+
+    spec_indices: dict[str, int] = {
+        str(s.get("name") or f"s{i}"): i
+        for i, s in enumerate(spec_obj.get("samples") or [])
+        if isinstance(s, dict)
+    }
+    raw_res = payload.get("resolution")
+    if isinstance(raw_res, (list, tuple)):
+        res_str = ",".join(str(x).strip() for x in raw_res if str(x).strip())
+    else:
+        res_str = str(raw_res or "").strip()
+    raw_ar = payload.get("aspect_ratios")
+    if isinstance(raw_ar, (list, tuple)):
+        ar_str = ",".join(str(x).strip() for x in raw_ar if str(x).strip())
+    else:
+        ar_str = str(raw_ar or "").strip()
+    has_buckets = bool(res_str or ar_str)
+    explicit_buckets: list[tuple[int, int]] | None = None
+    ratios_list: list[str] | None = None
+    if has_buckets:
+        try:
+            ratios_list = parse_aspect_ratios_arg(ar_str) if ar_str else None
+            if res_str:
+                explicit_buckets = resolution_buckets(parse_resolutions_arg(res_str), ratios_list)
+        except ValueError:
+            has_buckets = False
+
     seed_override = (
         int(payload["seed"])
         if (payload.get("seed") not in (None, "") and not isinstance(payload.get("seed"), bool))
@@ -331,6 +365,18 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
     norm_samples: list[dict[str, Any]] = []
     sample_keys: list[str] = []
     for idx, (sname, s) in enumerate(chosen_pairs):
+        if has_buckets:
+            orig_idx = spec_indices.get(sname, idx)
+            if explicit_buckets is not None:
+                sw, sh = bucket_for_prompt(explicit_buckets, orig_idx)
+            else:
+                base_w = int(s.get("width") or def_w)
+                base_h = int(s.get("height") or def_h)
+                base_r = max(16, int(round(math.sqrt(max(1, base_w) * max(1, base_h)))))
+                sw, sh = bucket_for_prompt(resolution_buckets([base_r], ratios_list), orig_idx)
+        else:
+            sw = int(payload.get("width") or s.get("width") or def_w)
+            sh = int(payload.get("height") or s.get("height") or def_h)
         ns = {
             "name": sname,
             "prompt": str(s.get("prompt") or ""),
@@ -341,8 +387,8 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
                 else int(s.get("seed") if s.get("seed") is not None else idx)
             ),
             "steps": int(payload.get("steps") or s.get("steps") or def_steps),
-            "width": int(payload.get("width") or s.get("width") or def_w),
-            "height": int(payload.get("height") or s.get("height") or def_h),
+            "width": sw,
+            "height": sh,
             "cfg": float(
                 payload["cfg"]
                 if payload.get("cfg") not in (None, "")
@@ -381,6 +427,12 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
         unc = len(norm_samples) - hits
         total_hits += hits
         total_pairs += len(norm_samples)
+        distinct_wh = {(int(ns["width"]), int(ns["height"])) for ns in norm_samples}
+        if len(distinct_wh) == 1:
+            est_w, est_h = next(iter(distinct_wh))
+        else:
+            mean_area = sum(int(ns["width"]) * int(ns["height"]) for ns in norm_samples) / max(1, len(norm_samples))
+            est_w = est_h = max(64, int(round(math.sqrt(mean_area))))
         model_descs.append({
             "name": mp.stem,
             "size_bytes": sz,
@@ -388,8 +440,8 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
             "uncached_samples": unc,
             "cached_samples": hits,
             "steps": norm_samples[0]["steps"],
-            "width": norm_samples[0]["width"],
-            "height": norm_samples[0]["height"],
+            "width": est_w,
+            "height": est_h,
             "cfg": norm_samples[0]["cfg"],
             "images_to_decode": unc,
         })

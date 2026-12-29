@@ -979,3 +979,62 @@ def test_compare_latents_webp_env_reuses_png_and_writes_webp(tmp_path, monkeypat
     assert cc.is_valid_image_file(cache_dir / cand_img)
     assert orig_img in res["cache_refs"] and cand_img in res["cache_refs"]
 
+
+def test_compare_resolution_and_aspect_ratio_buckets_preserve_spec_indices(tmp_path):
+    """--resolution / --aspect-ratios assign buckets by original spec index (cache-invariant)."""
+    from ditquant.safetensors_meta import bucket_for_prompt, resolution_buckets
+
+    spec_p = tmp_path / "spec.json"
+    spec_p.write_text(json.dumps({
+        "steps": 8,
+        "width": 1024,
+        "height": 1024,
+        "samples": [{"name": f"s{i}", "prompt": f"p{i}", "seed": i} for i in range(12)],
+    }), encoding="utf-8")
+    m0 = tmp_path / "orig.safetensors"
+    m1 = tmp_path / "cand.safetensors"
+    m0.write_bytes(b"")
+    m1.write_bytes(b"")
+
+    buckets = resolution_buckets([1024, 1536], ["1:1", "2:3", "3:2"])
+    assert len(buckets) == 6
+
+    # Full run vs --samples subset: every sample keeps the exact same (w, h)
+    args_all = cl._build_parser().parse_args([
+        str(m0), str(m1), "--input", str(spec_p),
+        "--resolution", "1024,1536", "--aspect-ratios", "1:1,2:3,3:2",
+    ])
+    full_samples, *_ = cl._resolve_run_inputs(args_all)
+    for i, s in enumerate(full_samples):
+        assert (s["width"], s["height"]) == bucket_for_prompt(buckets, i)
+
+    args_sub = cl._build_parser().parse_args([
+        str(m0), str(m1), "--input", str(spec_p),
+        "--samples", "s5,s11,s2",
+        "--resolution", "1024,1536", "--aspect-ratios", "1:1,2:3,3:2",
+    ])
+    sub_samples, *_ = cl._resolve_run_inputs(args_sub)
+    assert [(s["name"], s["width"], s["height"]) for s in sub_samples] == [
+        ("s5", *bucket_for_prompt(buckets, 5)),
+        ("s11", *bucket_for_prompt(buckets, 11)),
+        ("s2", *bucket_for_prompt(buckets, 2)),
+    ]
+
+    # --aspect-ratios alone derives base size from spec (1024)
+    args_ar_only = cl._build_parser().parse_args([
+        str(m0), str(m1), "--input", str(spec_p),
+        "--aspect-ratios", "1:1,2:3,3:2",
+    ])
+    ar_samples, *_ = cl._resolve_run_inputs(args_ar_only)
+    b1024 = resolution_buckets([1024], ["1:1", "2:3", "3:2"])
+    for i, s in enumerate(ar_samples):
+        assert (s["width"], s["height"]) == bucket_for_prompt(b1024, i)
+
+    # Mutual exclusion with --width / --height / --size
+    args_bad = cl._build_parser().parse_args([
+        str(m0), str(m1), "--input", str(spec_p),
+        "--width", "1024", "--resolution", "1024,1536",
+    ])
+    with pytest.raises(SystemExit, match="cannot be combined"):
+        cl._resolve_run_inputs(args_bad)
+
