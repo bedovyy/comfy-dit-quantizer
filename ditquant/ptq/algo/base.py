@@ -204,6 +204,34 @@ def _diag_base(H: torch.Tensor) -> float:
     return base
 
 
+def _indefinite_hessian_error(
+    H: torch.Tensor, damp: float, base: float, tries: int, *, layer: str = ""
+) -> RuntimeError:
+    """Build a diagnostic RuntimeError when damped Cholesky fails at every damping try."""
+    prefix = f"{layer}: " if layer else ""
+    max_damp = damp * (10.0 ** max(0, tries - 1))
+    details = f"up to {max_damp:g}*mean_diag"
+    try:
+        k = int(H.shape[0])
+        diag = H.diagonal().double()
+        d_min = float(diag.min().item()) if diag.numel() else 0.0
+        d_max = float(diag.max().item()) if diag.numel() else 0.0
+        max_abs = float(H.abs().max().item()) if H.numel() else 0.0
+        nonfinite = int((~torch.isfinite(H)).sum().item())
+        details += (
+            f"; K={k}, mean_diag={base:.3e}, min_diag={d_min:.3e}, "
+            f"max_diag={d_max:.3e}, max_abs={max_abs:.3e}"
+        )
+        if nonfinite:
+            details += f", nonfinite={nonfinite}"
+    except Exception:
+        pass
+    return RuntimeError(
+        f"{prefix}Hessian stays indefinite after damping ({details}); "
+        "recalibrate (try hessian_dtype: fp32) or raise damp"
+    )
+
+
 def _try_cholesky(
     H: torch.Tensor,
     damp: float,
@@ -343,7 +371,7 @@ def _upper_inverse_factor(
         )
     U = _try_upper_factor(H, damp, base, tries, torch.float64, layer=layer)
     if U is None:
-        raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
+        raise _indefinite_hessian_error(H, damp, base, tries, layer=layer)
     return U
 
 
@@ -428,7 +456,7 @@ def _damped_cholesky(
         )
     L = _try_cholesky(H, damp, base, tries, torch.float64, layer=layer)
     if L is None:
-        raise RuntimeError("Hessian stays indefinite after damping; recalibrate or raise damp")
+        raise _indefinite_hessian_error(H, damp, base, tries, layer=layer)
     return L
 
 

@@ -1700,7 +1700,7 @@ class HessianCollector:
         self.dXXT = None
         return out
 
-    def finish_packed(self, dtype: str = "fp16", *, allow_unseen: bool = False):
+    def finish_packed(self, dtype: str = "fp32", *, allow_unseen: bool = False):
         """Return 1-D packed lower triangles (`PackedTriangle`) directly on CPU.
 
         Converts each GPU layer straight to a compact 1-D lower triangle

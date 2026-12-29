@@ -135,7 +135,7 @@ CALIBRATION_DEFAULTS = {
     "refit_channel": False,
     "trust": True,
     "rtn_frozen": False,
-    "hessian_dtype": "fp16",
+    "hessian_dtype": "fp32",
     "compute_dtype": "auto",
 }
 

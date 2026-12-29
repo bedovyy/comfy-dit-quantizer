@@ -294,7 +294,7 @@ calibration:
   scheduler: simple
   global:
     hessian_dir: /srv/hessians
-    hessian_dtype: fp16
+    hessian_dtype: fp32
   ptq:
     actorder: true
 ```

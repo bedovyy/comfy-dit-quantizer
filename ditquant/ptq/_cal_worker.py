@@ -293,7 +293,7 @@ def _run_worker(spec_path: Path) -> int:
 
     from ditquant import config as cfgmod
     from ditquant.ptq.awq import save_awq_cache
-    from ditquant.ptq.calibration import _collect
+    from ditquant.ptq.calibration import _collect, _with_hessian_dtype
     from ditquant.ptq.hessian import save_bundle
 
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
@@ -301,6 +301,8 @@ def _run_worker(spec_path: Path) -> int:
         os.environ["COMFYUI_PATH"] = str(spec["comfyui"])
 
     cfg = cfgmod.parse(spec["cfg_dict"], source=str(spec.get("cfg_source") or "<worker>"))
+    # Collect each GPU shard in FP32 so summing across GPUs never double-rounds FP16.
+    collect_cfg = _with_hessian_dtype(cfg, "fp32")
     shapes = {k: tuple(v) for k, v in spec["shapes"].items()}
     awq_shapes = (
         {k: tuple(v) for k, v in spec["awq_shapes"].items()} if spec.get("awq_shapes") else None
@@ -309,7 +311,7 @@ def _run_worker(spec_path: Path) -> int:
     awq_unseen: list[str] = []
 
     H, meta = _collect(
-        cfg,
+        collect_cfg,
         spec["src"],
         shapes,
         spec["identity"],

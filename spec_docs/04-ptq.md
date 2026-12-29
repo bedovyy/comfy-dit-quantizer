@@ -94,16 +94,16 @@ With a `hessian_dir` the run also keeps a **cumulative** bundle `<model>-<settin
 - The BLAS covariance is asymmetric by as much as floating-point noise, so the upper triangle is made by copying the lower
   triangle. Measured: quantizing from the full bundle (13.17GB) and the lower-triangle bundle (6.66GB) gives results
   **identical bit for bit** (int8 code diff 0, float diff 0.0). Peak RSS 20.3GB → 14.0GB.
-- The default storage dtype is fp16 (unlocked with `--hessian-dtype fp32`). Per-layer scales are stored along with it,
+- The default storage dtype is fp32 (switch to half-size storage with `--hessian-dtype fp16` when disk or host RAM is tight). In `fp16` mode, per-layer scales are stored along with it,
   normalizing so that the maximum element is 1.0.
 
 | bundle | size | NMSE mean | NMSE max | int8 code diff |
 |---|---|---|---|---|
-| fp32 lower-triangular | 6.66GB | 2.618e-05 | 1.220e-04 | — |
-| **fp16 lower-triangular (default)** | **3.33GB** | 2.622e-05 | 1.151e-04 | 1.27% |
+| **fp32 lower-triangular (default)** | **6.66GB** | 2.618e-05 | 1.220e-04 | — |
+| fp16 lower-triangular | 3.33GB | 2.622e-05 | 1.151e-04 | 1.27% |
 | bf16 lower-triangular | 3.33GB | 2.723e-05 | 5.598e-04 | 2.63% |
 
-fp16 is effectively on par with fp32 (mean +0.15%, max is lower), so it is the default.
+On Anima, single-shot fp16 is effectively on par with fp32 (mean +0.15%). However, on high-dynamic-range DiTs (e.g. Moss with `max(diag)/mean(diag)` up to 775×) single-scalar fp16 quantization introduces negative eigenvalues that force FP64 Cholesky fallback and 10×–100× damping escalation on 18–20 layers (vs 0 in fp32), and extending fp16 cumulative bundles compounds rounding error. Therefore fp32 is the default (2026-12-29).
 bf16 is not used: its 8-bit mantissa makes it 2.2x worse on K=4096 layers.
 
 Older bundles without a `layout` key are read as full-matrix fp32.
@@ -113,7 +113,7 @@ Older bundles without a `layout` key are read as full-matrix fp32.
 On CUDA with Triton, GPU accumulators store packed lower-triangular `128×128` tiles (`~2 × K²` bytes via `packed_tile_bytes`, falling back to `4 × K²` dense without Triton), and `finish_packed()` streams each layer directly to a 1-D packed triangle on the host.
 At calibration start the pass count is the larger of what the GPU budget (`hooks.gpu_budget`, including evictable VBAR pages under DynamicVRAM)
 needs for the accumulators (`_estimate_gpu_bytes`) and what `MemAvailable − model size − 2GiB`
-needs for the bundle (`ΣK²`, fp16 lower-triangular ≈ K² bytes); groups are split evenly by
+needs for the bundle (`2 × ΣK²` for fp32 default, `ΣK²` for fp16); groups are split evenly by
 K². The console prints the pass count and the rationale.
 
 The results are **bit-for-bit identical** even when split. Measured (blocks.0-1, 32 layers): `-g 1` 22.6s,

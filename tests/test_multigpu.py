@@ -281,3 +281,54 @@ def test_sigterm_as_interrupt_raises_and_restores_handler():
             os.kill(os.getpid(), signal.SIGTERM)
     assert exc.value.code == 143
     assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_cal_worker_forces_fp32_collection_for_fp16_config(tmp_path, monkeypatch):
+    """Multi-GPU worker must collect its shard in FP32 even when the config asks for fp16."""
+    from ditquant import config as cfgmod
+    from ditquant.ptq import calibration as calmod
+
+    seen_dtypes: list[str] = []
+
+    def _fake_collect(cfg, src, shapes, identity, **kw):
+        seen_dtypes.append(cfgmod.calibration_settings(cfg).get("hessian_dtype", "fp16"))
+        return (
+            {"blocks.0.proj": torch.eye(8, dtype=torch.float32)},
+            {"layers": ["blocks.0.proj"], "nonlinear": [], "unseen": [], "n_prompts": 2},
+        )
+
+    monkeypatch.setattr(calmod, "_collect", _fake_collect)
+    cfg = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+        "calibration": {"mode": "global", "global": {"hessian_dtype": "fp16"}},
+    })
+    spec_path = tmp_path / "worker_spec.json"
+    out_bundle = tmp_path / "shard.safetensors"
+    out_meta = tmp_path / "shard_meta.json"
+    spec_path.write_text(
+        json.dumps({
+            "worker_idx": 0,
+            "gpu_id": "0",
+            "cfg_dict": cfg.as_dict(),
+            "cfg_source": "<test>",
+            "src": str(tmp_path / "m.safetensors"),
+            "shapes": {"blocks.0.proj": [16, 8]},
+            "identity": {"key": "k0", "settings_key": "sk0"},
+            "prompts": ["p0", "p1"],
+            "prompt_indices": [0, 1],
+            "groups": None,
+            "extra": False,
+            "comfyui": None,
+            "out_bundle": str(out_bundle),
+            "out_meta": str(out_meta),
+            "awq_shapes": None,
+            "out_awq": None,
+        }),
+        encoding="utf-8",
+    )
+
+    rc = cal_worker._run_worker(spec_path)
+    assert rc == 0
+    assert seen_dtypes == ["fp32"]
+    assert hessian.read_manifest(out_bundle)["dtype"] == "fp32"

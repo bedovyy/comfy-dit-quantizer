@@ -86,10 +86,13 @@ class FakeCollect:
 
     def __call__(self, cfg, src, shapes, identity, *, quiet=False, groups=None,
                  extra=False, prompts=None):
+        from ditquant.config import calibration_settings
+
         self.calls.append({
             "prompts": list(prompts),
             "shapes": dict(shapes),
             "extra": extra,
+            "hessian_dtype": calibration_settings(cfg).get("hessian_dtype", "fp16"),
         })
         H = {
             layer: torch.full((dims[-1], dims[-1]), self.value, dtype=torch.float32)
@@ -521,3 +524,35 @@ def test_an_unrelated_bundle_is_ignored(tmp_path, monkeypatch):
     path = cal.prepare_bundle(cfg, str(src), ident, out)
     assert fake.calls[-1]["prompts"] == ab
     assert torch.allclose(load_bundle(path)[LAYERS[0]], torch.full(SHAPE, 4.0))
+
+
+def test_fp16_extension_collects_delta_in_fp32_when_ram_allows(tmp_path, monkeypatch):
+    src = _checkpoint(tmp_path / "m.safetensors")
+    out = tmp_path / "hessians"
+    two = ["a", "b"]
+    four = ["a", "b", "c", "d"]
+    cfg2 = _cfg(_prompts(tmp_path, "p2.txt", two), **{"global": {"hessian_dtype": "fp16"}})
+    cfg4 = _cfg(_prompts(tmp_path, "p4.txt", four), **{"global": {"hessian_dtype": "fp16"}})
+    ident2 = cal.bundle_identity(cfg2, str(src))
+    ident4 = cal.bundle_identity(cfg4, str(src))
+    fake = FakeCollect(1.0)
+    monkeypatch.setattr(cal, "_collect", fake)
+    monkeypatch.setattr(cal, "_available_bytes", lambda: 64 << 30)
+
+    cum = cal.prepare_bundle(cfg2, str(src), ident2, out)
+    assert fake.calls[-1]["hessian_dtype"] == "fp16"
+
+    # Extending keeps the freshly collected delta in FP32 to avoid pre-merge rounding,
+    # while still persisting the merged cumulative bundle in the requested fp16 dtype.
+    path = cal.prepare_bundle(cfg4, str(src), ident4, out)
+    assert path == cum
+    assert fake.calls[-1]["hessian_dtype"] == "fp32"
+    assert load_bundle(path).meta["dtype"] == "fp16"
+
+    # Under tight host RAM, fall back safely to fp16 collection instead of risking OOM.
+    six = ["a", "b", "c", "d", "e", "f"]
+    cfg6 = _cfg(_prompts(tmp_path, "p6.txt", six), **{"global": {"hessian_dtype": "fp16"}})
+    ident6 = cal.bundle_identity(cfg6, str(src))
+    monkeypatch.setattr(cal, "_available_bytes", lambda: 1 << 30)
+    cal.prepare_bundle(cfg6, str(src), ident6, out)
+    assert fake.calls[-1]["hessian_dtype"] == "fp16"

@@ -38,7 +38,7 @@ _FALLBACK_CAL_DEFAULTS: dict[str, Any] = {
     "refit_channel": False,
     "trust": True,
     "rtn_frozen": False,
-    "hessian_dtype": "fp16",
+    "hessian_dtype": "fp32",
     "compute_dtype": "auto",
 }
 _FALLBACK_AWQ_DEFAULTS: dict[str, Any] = {
@@ -645,7 +645,7 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
         "calibration_modes": list(lits.get("CALIBRATION_MODES") or ("global", "sequential")),
         "aspect_ratio_presets": ["1:1", "2:3", "3:2", "4:3", "3:4", "16:9", "9:16"],
         "compute_dtypes": list(lits.get("COMPUTE_DTYPES") or ("auto", "fp32", "bf16")),
-        "hessian_dtypes": ["fp16", "fp32"],
+        "hessian_dtypes": ["fp32", "fp16"],
         "metrics_modes": ["summary", "layer", "off"],
         "refit_channel_modes": list(lits.get("REFIT_CHANNEL_MODES") or ("ls", "energy", "unit_gain")),
         "subblock_keys": {

@@ -105,7 +105,7 @@ def _split(shapes: dict[str, tuple[int, ...]], n: int) -> list[dict[str, tuple[i
 
 
 def _passes(
-    shapes, src, requested, log, reserve: int = 0, *, dtype: str = "fp16"
+    shapes, src, requested, log, reserve: int = 0, *, dtype: str = "fp32"
 ) -> list[dict[str, tuple[int, ...]]]:
     """One pass when the Hessians fit, otherwise as many as needed.
 
@@ -1001,7 +1001,7 @@ def _collect(
 
     H: dict[str, PackedTriangle] = {}
     compute_dtype = str(cal.get("compute_dtype", "auto"))
-    packed_dtype = str(cal.get("hessian_dtype", "fp16"))
+    packed_dtype = str(cal.get("hessian_dtype", "fp32"))
     unseen: list[str] = []
     input_amax: dict[str, float] = {}
     with ComfyEnv(comfyui, cal.get("folders")) as env:
@@ -1327,7 +1327,7 @@ def _seed_candidates(
     hessian_dir: str | Path,
     *,
     required_layers: set[str] | None = None,
-    want_dtype: str = "fp16",
+    want_dtype: str = "fp32",
     buckets: list[tuple[int, int]] | None = None,
 ) -> list[tuple[Path, list[str]]]:
     """Existing bundles for these settings that record the prompts they cover.
@@ -1412,7 +1412,7 @@ def prepare_bundle(
     sampling_cfg = inputs.sampling(cal)
     buckets = resolution_buckets(sampling_cfg["resolution"], sampling_cfg.get("aspect_ratios"))
     run_hashes = prompt_hashes_for_buckets(prompts, buckets)
-    out_dtype = dtype or cal.get("hessian_dtype", "fp16")
+    out_dtype = dtype or cal.get("hessian_dtype", "fp32")
     needed_shapes = dict(identity["shapes"])
     needed_layers = set(needed_shapes)
     # A base bundle always measures the full `_base_targets(src)` set so one
@@ -1502,9 +1502,18 @@ def prepare_bundle(
         if missing:
             log(f"calibration: {len(shapes)} layers, source={src}")
     if missing:
+        # When merging into an existing bundle (`base_H is not None`), collect
+        # the new shard in FP32 (when host RAM allows) so `cumulative.merge`
+        # avoids an extra pre-merge FP16 rounding pass before `save_bundle`.
+        want_collect_dtype = out_dtype
+        if base_H is not None and out_dtype == "fp16":
+            avail = _available_bytes()
+            fp32_need = _estimate_bytes(shapes, dtype="fp32")
+            if avail == 0 or avail >= fp32_need + (2 << 30):
+                want_collect_dtype = "fp32"
         collect_cfg = cfg
-        if out_dtype != cal.get("hessian_dtype", "fp16"):
-            collect_cfg = _with_hessian_dtype(cfg, out_dtype)
+        if want_collect_dtype != cal.get("hessian_dtype", "fp32"):
+            collect_cfg = _with_hessian_dtype(cfg, want_collect_dtype)
         # Piggyback AWQ stats on pass 1 when measuring the full prompt list fresh
         # (and no valid AWQ cache already covers the requested AWQ targets).
         piggyback_shapes: dict[str, tuple[int, ...]] | None = None
@@ -1626,9 +1635,9 @@ def calibrate(
     log(f"calibration: {len(shapes)} layers, source={src}")
     started = time.time()
     cal = calibration_settings(cfg)
-    out_dtype = dtype or cal.get("hessian_dtype", "fp16")
+    out_dtype = dtype or cal.get("hessian_dtype", "fp32")
     collect_cfg = cfg
-    if out_dtype != cal.get("hessian_dtype", "fp16"):
+    if out_dtype != cal.get("hessian_dtype", "fp32"):
         collect_cfg = _with_hessian_dtype(cfg, out_dtype)
     prompts = inputs.calibration_prompts(cal)
     if gpus and len(gpus) >= 2 and len(prompts) >= 2:
@@ -1686,9 +1695,9 @@ def calibrate_extras(
     log(f"calibration: {len(extras)} extra layers, source={src}")
     started = time.time()
     cal = calibration_settings(cfg)
-    out_dtype = dtype or cal.get("hessian_dtype", "fp16")
+    out_dtype = dtype or cal.get("hessian_dtype", "fp32")
     collect_cfg = cfg
-    if out_dtype != cal.get("hessian_dtype", "fp16"):
+    if out_dtype != cal.get("hessian_dtype", "fp32"):
         collect_cfg = _with_hessian_dtype(cfg, out_dtype)
     prompts = inputs.calibration_prompts(cal)
     if gpus and len(gpus) >= 2 and len(prompts) >= 2:

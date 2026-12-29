@@ -28,7 +28,7 @@ def test_settings_and_calibration_are_recorded(tmp_path):
     assert payload["settings"]["scale"] == "amax"
     assert payload["settings"]["actorder"] is True
     assert payload["calibration"]["steps"] == 4
-    assert payload["calibration"]["hessian_dtype"] == "fp16"
+    assert payload["calibration"]["hessian_dtype"] == "fp32"
 
 
 def test_the_source_is_named_and_hashed_but_not_located(tmp_path):

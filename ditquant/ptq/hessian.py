@@ -86,7 +86,7 @@ def unpack(v: torch.Tensor) -> torch.Tensor:
 
 
 def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
-                dtype: str = "fp16") -> None:
+                dtype: str = "fp32") -> None:
     """Write the triangles and the manifest as one file, atomically.
 
     Streams each unique layer straight to disk and frees it immediately so

@@ -79,7 +79,7 @@ calibration:
   # (1) mode: global only (single-pass Hessian collection & bundle cache)
   global:
     hessian_dir: null           # null (temp dir) | cache directory path (--hessian-dir)
-    hessian_dtype: fp16         # fp16 (default) | fp32 (--hessian-dtype)
+    hessian_dtype: fp32         # fp32 (default) | fp16 (--hessian-dtype)
     groups: null                # null (auto split) | int >= 1 (-g / --calibration-groups)
 
   # (2) mode: sequential only (block-by-block calibration)
@@ -137,7 +137,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 | Key | Default | Meaning |
 |---|---|---|
 | `global.hessian_dir` | temp dir | Bundle cache directory (`--hessian-dir`). |
-| `global.hessian_dtype` | `fp16` | Bundle storage dtype (`fp16` or `fp32`; `--hessian-dtype`). Use `fp32` for frequently extended cumulative bundles. |
+| `global.hessian_dtype` | `fp32` | Bundle storage dtype (`fp32` or `fp16`; `--hessian-dtype`). `fp32` keeps cumulative extensions exact and avoids Cholesky damping escalation on high-dynamic-range models; use `fp16` to halve disk and host RAM when tight. |
 | `global.groups` | auto | Force splitting global calibration into `N` passes (`-g`). |
 
 ### `calibration.sequential`
@@ -203,7 +203,7 @@ python main.py inspect-bundle output/hessians/<bundle>.safetensors
 | Resource | Typical usage |
 |---|---|
 | **Time** | RTX 5090 (1024 px, `cfg: 1.0`): ~34 s cal + ~10–12 s quantize for `anima-turbo-1.2b` (16–32p × 4s); ~19 s total for 0-Hessian NVFP4 AWQ-Lite RTN; ~63 s for `flux-2-klein-4b` sequential (`per_block: 1`, 4 steps); ~183 s cal + ~91 s quantize for 24.8 GiB `krea2-turbo` (`-g 4`). |
-| **Disk** | Packed lower-triangle storage deduplicates shared-input layers (`q/k/v_proj`, `gate/up`): ~2.3 GB (`fp16`) or ~4.6 GB (`fp32`) on Anima. |
+| **Disk** | Packed lower-triangle storage deduplicates shared-input layers (`q/k/v_proj`, `gate/up`): ~4.6 GB (`fp32`, default) or ~2.3 GB (`fp16`) on Anima. |
 | **RAM** | Cold streaming reader/writer avoids keeping full input, bundle, or output tensors in host RAM or page cache. `AWQCollector` stays around ~1–2 GiB. |
 | **VRAM** | Pre-torch `cudaMallocAsync`, DynamicVRAM page accounting, packed Triton SYRK, and fused quantization kernels keep quantization peak around ~1.5–2.5 GiB on Anima (`K=8192`) and fit 16 GB VRAM / 32 GB RAM machines up to `K=16384`. |
 

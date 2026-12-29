@@ -700,13 +700,13 @@ def estimate_memory(
         per_pass_bytes = max(pass_acc / n_passes if pass_acc else 0, other_acc)
         calib_vram = max((0 if dynamic else model_bytes) + per_pass_bytes + margin, clip_vram)
         # finish_packed stores 1-D lower triangles (~1*K^2 fp16, ~2*K^2 fp32)
-        hess_host = 2 * sum_k2 if str(cal.get("hessian_dtype", "fp16")) == "fp32" else sum_k2
+        hess_host = 2 * sum_k2 if str(cal.get("hessian_dtype", "fp32")) == "fp32" else sum_k2
         notes.append(
             f"calibration: {n_passes} pass(es) over {len(base)} base + {len(extras)} extra layer(s)"
         )
         notes.append(
             f"hessian host buffer {hess_host / GIB:.1f} GiB "
-            f"({cal.get('hessian_dtype', 'fp16')})"
+            f"({cal.get('hessian_dtype', 'fp32')})"
         )
         if awq_targets:
             if awq_cached:

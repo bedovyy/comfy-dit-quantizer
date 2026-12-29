@@ -271,3 +271,29 @@ def test_freivalds_rejects_bad_factor_and_triggers_fp64_fallback(monkeypatch):
     L_out = algo_base._damped_cholesky(H, damp=0.01, tries=5, force_fp64=False)
     assert calls["fp32_reject"] == 1
     assert L_out.dtype == torch.float64
+
+
+def test_indefinite_hessian_error_reports_layer_and_diagnostics():
+    # Diagonal is positive (mean=1.0), off-diagonal dominates beyond 100x damping.
+    H = torch.eye(4, dtype=torch.float32)
+    H[1, 0] = H[0, 1] = 1e6
+    with pytest.raises(RuntimeError) as exc:
+        algo_base._damped_cholesky(H, damp=0.01, tries=5, force_fp64=True, layer="layers.12.proj.o")
+    msg = str(exc.value)
+    assert "layers.12.proj.o:" in msg
+    assert "Hessian stays indefinite after damping" in msg
+    assert "K=4" in msg
+    assert "mean_diag=" in msg
+    assert "max_abs=1.000e+06" in msg
+    assert "hessian_dtype: fp32" in msg
+
+    # Off-diagonal NaN (finite diagonal passes _diag_base) flags nonfinite count.
+    H_nan = torch.eye(4, dtype=torch.float32)
+    H_nan[2, 1] = H_nan[1, 2] = float("nan")
+    with pytest.raises(RuntimeError) as exc_nan:
+        algo_base._upper_inverse_factor(
+            H_nan, damp=0.01, tries=3, force_fp64=True, layer="layers.7.proj.qkv"
+        )
+    msg_nan = str(exc_nan.value)
+    assert "layers.7.proj.qkv:" in msg_nan
+    assert "nonfinite=2" in msg_nan

@@ -50,7 +50,7 @@ def test_rejects_bad_length():
         unpack(torch.zeros(9))  # 9 is not a triangular number
 
 
-def test_default_bundle_is_fp16(tmp_path):
+def test_default_bundle_is_fp32_and_fp16_opt_in(tmp_path):
     torch.manual_seed(0)
     a = torch.randn(64, 64)
     ref = a.t() @ a
@@ -58,10 +58,19 @@ def test_default_bundle_is_fp16(tmp_path):
     save_bundle(path, {"layer": ref.clone()}, {"layers": ["layer"]})
     assert [p.name for p in tmp_path.iterdir()] == ["b.safetensors"]
     b = load_bundle(path)
-    assert b.meta["dtype"] == "fp16"
+    assert b.meta["dtype"] == "fp32"
     assert b.meta["layout"] == "triangle"
-    got = b["layer"]
-    assert float((got - ref).abs().max() / ref.abs().max()) < 5e-3
+    # Triangle layout mirrors the lower half exactly in FP32.
+    sym_ref = torch.tril(ref) + torch.tril(ref, -1).t()
+    assert torch.equal(b["layer"], sym_ref)
+
+    p16 = tmp_path / "b16.safetensors"
+    save_bundle(p16, {"layer": ref.clone()}, {"layers": ["layer"]}, dtype="fp16")
+    b16 = load_bundle(p16)
+    assert b16.meta["dtype"] == "fp16"
+    assert b16.meta["layout"] == "triangle"
+    got16 = b16["layer"]
+    assert float((got16 - ref).abs().max() / ref.abs().max()) < 5e-3
 
 
 def test_manifest_is_readable_without_torch(tmp_path):

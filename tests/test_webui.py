@@ -83,7 +83,8 @@ def test_bridge_schema_reads_cli_vocabulary_and_defaults():
     assert schema["sequential_only_algorithms"] == ["gptaq"]
     assert schema["calibration_defaults"]["mode"] == "global"
     assert schema["calibration_defaults"]["compute_dtype"] == "auto"
-    assert schema["calibration_defaults"]["hessian_dtype"] == "fp16"
+    assert schema["calibration_defaults"]["hessian_dtype"] == "fp32"
+    assert schema["hessian_dtypes"] == ["fp32", "fp16"]
     assert schema["calibration_defaults"]["alpha"] == pytest.approx(0.25)
     assert schema["calibration_defaults"]["awq"]["alpha_step"] == pytest.approx(0.1)
 

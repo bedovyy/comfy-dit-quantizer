@@ -467,7 +467,7 @@ def _check_bundle_family(
     *,
     extras_sig: str | None = None,
     base_layer_count: int = 0,
-    want_dtype: str = "fp16",
+    want_dtype: str = "fp32",
     buckets: list[tuple[int, int]] | None = None,
 ) -> dict[str, Any] | None:
     """Check Strategy 1 (exact), Strategy 2 (cumulative), and Strategy 3 (disjoint merge)."""
@@ -809,7 +809,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     scheduler = str(eff_cal.get("scheduler") or "simple")
     negative = str(eff_cal.get("negative") or "")
     compute_dtype = str(flags.get("compute_dtype") or eff_cal.get("compute_dtype") or "auto")
-    want_hessian_dtype = str(flags.get("hessian_dtype") or eff_cal.get("hessian_dtype") or "fp16")
+    want_hessian_dtype = str(flags.get("hessian_dtype") or eff_cal.get("hessian_dtype") or "fp32")
 
     parts = hessian_settings_parts(
         source_sha,

@@ -1072,7 +1072,7 @@ export function renderConfigGui() {
   $("cfgCalMode").value = s.effMode;
   $("cfgComputeDtype").value = s.effCal.compute_dtype || "auto";
   $("cfgHessianDir").value = s.effCal.hessian_dir || "";
-  $("cfgHessianDtype").value = s.effCal.hessian_dtype || "fp16";
+  $("cfgHessianDtype").value = s.effCal.hessian_dtype || "fp32";
   $("cfgGroups").value = s.effCal.groups ?? "";
   $("cfgPerBlock").value = s.effCal.per_block ?? "";
   $("cfgActorder").value = s.effCal.actorder === "group" ? "group" : String(Boolean(s.effCal.actorder));
@@ -1197,7 +1197,7 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
     if (mode === "global") {
       delete cal.sequential;
       setSub("global", "hessian_dir", $("cfgHessianDir").value.trim(), "");
-      setSub("global", "hessian_dtype", $("cfgHessianDtype").value, defs.hessian_dtype || "fp16");
+      setSub("global", "hessian_dtype", $("cfgHessianDtype").value, defs.hessian_dtype || "fp32");
       const g = $("cfgGroups").value.trim();
       setSub("global", "groups", g ? parseInt(g, 10) : null, null);
     } else {

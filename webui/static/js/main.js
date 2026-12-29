@@ -209,7 +209,7 @@ function populateFromSchema(schema) {
   fillSelectOptions($("cfgContainer"), schema.containers || ["comfy_quant", "metadata"], { preserveValue: false });
   fillSelectOptions($("cfgCalMode"), schema.calibration_modes || ["global", "sequential"], { preserveValue: false });
   fillSelectOptions($("cfgComputeDtype"), schema.compute_dtypes || ["auto", "fp32", "bf16"], { preserveValue: false });
-  fillSelectOptions($("cfgHessianDtype"), schema.hessian_dtypes || ["fp16", "fp32"], { preserveValue: false });
+  fillSelectOptions($("cfgHessianDtype"), schema.hessian_dtypes || ["fp32", "fp16"], { preserveValue: false });
   const clipTypes = schema.clip_types || [];
   const cfgClipType = (state.cfgObj && state.cfgObj.calibration && state.cfgObj.calibration.clip && state.cfgObj.calibration.clip.type) || "";
   fillNamedFileSelect($("cfgClipType"), clipTypes, cfgClipType, "(auto / default)");
