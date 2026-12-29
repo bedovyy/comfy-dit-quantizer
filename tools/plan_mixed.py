@@ -2,10 +2,13 @@
 """Auto-plan mixed-precision YAML configs via 1-Backward Fisher sensitivity and target-GPU latency.
 
 Measures on the target GPU:
-  1. Exact runtime `(M, N, K)` shapes of every quantizable linear at the requested
+  1. Exact runtime `(M, N, K)` shapes and `comfy.ops.linear_input_act` fused
+     activation/residual contracts of every quantizable linear at the requested
      `--resolution`, `--aspect-ratios`, `--cfg`, and real prompt lengths.
-  2. Per-shape ComfyUI `MixedPrecisionOps.Linear` latencies across candidate formats
-     (`bf16`, `int8_tensorwise`, and 4-bit formats `nvfp4` / `convrot_w4a4`).
+  2. Per-shape ComfyUI `MixedPrecisionOps.Linear` (and fused `linear_input_act`)
+     latencies across candidate formats (`bf16`, `int8_tensorwise`, and 4-bit
+     formats `nvfp4` / `convrot_w4a4`), capturing both fused INT8/W4A8 gains
+     and eager BF16/NVFP4 fallback costs.
   3. 1-Backward Hutchinson output sensitivity (`ω_l`) + diagonal input energy (`a_l`)
      using `comfy.model_management.in_training = True` (zero weight `.grad` VRAM,
      automatic block-level activation checkpointing fallback on OOM).
@@ -217,8 +220,106 @@ def _find_checkpointable_blocks(dm: torch.nn.Module) -> list[torch.nn.Module]:
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Real ComfyUI per-shape latency microbenchmark
+# Step 1: Real ComfyUI per-shape latency microbenchmark (incl. fused ops)
 # ---------------------------------------------------------------------------
+_GATED_FUSED_ACTS = frozenset({"situ", "swiglu"})
+_KNOWN_FUSED_ACTS = frozenset({"situ", "swiglu", "gelu_tanh", "rms_norm"})
+
+ShapeCallKey = tuple[int, int, int] | tuple[int, int, int, str]
+
+
+def _make_fused_tag(
+    input_act: str | None,
+    *,
+    has_act_weight: bool = False,
+    has_residual: bool = False,
+) -> str:
+    """Encode a `comfy.ops.linear_input_act` call contract into a canonical sortable tag."""
+    parts: list[str] = []
+    act = str(input_act) if input_act is not None else None
+    if act is not None:
+        if act not in _KNOWN_FUSED_ACTS:
+            # Unknown activation: cannot safely synthesize its input width (K vs 2K).
+            return ""
+        parts.append(act)
+        if act == "rms_norm" and has_act_weight:
+            parts.append("w")
+    if has_residual:
+        parts.append("res")
+    return "+".join(parts)
+
+
+def _parse_fused_tag(tag: str) -> tuple[str | None, bool, bool]:
+    """Decode `_make_fused_tag()` back into `(input_act, has_act_weight, has_residual)`."""
+    if not tag:
+        return None, False, False
+    tokens = tag.split("+")
+    has_residual = "res" in tokens
+    has_act_weight = "w" in tokens
+    input_act = next((t for t in tokens if t in _KNOWN_FUSED_ACTS), None)
+    return input_act, bool(input_act == "rms_norm" and has_act_weight), has_residual
+
+
+def _unpack_shape_key(sh: ShapeCallKey) -> tuple[int, int, int, str]:
+    if len(sh) == 4:
+        return int(sh[0]), int(sh[1]), int(sh[2]), str(sh[3])
+    return int(sh[0]), int(sh[1]), int(sh[2]), ""
+
+
+def _format_shape_key(sh: ShapeCallKey) -> str:
+    m, n, k, fused = _unpack_shape_key(sh)
+    return f"{m}x{k}->{n}[{fused}]" if fused else f"{m}x{k}->{n}"
+
+
+@contextmanager
+def _intercept_linear_input_act(comfy_ops, active_map: dict[int, str]):
+    """Temporarily record active `comfy.ops.linear_input_act` calls per module id during shape capture."""
+    orig = getattr(comfy_ops, "linear_input_act", None)
+    if orig is None:
+        yield
+        return
+
+    def _wrapped(
+        linear,
+        x,
+        input_act,
+        act_weight=None,
+        act_eps=0.0,
+        residual=None,
+        residual_scale=None,
+    ):
+        tag = _make_fused_tag(
+            input_act,
+            has_act_weight=act_weight is not None,
+            has_residual=residual is not None,
+        )
+        key = id(linear)
+        prev = active_map.get(key)
+        if tag:
+            active_map[key] = tag
+        try:
+            return orig(
+                linear,
+                x,
+                input_act,
+                act_weight=act_weight,
+                act_eps=act_eps,
+                residual=residual,
+                residual_scale=residual_scale,
+            )
+        finally:
+            if prev is None:
+                active_map.pop(key, None)
+            else:
+                active_map[key] = prev
+
+    comfy_ops.linear_input_act = _wrapped
+    try:
+        yield
+    finally:
+        comfy_ops.linear_input_act = orig
+
+
 def _fmt_specs(*, use_nvfp4_input_scale: bool) -> dict[str, tuple[str, dict[str, Any]]]:
     return {
         "bf16": ("bf16", {}),
@@ -265,14 +366,68 @@ def _build_comfy_linear(
 
 
 @torch.inference_mode()
-def _time_linear_ms(lin, m: int, k: int, device: torch.device, warmup: int = 6, iters: int = 25) -> float:
-    """Measure pipelined per-call wall-clock latency (ms), capturing GPU compute + dispatch overhead."""
-    x = (torch.randn((1, m, k), device=device, dtype=torch.bfloat16) * 0.5).contiguous()
-    out = lin(x)
+def _time_linear_ms(
+    lin,
+    m: int,
+    k: int,
+    device: torch.device,
+    warmup: int = 6,
+    iters: int = 25,
+    *,
+    n: int | None = None,
+    fused_tag: str = "",
+    comfy_ops=None,
+) -> float:
+    """Measure pipelined per-call wall-clock latency (ms), capturing GPU compute + dispatch overhead.
+
+    When *fused_tag* is non-empty and *comfy_ops* provides ``linear_input_act``,
+    benchmarks the real ComfyUI ``linear_input_act`` dispatch (fused INT8/W4A8
+    activation kernels vs eager activation + fallback for NVFP4/BF16).
+    """
+    use_fused = bool(fused_tag and comfy_ops is not None and hasattr(comfy_ops, "linear_input_act"))
+    if use_fused:
+        input_act, has_act_weight, has_residual = _parse_fused_tag(fused_tag)
+        x_k = (2 * k) if input_act in _GATED_FUSED_ACTS else k
+        x = (torch.randn((1, m, x_k), device=device, dtype=torch.bfloat16) * 0.5).contiguous()
+        act_weight = (
+            torch.ones((k,), device=device, dtype=torch.bfloat16)
+            if (input_act == "rms_norm" and has_act_weight)
+            else None
+        )
+        act_eps = 1e-6 if input_act == "rms_norm" else 0.0
+        out_n = int(n) if n is not None else int(getattr(lin, "out_features", k))
+        residual = (
+            (torch.randn((1, m, out_n), device=device, dtype=torch.bfloat16) * 0.5).contiguous()
+            if has_residual
+            else None
+        )
+        residual_scale = (
+            torch.ones((out_n,), device=device, dtype=torch.bfloat16)
+            if has_residual
+            else None
+        )
+
+        def _call():
+            return comfy_ops.linear_input_act(
+                lin,
+                x,
+                input_act,
+                act_weight=act_weight,
+                act_eps=act_eps,
+                residual=residual,
+                residual_scale=residual_scale,
+            )
+    else:
+        x = (torch.randn((1, m, k), device=device, dtype=torch.bfloat16) * 0.5).contiguous()
+
+        def _call():
+            return lin(x)
+
+    out = _call()
     if not torch.isfinite(out).all():
         raise RuntimeError("non-finite output")
     for _ in range(warmup):
-        out = lin(x)
+        out = _call()
     torch.cuda.synchronize(device)
     n_trials = 5
     per_trial = max(1, (iters + n_trials - 1) // n_trials)
@@ -281,37 +436,51 @@ def _time_linear_ms(lin, m: int, k: int, device: torch.device, warmup: int = 6, 
         torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         for _ in range(per_trial):
-            out = lin(x)
+            out = _call()
         torch.cuda.synchronize(device)
         trials.append((time.perf_counter() - t0) * 1000.0 / per_trial)
     return float(statistics.median(trials))
 
 
 def benchmark_unique_shapes(
-    unique_shapes: set[tuple[int, int, int]],
+    unique_shapes: set[ShapeCallKey],
     candidate_formats: list[str],
     device: torch.device,
     *,
     specs: dict[str, tuple[str, dict[str, Any]]],
     warmup: int = 6,
     iters: int = 25,
-) -> dict[tuple[int, int, int], dict[str, float | None]]:
-    """Measure median latency (ms) for each unique ``(M, N, K)`` across *candidate_formats*."""
+) -> dict[ShapeCallKey, dict[str, float | None]]:
+    """Measure median latency (ms) for each unique `(M, N, K[, fused_tag])` across *candidate_formats*."""
     import comfy.ops as comfy_ops
 
     ops_cls = comfy_ops.mixed_precision_ops()
-    out: dict[tuple[int, int, int], dict[str, float | None]] = {}
-    for m, n, k in sorted(unique_shapes):
+    out: dict[ShapeCallKey, dict[str, float | None]] = {}
+    for sh in sorted(unique_shapes, key=_unpack_shape_key):
+        m, n, k, fused_tag = _unpack_shape_key(sh)
         row: dict[str, float | None] = {}
         for fmt in candidate_formats:
             try:
                 lin = _build_comfy_linear(ops_cls, fmt, n, k, device, specs)
-                row[fmt] = round(_time_linear_ms(lin, m, k, device, warmup=warmup, iters=iters), 4)
+                row[fmt] = round(
+                    _time_linear_ms(
+                        lin,
+                        m,
+                        k,
+                        device,
+                        warmup=warmup,
+                        iters=iters,
+                        n=n,
+                        fused_tag=fused_tag,
+                        comfy_ops=comfy_ops,
+                    ),
+                    4,
+                )
                 del lin
             except Exception:
                 row[fmt] = None
             torch.cuda.empty_cache()
-        out[(m, n, k)] = row
+        out[sh] = row
     return out
 
 
@@ -578,6 +747,33 @@ def _nat_key(text: str) -> list[int | str]:
     return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", text)]
 
 
+def _portable_prompts_path(prompts_path: str | None) -> str | None:
+    """Normalize a prompt file path to a portable repo-relative POSIX path when possible."""
+    if not prompts_path:
+        return None
+    raw = str(prompts_path).strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    try:
+        resolved = p.resolve() if p.is_absolute() else (_REPO / p).resolve()
+    except OSError:
+        resolved = p
+    try:
+        return resolved.relative_to(_REPO.resolve()).as_posix()
+    except ValueError:
+        pass
+    user_env = os.environ.get("DITQUANT_USER_DIR", "").strip()
+    if user_env:
+        try:
+            u_prompts = Path(user_env).expanduser().resolve() / "prompts"
+            rel_u = resolved.relative_to(u_prompts).as_posix()
+            return f"user/prompts/{rel_u}"
+        except (OSError, ValueError):
+            pass
+    return raw.replace("\\", "/").removeprefix("./")
+
+
 def _compact_match_list(
     selected: set[str],
     remaining_layers: set[str],
@@ -725,8 +921,9 @@ def build_yaml_config(
                 cal["resolution"] = res_val
         if aspect_ratios and list(aspect_ratios) != [DEFAULT_ASPECT_RATIO]:
             cal["aspect_ratios"] = list(aspect_ratios)
-        if prompts_path and prompts_path != "prompts/default-64.txt":
-            cal["prompts"] = prompts_path
+        portable_prompts = _portable_prompts_path(prompts_path)
+        if portable_prompts and portable_prompts != "prompts/default-64.txt":
+            cal["prompts"] = portable_prompts
         cal["max_ram_gb"] = 16
         cal["ptq"] = {"actorder": "group" if uses_nvfp4 else True}
         raw["calibration"] = cal
@@ -957,7 +1154,7 @@ def _run_plan(args: argparse.Namespace) -> int:
     omega_cpu: dict[str, torch.Tensor] = {}
     in_cpu: dict[str, torch.Tensor] = {}
     # layer -> list over A1 runs of list of (M, N, K) calls observed during 1 denoising step
-    step_calls_by_layer: dict[str, list[list[tuple[int, int, int]]]] = defaultdict(list)
+    step_calls_by_layer: dict[str, list[list[ShapeCallKey]]] = defaultdict(list)
     layer_shapes: dict[str, tuple[int, int]] = {}
     gpu_name = ""
     nvfp4_fast_matmul = False
@@ -967,6 +1164,7 @@ def _run_plan(args: argparse.Namespace) -> int:
 
     with ComfyEnv(comfy_path, dynamic=False, attention=attn_backend) as env, _override_triton_backend(bool(args.triton)):
         import comfy.model_management as mm
+        import comfy.ops as comfy_ops
         import comfy.quant_ops as qo
         import comfy.sample as cs
 
@@ -1021,32 +1219,34 @@ def _run_plan(args: argparse.Namespace) -> int:
         # Ensure ComfyUI CombinedLinear / linear_input_act execute forward() so hooks fire
         forced_mods = [mod for mod in target_mods.values() if enable_force_forward(mod)]
         try:
-            # A1. Capture exact runtime (M, N, K) call lists across target buckets & prompts
+            # A1. Capture exact runtime (M, N, K, fused_tag) call lists across target buckets & prompts
             t0 = time.perf_counter()
             n_a1_runs = max(len(buckets), len(conds))
             _emit_progress(2, 7, f"Capturing runtime shapes ({len(buckets)} bucket(s), cfg={cfg_scale})…", t0=t_start)
             for run_i in range(n_a1_runs):
                 wh = buckets[run_i % len(buckets)]
                 pos = conds[run_i % len(conds)]
-                run_calls: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+                run_calls: dict[str, list[ShapeCallKey]] = defaultdict(list)
+                active_fused: dict[int, str] = {}
                 sh_handles = []
 
                 def _mk_sh(name: str, shape_nk: tuple[int, int]):
                     n_l, k_l = shape_nk
 
-                    def _fn(_m, inp, _out):
+                    def _fn(mod, inp, _out):
                         if inp and torch.is_tensor(inp[0]):
                             x = inp[0]
                             m_tok = int(x.numel() // x.shape[-1])
                             if m_tok > 0:
-                                run_calls[name].append((m_tok, n_l, k_l))
+                                fused_tag = active_fused.get(id(mod), "")
+                                run_calls[name].append((m_tok, n_l, k_l, fused_tag))
 
                     return _fn
 
                 for lname, mod in target_mods.items():
                     sh_handles.append(mod.register_forward_hook(_mk_sh(lname, layer_shapes[lname])))
                 try:
-                    with torch.no_grad():
+                    with _intercept_linear_input_act(comfy_ops, active_fused), torch.no_grad():
                         lat = empty_latent(model, wh)
                         noise = cs.prepare_noise(lat, int(args.seed) + run_i)
                         cs.sample(
@@ -1065,8 +1265,10 @@ def _run_plan(args: argparse.Namespace) -> int:
                 for call_list in runs
                 for sh in call_list
             }
+            n_fused_shapes = sum(1 for sh in unique_shapes if _unpack_shape_key(sh)[3])
+            fused_note = f" ({n_fused_shapes} fused linear_input_act)" if n_fused_shapes else ""
             print(
-                f"[plan] captured {len(unique_shapes)} unique (M,N,K) shapes across "
+                f"[plan] captured {len(unique_shapes)} unique (M,N,K) shapes{fused_note} across "
                 f"{len(buckets)} bucket(s) {buckets}, cfg={cfg_scale} in {time.perf_counter() - t0:.2f}s",
                 flush=True,
             )
@@ -1267,10 +1469,11 @@ def _run_plan(args: argparse.Namespace) -> int:
             f"[plan] benchmarked {len(unique_shapes)} unique shapes x {len(cand_fmts)} formats in {t_bench:.2f}s",
             flush=True,
         )
-        for sh_key, tmap in sorted(shape_timings.items()):
-            m_s, n_s, k_s = sh_key
+        for sh_key, tmap in sorted(shape_timings.items(), key=lambda kv: _unpack_shape_key(kv[0])):
+            m_s, n_s, k_s, f_s = _unpack_shape_key(sh_key)
+            tag_disp = f" [fused:{f_s}]" if f_s else ""
             parts = " | ".join(f"{f}={v:.3f}ms" if v is not None else f"{f}=n/a" for f, v in tmap.items())
-            print(f"  shape ({m_s:5d}x{k_s:4d}->{n_s:5d}): {parts}", flush=True)
+            print(f"  shape ({m_s:5d}x{k_s:4d}->{n_s:5d}){tag_disp}: {parts}", flush=True)
 
     # Phase C: Score every layer across candidate formats with 1-Backward Fisher
     t0 = time.perf_counter()
@@ -1389,7 +1592,10 @@ def _run_plan(args: argparse.Namespace) -> int:
         "used_checkpointing": used_checkpointing,
         "elapsed_seconds": round(time.perf_counter() - t_start, 2),
         "peak_vram_gib": round(peak_vram_gib, 2),
-        "shape_timings_ms": {f"{m}x{k}->{n}": v for (m, n, k), v in sorted(shape_timings.items())},
+        "shape_timings_ms": {
+            _format_shape_key(k): v
+            for k, v in sorted(shape_timings.items(), key=lambda kv: _unpack_shape_key(kv[0]))
+        },
         "profiles": {},
     }
 

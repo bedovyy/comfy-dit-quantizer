@@ -972,7 +972,11 @@ def build_plan_argv(
             pp = resolve_prompt_file(cfg, prompts_raw)
             if pp is None or not pp.is_file():
                 return None, {"error": f"prompt preset not found: {prompts_raw}"}
-            argv += ["--prompts", str(pp)]
+            try:
+                p_arg = pp.resolve().relative_to(cfg.repo_root.resolve()).as_posix()
+            except ValueError:
+                p_arg = str(pp)
+            argv += ["--prompts", p_arg]
 
     hess_raw = str(payload.get("hessian") or "").strip()
     if hess_raw:

@@ -234,3 +234,125 @@ def test_quantize_for_plan_with_hessian_runs_ldlq_and_convrot() -> None:
         assert tuple(q_rtn.dequantize().shape) == (16, 256)
 
 
+def test_fused_linear_input_act_tags_and_interception() -> None:
+    import types
+    import torch
+    from tools.plan_mixed import (
+        _format_shape_key,
+        _intercept_linear_input_act,
+        _make_fused_tag,
+        _parse_fused_tag,
+        _unpack_shape_key,
+    )
+
+    cases = [
+        ((None, False, False), ""),
+        (("situ", False, False), "situ"),
+        (("swiglu", False, True), "swiglu+res"),
+        (("gelu_tanh", False, False), "gelu_tanh"),
+        (("rms_norm", True, False), "rms_norm+w"),
+        (("rms_norm", True, True), "rms_norm+w+res"),
+        ((None, False, True), "res"),
+    ]
+    for (act, has_w, has_res), want in cases:
+        tag = _make_fused_tag(act, has_act_weight=has_w, has_residual=has_res)
+        assert tag == want
+        assert _parse_fused_tag(tag) == (act, has_w, has_res)
+
+    # Unknown activation falls back safely to empty tag (plain linear benchmark).
+    assert _make_fused_tag("unknown_future_act", has_residual=True) == ""
+    assert _format_shape_key((4096, 3072, 8192)) == "4096x8192->3072"
+    assert _format_shape_key((4096, 3072, 8192, "")) == "4096x8192->3072"
+    assert _format_shape_key((4096, 3072, 8192, "situ")) == "4096x8192->3072[situ]"
+    assert _unpack_shape_key((4096, 3072, 8192)) == (4096, 3072, 8192, "")
+
+    # Verify _intercept_linear_input_act records tags only during fused calls and restores cleanly.
+    lin_fused = torch.nn.Linear(8, 4, bias=False)
+    lin_plain = torch.nn.Linear(8, 4, bias=False)
+    seen: list[tuple[str, str]] = []
+    active: dict[int, str] = {}
+
+    lin_fused.register_forward_hook(lambda m, _i, _o: seen.append(("fused", active.get(id(m), ""))))
+    lin_plain.register_forward_hook(lambda m, _i, _o: seen.append(("plain", active.get(id(m), ""))))
+
+    def _orig_lia(linear, x, input_act, act_weight=None, act_eps=0.0, residual=None, residual_scale=None):
+        if input_act in ("situ", "swiglu"):
+            a, b = x.chunk(2, dim=-1)
+            x = a * b
+        out = linear(x)
+        return out if residual is None else residual + out
+
+    fake_ops = types.SimpleNamespace(linear_input_act=_orig_lia)
+    with _intercept_linear_input_act(fake_ops, active):
+        fake_ops.linear_input_act(lin_fused, torch.randn(2, 16), "situ")
+        lin_fused(torch.randn(2, 8))
+        fake_ops.linear_input_act(
+            lin_fused,
+            torch.randn(2, 16),
+            "swiglu",
+            residual=torch.zeros(2, 4),
+            residual_scale=torch.ones(4),
+        )
+        lin_plain(torch.randn(2, 8))
+    assert fake_ops.linear_input_act is _orig_lia
+    assert active == {}
+    assert seen == [
+        ("fused", "situ"),
+        ("fused", ""),
+        ("fused", "swiglu+res"),
+        ("plain", ""),
+    ]
+
+    # Exception inside wrapped call still cleans up active map and restores comfy_ops.
+    def _boom_lia(linear, x, input_act, **kw):
+        raise RuntimeError("boom")
+
+    fake_ops2 = types.SimpleNamespace(linear_input_act=_boom_lia)
+    with pytest.raises(RuntimeError, match="boom"):
+        with _intercept_linear_input_act(fake_ops2, active):
+            fake_ops2.linear_input_act(lin_fused, torch.randn(2, 16), "situ")
+    assert fake_ops2.linear_input_act is _boom_lia
+    assert active == {}
+
+
+def test_build_yaml_config_normalizes_and_omits_default_prompts(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+    from tools.plan_mixed import _portable_prompts_path
+
+    repo = Path(__file__).resolve().parents[1]
+    # Absolute repo paths normalize to portable relative POSIX paths.
+    assert _portable_prompts_path(str(repo / "prompts" / "default-64.txt")) == "prompts/default-64.txt"
+    assert _portable_prompts_path(str(repo / "prompts" / "illustration-64.txt")) == "prompts/illustration-64.txt"
+    assert _portable_prompts_path(str(repo / "user" / "prompts" / "custom.txt")) == "user/prompts/custom.txt"
+
+    # External DITQUANT_USER_DIR prompt maps to user/prompts/<name>.
+    ext_user = tmp_path / "ext_user"
+    (ext_user / "prompts").mkdir(parents=True)
+    ext_p = ext_user / "prompts" / "my.txt"
+    ext_p.write_text("hello\n", encoding="utf-8")
+    monkeypatch.setenv("DITQUANT_USER_DIR", str(ext_user))
+    assert _portable_prompts_path(str(ext_p)) == "user/prompts/my.txt"
+
+    # build_yaml_config omits default-64.txt even when given as an absolute path,
+    # and emits portable relative paths for non-default presets.
+    rows = [
+        _mk_row("layers.0.proj.qkv", ms={"bf16": 2.0, "int8_tensorwise": 1.0}, score={"bf16": 0.0, "int8_tensorwise": 1.0}),
+    ]
+    alloc, summary = allocate_profile(rows, profile="quality", max_slowdown=0.05)
+    raw_def, _ = build_yaml_config(
+        alloc,
+        summary,
+        algorithm="ldlq",
+        prompts_path=str(repo / "prompts" / "default-64.txt"),
+    )
+    assert "prompts" not in raw_def["calibration"]
+
+    raw_ill, _ = build_yaml_config(
+        alloc,
+        summary,
+        algorithm="ldlq",
+        prompts_path=str(repo / "prompts" / "illustration-64.txt"),
+    )
+    assert raw_ill["calibration"]["prompts"] == "prompts/illustration-64.txt"
+
+

@@ -2996,6 +2996,7 @@ def test_bridge_build_plan_argv_validation_and_full_args(tmp_path):
             "attention": "ck",
             "target_bpw": 8.5,
             "max_vram_gb": 4.0,
+            "prompts": "default-64.txt",
             "hessian": "h.safetensors",
         },
         json_out=json_out,
@@ -3009,6 +3010,7 @@ def test_bridge_build_plan_argv_validation_and_full_args(tmp_path):
     assert "--attention" in argv and "ck" in argv
     assert "--target-bpw" in argv and "8.5" in argv
     assert "--max-vram-gb" in argv and "4.0" in argv
+    assert "--prompts" in argv and argv[argv.index("--prompts") + 1] == "prompts/default-64.txt"
     assert "--hessian" in argv and str(hess_p) in argv
     assert "--json" in argv and str(json_out) in argv
 
