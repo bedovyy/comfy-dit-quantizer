@@ -3468,5 +3468,37 @@ def test_job_manager_collapses_carriage_return_progress_lines(tmp_path):
     assert any(ev == "log_replace" for _, ev, _ in live_events)
 
 
+def test_convrot_w4a4_linear_dtype_option_schema_and_webui_inspect():
+    br = _bridge()
+    schema = br.get_schema(REPO)
+    w4_opts = {sp["key"]: sp for sp in schema["format_options"]["convrot_w4a4"]}
+    assert w4_opts["linear_dtype"] == {
+        "key": "linear_dtype",
+        "type": "enum",
+        "default": "int4",
+        "choices": ["int4", "int8"],
+    }
+
+    ok_info = br.inspect_config_text(
+        REPO,
+        "rules:\n  - {match: [''], policy: convrot_w4a4, options: {linear_dtype: int8}}\n",
+        ".yaml",
+    )
+    assert ok_info["ok"] is True and not ok_info["schema_errors"]
+
+    bad_info = br.inspect_config_text(
+        REPO,
+        "rules:\n  - {match: [''], policy: convrot_w4a4, options: {linear_dtype: fp8}}\n",
+        ".yaml",
+    )
+    assert bad_info["ok"] is True
+    assert any("linear_dtype" in e for e in bad_info["schema_errors"])
+
+    qjs = (REPO / "webui" / "static" / "js" / "quantize.js").read_text(encoding="utf-8")
+    assert 'sp.type === "enum"' in qjs
+    assert 'rtype === "enum"' in qjs
+
+
+
 
 

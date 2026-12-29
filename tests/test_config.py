@@ -277,11 +277,18 @@ def test_option_types_are_checked():
                          ("int8_tensorwise", {"convrot_groupsize": 12}),
                          ("convrot_w4a4", {"convrot_groupsize": 1}),
                          ("convrot_w4a4", {"convrot_groupsize": 8}),
+                         ("convrot_w4a4", {"linear_dtype": "fp8"}),
+                         ("convrot_w4a4", {"linear_dtype": 8}),
+                         ("convrot_w4a4", {"linear_dtype": True}),
                          ("asym_w4a8_int8", {"group_size": True}),
                          ("asym_w4a8_int8", {"group_size": 0}),
                          ("asym_w4a8_int8", {"group_size": -4})):
         with pytest.raises(UnsupportedError, match=next(iter(opts))):
             parse({"rules": [{"match": ["a"], "policy": policy, "options": opts}]}, "t")
+
+    for ldt in ("int4", "int8"):
+        cfg = parse({"rules": [{"match": ["a"], "policy": "convrot_w4a4", "options": {"linear_dtype": ldt}}]}, "t")
+        assert cfg.rules[0].options["linear_dtype"] == ldt
 
 
 def test_default_policy_is_checked_against_scale_and_algorithm():

@@ -58,6 +58,7 @@ FORMAT_OPTION_SPECS: dict[str, list[dict[str, object]]] = {
     ],
     "convrot_w4a4": [
         {"key": "convrot_groupsize", "type": "int", "default": 256},
+        {"key": "linear_dtype", "type": "enum", "default": "int4", "choices": ["int4", "int8"]},
     ],
     "w3a8_int8": [
         {"key": "group_size", "type": "int", "default": 16},

@@ -73,3 +73,34 @@ def test_convrot_w4a4_groupsize_option():
     ctx = QuantContext(options={"convrot_groupsize": 64})
     qt = t.quantize(_w(), ctx)
     assert t.comfy_conf(qt) == {"format": "convrot_w4a4", "convrot_groupsize": 64}
+    assert qt._params.linear_dtype == "int4"
+
+
+@pytest.mark.parametrize("scale_mode", ["amax", "mse"])
+def test_convrot_w4a4_linear_dtype_option(scale_mode):
+    t = get("convrot_w4a4")
+    w = _w()
+    ctx_i4 = QuantContext(scale=scale_mode, options={"linear_dtype": "int4"})
+    qt_i4 = t.quantize(w, ctx_i4)
+    assert qt_i4._params.linear_dtype == "int4"
+    assert t.comfy_conf(qt_i4) == {"format": "convrot_w4a4", "convrot_groupsize": 256}
+
+    ctx_i8 = QuantContext(scale=scale_mode, options={"linear_dtype": "int8"})
+    qt_i8 = t.quantize(w, ctx_i8)
+    assert qt_i8._params.linear_dtype == "int8"
+    assert t.comfy_conf(qt_i8) == {
+        "format": "convrot_w4a4",
+        "convrot_groupsize": 256,
+        "linear_dtype": "int8",
+    }
+
+    # Prepared PTQ path preserves linear_dtype too
+    grid = t.freeze(w, ctx_i8)
+    w_rot = t.rotate_weight(w, ctx_i8)
+    qt_prep = t.quantize(w_rot, ctx_i8, scale=grid, prepared=True, orig_dtype=w.dtype)
+    assert qt_prep._params.linear_dtype == "int8"
+    assert t.comfy_conf(qt_prep)["linear_dtype"] == "int8"
+
+    # Stored weights are identical between int4 and int8 (runtime GEMM switch only)
+    assert torch.equal(qt_i4._qdata, qt_i8._qdata)
+    assert torch.equal(qt_i4._params.scale, qt_i8._params.scale)

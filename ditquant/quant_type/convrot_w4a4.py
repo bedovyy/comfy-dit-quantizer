@@ -12,6 +12,7 @@ from .base import (
     convrot_matrix,
     register,
     validate_convrot_groupsize,
+    validate_linear_dtype,
 )
 
 GROUP = 64
@@ -38,8 +39,11 @@ class ConvRotW4A4(QuantType):
     comfy_format = "convrot_w4a4"
     scales = frozenset({"amax", "mse", "percentile", "none"})
     algorithms = frozenset({"rtn", "gptq"})
-    option_types = {"convrot_groupsize": validate_convrot_groupsize}
-    option_defaults = {"convrot_groupsize": ROT}
+    option_types = {
+        "convrot_groupsize": validate_convrot_groupsize,
+        "linear_dtype": validate_linear_dtype,
+    }
+    option_defaults = {"convrot_groupsize": ROT, "linear_dtype": "int4"}
 
     def rotation_block_size(self, ctx):
         return self._rot(ctx)
@@ -54,6 +58,12 @@ class ConvRotW4A4(QuantType):
         # Experimental knob; 256 is the measured configuration and the value the
         # fused kernels require.
         return int(ctx.opt("convrot_groupsize", ROT))
+
+    def _linear_dtype(self, ctx) -> str:
+        return validate_linear_dtype(
+            ctx.opt("linear_dtype", "int4"),
+            f"{self.name}: option 'linear_dtype'",
+        )
 
     def make_scale(self, w, ctx, H: torch.Tensor | None = None):
         if ctx.scale in ("amax", "none"):
@@ -76,7 +86,15 @@ class ConvRotW4A4(QuantType):
         """Per-output-row rescale under the calibration Gram, absorbed into FP32 row scale."""
         return compute_channel_refit(w, wq, H, mode=mode, dXXT=dXXT)
 
-    def _pack_rotated(self, w_rot: torch.Tensor, scale: torch.Tensor, rot: int, odt: torch.dtype) -> QuantizedTensor:
+    def _pack_rotated(
+        self,
+        w_rot: torch.Tensor,
+        scale: torch.Tensor,
+        rot: int,
+        odt: torch.dtype,
+        *,
+        linear_dtype: str = "int4",
+    ) -> QuantizedTensor:
         from comfy_kitchen.backends.eager.convrot_w4a4 import _pack_int4_row_major
 
         s = scale.reshape(-1, 1).float()
@@ -90,7 +108,7 @@ class ConvRotW4A4(QuantType):
             orig_shape=tuple(w_rot.shape),
             convrot_groupsize=rot,
             quant_group_size=GROUP,
-            linear_dtype="int4",
+            linear_dtype=linear_dtype,
         )
         return QuantizedTensor(
             _pack_int4_row_major(q), "TensorCoreConvRotW4A4Layout", params
@@ -98,18 +116,19 @@ class ConvRotW4A4(QuantType):
 
     def quantize(self, w, ctx, *, scale=None, prepared=False, orig_dtype=None):
         rot = self._rot(ctx)
+        ldt = self._linear_dtype(ctx)
         odt = w.dtype if orig_dtype is None else orig_dtype
         if prepared:
             # The pipeline already rotated w; pack it on the frozen grid so the
             # stored scale is the one GPTQ compensated against.
             assert scale is not None
-            return self._pack_rotated(w, scale, rot, odt)
+            return self._pack_rotated(w, scale, rot, odt, linear_dtype=ldt)
         if scale is not None or ctx.scale in ("mse", "percentile"):
             w_rot = self.rotate_weight(w, ctx)
             s = self.make_scale(w_rot, ctx) if scale is None else scale
-            return self._pack_rotated(w_rot, s, rot, odt)
+            return self._pack_rotated(w_rot, s, rot, odt, linear_dtype=ldt)
         q, params = TensorCoreConvRotW4A4Layout.quantize(
-            w, convrot_groupsize=rot, quant_group_size=GROUP
+            w, convrot_groupsize=rot, quant_group_size=GROUP, linear_dtype=ldt
         )
         if orig_dtype is not None and params.orig_dtype != orig_dtype:
             from dataclasses import replace
@@ -119,7 +138,13 @@ class ConvRotW4A4(QuantType):
 
     def comfy_conf(self, qt):
         p = getattr(qt, "_params", None)
-        conf = {"format": self.comfy_format, "convrot_groupsize": int(getattr(p, "convrot_groupsize", ROT))}
+        conf: dict[str, object] = {
+            "format": self.comfy_format,
+            "convrot_groupsize": int(getattr(p, "convrot_groupsize", ROT)),
+        }
+        ldt = str(getattr(p, "linear_dtype", "int4"))
+        if ldt != "int4":
+            conf["linear_dtype"] = ldt
         return self._attach_ditquant_meta(conf, qt)
 
     @classmethod
@@ -129,12 +154,15 @@ class ConvRotW4A4(QuantType):
         q = get(prefix)
         scales = get(f"{prefix}_scale")
         k = q.shape[1] * 2
+        params_conf = conf.get("params") if isinstance(conf, dict) and isinstance(conf.get("params"), dict) else {}
+        raw_ldt = conf.get("linear_dtype", params_conf.get("linear_dtype", "int4")) if isinstance(conf, dict) else "int4"
+        ldt = raw_ldt if raw_ldt in ("int4", "int8") else "int4"
         params = TensorCoreConvRotW4A4Layout.Params(
             scale=scales,
             orig_dtype=load_orig_dtype(conf),
             orig_shape=(q.shape[0], k),
             convrot_groupsize=int(conf.get("convrot_groupsize", ROT)),
             quant_group_size=GROUP,
-            linear_dtype="int4",
+            linear_dtype=ldt,
         )
         return QuantizedTensor(q, "TensorCoreConvRotW4A4Layout", params).dequantize()

@@ -108,6 +108,22 @@ def validate_convrot_groupsize(value: Any, where: str = "options.convrot_groupsi
 validate_convrot_groupsize.schema_type = "int"  # type: ignore[attr-defined]
 
 
+CONVROT_LINEAR_DTYPES = ("int4", "int8")
+
+
+def validate_linear_dtype(value: Any, where: str = "options.linear_dtype") -> str:
+    """Validate `convrot_w4a4` runtime GEMM activation dtype: `'int4'` (W4A4) or `'int8'` (W4A8)."""
+    if not isinstance(value, str) or value not in CONVROT_LINEAR_DTYPES:
+        raise UnsupportedError(
+            f"{where}: expected one of {list(CONVROT_LINEAR_DTYPES)}, got {value!r}"
+        )
+    return value
+
+
+validate_linear_dtype.schema_type = "enum"  # type: ignore[attr-defined]
+validate_linear_dtype.schema_choices = list(CONVROT_LINEAR_DTYPES)  # type: ignore[attr-defined]
+
+
 @dataclass(frozen=True)
 class QuantContext:
     scale: str = "amax"
@@ -153,11 +169,15 @@ class QuantType:
                 type_name = str(kind.schema_type)
             else:
                 type_name = "str"
-            out.append({
+            entry: dict[str, Any] = {
                 "key": key,
                 "type": type_name,
                 "default": cls.option_defaults.get(key),
-            })
+            }
+            choices = getattr(kind, "schema_choices", None)
+            if choices:
+                entry["choices"] = list(choices)
+            out.append(entry)
         return out
 
     # -- config time -------------------------------------------------------

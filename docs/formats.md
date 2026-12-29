@@ -11,7 +11,7 @@ A policy name is both the quantizer selector and the `comfy_quant` format string
 | `float8_e4m3fn` | 8/8 | `amax`, `mse`, `percentile` | `rtn`, `gptq` family | FP8 with 3 mantissa bits; supports `options.input_scale`. |
 | `float8_e5m2` | 8/8 | `amax`, `mse`, `percentile` | `rtn`, `gptq` family | FP8 with 2 mantissa bits (wider range, lower precision); supports `options.input_scale`. |
 | `nvfp4` | 4/4 | `amax`, `none` | `rtn`, `gptq` family | FP4 E2M1 with per-16 FP8 scales (Blackwell native). Defaults to 126-candidate FP8 Triton sweep + Four-Over-Six. Supports `options.input_scale` and `options.awq`. |
-| `convrot_w4a4` | 4/4 | `amax`, `mse`, `percentile`, `none` | `rtn`, `gptq` family | Rotated 4-bit weights/activations on the INT8 compute path (works on non-Blackwell GPUs). Use `scale: mse`. |
+| `convrot_w4a4` | 4/4 (or 4/8) | `amax`, `mse`, `percentile`, `none` | `rtn`, `gptq` family | Rotated 4-bit weights with INT4 (`linear_dtype: int4`, default) or INT8 (`linear_dtype: int8`) activations. Use `scale: mse`. |
 | `w6a8_int8` | 6/8 | `amax`, `none` | `rtn`, `gptq` family | Uniform 6-bit weights (-31..31, no codebook), INT8 activations. |
 | `w5a8_int8` | 5/8 | `amax`, `none` | `rtn`, `gptq` family | Uniform 5-bit weights (-15..15, no codebook), INT8 activations. |
 | `asym_w4a8_int8` | 4/8 | `amax`, `none` | `rtn`, `gptq` family | 4-bit 16-level codebook weights, INT8 activations. Strongest non-Blackwell 4-bit quality. |
@@ -23,7 +23,7 @@ A policy name is both the quantizer selector and the `comfy_quant` format string
 
 - **`nvfp4`**: Packs directly into stock `TensorCoreNVFP4Layout`. Uses `scale: amax` (or `none`; per-16 FP8 block scales perform blockwise clipping internally). Defaults to `scale_sweep: true` (126-candidate FP8 E4M3 Triton sweep) and `four_over_six: true` (`E4M3_MAX_46=256`; requires `scale_sweep: true` and falls back to `448` when `scale_sweep: false`). Optional per-rule `options.input_scale` removes runtime `abs+amax` (+4–12% faster inference), and `options.awq: true` adds AWQ-Lite (`pre_quant_scale`) channel smoothing. Set `scale_sweep: false` to reproduce legacy naive scaling.
 - **`mxfp8`**: Uses RCEIL E8M0 block scales matching `comfy_kitchen` and packs directly from FP32 without an intermediate BF16/FP16 round-trip. Use `configs/all-mxfp8-ldlq.yaml` (`global` `ldlq` + `actorder: true`) for best quality.
-- **`convrot_w4a4`**: Use `scale: mse` rather than `amax` — it substantially reduces 4-bit error under both `rtn` and `ldlq`/`gptq`.
+- **`convrot_w4a4`**: Use `scale: mse` rather than `amax` — it substantially reduces 4-bit error under both `rtn` and `ldlq`/`gptq`. On native-INT4 GPUs (RTX 30xx/40xx, AMD RDNA 3/4), default `options.linear_dtype: int4` quantizes activations to row-wide symmetric INT4 (large quality drop on sensitive layers); set `options.linear_dtype: int8` (or toggle later with `main.py patch --linear-dtype int8`) to run W4A8 with INT8 activations instead.
 - **`w5a8_int8` / `w6a8_int8`**: Store no codebook in the checkpoint; the kernel decodes uniform codes directly (`q - 2^(bits-1)`).
 
 ## Reserved (unimplemented) names

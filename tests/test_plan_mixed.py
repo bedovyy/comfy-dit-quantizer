@@ -356,3 +356,65 @@ def test_build_yaml_config_normalizes_and_omits_default_prompts(tmp_path, monkey
     assert raw_ill["calibration"]["prompts"] == "prompts/illustration-64.txt"
 
 
+def test_convrot_w4a4_activation_error_scoring_matches_true_w4a4_mse() -> None:
+    """_score_layer_format + _convrot_w4_act_err accurately captures 4-bit activation noise and rescales bundle H."""
+    import torch
+    import comfy_kitchen.backends.eager.convrot_w4a4 as ck_w4e
+    import comfy_kitchen.tensor.convrot_w4a4 as ck_w4t
+    from ditquant.quant_type import QuantContext, get as get_qt
+    from tools.plan_mixed import _convrot_w4_act_err, _score_layer_format
+
+    torch.manual_seed(7)
+    m, n, k = 128, 64, 256
+    w = (torch.randn(n, k, dtype=torch.bfloat16) * 0.04).contiguous()
+    x_smooth = (torch.randn(m, k, dtype=torch.bfloat16) * 0.5).contiguous()
+    x_outlier = x_smooth.clone()
+    x_outlier[:, :4] *= 15.0
+    x_outlier[::8, :] *= 4.0
+
+    qt = get_qt("convrot_w4a4")
+    q = qt.quantize(w, QuantContext(scale="mse", algorithm="rtn", options={"convrot_groupsize": 256}), orig_dtype=torch.bfloat16)
+    wq_f = q.dequantize().float()
+    w_f = w.float()
+    qw, ws = ck_w4t.TensorCoreConvRotW4A4Layout.get_plain_tensors(q)
+
+    y_ref = x_outlier.float() @ w_f.T
+    y_w4a4 = ck_w4e.convrot_w4a4_linear(x_outlier, qw, ws, convrot_groupsize=256, linear_dtype="int4").float()
+    om = torch.ones(n, dtype=torch.float32)
+    true_score = float((y_ref - y_w4a4).pow(2).mean(dim=0).sum().item())
+
+    x_f = x_outlier.float()
+    ain = x_f.pow(2).mean(dim=0)
+    # Simulate an unnormalized cumulative Hessian bundle (1000x token sum)
+    H_bundle = (x_f.T @ x_f) * 1000.0
+    ae_out = _convrot_w4_act_err(x_outlier, 256)
+    assert ae_out is not None and ae_out.shape == (k,)
+
+    score_wonly = _score_layer_format(w_f, wq_f, om, ain, H_bundle)
+    score_w4a4 = _score_layer_format(w_f, wq_f, om, ain, H_bundle, act_err_rot=ae_out, convrot_groupsize=256)
+
+    # Weight-only severely underestimates W4A4 error; full W4A4 score matches true eager W4A4 closely.
+    assert score_wonly < true_score * 0.6
+    assert score_w4a4 == pytest.approx(true_score, rel=0.15)
+    # Bundle H rescaling keeps score invariant to raw token count multiplier.
+    score_w4a4_1x = _score_layer_format(w_f, wq_f, om, ain, x_f.T @ x_f, act_err_rot=ae_out, convrot_groupsize=256)
+    assert score_w4a4 == pytest.approx(score_w4a4_1x, rel=1e-5)
+
+    # Outlier activations produce much higher W4A4 activation error than smooth activations.
+    ae_smooth = _convrot_w4_act_err(x_smooth, 256)
+    assert ae_smooth is not None
+    assert float(ae_out.mean()) > float(ae_smooth.mean()) * 5.0
+
+    # Non-divisible K returns None safely.
+    assert _convrot_w4_act_err(torch.randn(16, 128), 256) is None
+
+    # Native INT4 note surfaces in select_fastest_4bit_format / allocate_profile
+    rows = [
+        _mk_row("layers.0.mlp.up", ms={"bf16": 1.5, "int8_tensorwise": 1.0, "convrot_w4a4": 0.9}, score={"bf16": 0.0, "int8_tensorwise": 1.0, "convrot_w4a4": 50.0}),
+    ]
+    fmt, note = select_fastest_4bit_format(rows, nvfp4_fast_matmul=False, convrot_w4a4_int4_act=True)
+    assert fmt == "convrot_w4a4"
+    assert "4-bit activation error" in note and "linear_dtype: int8" in note
+
+
+

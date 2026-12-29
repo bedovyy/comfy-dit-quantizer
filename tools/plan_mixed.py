@@ -58,6 +58,7 @@ from ditquant.ptq.hooks import (
 )
 from ditquant.ptq.inputs import empty_latent, encode
 from ditquant.quant_type import QuantContext, get as get_qt
+from ditquant.quant_type.base import rotate_weight
 from ditquant.safetensors_meta import (
     DEFAULT_ASPECT_RATIO,
     normalize_resolutions,
@@ -329,6 +330,111 @@ def _fmt_specs(*, use_nvfp4_input_scale: bool) -> dict[str, tuple[str, dict[str,
     }
 
 
+@torch.no_grad()
+def _convrot_w4a4_uses_int4_activations(device: torch.device) -> bool:
+    """Empirically detect whether `convrot_w4a4` runs true W4A4 (int4 activations) on *device*.
+
+    NVIDIA Ampere/Ada/Turing (SM 7.5–8.x) and AMD RDNA 3/4 (HIP WMMA) quantize
+    activations to per-row signed INT4 (`-7..7`), whereas Hopper/Blackwell
+    automatically fall back to W4A8 (`linear_dtype='int8'`). Probing the live
+    `comfy_kitchen` kernel directly stays accurate across CUDA, ROCm, and
+    future backend updates without fragile architecture tables.
+    """
+    if device.type != "cuda":
+        return True
+    try:
+        import comfy_kitchen.tensor.convrot_w4a4 as ck_w4
+
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        w = (torch.randn((64, 256), generator=gen, dtype=torch.float32) * 0.04).to(
+            device=device, dtype=torch.bfloat16
+        ).contiguous()
+        x = (torch.randn((64, 256), generator=gen, dtype=torch.float32) * 0.5).to(
+            device=device, dtype=torch.bfloat16
+        ).contiguous()
+        x[:, :4] *= 10.0
+        qt = get_qt("convrot_w4a4")
+        q = qt.quantize(
+            w,
+            QuantContext(scale="amax", algorithm="rtn", options={"convrot_groupsize": 256}),
+            orig_dtype=torch.bfloat16,
+        )
+        qw, ws = ck_w4.TensorCoreConvRotW4A4Layout.get_plain_tensors(q)
+        y_w4a16 = x.float() @ q.dequantize().float().T
+        y_i4 = ck_w4.convrot_w4a4_linear(
+            x, qw, ws, convrot_groupsize=256, linear_dtype="int4"
+        ).float()
+        y_i8 = ck_w4.convrot_w4a4_linear(
+            x, qw, ws, convrot_groupsize=256, linear_dtype="int8"
+        ).float()
+        err_i4 = float((y_w4a16 - y_i4).pow(2).mean().item())
+        err_i8 = float((y_w4a16 - y_i8).pow(2).mean().item())
+        max_diff = float((y_i4 - y_i8).abs().max().item())
+        return bool(err_i4 > 4.0 * max(err_i8, 1e-12) and max_diff > 1e-4)
+    except Exception:
+        return False
+
+
+@torch.no_grad()
+def _convrot_w4_act_err(
+    x2d: torch.Tensor,
+    convrot_groupsize: int = 256,
+    *,
+    chunk_rows: int = 4096,
+) -> torch.Tensor | None:
+    """Per-token mean-squared rotated-basis INT4 activation quantization error `[K]` on CPU.
+
+    Matches `convrot_w4a4_linear(..., linear_dtype='int4')`: rotates `x` by the
+    symmetric Hadamard block `H_rot`, quantizes each row with a single signed
+    INT4 scale `amax(|x_rot|) / 7`, and returns `E_token[(x_rot_q - x_rot)^2]`.
+    """
+    if x2d.ndim != 2 or x2d.shape[0] <= 0 or x2d.shape[1] <= 0:
+        return None
+    m, k = x2d.shape
+    if k % convrot_groupsize != 0:
+        return None
+    acc = torch.zeros((k,), dtype=torch.float64, device="cpu")
+    for i0 in range(0, m, chunk_rows):
+        chunk = x2d[i0 : i0 + chunk_rows]
+        x_rot = rotate_weight(chunk, convrot_groupsize)
+        s_row = x_rot.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10) / 7.0
+        x_q = (x_rot / s_row).round().clamp_(-7.0, 7.0) * s_row
+        err = (x_q - x_rot).pow_(2).sum(dim=0, dtype=torch.float64).cpu()
+        acc.add_(err)
+    return acc / float(m)
+
+
+def _score_layer_format(
+    w_fp32: torch.Tensor,
+    wq_fp32: torch.Tensor,
+    om: torch.Tensor,
+    ain: torch.Tensor,
+    H: torch.Tensor | None = None,
+    *,
+    act_err_rot: torch.Tensor | None = None,
+    convrot_groupsize: int | None = None,
+) -> float:
+    """Compute 1-Backward Fisher output perturbation `sum_n om[n] * E_token[Δy_n^2]`.
+
+    Rescales bundle `H` (`sum X^T X`) to per-token scale via `tr(ain) / tr(H)` so
+    weight error is commensurable across layers with different token counts and
+    with per-token rotated activation quantization noise `act_err_rot`.
+    """
+    d = w_fp32 - wq_fp32
+    if H is not None:
+        tr_h = float(H.diagonal().sum(dtype=torch.float64).item())
+        tr_a = float(ain.sum(dtype=torch.float64).item())
+        H_tok = (H * (tr_a / tr_h)) if (tr_h > 0.0 and tr_a > 0.0) else H
+        row_err = (d * (d @ H_tok)).sum(dim=1).clamp(min=0.0)
+    else:
+        row_err = (d.pow(2) * ain[None, :]).sum(dim=1)
+    if act_err_rot is not None and convrot_groupsize is not None and wq_fp32.shape[1] % convrot_groupsize == 0:
+        wq_rot = rotate_weight(wq_fp32, convrot_groupsize)
+        ae = act_err_rot.to(device=wq_rot.device, dtype=torch.float32)
+        row_err = row_err + (wq_rot.pow(2) * ae[None, :]).sum(dim=1)
+    return float((om * row_err).sum(dtype=torch.float64).item())
+
+
 def _build_comfy_linear(
     ops_cls,
     fmt_key: str,
@@ -491,6 +597,7 @@ def select_fastest_4bit_format(
     rows: list[dict[str, Any]],
     *,
     nvfp4_fast_matmul: bool,
+    convrot_w4a4_int4_act: bool = False,
 ) -> tuple[str | None, str]:
     """Choose the best hardware-accelerated 4-bit format for this GPU and model.
 
@@ -544,10 +651,15 @@ def select_fastest_4bit_format(
             f"selected nvfp4 (native fast_matmul, peak GEMM {best_total_ms:.1f} ms "
             f"vs int8+bf16 {int8_bf16_ms:.1f} ms)"
         )
+    if convrot_w4a4_int4_act:
+        return "convrot_w4a4", (
+            f"selected convrot_w4a4 (native W4A4 int4 activations, scored with 4-bit activation error; "
+            f"peak GEMM {best_total_ms:.1f} ms vs int8+bf16 {int8_bf16_ms:.1f} ms; "
+            f"set options.linear_dtype: int8 for W4A8 or use quality profile if artifacts appear)"
+        )
     return "convrot_w4a4", (
-        f"selected convrot_w4a4 (nvfp4 fast_matmul={nvfp4_fast_matmul}, peak GEMM "
-        f"{best_total_ms:.1f} ms vs int8+bf16 {int8_bf16_ms:.1f} ms; "
-        f"note: uniform INT4 has larger quality drop than NVFP4)"
+        f"selected convrot_w4a4 (nvfp4 fast_matmul={nvfp4_fast_matmul}, W4A8 runtime fallback; "
+        f"peak GEMM {best_total_ms:.1f} ms vs int8+bf16 {int8_bf16_ms:.1f} ms)"
     )
 
 
@@ -557,6 +669,7 @@ def allocate_profile(
     profile: str,
     max_slowdown: float = 0.05,
     nvfp4_fast_matmul: bool = False,
+    convrot_w4a4_int4_act: bool = False,
     target_bpw: float | None = None,
     max_vram_gb: float | None = None,
     non_quant_bytes: int = 0,
@@ -581,7 +694,11 @@ def allocate_profile(
         ladder = ["int8_tensorwise", "bf16"]
         low4_fmt = None
     else:
-        low4_fmt, low4_note = select_fastest_4bit_format(rows, nvfp4_fast_matmul=nvfp4_fast_matmul)
+        low4_fmt, low4_note = select_fastest_4bit_format(
+            rows,
+            nvfp4_fast_matmul=nvfp4_fast_matmul,
+            convrot_w4a4_int4_act=convrot_w4a4_int4_act,
+        )
         ladder = [low4_fmt, "int8_tensorwise", "bf16"] if low4_fmt else ["int8_tensorwise", "bf16"]
 
     by_name = {r["layer"]: r for r in rows}
@@ -1153,11 +1270,13 @@ def _run_plan(args: argparse.Namespace) -> int:
     # Phase A: ComfyUI load, target-resolution shape capture, and 1-Backward Fisher
     omega_cpu: dict[str, torch.Tensor] = {}
     in_cpu: dict[str, torch.Tensor] = {}
+    act_err_w4_cpu: dict[str, torch.Tensor] = {}
     # layer -> list over A1 runs of list of (M, N, K) calls observed during 1 denoising step
     step_calls_by_layer: dict[str, list[list[ShapeCallKey]]] = defaultdict(list)
     layer_shapes: dict[str, tuple[int, int]] = {}
     gpu_name = ""
     nvfp4_fast_matmul = False
+    convrot_w4a4_int4_act = False
     used_checkpointing = False
     t_bwd = 0.0
     peak_vram_gib = 0.0
@@ -1174,7 +1293,13 @@ def _run_plan(args: argparse.Namespace) -> int:
             hasattr(qo.TensorCoreNVFP4Layout, "supports_fast_matmul")
             and qo.TensorCoreNVFP4Layout.supports_fast_matmul()
         )
-        print(f"[plan] GPU: {gpu_name} | nvfp4_fast_matmul={nvfp4_fast_matmul}", flush=True)
+        convrot_w4a4_int4_act = (
+            _convrot_w4a4_uses_int4_activations(dev)
+            if args.profile in ("speed", "both")
+            else False
+        )
+        w4_tag = f" | convrot_w4a4_int4_act={convrot_w4a4_int4_act}" if args.profile in ("speed", "both") else ""
+        print(f"[plan] GPU: {gpu_name} | nvfp4_fast_matmul={nvfp4_fast_matmul}{w4_tag}", flush=True)
 
         t0 = time.perf_counter()
         if not args.clip:
@@ -1313,9 +1438,12 @@ def _run_plan(args: argparse.Namespace) -> int:
                 if b.is_inference():
                     b.data = b.data.clone()
 
-            def _run_backward_probes(*, use_ckpt: bool) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
+            def _run_backward_probes(
+                *, use_ckpt: bool
+            ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
                 om_acc: dict[str, torch.Tensor] = {}
                 ia_acc: dict[str, torch.Tensor] = {}
+                ae_acc: dict[str, torch.Tensor] = {}
                 handles = []
                 state = {"in_backward": False}
 
@@ -1336,6 +1464,10 @@ def _run_plan(args: argparse.Namespace) -> int:
                             / max(1, x2.shape[0])
                         )
                         ia_acc[name] = ia_acc[name].add_(e) if name in ia_acc else e
+                        if convrot_w4a4_int4_act:
+                            ae = _convrot_w4_act_err(x2, 256)
+                            if ae is not None:
+                                ae_acc[name] = ae_acc[name].add_(ae) if name in ae_acc else ae
 
                     return _fn
 
@@ -1417,11 +1549,12 @@ def _run_plan(args: argparse.Namespace) -> int:
                         h.remove()
                 om_norm = {k: (val / max(1, n_done)).float() for k, val in om_acc.items()}
                 ia_norm = {k: (val / max(1, n_done)).float() for k, val in ia_acc.items()}
-                return om_norm, ia_norm, elapsed, peak
+                ae_norm = {k: (val / max(1, n_done)).float() for k, val in ae_acc.items()}
+                return om_norm, ia_norm, ae_norm, elapsed, peak
 
             oom = False
             try:
-                omega_cpu, in_cpu, t_bwd, peak_vram_gib = _run_backward_probes(use_ckpt=False)
+                omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(use_ckpt=False)
             except torch.OutOfMemoryError:
                 oom = True
             if oom:
@@ -1433,7 +1566,7 @@ def _run_plan(args: argparse.Namespace) -> int:
                     flush=True,
                 )
                 used_checkpointing = True
-                omega_cpu, in_cpu, t_bwd, peak_vram_gib = _run_backward_probes(use_ckpt=True)
+                omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(use_ckpt=True)
 
             print(
                 f"[plan] Fisher backward ({len(captured_calls)} probes, ckpt={used_checkpointing}): "
@@ -1550,14 +1683,26 @@ def _run_plan(args: argparse.Namespace) -> int:
                     w, orig_dt, qt, ctx, H, fmt=fmt, algorithm=scored_algo,
                     layer=lname, layer_cfg=fmt_cfgs.get(fmt),
                 )
-                d = w - q.dequantize().float()
-                if H is not None:
-                    row_err = (d * (d @ H)).sum(dim=1).clamp(min=0.0)
-                else:
-                    row_err = (d.pow(2) * ain[None, :]).sum(dim=1)
-                score_map[fmt] = float((om * row_err).sum(dtype=torch.float64).item())
+                wq_f = q.dequantize().float()
+                score_map[fmt] = _score_layer_format(
+                    w,
+                    wq_f,
+                    om,
+                    ain,
+                    H,
+                    act_err_rot=(
+                        act_err_w4_cpu.get(lname)
+                        if (fmt == "convrot_w4a4" and convrot_w4a4_int4_act)
+                        else None
+                    ),
+                    convrot_groupsize=(
+                        int(ctx.opt("convrot_groupsize", 256))
+                        if fmt == "convrot_w4a4"
+                        else None
+                    ),
+                )
                 bits_map[fmt] = round(storage_bits(q, n * k), 4)
-                del q, d
+                del q, wq_f
 
             rows.append({
                 "layer": lname,
@@ -1581,6 +1726,7 @@ def _run_plan(args: argparse.Namespace) -> int:
         "model": model_path.name,
         "gpu": gpu_name,
         "nvfp4_fast_matmul": nvfp4_fast_matmul,
+        "convrot_w4a4_int4_act": convrot_w4a4_int4_act,
         "resolutions": res_list,
         "aspect_ratios": ratio_list,
         "buckets": [list(b) for b in buckets],
@@ -1605,6 +1751,7 @@ def _run_plan(args: argparse.Namespace) -> int:
             profile=prof,
             max_slowdown=max_slowdown,
             nvfp4_fast_matmul=nvfp4_fast_matmul,
+            convrot_w4a4_int4_act=convrot_w4a4_int4_act,
             target_bpw=args.target_bpw,
             max_vram_gb=args.max_vram_gb,
             non_quant_bytes=non_quant_bytes,

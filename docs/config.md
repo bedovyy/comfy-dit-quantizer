@@ -65,6 +65,7 @@ rules:                          # ordered list; first match wins
     #   #   convrot_groupsize: 256    # power of 4 dividing K (4, 16, 64, 256, ...)
     #   # convrot_w4a4:
     #   #   convrot_groupsize: 256    # power of 4 dividing K
+    #   #   linear_dtype: int4        # int4 (native W4A4) | int8 (W4A8 runtime GEMM)
     #   # w3a8_int8 / asym_w4a8_int8 / w5a8_int8 / w6a8_int8:
     #   #   group_size: 16            # int (16 recommended for fast CUDA kernel)
     #   #   convrot_groupsize: 256    # power of 4 dividing K
@@ -122,6 +123,7 @@ fails immediately at validation.
 | `int8_tensorwise` | `convrot` | `true` | `true` (block-diagonal ConvRot before quantization) or `false`. |
 | `int8_tensorwise` | `convrot_groupsize` | `256` | Power of 4 dividing `K` (`256` hits the fused CUDA kernel). |
 | `convrot_w4a4` | `convrot_groupsize` | `256` | Power of 4 dividing `K` (`quant_group_size` stays `64`). |
+| `convrot_w4a4` | `linear_dtype` | `"int4"` | Runtime activation GEMM dtype stored in `comfy_quant`: `"int4"` (native W4A4 on SM 7.5–8.x / AMD RDNA 3–4; automatic W4A8 fallback on Hopper/Blackwell) or `"int8"` (force W4A8 INT8 activations on every GPU for higher quality at 4-bit weight size). |
 | `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `group_size` | `16` | Group width (`16` hits the fast W4A8 decode GEMV kernel). |
 | `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | `convrot_groupsize` | `256` | Power of 4 dividing `K`. |
 | `nvfp4` | `scale_sweep` | `true` | `true` runs the 126-candidate FP8 E4M3 Triton block-scale sweep (MSE for RTN, Local-Hessian / on-the-fly `D_jj` for PTQ); `false` reproduces legacy `amax_16 / 6 / s` (and forces `four_over_six` off to `448`). |

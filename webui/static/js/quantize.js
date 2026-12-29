@@ -956,6 +956,15 @@ export function renderConfigGui() {
               presets.map(([v, lbl]) => `<option value="${esc(v)}"${v === selVal ? " selected" : ""}>${esc(lbl)}</option>`).join("") +
               `</select></label>`;
           }
+          if (sp.type === "enum") {
+            const choices = Array.isArray(sp.choices) ? sp.choices.map(String) : [];
+            const defStr = String(sp.default ?? choices[0] ?? "");
+            const selVal = (cur !== undefined && cur !== null && cur !== "") ? String(cur) : defStr;
+            const optsList = choices.includes(selVal) ? choices : [selVal, ...choices];
+            return `<label>${esc(sp.key)} <select data-ropt="${esc(sp.key)}" data-rtype="enum">` +
+              optsList.map((v) => `<option value="${esc(v)}"${v === selVal ? " selected" : ""}>${esc(v)}</option>`).join("") +
+              `</select></label>`;
+          }
           const isIgnoredGs = convrotOff && sp.key === "convrot_groupsize";
           const disAttr = isIgnoredGs ? " disabled" : "";
           const clsAttr = isIgnoredGs ? ` class="opt-disabled" title="Ignored when convrot is false"` : "";
@@ -1029,6 +1038,10 @@ export function renderConfigGui() {
               if (Number.isFinite(parsed) && parsed > 0) r.options[key] = parsed;
               else delete r.options[key];
             }
+          } else if (rtype === "enum") {
+            const v = el.value.trim();
+            if (!v || (sp && v === String(sp.default))) delete r.options[key];
+            else r.options[key] = v;
           } else {
             const v = el.value.trim();
             if (!v || (sp && parseInt(v, 10) === Number(sp.default))) delete r.options[key];

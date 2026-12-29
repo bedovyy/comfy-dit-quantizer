@@ -152,6 +152,20 @@ def inspect_config_text(
             ins = opts.get("input_scale")
             if ins is not None and ins is not False:
                 uses_input_scale = True
+            if isinstance(pol, str) and pol in schema.get("format_options", {}):
+                opt_specs = {
+                    str(sp["key"]): sp
+                    for sp in schema["format_options"].get(pol, ())
+                    if isinstance(sp, dict) and sp.get("key")
+                }
+                for ok, ov in opts.items():
+                    sp = opt_specs.get(str(ok))
+                    if sp and sp.get("type") == "enum":
+                        choices = sp.get("choices") or []
+                        if not isinstance(ov, str) or ov not in choices:
+                            schema_errors.append(
+                                f"rules[{idx}].options.{ok}: expected one of {list(choices)}, got {ov!r}"
+                            )
 
     cal_raw = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else {}
     if cal_allowed:
