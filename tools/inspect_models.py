@@ -477,8 +477,19 @@ def _logical_k(shape: list[int], fmt: str, dtype: str) -> int:
     return k
 
 
-def _logical_shape(shape: list[int], fmt: str, dtype: str) -> list[int]:
-    """Layer shape with packed int weights expanded back to (out, K)."""
+def _logical_shape(
+    shape: list[int], fmt: str, dtype: str, conf: dict | None = None
+) -> list[int]:
+    """Layer shape with packed int weights expanded and padded `ditquant.orig_shape` restored."""
+    dq = conf.get("ditquant") if isinstance(conf, dict) else None
+    if isinstance(dq, dict):
+        orig = dq.get("orig_shape")
+        if (
+            isinstance(orig, (list, tuple))
+            and len(orig) == 2
+            and all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in orig)
+        ):
+            return [int(orig[0]), int(orig[1])]
     if len(shape) == 2:
         k = _logical_k(shape, fmt, dtype)
         if k != shape[-1]:
@@ -635,7 +646,7 @@ def _classify_layer(
         "is_weight": True,
         "dtype": dtype,
         "shape": shape,
-        "logical_shape": _logical_shape(shape, fmt, dtype),
+        "logical_shape": _logical_shape(shape, fmt, dtype, conf),
         "format": fmt,
         "format_source": format_source,
         "granularity": granularity,

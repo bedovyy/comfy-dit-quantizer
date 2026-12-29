@@ -141,3 +141,22 @@ def test_small_n_denied_layer_still_requires_overrides_deny():
     assert quantizable(_K16(), None, DENIED, (4, 256), ("blocks.",)) == "denylist"
     assert quantizable(_K16(), None, DENIED, (4, 256), ("adaln",)) is None
 
+
+@pytest.mark.parametrize(
+    "layer, expected_tokens, allow_pat, block_pat",
+    [
+        ("blocks.0.norm1", {"norm"}, "blocks.0.norm1", "blocks."),
+        ("blocks.0.time_proj", {"time"}, "blocks.0.time_proj", "blocks."),
+        ("blocks.0.head", {"head"}, "blocks.0.head", "blocks."),
+        ("model.diffusion_model.final_layer", {"final"}, "final_layer", "diffusion_model"),
+        ("net.time_embed.0", {"time", "embed"}, "time_embed", "net."),
+        ("blocks.0.temb", {"temb"}, "temb", "blocks."),
+    ],
+)
+def test_dot_segment_deny_tokens_and_overrides(layer, expected_tokens, allow_pat, block_pat):
+    """Segment-anchored DENY patterns must emit tokens and allow explicit rule overrides."""
+    assert deny_tokens(layer) == expected_tokens
+    assert quantizable(_K16(), None, layer, (64, 128), (block_pat,)) == "denylist"
+    assert quantizable(_K16(), None, layer, (64, 128), (allow_pat,)) is None
+
+

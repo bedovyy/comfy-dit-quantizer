@@ -187,3 +187,50 @@ def test_select_probe_indices() -> None:
     assert _select_probe_indices(8, 4) == [0, 2, 5, 7]
     assert _select_probe_indices(16, 4) == [0, 5, 10, 15]
     assert _select_probe_indices(16, 1) == [8]
+
+
+def test_plan_format_scale_and_override_triton_backend_restores(monkeypatch) -> None:
+    import sys
+    import types
+    from tools.plan_mixed import _override_triton_backend, _plan_format_scale
+
+    assert _plan_format_scale("int8_tensorwise") == "mse"
+    assert _plan_format_scale("convrot_w4a4") == "mse"
+    assert _plan_format_scale("nvfp4") == "amax"
+
+    fake_args = types.SimpleNamespace(enable_triton_backend=False)
+    fake_cli = types.SimpleNamespace(args=fake_args)
+    monkeypatch.setitem(sys.modules, "comfy", types.SimpleNamespace(cli_args=fake_cli))
+    monkeypatch.setitem(sys.modules, "comfy.cli_args", fake_cli)
+
+    with _override_triton_backend(True):
+        assert fake_args.enable_triton_backend is True
+    assert fake_args.enable_triton_backend is False
+
+
+def test_quantize_for_plan_with_hessian_runs_ldlq_and_convrot() -> None:
+    """_quantize_for_plan must delegate cleanly to layer_runner._quantize with rotated H (no AttributeError)."""
+    import torch
+    from ditquant.quant_type import QuantContext, get as get_qt
+    from tools.plan_mixed import _fmt_specs, _plan_format_scale, _quantize_for_plan
+
+    torch.manual_seed(0)
+    w = torch.randn(16, 256, dtype=torch.float32) * 0.05
+    x = torch.randn(64, 256, dtype=torch.float32)
+    H = (x.T @ x) / 64.0 + 1e-2 * torch.eye(256)
+    specs = _fmt_specs(use_nvfp4_input_scale=False)
+
+    for fmt in ("int8_tensorwise", "convrot_w4a4", "nvfp4"):
+        pol, opts = specs[fmt]
+        qt = get_qt(pol)
+        ctx = QuantContext(scale=_plan_format_scale(fmt), algorithm="ldlq", options=dict(opts))
+        q_ptq = _quantize_for_plan(w, torch.bfloat16, qt, ctx, H, fmt=fmt, algorithm="ldlq", layer=f"blocks.0.{fmt}")
+        deq = q_ptq.dequantize().float()
+        assert tuple(deq.shape) == (16, 256)
+        assert torch.isfinite(deq).all()
+
+        # Also verify H=None RTN path works for FP32 source without truncation crash
+        q_rtn = _quantize_for_plan(w, torch.float32, qt, ctx, None, fmt=fmt, algorithm="ldlq", layer=f"blocks.0.{fmt}")
+        assert tuple(q_rtn.dequantize().shape) == (16, 256)
+
+

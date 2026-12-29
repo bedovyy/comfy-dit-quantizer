@@ -429,14 +429,17 @@ class _W4A8(QuantType):
 
     def comfy_conf(self, qt):
         p = getattr(qt, "_params", None)
-        return {
+        conf = {
             "format": self.comfy_format,
             "group_size": int(getattr(p, "group_size", GROUP)),
             "convrot_groupsize": int(getattr(p, "convrot_groupsize", ROT)),
         }
+        return self._attach_ditquant_meta(conf, qt)
 
     @classmethod
     def load(cls, prefix, get, conf):
+        from .base import load_orig_dtype
+
         q = get(prefix)
         bits = cls.bits
         k = q.shape[1] * 8 // bits
@@ -451,7 +454,7 @@ class _W4A8(QuantType):
             scale=s_rel,
             s_channel=get(f"{prefix}_s_channel"),
             codebook=codebook,
-            orig_dtype=torch.bfloat16,
+            orig_dtype=load_orig_dtype(conf),
             orig_shape=(q.shape[0], k),
             group_size=int(conf.get("group_size", GROUP)),
             convrot_groupsize=int(conf.get("convrot_groupsize", ROT)),

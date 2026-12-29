@@ -16,7 +16,7 @@ import json
 import os
 import sys
 import time
-from functools import lru_cache
+from collections import OrderedDict, namedtuple
 from pathlib import Path
 
 from . import __version__
@@ -56,8 +56,10 @@ def attention() -> str | None:
     return _ATTENTION.get(name, name)
 
 
-_REGISTERED_SHA: dict[tuple[str, int, int], str] = {}
-_CACHED_KEYS: set[tuple[str, int, int]] = set()
+_SHA_CACHE_MAX = 256
+_REGISTERED_SHA: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+_CacheInfo = namedtuple("CacheInfo", ["hits", "misses", "maxsize", "currsize"])
+_SHA_STATS = [0, 0]  # [hits, misses]
 
 
 def _stat_key(path: str | Path) -> tuple[str, int, int]:
@@ -66,36 +68,38 @@ def _stat_key(path: str | Path) -> tuple[str, int, int]:
     return (os.path.realpath(p), st.st_size, st.st_mtime_ns)
 
 
-@lru_cache(maxsize=256)
-def _sha16_cached(realpath: str, size: int, mtime_ns: int) -> str:
-    key = (realpath, size, mtime_ns)
-    idx_dir = default_sha_index_dir()
-    if idx_dir is not None:
-        disk_hit = lookup_sha_index(read_sha_index(idx_dir), key)
-        if disk_hit is not None:
-            _CACHED_KEYS.add(key)
-            return disk_hit
-    digest = compute_file_sha16(realpath)
-    _CACHED_KEYS.add(key)
-    _persist_sha16(key, digest)
-    return digest
+def _mem_put(key: tuple[str, int, int], digest: str) -> None:
+    _REGISTERED_SHA[key] = digest
+    _REGISTERED_SHA.move_to_end(key)
+    while len(_REGISTERED_SHA) > _SHA_CACHE_MAX:
+        _REGISTERED_SHA.popitem(last=False)
 
 
-def has_cached_sha16(path: str | Path) -> bool:
-    """Return True when *path*'s SHA-16 is already cached in memory or `_sha_index.json`."""
-    try:
-        key = _stat_key(path)
-    except OSError:
-        return False
-    if key in _REGISTERED_SHA or key in _CACHED_KEYS:
-        return True
-    idx_dir = default_sha_index_dir()
-    if idx_dir is not None:
-        disk_hit = lookup_sha_index(read_sha_index(idx_dir), key)
-        if disk_hit is not None:
-            _CACHED_KEYS.add(key)
-            return True
-    return False
+def clear_sha16_cache() -> None:
+    """Clear the bounded in-process SHA-16 LRU cache and reset hit/miss stats."""
+    _REGISTERED_SHA.clear()
+    _SHA_STATS[0] = 0
+    _SHA_STATS[1] = 0
+
+
+def sha16_cache_info():
+    """Return `(hits, misses, maxsize, currsize)` for the in-process SHA-16 LRU cache."""
+    return _CacheInfo(_SHA_STATS[0], _SHA_STATS[1], _SHA_CACHE_MAX, len(_REGISTERED_SHA))
+
+
+class _ShaCacheCompat:
+    """Backward-compatible facade for tests calling `_sha16_cached.cache_clear()/cache_info()`."""
+
+    @staticmethod
+    def cache_clear() -> None:
+        clear_sha16_cache()
+
+    @staticmethod
+    def cache_info():
+        return sha16_cache_info()
+
+
+_sha16_cached = _ShaCacheCompat()
 
 
 def _persist_sha16(key: tuple[str, int, int], digest_hex16: str) -> None:
@@ -107,6 +111,30 @@ def _persist_sha16(key: tuple[str, int, int], digest_hex16: str) -> None:
             pass
 
 
+def lookup_cached_sha16(path: str | Path) -> str | None:
+    """Return cached SHA-16 from memory or `_sha_index.json` without reading the file."""
+    try:
+        key = _stat_key(path)
+    except OSError:
+        return None
+    hit = _REGISTERED_SHA.get(key)
+    if hit is not None:
+        _REGISTERED_SHA.move_to_end(key)
+        return hit
+    idx_dir = default_sha_index_dir()
+    if idx_dir is not None:
+        disk_hit = lookup_sha_index(read_sha_index(idx_dir), key)
+        if disk_hit is not None:
+            _mem_put(key, disk_hit)
+            return disk_hit
+    return None
+
+
+def has_cached_sha16(path: str | Path) -> bool:
+    """Return True when *path*'s SHA-16 is already cached in memory or `_sha_index.json`."""
+    return lookup_cached_sha16(path) is not None
+
+
 def register_sha16(path: str | Path, digest_hex16: str) -> None:
     """Record a verified 16-hex-char SHA-256 digest computed during streaming I/O."""
     try:
@@ -114,31 +142,36 @@ def register_sha16(path: str | Path, digest_hex16: str) -> None:
     except OSError:
         return
     # Never overwrite an already-verified cached digest for the exact same (path, size, mtime_ns).
-    if key in _REGISTERED_SHA or key in _CACHED_KEYS:
+    if lookup_cached_sha16(path) is not None:
         return
-    idx_dir = default_sha_index_dir()
-    if idx_dir is not None:
-        if lookup_sha_index(read_sha_index(idx_dir), key) is not None:
-            _CACHED_KEYS.add(key)
-            return
-    if len(_REGISTERED_SHA) >= 256:
-        _REGISTERED_SHA.pop(next(iter(_REGISTERED_SHA)))
-    _REGISTERED_SHA[key] = digest_hex16
+    _mem_put(key, digest_hex16)
     _persist_sha16(key, digest_hex16)
 
 
 def file_sha16(path: str | Path) -> str:
     """Content identity of a file (first 16 hex chars of SHA-256), cached by stat.
 
-    Checks the in-process streaming cache first, then the shared `_sha_index.json`
+    Checks the in-process LRU cache first, then the shared `_sha_index.json`
     disk index, and finally hashes in 4 MiB chunks with `POSIX_FADV_DONTNEED` so a
     24 GB checkpoint never pollutes Linux page cache.
     """
     key = _stat_key(path)
     hit = _REGISTERED_SHA.get(key)
     if hit is not None:
+        _REGISTERED_SHA.move_to_end(key)
+        _SHA_STATS[0] += 1
         return hit
-    return _sha16_cached(*key)
+    _SHA_STATS[1] += 1
+    idx_dir = default_sha_index_dir()
+    if idx_dir is not None:
+        disk_hit = lookup_sha_index(read_sha_index(idx_dir), key)
+        if disk_hit is not None:
+            _mem_put(key, disk_hit)
+            return disk_hit
+    digest = compute_file_sha16(key[0])
+    _mem_put(key, digest)
+    _persist_sha16(key, digest)
+    return digest
 
 
 def _sha16(path: str | Path | None) -> str | None:
@@ -211,14 +244,7 @@ def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
                 entry["options"] = opts
         rules_out.append(entry)
 
-    per_block_val = (
-        cal.get("per_block")
-        if (
-            cal.get("mode") == "sequential"
-            or (calibration and "per_block" in calibration)
-        )
-        else cal.get("per_block")
-    )
+    per_block_val = cal.get("per_block")
 
     doc: dict = {
         "container": cfg.container,

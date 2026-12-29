@@ -8,7 +8,7 @@ Quantize ComfyUI diffusion transformer checkpoints into `.safetensors` files tha
 - **PTQ & calibration**: `rtn` (data-free), `gptq`, `ldlq`, and `gptaq` (sequential asymmetric), with `global` / `sequential` modes, multi-resolution & aspect-ratio calibration buckets, optional NVFP4 AWQ-Lite (`pre_quant_scale`), and static `input_scale`.
 - **Memory-efficient I/O & accumulation**: streaming safetensors read/write, packed lower-triangle Hessian storage, shared-input deduplication, multi-pass calibration, and ComfyUI DynamicVRAM support.
 - **FP32-safe solver**: `compute_dtype: auto` keeps FP32 checkpoints/layers in FP32/FP64 and runs BF16/FP16 layers with FP32 Cholesky plus automatic FP64 fallback.
-- **WebUI & evaluation tools**: GUI/raw config and sample editors, Safetensors Layer Tree, **Model Compare** (header diff + weight analysis), **Model Patch** (`input_scale` / `comfy_quant` editing and layer swap/drop without re-quantizing), memory/runtime estimation, cached evaluation (`compare`) with perceptual and tail metrics (LPIPS, patch LPIPS, DISTS, MS-SSIM, SNR), and synchronized A/B image comparison.
+- **WebUI & evaluation tools**: GUI/raw config and sample editors, **Auto-Plan** (`main.py plan`, 1-Backward Fisher + target-GPU latency mixed-precision planner), Safetensors Layer Tree, **Model Compare** (header diff + weight analysis), **Model Patch** (`input_scale` / `comfy_quant` editing and layer swap/drop without re-quantizing), memory/runtime estimation, cached evaluation (`compare`) with perceptual and tail metrics (LPIPS, patch LPIPS, DISTS, MS-SSIM, SNR), and synchronized A/B image comparison.
 
 ## Requirements & Installation
 

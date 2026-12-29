@@ -598,7 +598,8 @@ def _drop_nonlinear(groups, model, source, writer, cfg, quiet) -> dict[str, list
                 kept.append(item)
             else:
                 log(f"  keep {layer}: not a linear module", quiet)
-                writer.add_plain(key, _downcast(source.get(key), cfg))
+                w_plain = source.dequantize(layer) if layer in source.conf else source.get(key)
+                writer.add_plain(key, _downcast(w_plain, cfg))
         if kept:
             out[name] = kept
     return out
@@ -620,6 +621,7 @@ def run_sequential(
     estimate=None,
     tracker=None,
     save_metadata: bool = True,
+    gpus: list[str] | None = None,
 ) -> int:
     """Quantize block by block, calibrating each on the blocks already quantized.
 
@@ -676,7 +678,11 @@ def run_sequential(
     per_block = resolve_per_block(per_block, prompts)
     if auto:
         log(f"per_block: {per_block} (auto: all prompts in the file)", quiet)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if gpus and gpus[0].isdigit() and torch.cuda.is_available():
+        gid = int(gpus[0])
+        if gid < torch.cuda.device_count():
+            torch.cuda.set_device(gid)
+    device = torch.device(f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu")
     gptaq_mod.reset_stats()
     reset_runtime_fallbacks(quiet=quiet)
 
@@ -686,12 +692,16 @@ def run_sequential(
     kept: dict[str, int] = {}
     dropped: list[str] = []
 
+    from .safetensors_meta import read_safetensors_header_safe
+
+    hdr = read_safetensors_header_safe(src)
+    expected_tensors = max(256, len(hdr) * 4) if hdr else 256
     source_meta, extra_hdr_bytes = collect_source_metadata([src])
     with Writer(
         cfg.container,
         cfg.replace_names,
         stream_path=dst,
-        expected_tensors=256,
+        expected_tensors=expected_tensors,
         extra_header_bytes=extra_hdr_bytes,
     ) as writer:
         with Source(src) as s:

@@ -419,7 +419,12 @@ class ComfyEnv:
                     )
                 load_dtype: torch.dtype | None = torch.bfloat16
             elif dtype in ("auto", "fp32"):
-                load_dtype = torch.float32 if dom == "fp32" else torch.bfloat16
+                if dom == "fp32":
+                    load_dtype = torch.float32
+                elif dom == "fp16":
+                    load_dtype = torch.float16
+                else:
+                    load_dtype = torch.bfloat16
             else:
                 raise ValueError(f"unknown compute dtype {dtype!r}")
         else:

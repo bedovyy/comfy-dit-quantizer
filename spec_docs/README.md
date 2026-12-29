@@ -43,7 +43,7 @@ Measured prior to the optimization passes (`499d7fd` → `c2942f2` → `40eef68`
 | `10-calibration-sensitivity.md` | Prompt set, step count, and CFG sensitivity sweep |
 | `11-gptq-hessian-factor.md` | Hessian factor derivation and carry measurement |
 | `12-third-party-comparison.md` | Early comparison against third-party INT8 checkpoints |
-| `13-mixed-speed-gate.md` | 4-bit activation speed gate (why automatic mixed precision was dropped) |
+| `13-mixed-speed-gate.md` | 4-bit activation speed gate (why layer-local `auto:` was dropped; reopened via 1-Backward Fisher in Decision 52 as `main.py plan`) |
 | `14-keep-list.md` | Automated keep-list vs hand-curated `adaln_modulation` exemption |
 
 *Note: `05-paper-deltas.md` and `05-testing.md` intentionally share prefix `05` to preserve existing links.*

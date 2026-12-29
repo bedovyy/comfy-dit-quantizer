@@ -114,10 +114,7 @@ rather than at the repo root so the decisions and the work left are read togethe
 
 ## Dropped
 
-- [x] ~~**Automatic quantization-type selection.**~~ Both routes were measured
-      and both failed: w4a4 is slower than int8 (`13`), and the per-layer error
-      ranking loses to a preset (`14`). Class-level sensitivity has to be
-      re-measured per architecture, which is a preset, not an automation.
+- [x] ~~**Automatic quantization-type selection (layer-local `auto:` key).**~~ Layer-local error ranking alone failed (`14`). Reopened and solved via standalone `main.py plan` (`tools/plan_mixed.py`, decision 52): 1-Backward Fisher gradient saliency + real target-GPU latency microbenchmarks emitting explicit YAML configs (`--profile quality|speed|both`).
 - [x] ~~**w4a4 with the three algorithms.**~~ Superseded by the speed gate: the
       format is slower than int8, so there is nothing to tune it for.
 - [x] ~~**Mixed precision w4a4 + int8.**~~ Same reason. The two formats coexist
@@ -152,8 +149,11 @@ rather than at the repo root so the decisions and the work left are read togethe
   `prompts` then hashes that list). Lookup: prompt-keyed bundle first
   (unchanged), then the cumulative one when its hashes are a multiset subset of
   the run's — sample only the missing prompts and rewrite the same file
-  (every prompt uses `calibration.seed`, default 39, so its H does not depend
-  on its position in the list); otherwise sum the existing same-settings bundles
+  (every prompt uses `calibration.seed`, default 39, so for a single resolution
+  its H does not depend on its position in the list; when multi-bucket
+  `resolution` / `aspect_ratios` are active, `prompt_hashes` bind
+  `"{w}x{h}\n{prompt}"` via `prompt_hashes_for_buckets` so prefix extensions
+  still hit while reordering/inserting prompts cannot reuse wrong-bucket H); otherwise sum the existing same-settings bundles
   whose `prompt_hashes` cover disjoint parts of the run's prompts (greedy,
   largest first; a legacy prompt-keyed bundle counts only as a prefix found by
   the old key formula), sample what is still missing, and write the cumulative

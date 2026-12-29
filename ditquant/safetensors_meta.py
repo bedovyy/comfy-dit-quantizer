@@ -165,12 +165,13 @@ def record_sha_index(index_dir: str | Path, sig: tuple[str, int, int], sha16: st
 
 
 def default_sha_index_dir() -> Path | None:
-    """Resolve the shared `_sha_index.json` directory without creating unwanted paths.
+    """Resolve the shared `_sha_index.json` directory.
 
     Order:
     1. `DITQUANT_COMPARE_CACHE_DIR` (explicit override / set by WebUI subprocesses)
     2. `<DITQUANT_WORK_DIR>/compare_cache`
-    3. `<repo_root>/output/compare_cache` if it already exists (skipped under pytest)
+    3. `<repo_root>/output/compare_cache` (skipped under pytest so tests stay isolated;
+       reads return `{}` without creating the directory until a digest is recorded)
     """
     env_cc = os.environ.get("DITQUANT_COMPARE_CACHE_DIR", "").strip()
     if env_cc:
@@ -179,9 +180,7 @@ def default_sha_index_dir() -> Path | None:
     if env_work:
         return Path(env_work).expanduser() / "compare_cache"
     if "PYTEST_CURRENT_TEST" not in os.environ:
-        cand = Path(__file__).resolve().parent.parent / "output" / "compare_cache"
-        if cand.is_dir():
-            return cand
+        return Path(__file__).resolve().parent.parent / "output" / "compare_cache"
     return None
 
 
@@ -274,6 +273,25 @@ def sha16_cached_or_background(
 # ---------------------------------------------------------------------------
 def prompt_hash16(prompt: str) -> str:
     return hashlib.sha256(prompt.encode()).hexdigest()[:16]
+
+
+def prompt_hashes_for_buckets(
+    prompts: list[str],
+    buckets: list[tuple[int, int]] | None = None,
+) -> list[str]:
+    """Per-prompt cache hashes, binding `(w, h)` when multi-bucket sampling is active.
+
+    Single-bucket runs keep plain `prompt_hash16(p)` for 100% compatibility with
+    existing bundles. Multi-bucket runs include each prompt's assigned `(w, h)` so
+    reordering/inserting prompts cannot silently reuse Hessians from another size.
+    """
+    if not buckets or len(buckets) <= 1:
+        return [prompt_hash16(p) for p in prompts]
+    out: list[str] = []
+    for idx, p in enumerate(prompts):
+        w, h = bucket_for_prompt(buckets, idx)
+        out.append(prompt_hash16(f"{w}x{h}\n{p}"))
+    return out
 
 
 def prompts_hash16(prompts: list[str]) -> str:

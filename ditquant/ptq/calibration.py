@@ -247,8 +247,11 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
         "bytes": Path(src).stat().st_size,
         "sha256_16": file_sha16(src),
     }
+    from ..safetensors_meta import prompt_hashes_for_buckets
+
     arch = _arch(_base_targets(src))
     sampling = inputs.sampling(cal)
+    buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     parts = _settings_parts({
         "source": source,
@@ -265,7 +268,7 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
         "compute_dtype": compute_dtype,
         **sampling,
         "prompts": prompts_hash,
-        "prompt_hashes": [cumulative.prompt_hash(p) for p in prompts],
+        "prompt_hashes": prompt_hashes_for_buckets(prompts, buckets),
         "arch": arch,
         "shapes": shapes,
     }
@@ -1261,7 +1264,11 @@ def _settings_key_from_meta(meta: dict) -> str | None:
 
 
 def _prefix_seed(
-    identity: dict, prompts: list[str], hessian_dir: str | Path
+    identity: dict,
+    prompts: list[str],
+    hessian_dir: str | Path,
+    *,
+    buckets: list[tuple[int, int]] | None = None,
 ) -> tuple[Path, int] | None:
     """Longest existing exact bundle whose prompt list is a prefix of this run's.
 
@@ -1270,6 +1277,8 @@ def _prefix_seed(
     read beyond the hit. A bundle whose `prompts`/`n_prompts` disagree with the
     name is ignored rather than trusted.
     """
+    from ..safetensors_meta import prompt_hashes_for_buckets
+
     parts = _settings_parts(identity)
     for n in range(len(prompts) - 1, 0, -1):
         prefix_hash = cumulative.prompts_hash(prompts[:n])
@@ -1282,7 +1291,11 @@ def _prefix_seed(
             continue
         hashes = cumulative.covered(meta)
         if hashes is not None:
-            if hashes != [cumulative.prompt_hash(p) for p in prompts[:n]]:
+            want_prefix_hashes = prompt_hashes_for_buckets(prompts[:n], buckets)
+            legacy_prefix_hashes = [cumulative.prompt_hash(p) for p in prompts[:n]]
+            if hashes != want_prefix_hashes and (
+                not buckets or len(buckets) <= 1 or hashes != legacy_prefix_hashes
+            ):
                 continue
         elif meta.get("prompts") != prefix_hash:
             continue
@@ -1315,6 +1328,7 @@ def _seed_candidates(
     *,
     required_layers: set[str] | None = None,
     want_dtype: str = "fp16",
+    buckets: list[tuple[int, int]] | None = None,
 ) -> list[tuple[Path, list[str]]]:
     """Existing bundles for these settings that record the prompts they cover.
 
@@ -1324,15 +1338,17 @@ def _seed_candidates(
     has no per-prompt hashes; only a prefix of this run's list is recognised,
     by the old key formula (`_prefix_seed`).
     """
+    from ..safetensors_meta import prompt_hashes_for_buckets
+
     found: dict[Path, list[str]] = {}
-    seed = _prefix_seed(identity, prompts, hessian_dir)
+    seed = _prefix_seed(identity, prompts, hessian_dir, buckets=buckets)
     if seed is not None:
         path, n = seed
         smeta = read_manifest(path)
         if _bundle_dtype_ok(smeta, want_dtype) and (
             required_layers is None or _bundle_covers_layers(smeta, required_layers)
         ):
-            found[path] = [cumulative.prompt_hash(p) for p in prompts[:n]]
+            found[path] = prompt_hashes_for_buckets(prompts[:n], buckets)
     source = identity["source"]["sha256_16"]
     extras = identity.get("extras")
     pattern = f"{source}-*-x{extras}.safetensors" if extras else f"{source}-*.safetensors"
@@ -1388,10 +1404,14 @@ def prepare_bundle(
     missing (every prompt uses the configured seed, so the noise does not
     depend on its place in the list), and writes the cumulative path.
     """
+    from ..safetensors_meta import prompt_hashes_for_buckets
+
     cal = calibration_settings(cfg)
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
     prompts = inputs.calibration_prompts(cal)
-    run_hashes = [cumulative.prompt_hash(p) for p in prompts]
+    sampling_cfg = inputs.sampling(cal)
+    buckets = resolution_buckets(sampling_cfg["resolution"], sampling_cfg.get("aspect_ratios"))
+    run_hashes = prompt_hashes_for_buckets(prompts, buckets)
     out_dtype = dtype or cal.get("hessian_dtype", "fp16")
     needed_shapes = dict(identity["shapes"])
     needed_layers = set(needed_shapes)
@@ -1465,6 +1485,7 @@ def prepare_bundle(
                 hessian_dir,
                 required_layers=collect_layers,
                 want_dtype=out_dtype,
+                buckets=buckets,
             ),
             run_hashes,
         )
@@ -1505,8 +1526,7 @@ def prepare_bundle(
                 piggyback_shapes = {**shapes, **awq_shapes}
                 piggyback_buf = {}
         collect_kw: dict[str, object] = {}
-        sampling_cfg = inputs.sampling(cal)
-        if len(resolution_buckets(sampling_cfg["resolution"], sampling_cfg.get("aspect_ratios"))) > 1:
+        if len(buckets) > 1:
             collect_kw["prompt_indices"] = missing
         if piggyback_shapes:
             collect_kw["awq_shapes"] = piggyback_shapes

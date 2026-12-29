@@ -381,7 +381,7 @@ def _load_checkpoint_header(path: str | Path) -> _CheckpointHeader:
                 "container": container,
                 "dtype": dtype,
                 "raw_shape": raw_shape,
-                "logical_shape": _logical_shape(raw_shape, fmt, dtype),
+                "logical_shape": _logical_shape(raw_shape, fmt, dtype, conf),
                 "comfy_quant": dict(conf) if isinstance(conf, dict) else None,
                 "has_input_scale": in_key_suf is not None,
                 "input_scale_suffix": in_key_suf,

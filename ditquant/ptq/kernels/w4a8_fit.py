@@ -11,7 +11,15 @@ from functools import lru_cache
 
 import torch
 
-from . import HAS_TRITON, tl, triton, triton_available
+from . import (
+    HAS_TRITON,
+    is_triton_compile_error,
+    mark_triton_kernel_failed,
+    tl,
+    triton,
+    triton_fp8_supported,
+    triton_kernel_failed,
+)
 
 _E4M3_MAX_FINITE_BITS = 126  # 0x7E
 
@@ -162,7 +170,8 @@ def w4a8_fit_group_triton(
     n, g_size = w_group.shape
     n_levels = level_table.numel()
     if (
-        not triton_available(w_group.device)
+        triton_kernel_failed("w4a8_fit")
+        or not triton_fp8_supported(w_group.device)
         or g_size not in (8, 16, 32, 64)
         or n_levels > 64
         or out_s_rel_f32.device != w_group.device
@@ -183,29 +192,42 @@ def w4a8_fit_group_triton(
     )
     out_u8 = out_s_rel_fp8.view(torch.uint8)
     grid = (triton.cdiv(n, block_n),)
-    _w4a8_fit_group_kernel[grid](
-        w_group,
-        sch,
-        d_t,
-        cb,
-        fp8_tbl,
-        out_s_rel_f32,
-        out_u8,
-        n,
-        g_idx,
-        n_levels,
-        int(lmax),
-        w_group.stride(0),
-        w_group.stride(1),
-        out_s_rel_f32.stride(0),
-        out_s_rel_f32.stride(1),
-        out_u8.stride(0),
-        out_u8.stride(1),
-        HAS_D=has_d,
-        UNIFORM=uniform,
-        G_SIZE=g_size,
-        L_PAD=l_pad,
-        BLOCK_N=block_n,
-        num_warps=4,
-    )
+    try:
+        _w4a8_fit_group_kernel[grid](
+            w_group,
+            sch,
+            d_t,
+            cb,
+            fp8_tbl,
+            out_s_rel_f32,
+            out_u8,
+            n,
+            g_idx,
+            n_levels,
+            int(lmax),
+            w_group.stride(0),
+            w_group.stride(1),
+            out_s_rel_f32.stride(0),
+            out_s_rel_f32.stride(1),
+            out_u8.stride(0),
+            out_u8.stride(1),
+            HAS_D=has_d,
+            UNIFORM=uniform,
+            G_SIZE=g_size,
+            L_PAD=l_pad,
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+    except Exception as exc:
+        if not is_triton_compile_error(exc):
+            raise
+        mark_triton_kernel_failed("w4a8_fit")
+        from ..algo.base import report_runtime_fallback
+
+        report_runtime_fallback(
+            "triton_compile",
+            f"w4a8_fit Triton kernel failed ({type(exc).__name__}) -> fallback: PyTorch",
+            max_immediate=1,
+        )
+        return False
     return True

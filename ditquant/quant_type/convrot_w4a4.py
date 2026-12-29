@@ -119,16 +119,19 @@ class ConvRotW4A4(QuantType):
 
     def comfy_conf(self, qt):
         p = getattr(qt, "_params", None)
-        return {"format": self.comfy_format, "convrot_groupsize": int(getattr(p, "convrot_groupsize", ROT))}
+        conf = {"format": self.comfy_format, "convrot_groupsize": int(getattr(p, "convrot_groupsize", ROT))}
+        return self._attach_ditquant_meta(conf, qt)
 
     @classmethod
     def load(cls, prefix, get, conf):
+        from .base import load_orig_dtype
+
         q = get(prefix)
         scales = get(f"{prefix}_scale")
         k = q.shape[1] * 2
         params = TensorCoreConvRotW4A4Layout.Params(
             scale=scales,
-            orig_dtype=torch.bfloat16,
+            orig_dtype=load_orig_dtype(conf),
             orig_shape=(q.shape[0], k),
             convrot_groupsize=int(conf.get("convrot_groupsize", ROT)),
             quant_group_size=GROUP,

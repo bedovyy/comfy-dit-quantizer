@@ -745,3 +745,242 @@ def test_pixel_metric_engine_falls_back_to_pure_torch_without_torchmetrics(monke
     assert "px_psnr" in scores and "px_cos" in scores and scores["px_psnr"] > 10.0
 
 
+# ---------------------------------------------------------------------------
+# 10. Static-audit regressions (multi-bucket hashes, FP8 Triton guard,
+#     sequential requantize, FP16 load, padded orig_shape/dtype, fast SHA est)
+# ---------------------------------------------------------------------------
+def test_multibucket_prompt_hashes_bind_bucket_and_preserve_single_res():
+    from ditquant.safetensors_meta import (
+        missing_prompt_indices,
+        prompt_hash16,
+        prompt_hashes_for_buckets,
+    )
+
+    prompts = ["cat", "dog", "bird", "fish"]
+    # Single bucket stays identical to legacy prompt_hash16
+    assert prompt_hashes_for_buckets(prompts, [(1024, 1024)]) == [prompt_hash16(p) for p in prompts]
+
+    # Multi-bucket: prefix extension matches, but inserting/reordering shifts buckets -> no stale hit
+    buckets = [(1024, 1024), (1536, 1536)]
+    h2 = prompt_hashes_for_buckets(prompts[:2], buckets)
+    h4 = prompt_hashes_for_buckets(prompts, buckets)
+    assert missing_prompt_indices(h2, h4) == [2, 3]
+
+    reordered = ["inserted", "cat", "dog"]
+    h_reord = prompt_hashes_for_buckets(reordered, buckets)
+    assert missing_prompt_indices(h2, h_reord) is None
+
+
+def test_multibucket_identity_prepare_verify_and_input_amax_roundtrip(tmp_path, monkeypatch):
+    """Multi-bucket bundle_identity -> prepare_bundle -> verify_bundle -> cache hit & input_amax must agree."""
+    from safetensors.torch import save_file
+
+    src = tmp_path / "toy_multi.safetensors"
+    save_file({"blocks.0.proj.weight": torch.randn(16, 32, dtype=torch.bfloat16)}, str(src))
+    p_file = tmp_path / "prompts.txt"
+    p_file.write_text("cat\ndog\nbird\nfish\n", encoding="utf-8")
+    hdir = tmp_path / "hess"
+    hdir.mkdir()
+
+    cfg = config.parse(
+        {
+            "algorithm": "ldlq",
+            "rules": [{"match": ["blocks."], "policy": "int8_tensorwise"}],
+            "calibration": {
+                "mode": "global",
+                "prompts": str(p_file),
+                "resolution": [1024, 1536],
+                "aspect_ratios": ["1:1", "2:3"],
+                "global": {"hessian_dir": str(hdir), "hessian_dtype": "fp32"},
+            },
+        }
+    )
+    ident = calibration.bundle_identity(cfg, str(src))
+    calls = []
+
+    def _fake_collect(collect_cfg, _src, shapes, identity, **kw):
+        calls.append(list(kw.get("prompts") or ()))
+        H = {k: torch.eye(sh[1], dtype=torch.float32) for k, sh in shapes.items()}
+        meta = calibration._manifest(
+            collect_cfg,
+            identity,
+            H,
+            [],
+            len(kw.get("prompts") or ()),
+            input_amax={"blocks.0.proj": 4.25},
+        )
+        return H, meta
+
+    monkeypatch.setattr(calibration, "_collect", _fake_collect)
+
+    # 1. Cold build writes multi-bucket cumulative bundle; verify_bundle must pass cleanly
+    bundle_p = calibration.prepare_bundle(cfg, str(src), ident, hdir, quiet=True)
+    assert bundle_p.name.endswith("-cum.safetensors")
+    assert len(calls) == 1
+    meta = hessian.read_manifest(bundle_p)
+    calibration.verify_bundle(meta, ident, quiet=True)
+
+    # 2. Warm reuse hits cache without re-collecting and passes verify_bundle
+    bundle_p2 = calibration.prepare_bundle(cfg, str(src), ident, hdir, quiet=True)
+    assert bundle_p2 == bundle_p
+    assert len(calls) == 1
+
+    # 3. lookup_cached_input_amax also hits the multi-bucket cumulative bundle
+    amax_map, unseen, sources, _ = calibration.lookup_cached_input_amax(
+        cfg, str(src), hdir, {"blocks.0.proj": (16, 32)}
+    )
+    assert amax_map == {"blocks.0.proj": pytest.approx(4.25)}
+    assert unseen == set()
+    assert bundle_p.name in sources
+
+
+def test_triton_fp8_arch_guard_rejects_ampere_and_rdna3(monkeypatch):
+    from ditquant.ptq import kernels
+    from ditquant.ptq.kernels import ptq_block
+
+    monkeypatch.setattr(kernels, "triton_available", lambda dev=None: True)
+    # Ampere SM 8.6 -> no native FP8
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 6))
+    assert not kernels.triton_fp8_supported("cuda")
+    qt_fp8 = SimpleNamespace(name="float8_e4m3fn")
+    assert ptq_block.prepare_triton_format(qt_fp8, torch.ones(1), 16, torch.device("cuda")) is None
+
+    # Ada SM 8.9 -> supported
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 9))
+    assert kernels.triton_fp8_supported("cuda")
+
+    # ROCm RDNA3 gfx1100 vs RDNA4 gfx1201
+    monkeypatch.setattr(torch.version, "hip", "6.3.0", raising=False)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda dev=None: SimpleNamespace(gcnArchName="gfx1100", major=11)
+    )
+    assert not kernels.triton_fp8_supported("cuda")
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda dev=None: SimpleNamespace(gcnArchName="gfx1201", major=12)
+    )
+    assert kernels.triton_fp8_supported("cuda")
+
+
+def test_sequential_drop_nonlinear_dequantizes_requantized_source(tmp_path):
+    from ditquant.checkpoint import Writer
+    from ditquant.quant_type import QuantContext, get as get_type
+    from ditquant.source import Source
+
+    torch.manual_seed(0)
+    w_orig = torch.randn(16, 16, dtype=torch.bfloat16)
+    qt_type = get_type("int8_tensorwise")
+    qt = qt_type.quantize(w_orig, QuantContext(options={"convrot": False}), orig_dtype=torch.bfloat16)
+
+    src_p = tmp_path / "qsrc.safetensors"
+    with Writer("comfy_quant") as wr:
+        wr.add_quantized("blocks.0.emb", qt, qt_type)
+        wr.save(src_p)
+
+    class _FakeModel:
+        def __init__(self):
+            self.model = nn.Module()
+            self.model.blocks = nn.ModuleList([nn.Module()])
+            self.model.blocks[0].emb = nn.Embedding(16, 16)
+
+    cfg = config.parse({"rules": [{"match": ["blocks."], "policy": "int8_tensorwise"}]})
+    out_wr = Writer("comfy_quant")
+    with Source(src_p) as s:
+        groups = {"blocks.0000": [("blocks.0.emb", "blocks.0.emb.weight", qt_type, QuantContext(), (16, 16))]}
+        rem = sequential._drop_nonlinear(groups, _FakeModel(), s, out_wr, cfg, quiet=True)
+    assert rem == {}
+    saved = out_wr.tensors["blocks.0.emb.weight"]
+    assert saved.dtype == torch.bfloat16
+    assert torch.allclose(saved.float(), w_orig.float(), atol=0.05)
+
+
+def test_load_diffusion_model_preserves_fp16_checkpoint(tmp_path, monkeypatch):
+    import sys
+    import types
+    from safetensors.torch import save_file
+    from ditquant.ptq import comfy_env
+
+    fp16_p = tmp_path / "m_fp16.safetensors"
+    save_file({"blocks.0.w.weight": torch.zeros(16, 16, dtype=torch.float16)}, str(fp16_p))
+
+    calls = []
+    fake_sd = types.SimpleNamespace(
+        load_diffusion_model=lambda path, model_options=None: calls.append((path, model_options))
+    )
+    monkeypatch.setitem(sys.modules, "comfy", types.SimpleNamespace(sd=fake_sd))
+    monkeypatch.setitem(sys.modules, "comfy.sd", fake_sd)
+
+    env = comfy_env.ComfyEnv.__new__(comfy_env.ComfyEnv)
+    env.resolve = lambda kind, p: Path(p)
+    env.load_diffusion_model(fp16_p, dtype="auto")
+    assert calls[-1][1] == {"dtype": torch.float16}
+
+
+def test_padded_nvfp4_and_mxfp8_preserve_orig_shape_and_orig_dtype(tmp_path):
+    from ditquant.checkpoint import Writer
+    from ditquant.quant_type import QuantContext, get as get_type
+    from ditquant.source import Source
+    from tools import inspect_models as im
+
+    torch.manual_seed(1)
+    # Non-multiple of 16 (rows and cols) for NVFP4, non-multiple of 32 (rows) for MXFP8, FP32 source
+    w_nv = torch.randn(20, 24, dtype=torch.float32)
+    w_mx = torch.randn(20, 32, dtype=torch.float16)
+
+    nv = get_type("nvfp4")
+    mx = get_type("mxfp8")
+    qt_nv = nv.quantize(w_nv, QuantContext(scale="amax", options={"scale_sweep": False}), orig_dtype=torch.float32)
+    qt_mx = mx.quantize(w_mx, QuantContext(scale="amax"), orig_dtype=torch.float16)
+
+    ckpt_p = tmp_path / "padded.safetensors"
+    with Writer("comfy_quant") as wr:
+        wr.add_quantized("blocks.0.nv", qt_nv, nv, conf_extra={"ditquant": {"input_scale": 1.0}})
+        wr.add_quantized("blocks.0.mx", qt_mx, mx)
+        wr.save(ckpt_p)
+
+    with Source(ckpt_p) as s:
+        assert s.conf["blocks.0.nv"]["ditquant"]["input_scale"] == 1.0
+        assert s.conf["blocks.0.nv"]["ditquant"]["orig_shape"] == [20, 24]
+        assert s.conf["blocks.0.nv"]["ditquant"]["orig_dtype"] == "fp32"
+        deq_nv = s.dequantize("blocks.0.nv")
+        assert tuple(deq_nv.shape) == (20, 24)
+        assert deq_nv.dtype == torch.float32
+
+        deq_mx = s.dequantize("blocks.0.mx")
+        assert tuple(deq_mx.shape) == (20, 32)
+        assert deq_mx.dtype == torch.float16
+
+    # inspect-models must report unpadded logical_shape (no false shape_mismatch vs ref)
+    assert im._logical_shape([32, 16], "nvfp4", "U8", {"ditquant": {"orig_shape": [20, 24]}}) == [20, 24]
+
+
+def test_estimate_time_does_not_hash_uncached_file_and_timing_counts_layers_blocks(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+    from ditquant import memory, policy, provenance, timing
+
+    ckpt = tmp_path / "moss_toy.safetensors"
+    save_file(
+        {
+            "layers.0.proj.qkv.weight": torch.zeros(16, 16, dtype=torch.bfloat16),
+            "layers.1.proj.qkv.weight": torch.zeros(16, 16, dtype=torch.bfloat16),
+            "layers.2.proj.qkv.weight": torch.zeros(16, 16, dtype=torch.bfloat16),
+        },
+        str(ckpt),
+    )
+
+    hstats = timing.header_shape_stats([ckpt])
+    assert hstats["n_blocks"] == 3
+
+    provenance._REGISTERED_SHA.clear()
+    monkeypatch.setattr(
+        provenance,
+        "compute_file_sha16",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("estimate_time must not synchronously hash")),
+    )
+    cfg = config.parse({"rules": [{"match": ["layers."], "policy": "int8_tensorwise"}]})
+    est = memory.estimate_time(cfg, [str(ckpt)], policy.Plan(cfg))
+    assert est.mid_s > 0.0
+    assert not provenance.has_cached_sha16(ckpt)
+
+
+

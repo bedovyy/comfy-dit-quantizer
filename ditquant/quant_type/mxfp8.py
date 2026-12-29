@@ -6,7 +6,7 @@ import torch.nn.functional as F
 from comfy_kitchen.float_utils import roundup, to_blocked
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreMXFP8Layout
 
-from .base import QuantType, UnsupportedError, register
+from .base import QuantType, UnsupportedError, load_orig_dtype, load_orig_shape, register
 
 E8M0 = getattr(torch, "float8_e8m0fnu", None)
 BLOCK = 32
@@ -126,13 +126,24 @@ class MXFP8(QuantType):
             sd[key] = sd[key].view(torch.uint8)
         return sd
 
+    def comfy_conf(self, qt):
+        qdata = getattr(qt, "_qdata", None)
+        padded = (int(qdata.shape[0]), int(qdata.shape[1])) if (qdata is not None and qdata.ndim == 2) else None
+        return self._attach_ditquant_meta({"format": self.comfy_format}, qt, padded_shape=padded)
+
     @classmethod
     def load(cls, prefix, get, conf):
         q = get(prefix)
         block_scale = get(f"{prefix}_scale")
         if E8M0 is not None and block_scale.dtype != E8M0:
             block_scale = block_scale.view(E8M0)
+        padded = (int(q.shape[0]), int(q.shape[1]))
+        orig_shape = load_orig_shape(conf, padded)
+        orig_dtype = load_orig_dtype(conf)
         params = TensorCoreMXFP8Layout.Params(
-            scale=block_scale, orig_dtype=torch.bfloat16, orig_shape=tuple(q.shape)
+            scale=block_scale, orig_dtype=orig_dtype, orig_shape=orig_shape
         )
-        return QuantizedTensor(q, "TensorCoreMXFP8Layout", params).dequantize()
+        out = QuantizedTensor(q, "TensorCoreMXFP8Layout", params).dequantize()
+        if tuple(out.shape) != orig_shape:
+            out = out[: orig_shape[0], : orig_shape[1]].contiguous()
+        return out

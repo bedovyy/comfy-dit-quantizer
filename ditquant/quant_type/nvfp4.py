@@ -36,7 +36,14 @@ from ..ptq.kernels.nvfp4_sweep import (
     nvfp4_sweep_mse,
 )
 from ..scale import amax as amax_scale
-from .base import QuantType, UnsupportedError, normalize_input_scale, register
+from .base import (
+    QuantType,
+    UnsupportedError,
+    load_orig_dtype,
+    load_orig_shape,
+    normalize_input_scale,
+    register,
+)
 
 F8_MAX = 448.0
 F8_MAX_46 = 256.0
@@ -272,16 +279,26 @@ class NVFP4(QuantType):
             params = replace(params, orig_dtype=orig_dtype)
         return QuantizedTensor(q, "TensorCoreNVFP4Layout", params)
 
+    def comfy_conf(self, qt):
+        qdata = getattr(qt, "_qdata", None)
+        padded = (int(qdata.shape[0]), int(qdata.shape[1]) * 2) if (qdata is not None and qdata.ndim == 2) else None
+        return self._attach_ditquant_meta({"format": self.comfy_format}, qt, padded_shape=padded)
+
     @classmethod
     def load(cls, prefix, get, conf):
         q = get(prefix)
         block_scale = get(f"{prefix}_scale")
         tensor_scale = get(f"{prefix}_scale_2").float()
-        k = q.shape[1] * 2
+        padded = (int(q.shape[0]), int(q.shape[1]) * 2)
+        orig_shape = load_orig_shape(conf, padded)
+        orig_dtype = load_orig_dtype(conf)
         params = TensorCoreNVFP4Layout.Params(
             scale=tensor_scale,
             block_scale=block_scale,
-            orig_dtype=torch.bfloat16,
-            orig_shape=(q.shape[0], k),
+            orig_dtype=orig_dtype,
+            orig_shape=orig_shape,
         )
-        return QuantizedTensor(q, "TensorCoreNVFP4Layout", params).dequantize()
+        out = QuantizedTensor(q, "TensorCoreNVFP4Layout", params).dequantize()
+        if tuple(out.shape) != orig_shape:
+            out = out[: orig_shape[0], : orig_shape[1]].contiguous()
+        return out

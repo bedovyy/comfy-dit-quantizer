@@ -119,6 +119,7 @@ def _loop(
                 orig_g = group_order[g_idx] if group_order is not None else g_idx
                 cw = d_col[i0 + g_off : i0 + g_end] if d_col is not None else None
                 qtype.fit_group(T1[:, g_off:g_end], grid, orig_g, col_weight=cw)
+                ran_triton = False
                 if desc is not None:
                     if desc.get("kind") == "w4a8" and "s_rel" in grid:
                         desc["s_rel"] = grid["s_rel"]
@@ -130,7 +131,7 @@ def _loop(
                     Qg = torch.empty_like(Tg)
                     Eg = torch.empty_like(Tg)
                     Lug = Lu1[g_off:g_end, g_off:g_end].contiguous()
-                    launch_ptq_block(
+                    if launch_ptq_block(
                         desc,
                         mode=1,
                         W1=Tg,
@@ -139,10 +140,14 @@ def _loop(
                         Err1=Eg,
                         U1=Lug,
                         i0=orig_g * otfg,
-                    )
-                    Q1[:, g_off:g_end] = Qg
-                    E1[:, g_off:g_end] = Eg
-                else:
+                        layer=layer,
+                    ):
+                        Q1[:, g_off:g_end] = Qg
+                        E1[:, g_off:g_end] = Eg
+                        ran_triton = True
+                    else:
+                        desc = None
+                if not ran_triton:
                     for j in range(g_end - 1, g_off - 1, -1):
                         q = qtype.quantize_block(T1[:, j], grid, orig_g * otfg + (j - g_off))
                         Q1[:, j] = q
@@ -168,6 +173,7 @@ def _loop(
         )
     if desc is not None:
         perm_i32 = perm_to_int32(index, W.device)
+        idx_fallback = None
         T = W.clone()
         Q = torch.empty_like(W)
         for i1 in range(n, 0, -block):
@@ -178,7 +184,7 @@ def _loop(
             E1 = torch.empty_like(T1)
             Lu1 = Lu[i0:i1, i0:i1].contiguous()
             col_idx = None if perm_i32 is None else perm_i32[i0:i1]
-            launch_ptq_block(
+            if desc is not None and launch_ptq_block(
                 desc,
                 mode=1,
                 W1=T1,
@@ -188,8 +194,26 @@ def _loop(
                 U1=Lu1,
                 i0=i0,
                 col_idx=col_idx,
-            )
-            Q[:, i0:i1] = Q1
+                layer=layer,
+            ):
+                Q[:, i0:i1] = Q1
+            else:
+                desc = None
+                if idx_fallback is None:
+                    idx_fallback = (
+                        list(range(n))
+                        if index is None
+                        else (index.tolist() if torch.is_tensor(index) else list(index))
+                    )
+                m = i1 - i0
+                for j in range(m - 1, -1, -1):
+                    q = qtype.quantize_block(T1[:, j], grid, idx_fallback[i0 + j])
+                    Q1[:, j] = q
+                    err = W1[:, j] - q
+                    E1[:, j] = err
+                    if j > 0:
+                        T1[:, :j].addmm_(err.unsqueeze(1), Lu1[j : j + 1, :j])
+                Q[:, i0:i1] = Q1
             if i0 > 0:
                 T[:, :i0].addmm_(E1, Lu[i0:i1, :i0])
         return Q

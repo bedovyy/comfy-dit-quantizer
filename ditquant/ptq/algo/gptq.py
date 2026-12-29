@@ -89,6 +89,7 @@ def _loop(
                     orig_g,
                     col_weight=d_col[i0 + g_off : i0 + g_end],
                 )
+                ran_triton = False
                 if desc is not None:
                     if desc.get("kind") == "w4a8" and "s_rel" in grid:
                         desc["s_rel"] = grid["s_rel"]
@@ -98,10 +99,14 @@ def _loop(
                     Wg = W1[:, g_off:g_end].contiguous()
                     Eg = torch.empty_like(Wg)
                     Ug = U1[g_off:g_end, g_off:g_end].contiguous()
-                    launch_ptq_block(desc, mode=0, W1=Wg, Err1=Eg, U1=Ug, i0=orig_g * otfg)
-                    W1[:, g_off:g_end] = Wg
-                    Err1[:, g_off:g_end] = Eg
-                else:
+                    if launch_ptq_block(desc, mode=0, W1=Wg, Err1=Eg, U1=Ug, i0=orig_g * otfg, layer=layer):
+                        W1[:, g_off:g_end] = Wg
+                        Err1[:, g_off:g_end] = Eg
+                        ran_triton = True
+                    else:
+                        desc = None
+                        U1_diag = U1.diagonal().clamp_min(1e-8)
+                if not ran_triton:
                     for j in range(g_off, g_end):
                         col = W1[:, j]
                         q = qtype.quantize_block(col, grid, orig_g * otfg + (j - g_off))
@@ -132,14 +137,33 @@ def _loop(
         )
     if desc is not None:
         perm_i32 = perm_to_int32(index, W.device)
+        idx_fallback = None
         for i0 in range(0, k, block):
             i1 = min(i0 + block, k)
             W1 = W[:, i0:i1].contiguous()
             Err1 = torch.empty_like(W1)
             U1 = U[i0:i1, i0:i1].contiguous()
             col_idx = None if perm_i32 is None else perm_i32[i0:i1]
-            launch_ptq_block(desc, mode=0, W1=W1, Err1=Err1, U1=U1, i0=i0, col_idx=col_idx)
-            W[:, i0:i1] = W1
+            if desc is not None and launch_ptq_block(
+                desc, mode=0, W1=W1, Err1=Err1, U1=U1, i0=i0, col_idx=col_idx, layer=layer
+            ):
+                W[:, i0:i1] = W1
+            else:
+                desc = None
+                if idx_fallback is None and index is not None:
+                    idx_fallback = index.tolist() if torch.is_tensor(index) else list(index)
+                m = i1 - i0
+                U1_diag = U1.diagonal().clamp_min(1e-8)
+                for j in range(m):
+                    col = W1[:, j]
+                    at = (i0 + j) if idx_fallback is None else idx_fallback[i0 + j]
+                    q = qtype.quantize_block(col, grid, at)
+                    err = (col - q) / U1_diag[j]
+                    Err1[:, j] = err
+                    if j + 1 < m:
+                        W1[:, j + 1 :].addmm_(err.unsqueeze(1), U1[j : j + 1, j + 1 :], alpha=-1.0)
+                    W1[:, j] = q
+                W[:, i0:i1] = W1
             if carry and i1 < k:
                 W[:, i1:].addmm_(Err1, U[i0:i1, i1:], alpha=-1.0)
         return W

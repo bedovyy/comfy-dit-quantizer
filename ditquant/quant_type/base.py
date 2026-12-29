@@ -12,6 +12,39 @@ from comfy_kitchen.tensor import QuantizedTensor
 
 SCALES = ("amax", "mse", "percentile", "none")
 
+_DTYPE_TO_NAME: dict[torch.dtype, str] = {
+    torch.float32: "fp32",
+    torch.float16: "fp16",
+    torch.bfloat16: "bf16",
+}
+_NAME_TO_DTYPE: dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_NAME.items()}
+
+
+def load_orig_dtype(conf: dict | None) -> torch.dtype:
+    """Recover original weight dtype from `comfy_quant['ditquant']['orig_dtype']`, defaulting to bf16."""
+    dq = conf.get("ditquant") if isinstance(conf, dict) else None
+    if isinstance(dq, dict):
+        dt = _NAME_TO_DTYPE.get(str(dq.get("orig_dtype") or "").lower())
+        if dt is not None:
+            return dt
+    return torch.bfloat16
+
+
+def load_orig_shape(conf: dict | None, fallback: tuple[int, int]) -> tuple[int, int]:
+    """Recover unpadded `(N, K)` shape from `comfy_quant['ditquant']['orig_shape']` when valid."""
+    dq = conf.get("ditquant") if isinstance(conf, dict) else None
+    if isinstance(dq, dict):
+        raw = dq.get("orig_shape")
+        if (
+            isinstance(raw, (list, tuple))
+            and len(raw) == 2
+            and all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in raw)
+            and raw[0] <= fallback[0]
+            and raw[1] <= fallback[1]
+        ):
+            return (int(raw[0]), int(raw[1]))
+    return fallback
+
 #: Algorithm name -> the capability a format must have. Everything that drives
 #: `quantize_block` shares the "gptq" family, so a format declares the family
 #: once instead of listing every algorithm that happens to use the same hook.
@@ -333,8 +366,38 @@ class QuantType:
         return None
 
     # -- output ------------------------------------------------------------
+    def _attach_ditquant_meta(
+        self,
+        conf: dict[str, Any],
+        qt: QuantizedTensor,
+        *,
+        padded_shape: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        """Attach optional `ditquant` metadata for non-default `orig_dtype` or padded `orig_shape`.
+
+        Omitted entirely for standard aligned BF16 layers so `comfy_quant` stays
+        minimal and 100% identical to stock ComfyUI checkpoints.
+        """
+        p = getattr(qt, "_params", None)
+        dq: dict[str, Any] = {}
+        odt = getattr(p, "orig_dtype", None)
+        if odt in (torch.float32, torch.float16):
+            dq["orig_dtype"] = _DTYPE_TO_NAME[odt]
+        osh = getattr(p, "orig_shape", None)
+        if (
+            padded_shape is not None
+            and isinstance(osh, (list, tuple))
+            and len(osh) == 2
+            and tuple(int(d) for d in osh) != tuple(padded_shape)
+        ):
+            dq["orig_shape"] = [int(osh[0]), int(osh[1])]
+        if dq:
+            existing = conf.get("ditquant")
+            conf["ditquant"] = {**existing, **dq} if isinstance(existing, dict) else dq
+        return conf
+
     def comfy_conf(self, qt: QuantizedTensor) -> dict:
-        return {"format": self.comfy_format}
+        return self._attach_ditquant_meta({"format": self.comfy_format}, qt)
 
     def state_dict(self, qt: QuantizedTensor, prefix: str = "") -> dict[str, torch.Tensor]:
         return qt.state_dict(prefix)

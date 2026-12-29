@@ -7,6 +7,7 @@ All workflows go through the unified entry point `python main.py <command>` (als
 | Command | Aliases | Purpose |
 |---|---|---|
 | `quantize` | — | Quantize (or calibrate only) a ComfyUI diffusion model |
+| `plan` | — | Auto-plan mixed-precision YAML configs via 1-Backward Fisher + target-GPU latency |
 | `webui` | `server` | Launch the local WebUI server (see [webui.md](webui.md)) |
 | `compare` | `compare-latents` | Compare latent and pixel quality across checkpoints |
 | `compare-weights` | — | Weight-space SQNR / Rel L2 / Max Abs / Cosine (+ optional Hessian NMSE) across checkpoints |
@@ -82,6 +83,25 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--dump-paths` | Print all model paths ComfyUI resolves (including `extra_model_paths.yaml`) as JSON. |
 | `-t, --test` | Smoke-test every policy in the config on a synthetic tensor. |
 | `--version` | Print version without importing PyTorch. |
+
+## `plan`
+
+```text
+python main.py plan SRC.safetensors --clip CLIP.safetensors --clip-type TYPE [options]
+```
+
+Measure 1-Backward Fisher output sensitivity and real target-GPU per-shape GEMM latencies, then emit `Plan.resolve`-verified mixed-precision YAML configs (`quality`: INT8 + BF16 at INT8-class speed; `speed`: hardware-fastest 4-bit `nvfp4`/`convrot_w4a4` + INT8 + BF16).
+
+| Option | Meaning |
+|---|---|
+| `--profile {quality,speed,both}` | Target profile(s) to emit (default `both`). |
+| `--max-slowdown F` | Allowed GEMM slowdown fraction vs. peak speed (default `0.05`, i.e. 5%). |
+| `--algorithm {ldlq,gptq,gptaq,rtn}` | Target algorithm written to the YAML (default `ldlq`; `--hessian` scores with actual `ldlq`/`gptq`). |
+| `--resolution N[,N...]` / `--aspect-ratios W:H[,...]` | Target inference resolution(s) and aspect ratios for shape/latency capture (default `1024`, `1:1`). |
+| `--cfg F` / `--steps N` / `--attention {default,sdpa,flash,ck,sage}` | Workload settings used for shape capture and YAML calibration block. |
+| `--max-vram-gb GB` / `--target-bpw F` | Optional file/VRAM size cap or average bit-width budget. |
+| `--hessian BUNDLE` | Optional cached Hessian bundle for exact Hessian-weighted Fisher & PTQ scoring. |
+| `--out FILE` / `--json FILE` | Output YAML path (or prefix when `--profile both`) and full JSON report. |
 
 ## `compare`
 

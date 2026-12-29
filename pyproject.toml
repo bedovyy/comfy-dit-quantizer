@@ -68,9 +68,11 @@ layers = [
     "ditquant.metrics",
     "ditquant.source",
     "ditquant.streaming",
+    "ditquant.provenance",
+    "ditquant.config",
     "ditquant.quant_type",
     "ditquant.scale",
-    "(ditquant.selection) | (ditquant.catalog) | (ditquant.gpu_env) | (ditquant.sample_input) | (ditquant.timing)",
+    "(ditquant.selection) | (ditquant.catalog) | (ditquant.gpu_env) | (ditquant.paths) | (ditquant.sample_input) | (ditquant.timing)",
     "ditquant.safetensors_meta",
 ]
 

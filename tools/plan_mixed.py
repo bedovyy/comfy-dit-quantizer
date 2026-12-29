@@ -764,6 +764,107 @@ def build_yaml_config(
 # ---------------------------------------------------------------------------
 # End-to-end measurement pipeline (ComfyUI + Fisher + Latency)
 # ---------------------------------------------------------------------------
+@contextmanager
+def _override_triton_backend(enabled: bool):
+    """Temporarily set ComfyUI's `enable_triton_backend` and restore it on exit."""
+    if not enabled:
+        yield
+        return
+    import comfy.cli_args
+
+    had = hasattr(comfy.cli_args.args, "enable_triton_backend")
+    prev = getattr(comfy.cli_args.args, "enable_triton_backend", None)
+    comfy.cli_args.args.enable_triton_backend = True
+    try:
+        yield
+    finally:
+        if had:
+            comfy.cli_args.args.enable_triton_backend = prev
+        else:
+            try:
+                delattr(comfy.cli_args.args, "enable_triton_backend")
+            except AttributeError:
+                pass
+
+
+def _plan_format_scale(fmt: str) -> str:
+    """Match `build_yaml_config`: `mse` for INT8/W4A4, `amax` for NVFP4."""
+    return "amax" if fmt == "nvfp4" else "mse"
+
+
+def _build_plan_layer_cfg(
+    fmt: str,
+    policy: str,
+    options: dict[str, Any],
+    *,
+    algorithm: str,
+):
+    """Build a minimal single-rule Config matching `build_yaml_config` for `layer_runner._quantize`."""
+    rule: dict[str, Any] = {"match": [""], "policy": policy}
+    if options:
+        rule["options"] = dict(options)
+    doc: dict[str, Any] = {
+        "scale": _plan_format_scale(fmt),
+        "algorithm": algorithm,
+        "rules": [rule],
+    }
+    if algorithm != "rtn":
+        doc["calibration"] = {"ptq": {"actorder": "group" if fmt == "nvfp4" else True}}
+    return parse_config(doc)
+
+
+def _quantize_for_plan(
+    w_fp32: torch.Tensor,
+    orig_dt: torch.dtype,
+    qt,
+    ctx: QuantContext,
+    H: torch.Tensor | None,
+    *,
+    fmt: str,
+    algorithm: str,
+    layer: str = "plan_layer",
+    layer_cfg=None,
+):
+    """Quantize one layer via `layer_runner._quantize` so rotation, scale, and PTQ match production."""
+    from ditquant.layer_runner import _quantize as _run_layer_quantize
+
+    use_ptq = H is not None and algorithm in ("ldlq", "gptq")
+    eff_algo = algorithm if use_ptq else "rtn"
+    eff_ctx = ctx if ctx.algorithm == eff_algo else QuantContext(
+        scale=ctx.scale, algorithm=eff_algo, options=dict(ctx.options)
+    )
+    cfg = layer_cfg
+    if cfg is None or cfg.algorithm != eff_algo:
+        cfg = _build_plan_layer_cfg(fmt, qt.name, dict(eff_ctx.options), algorithm=eff_algo)
+
+    w_in = (
+        w_fp32.to(orig_dt)
+        if (orig_dt != torch.float32 or fmt != "nvfp4" or eff_ctx.opt("scale_sweep", True))
+        else w_fp32.to(torch.bfloat16)
+    )
+    if use_ptq:
+        try:
+            return _run_layer_quantize(
+                w_in,
+                qt,
+                eff_ctx,
+                layer,
+                {},
+                cfg,
+                w_fp32.device,
+                quiet=True,
+                H_preloaded=H,
+            )
+        except RuntimeError:
+            # Dead / singular Hessian layer falls back to RTN just like production.
+            rtn_ctx = QuantContext(scale=eff_ctx.scale, algorithm="rtn", options=dict(eff_ctx.options))
+            rtn_cfg = _build_plan_layer_cfg(fmt, qt.name, dict(rtn_ctx.options), algorithm="rtn")
+            return _run_layer_quantize(
+                w_in, qt, rtn_ctx, layer, {}, rtn_cfg, w_fp32.device, quiet=True
+            )
+    return _run_layer_quantize(w_in, qt, eff_ctx, layer, {}, cfg, w_fp32.device, quiet=True)
+
+
 def _emit_progress(i: int, n: int, label: str, *, t0: float | None = None) -> None:
     if os.environ.get("DITQUANT_PROGRESS_JSON", "").strip() != "1":
         return
@@ -800,9 +901,11 @@ def _run_plan(args: argparse.Namespace) -> int:
     # Header-only scan of checkpoint weights: reject already-quantized files, collect candidates + byte counts
     src = Source(model_path)
     total_ckpt_bytes = 0
-    quant_layer_bytes_bf16 = 0
+    quant_layer_bytes = 0
     ckpt_candidates: dict[str, tuple[int, int]] = {}
     ckpt_wkey: dict[str, str] = {}
+    ckpt_orig_bits: dict[str, float] = {}
+    ckpt_orig_dtype: dict[str, torch.dtype] = {}
     rejected_non_deny_2d: set[str] = set()
     if src.conf:
         src.close()
@@ -827,12 +930,14 @@ def _run_plan(args: argparse.Namespace) -> int:
                     f"error: {model_path.name} has non-float weight {k} ({dt}); `main.py plan` requires "
                     f"an unquantized BF16/FP16/FP32 source checkpoint"
                 )
-            quant_layer_bytes_bf16 += numel * bpe
+            quant_layer_bytes += numel * bpe
             ckpt_candidates[lname] = (int(sh[0]), int(sh[1]))
             ckpt_wkey[lname] = k
+            ckpt_orig_bits[lname] = float(bpe * 8)
+            ckpt_orig_dtype[lname] = dt
         elif len(sh) == 2 and why != "denylist":
             rejected_non_deny_2d.add(lname)
-    non_quant_bytes = max(0, total_ckpt_bytes - quant_layer_bytes_bf16)
+    non_quant_bytes = max(0, total_ckpt_bytes - quant_layer_bytes)
     src.close()
     if not ckpt_candidates:
         raise SystemExit(f"error: no quantizable 2D linear weights found in {model_path.name}")
@@ -860,10 +965,7 @@ def _run_plan(args: argparse.Namespace) -> int:
     t_bwd = 0.0
     peak_vram_gib = 0.0
 
-    with ComfyEnv(comfy_path, dynamic=False, attention=attn_backend) as env:
-        if args.triton:
-            import comfy.cli_args
-            comfy.cli_args.args.enable_triton_backend = True
+    with ComfyEnv(comfy_path, dynamic=False, attention=attn_backend) as env, _override_triton_backend(bool(args.triton)):
         import comfy.model_management as mm
         import comfy.quant_ops as qo
         import comfy.sample as cs
@@ -1178,12 +1280,18 @@ def _run_plan(args: argparse.Namespace) -> int:
     bun_keys = set(bundle.keys()) if bundle is not None else set()
 
     qts = {}
+    fmt_cfgs = {}
+    scored_algo = args.algorithm if (bundle is not None and args.algorithm in ("ldlq", "gptq")) else "rtn"
     for fmt in cand_fmts:
         if fmt == "bf16":
             qts[fmt] = (None, None)
         else:
             pol, opts = specs[fmt]
-            qts[fmt] = (get_qt(pol), QuantContext(scale="amax", algorithm="rtn", options=dict(opts)))
+            qts[fmt] = (
+                get_qt(pol),
+                QuantContext(scale=_plan_format_scale(fmt), algorithm=scored_algo, options=dict(opts)),
+            )
+            fmt_cfgs[fmt] = _build_plan_layer_cfg(fmt, pol, dict(opts), algorithm=scored_algo)
 
     rows: list[dict[str, Any]] = []
     with torch.no_grad():
@@ -1191,6 +1299,8 @@ def _run_plan(args: argparse.Namespace) -> int:
             if lname not in omega_cpu or lname not in in_cpu:
                 continue
             wkey = ckpt_wkey[lname]
+            orig_dt = ckpt_orig_dtype.get(lname, torch.bfloat16)
+            orig_bits = float(ckpt_orig_bits.get(lname, 16.0))
             w = src.get_on_device(wkey, dev).float()
             n, k = w.shape
             om = omega_cpu[lname].to(dev)
@@ -1225,7 +1335,7 @@ def _run_plan(args: argparse.Namespace) -> int:
             score_map: dict[str, float | None] = {}
             for fmt in cand_fmts:
                 if fmt == "bf16":
-                    bits_map[fmt] = 16.0
+                    bits_map[fmt] = orig_bits
                     score_map[fmt] = 0.0
                     continue
                 qt, ctx = qts[fmt]
@@ -1233,7 +1343,10 @@ def _run_plan(args: argparse.Namespace) -> int:
                     bits_map[fmt] = None
                     score_map[fmt] = None
                     continue
-                q = qt.quantize(w.to(torch.bfloat16), ctx, orig_dtype=torch.bfloat16)
+                q = _quantize_for_plan(
+                    w, orig_dt, qt, ctx, H, fmt=fmt, algorithm=scored_algo,
+                    layer=lname, layer_cfg=fmt_cfgs.get(fmt),
+                )
                 d = w - q.dequantize().float()
                 if H is not None:
                     row_err = (d * (d @ H)).sum(dim=1).clamp(min=0.0)
@@ -1271,6 +1384,7 @@ def _run_plan(args: argparse.Namespace) -> int:
         "cfg": cfg_scale,
         "steps": steps,
         "algorithm": args.algorithm,
+        "scored_algorithm": scored_algo,
         "used_hessian_bundle": bundle is not None,
         "used_checkpointing": used_checkpointing,
         "elapsed_seconds": round(time.perf_counter() - t_start, 2),

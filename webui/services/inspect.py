@@ -295,35 +295,47 @@ def _load_prompt_lines(
     return lines
 
 
-def _known_prompt_presets_by_hashes(cfg: BridgeConfig) -> list[tuple[str, list[str]]]:
-    """Map every user & built-in prompt preset to its per-line prompt hashes."""
+def _known_prompt_presets_by_hashes(cfg: BridgeConfig) -> list[tuple[str, list[str], list[str]]]:
+    """Map every user & built-in prompt preset to `(name, lines, plain_hashes)`."""
     udir = effective_user_dir(cfg)
-    out: list[tuple[str, list[str]]] = []
+    out: list[tuple[str, list[str], list[str]]] = []
     ubase = user_asset_dir(cfg, "prompts")
     for name in iter_matching(ubase, ("*.txt",)):
         lines = _load_prompt_lines(cfg.repo_root, str(ubase / name), user_dir=udir)
         if lines:
-            out.append((f"user/{name}", [_prompt_hash16(p) for p in lines]))
+            out.append((f"user/{name}", lines, [_prompt_hash16(p) for p in lines]))
     pbase = preset_asset_dir(cfg, "prompts")
     for name in iter_matching(pbase, ("*.txt",)):
         lines = _load_prompt_lines(cfg.repo_root, str(pbase / name), user_dir=udir)
         if lines:
-            out.append((name, [_prompt_hash16(p) for p in lines]))
+            out.append((name, lines, [_prompt_hash16(p) for p in lines]))
     return out
 
 
 def _identify_prompt_preset(
-    prompt_hashes: list[str] | None, known: list[tuple[str, list[str]]]
+    prompt_hashes: list[str] | None,
+    known: list[tuple[str, list[str], list[str]]],
+    *,
+    buckets: list[tuple[int, int]] | None = None,
 ) -> str:
     if not prompt_hashes:
         return ""
+    from ditquant.safetensors_meta import prompt_hashes_for_buckets
+
     want = Counter(prompt_hashes)
     n = len(prompt_hashes)
-    for name, phs in known:
-        if len(phs) == n and Counter(phs) == want:
-            return name
-        if len(phs) > n and phs[:n] == prompt_hashes:
-            return f"{name}[:{n}]"
+    multi = bool(buckets and len(buckets) > 1)
+    for name, lines, plain_phs in known:
+        phs_list = (
+            (prompt_hashes_for_buckets(lines, buckets), plain_phs)
+            if multi
+            else (plain_phs,)
+        )
+        for phs in phs_list:
+            if len(phs) == n and Counter(phs) == want:
+                return name
+            if len(phs) > n and phs[:n] == prompt_hashes:
+                return f"{name}[:{n}]"
     return ""
 
 
@@ -456,6 +468,7 @@ def _check_bundle_family(
     extras_sig: str | None = None,
     base_layer_count: int = 0,
     want_dtype: str = "fp16",
+    buckets: list[tuple[int, int]] | None = None,
 ) -> dict[str, Any] | None:
     """Check Strategy 1 (exact), Strategy 2 (cumulative), and Strategy 3 (disjoint merge)."""
     from ditquant.safetensors_meta import (
@@ -465,6 +478,7 @@ def _check_bundle_family(
         hessian_settings_key_from_manifest,
         missing_prompt_indices,
         prompt_hash16,
+        prompt_hashes_for_buckets,
         prompts_hash16,
     )
 
@@ -529,14 +543,18 @@ def _check_bundle_family(
         if not _bundle_dtype_matches(pm, want_dtype) or pm.get("n_prompts") != n:
             continue
         cov_p = covered_prompt_hashes(pm)
+        want_prefix_hashes = prompt_hashes_for_buckets(prompts[:n], buckets)
         if cov_p is not None:
-            if cov_p != [prompt_hash16(p) for p in prompts[:n]]:
+            legacy_prefix_hashes = [prompt_hash16(p) for p in prompts[:n]]
+            if cov_p != want_prefix_hashes and (
+                not buckets or len(buckets) <= 1 or cov_p != legacy_prefix_hashes
+            ):
                 continue
         elif pm.get("prompts") != prefix_hash:
             continue
         if extras_sig and pm.get("base_key") not in (None, pkey):
             continue
-        candidates_map[ppath] = [prompt_hash16(p) for p in prompts[:n]]
+        candidates_map[ppath] = want_prefix_hashes
         break
 
     pattern = f"{source_sha}-*-x{extras_sig}.safetensors" if extras_sig else f"{source_sha}-*.safetensors"
@@ -765,6 +783,8 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         format_resolution_display,
         parse_aspect_ratios_arg,
         parse_resolutions_arg,
+        prompt_hashes_for_buckets,
+        resolution_buckets,
     )
 
     steps = int(flags.get("calib_steps") or eff_cal.get("steps") or 8)
@@ -775,11 +795,14 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         aspect_ratios = parse_aspect_ratios_arg(raw_ratios) if isinstance(raw_ratios, str) else raw_ratios
         want_res_key = canonical_resolution_key(resolution, aspect_ratios)
         want_res_disp = format_resolution_display(resolution, aspect_ratios)
+        buckets = resolution_buckets(resolution, aspect_ratios)
     except ValueError:
         resolution = 1024
         aspect_ratios = None
         want_res_key = "1024"
         want_res_disp = "1024px"
+        buckets = [(1024, 1024)]
+    run_hashes = prompt_hashes_for_buckets(prompts, buckets)
     cfg_val = float(eff_cal.get("cfg") if eff_cal.get("cfg") is not None else 5.0)
     seed = int(eff_cal.get("seed") if eff_cal.get("seed") is not None else 39)
     sampler = str(eff_cal.get("sampler") or "euler")
@@ -817,6 +840,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
             extras_sig=None,
             base_layer_count=base_layer_count,
             want_dtype=want_hessian_dtype,
+            buckets=buckets,
         )
         if need_base
         else None
@@ -833,6 +857,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
             extras_sig=extras_sig,
             base_layer_count=len(extra_targets),
             want_dtype=want_hessian_dtype,
+            buckets=buckets,
         )
         if extras_sig
         else None
@@ -952,7 +977,15 @@ def list_hessian_bundles(cfg: BridgeConfig) -> dict[str, Any]:
             src = m.get("source") if isinstance(m.get("source"), dict) else {}
             layers = m.get("layers") if isinstance(m.get("layers"), list) else []
             phs = m.get("prompt_hashes") if isinstance(m.get("prompt_hashes"), list) else None
-            preset = _identify_prompt_preset(phs, known_presets)
+            b_buckets = None
+            if m.get("resolution") is not None:
+                try:
+                    from ditquant.safetensors_meta import resolution_buckets
+
+                    b_buckets = resolution_buckets(m.get("resolution"), m.get("aspect_ratios"))
+                except ValueError:
+                    b_buckets = None
+            preset = _identify_prompt_preset(phs, known_presets, buckets=b_buckets)
             files.append({
                 "name": rel,
                 "size_bytes": size,

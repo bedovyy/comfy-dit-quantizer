@@ -1,6 +1,6 @@
 # Studio WebUI
 
-The WebUI is a dependency-free local HTTP/SSE frontend over `main.py` (`quantize` and `compare`). It shares the exact same CLI arguments and validation rules as running commands in a terminal.
+The WebUI is a dependency-free local HTTP/SSE frontend over `main.py` (`quantize`, `plan`, `compare`, `compare-weights`, and `patch`). It invokes the same CLI entry points and validation rules as running commands in a terminal (multi-GPU `--gpus` remains CLI-only).
 
 ## Launching
 
@@ -45,7 +45,7 @@ Run `python main.py webui --help` for additional folder-name overrides (`--model
 
 ## Quantize Workflow
 
-1. **Config (`User` / `Presets`)**: Built-in presets in `configs/` are read-only so `git pull` never conflicts. Editing a preset and clicking **Save to user/** (or **Save As**) copies it under `user/configs/`; user files can be renamed or deleted directly from the toolbar. Switch between **GUI** and **Raw** modes via the segmented toggle.
+1. **Config (`User` / `Presets`) & Auto-Plan**: Built-in presets in `configs/` are read-only so `git pull` never conflicts. Editing a preset and clicking **Save to user/** (or **Save As**) copies it under `user/configs/`; user files can be renamed or deleted directly from the toolbar. Switch between **GUI** and **Raw** modes via the segmented toggle. Click **✦ Auto-Plan…** to run `main.py plan` in a modal (selecting target workload, `--profile`, and `--max-slowdown`) and load the generated **Quality** or **Speed** YAML directly into the editor.
 2. **Layer Tree**: Toggle **Layers** in the Config Editor toolbar to inspect the selected checkpoint's safetensors structure with live policy colors and mixed gradients. Click `+` on any node to insert a matching rule; inline `/regex/` patterns (e.g. `/.*mlp.*[0-9]/`) are supported alongside substrings.
 3. **Checkpoint & Output**: Pick one source checkpoint. Leaving the output path blank uses an auto-generated filename under the save directory; existing files trigger an overwrite confirmation modal.
 4. **Calibration Set (`User` / `Presets`)**: Select a prompt preset, click **Edit Prompts →** to modify prompts (Copy-on-Write into `user/prompts/`, with Rename/Delete for user files), and check the live **Hessian cache hit/miss** status (exact, cumulative, merged multi-bundle, overlay, or partial overlap).

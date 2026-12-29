@@ -62,7 +62,10 @@ def extract_diag_blocks(H: torch.Tensor, block_size: int = 16) -> torch.Tensor:
 
 
 def compensated_block_hessian_gptq(U_gg: torch.Tensor) -> torch.Tensor:
-    """Effective block Hessian `(U_gg^T U_gg)^-1 = U_gg^-1 U_gg^-T` after later-column GPTQ compensation."""
+    """Effective block Hessian `(U_gg^T U_gg)^-1 = U_gg^-1 U_gg^-T` after later-column GPTQ compensation.
+
+    Retained as the mathematical Schur-complement oracle for `tests/test_nvfp4_and_w4a4.py`.
+    """
     b = U_gg.shape[0]
     eye = torch.eye(b, dtype=torch.float32, device=U_gg.device)
     try:
@@ -76,7 +79,10 @@ def compensated_block_hessian_gptq(U_gg: torch.Tensor) -> torch.Tensor:
 
 
 def compensated_block_hessian_ldlq(Lu_gg: torch.Tensor, diag_g: torch.Tensor) -> torch.Tensor:
-    """Effective block Hessian `L_gg L_gg^T` after earlier-column LDLQ compensation (no inversion)."""
+    """Effective block Hessian `L_gg L_gg^T` after earlier-column LDLQ compensation (no inversion).
+
+    Retained as the mathematical Schur-complement oracle for `tests/test_nvfp4_and_w4a4.py`.
+    """
     L_gg = Lu_gg.float() * diag_g.float().unsqueeze(0)
     h_comp = L_gg @ L_gg.T
     if bool(torch.isfinite(h_comp).all()) and float(h_comp.abs().max()) > 0.0:

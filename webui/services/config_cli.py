@@ -438,12 +438,12 @@ def _config_calibration_hint(
         ins = opts.get("input_scale")
         if opts.get("awq") or (ins is not None and ins is not False):
             uses_act_cal = True
-    needs_hessian = any(a != "rtn" for a in algos) or uses_act_cal
+    needs_cal_cache_dir = any(a != "rtn" for a in algos) or uses_act_cal
     cal = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else {}
     mode = str(cal.get("mode") or "global")
     glob = cal.get("global") if isinstance(cal.get("global"), dict) else {}
     hdir = glob.get("hessian_dir")
-    return needs_hessian, mode, (str(hdir).strip() if hdir else None)
+    return needs_cal_cache_dir, mode, (str(hdir).strip() if hdir else None)
 
 
 def _effective_quantize_flags(

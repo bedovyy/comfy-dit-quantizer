@@ -6,7 +6,7 @@ from comfy_kitchen import dequantize_per_tensor_fp8, quantize_per_tensor_fp8
 from comfy_kitchen.tensor import QuantizedTensor, TensorCoreFP8Layout
 
 from ..scale import resolve
-from .base import QuantType, normalize_input_scale, register
+from .base import QuantType, load_orig_dtype, normalize_input_scale, register
 
 
 class _FP8(QuantType):
@@ -55,7 +55,7 @@ class _FP8(QuantType):
         q = get(prefix)
         s = get(f"{prefix}_scale").float()
         params = TensorCoreFP8Layout.Params(
-            scale=s, orig_dtype=torch.bfloat16, orig_shape=tuple(q.shape)
+            scale=s, orig_dtype=load_orig_dtype(conf), orig_shape=tuple(q.shape)
         )
         return QuantizedTensor(q, "TensorCoreFP8Layout", params).dequantize()
 

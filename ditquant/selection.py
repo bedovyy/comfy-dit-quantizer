@@ -52,11 +52,15 @@ def block_of(layer: str) -> str | None:
 def deny_tokens(layer: str) -> set[str]:
     """The denylist words that fired on this layer, e.g. `{"adaln", "modulation"}`.
 
-    `finditer` rather than `search`: `adaln_modulation` has to report both words,
-    or a rule written as `match: ["modulation"]` would look like it never named
-    the thing it named.
+    Scans per dot-separated segment — matching `rejected()` — so segment-anchored
+    patterns like `(?:^|_)norm`, `(?:^|_)time`, and `(?:^|_)(?:final|head)(?:_|$)`
+    extract their tokens consistently for both CLI overrides and WebUI inspection.
     """
-    return {m.group(0).strip("_").lower() for m in DENY.finditer(layer)}
+    return {
+        m.group(0).strip("_").lower()
+        for part in layer.split(".")
+        for m in DENY.finditer(part)
+    }
 
 
 def overrides_deny(layer: str, patterns) -> bool:

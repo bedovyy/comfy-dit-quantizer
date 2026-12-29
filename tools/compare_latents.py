@@ -960,7 +960,7 @@ def main(argv=None) -> int:
     if args.latents and Path(args.latents).is_file():
         # Sampling is the expensive half; a second pass over the same latents
         # with different metrics should not repeat it.
-        captured.update(torch.load(args.latents, map_location="cpu", weights_only=False))
+        captured.update(torch.load(args.latents, map_location="cpu", weights_only=True))
 
     if use_cache_read and cache_dir is not None:
         for name, _ in models:

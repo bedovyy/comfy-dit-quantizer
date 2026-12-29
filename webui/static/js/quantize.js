@@ -313,6 +313,18 @@ export async function inspectConfigText(name, text, { syncGui = false } = {}) {
   updateQuantizeUI();
 }
 
+function preserveLeadingYamlComments(prevText, nextText, fmt) {
+  if (fmt !== "yaml" || !prevText) return nextText;
+  const lines = String(prevText).split(/\r?\n/);
+  const hdr = [];
+  for (const line of lines) {
+    if (/^\s*#/.test(line) || (hdr.length > 0 && /^\s*$/.test(line))) hdr.push(line);
+    else break;
+  }
+  while (hdr.length && /^\s*$/.test(hdr[hdr.length - 1])) hdr.pop();
+  return hdr.length ? `${hdr.join("\n")}\n${nextText}` : nextText;
+}
+
 export async function flushConfigDump() {
   clearTimeout(dumpTimer);
   if (!state.cfgDumpPending || !state.cfgObj) return;
@@ -323,7 +335,7 @@ export async function flushConfigDump() {
   try {
     const res = await api.dumpConfig(state.cfgObj, fmt, { inspect: true, name });
     if (seq !== loadConfigSeq) return;
-    $("configText").value = res.text;
+    $("configText").value = preserveLeadingYamlComments($("configText").value, res.text, fmt);
     if (res.info) {
       state.cfgInfo = res.info;
       updatePromptCountDisplays();

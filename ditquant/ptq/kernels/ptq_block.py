@@ -9,7 +9,16 @@ from __future__ import annotations
 
 import torch
 
-from . import HAS_TRITON, tl, triton, triton_available
+from . import (
+    HAS_TRITON,
+    is_triton_compile_error,
+    mark_triton_kernel_failed,
+    tl,
+    triton,
+    triton_available,
+    triton_fp8_supported,
+    triton_kernel_failed,
+)
 
 
 def perm_to_int32(
@@ -84,11 +93,6 @@ if HAS_TRITON:
             u_row = tl.load(
                 U_ptr + j * stride_un + rk * stride_uk, mask=mask_k, other=0.0
             ).to(tl.float32)
-            if MODE == 2:
-                p_row = tl.load(
-                    P_ptr + j * stride_pn + rk * stride_pk, mask=mask_k, other=0.0
-                ).to(tl.float32)
-                return w_tile - err[:, None] * u_row[None, :] + col[:, None] * p_row[None, :]
             return w_tile - err[:, None] * u_row[None, :]
 
     @triton.jit
@@ -124,7 +128,7 @@ if HAS_TRITON:
         stride_s1b,
         stride_s2n,
         stride_s2b,
-        MODE: tl.constexpr,        # 0=GPTQ, 1=LDLQ, 2=GPTAQ
+        MODE: tl.constexpr,        # 0=GPTQ/GPTAQ, 1=LDLQ
         QTYPE: tl.constexpr,       # 0=uniform_int, 1=nvfp4, 2=mxfp8, 3=fp8_e4m3, 4=fp8_e5m2
         QMIN: tl.constexpr,        # uniform_int min (-128 or -8)
         QMAX: tl.constexpr,        # uniform_int max (127 or 7)
@@ -154,9 +158,6 @@ if HAS_TRITON:
         for step in range(M_COLS):
             j = (M_COLS - 1 - step) if MODE == 1 else step
             col = tl.sum(tl.where(rk[None, :] == j, w_tile, 0.0), axis=1)
-
-            if MODE == 2:
-                tl.store(Cols_ptr + rn * stride_cn + j * stride_ck, col, mask=mask_n)
 
             if QTYPE == 0:
                 s_safe = tl.where(s_row == 0.0, 1.0, s_row)
@@ -246,7 +247,7 @@ if HAS_TRITON:
         stride_pk,
         stride_srn,
         stride_srg,
-        MODE: tl.constexpr,        # 0=GPTQ, 1=LDLQ, 2=GPTAQ
+        MODE: tl.constexpr,        # 0=GPTQ/GPTAQ, 1=LDLQ
         HAS_COL_IDX: tl.constexpr,
         BLOCK_COLS: tl.constexpr,
         BLOCK_N: tl.constexpr,
@@ -271,9 +272,6 @@ if HAS_TRITON:
         for step in range(M_COLS):
             j = (M_COLS - 1 - step) if MODE == 1 else step
             col = tl.sum(tl.where(rk[None, :] == j, w_tile, 0.0), axis=1)
-
-            if MODE == 2:
-                tl.store(Cols_ptr + rn * stride_cn + j * stride_ck, col, mask=mask_n)
 
             at = tl.load(ColIdx_ptr + j).to(tl.int32) if HAS_COL_IDX else (I0 + j)
             g = at // GROUP_SIZE
@@ -305,6 +303,10 @@ def prepare_triton_format(qtype, grid, n: int, device: torch.device) -> dict | N
     if not triton_available(device):
         return None
     name = getattr(qtype, "name", "")
+    if triton_kernel_failed(f"ptq_block:{name}"):
+        return None
+    if name in ("mxfp8", "float8_e4m3fn", "float8_e5m2") and not triton_fp8_supported(device):
+        return None
     if name in ("int8_tensorwise", "convrot_w4a4"):
         if not torch.is_tensor(grid):
             return None
@@ -315,6 +317,7 @@ def prepare_triton_format(qtype, grid, n: int, device: torch.device) -> dict | N
         qmin, qmax = (-128.0, 127.0) if name == "int8_tensorwise" else (-8.0, 7.0)
         return {
             "kind": "standard",
+            "name": name,
             "qtype": 0,
             "qmin": qmin,
             "qmax": qmax,
@@ -334,6 +337,7 @@ def prepare_triton_format(qtype, grid, n: int, device: torch.device) -> dict | N
             inv = torch.where(tot == 0, torch.zeros_like(tot), tot.reciprocal()).contiguous()
         return {
             "kind": "standard",
+            "name": name,
             "qtype": 1,
             "qmin": 0.0,
             "qmax": 0.0,
@@ -353,6 +357,7 @@ def prepare_triton_format(qtype, grid, n: int, device: torch.device) -> dict | N
             return None
         return {
             "kind": "standard",
+            "name": name,
             "qtype": 2,
             "qmin": 0.0,
             "qmax": 0.0,
@@ -366,6 +371,7 @@ def prepare_triton_format(qtype, grid, n: int, device: torch.device) -> dict | N
         s = grid.reshape(1).to(device=device, dtype=torch.float32).contiguous()
         return {
             "kind": "standard",
+            "name": name,
             "qtype": 3 if name == "float8_e4m3fn" else 4,
             "qmin": 0.0,
             "qmax": 0.0,
@@ -390,6 +396,7 @@ def prepare_triton_format(qtype, grid, n: int, device: torch.device) -> dict | N
         )
         return {
             "kind": "w4a8",
+            "name": name,
             "s_rel": s_rel,
             "s_ch": s_ch,
             "inv_s_ch": inv_s_ch,
@@ -414,8 +421,13 @@ def launch_ptq_block(
     Cols1: torch.Tensor | None = None,
     P1: torch.Tensor | None = None,
     col_idx: torch.Tensor | None = None,
-) -> None:
-    """Run one fused PTQ block (`m <= 128` columns) in a single Triton launch."""
+    layer: str = "",
+) -> bool:
+    """Run one fused PTQ block (`m <= 128` columns) in a single Triton launch.
+
+    Returns True on success, or False if Triton compilation fails (in which case
+    the caller should fall back to the PyTorch column loop).
+    """
     n, m = W1.shape
     block_cols = max(16, 1 << (m - 1).bit_length())
     has_col_idx = col_idx is not None
@@ -425,57 +437,73 @@ def launch_ptq_block(
     cols_t = Cols1 if Cols1 is not None else W1
     p_t = P1 if P1 is not None else U1
 
-    if desc["kind"] == "standard":
-        block_n = 32
-        grid_dim = (triton.cdiv(n, block_n),)
-        s1, s2 = desc["s1"], desc["s2"]
-        s1_sn = s1.stride(0) if s1.ndim == 2 else 1
-        s1_sb = s1.stride(1) if s1.ndim == 2 else 0
-        s2_sn = s2.stride(0) if s2.ndim == 2 else 1
-        s2_sb = s2.stride(1) if s2.ndim == 2 else 0
-        _ptq_block_kernel[grid_dim](
-            W1, worig_t, q_t, Err1, cols_t, U1, p_t, s1, s2, col_idx_t,
-            n, m, i0,
-            W1.stride(0), W1.stride(1),
-            worig_t.stride(0), worig_t.stride(1),
-            q_t.stride(0), q_t.stride(1),
-            Err1.stride(0), Err1.stride(1),
-            cols_t.stride(0), cols_t.stride(1),
-            U1.stride(0), U1.stride(1),
-            p_t.stride(0), p_t.stride(1),
-            s1_sn, s1_sb, s2_sn, s2_sb,
-            MODE=mode,
-            QTYPE=desc["qtype"],
-            QMIN=desc["qmin"],
-            QMAX=desc["qmax"],
-            IS_SCALAR_SCALE=desc["is_scalar"],
-            HAS_COL_IDX=has_col_idx,
-            BLOCK_COLS=block_cols,
-            BLOCK_N=block_n,
-            num_warps=4,
+    try:
+        if desc["kind"] == "standard":
+            block_n = 32
+            grid_dim = (triton.cdiv(n, block_n),)
+            s1, s2 = desc["s1"], desc["s2"]
+            s1_sn = s1.stride(0) if s1.ndim == 2 else 1
+            s1_sb = s1.stride(1) if s1.ndim == 2 else 0
+            s2_sn = s2.stride(0) if s2.ndim == 2 else 1
+            s2_sb = s2.stride(1) if s2.ndim == 2 else 0
+            _ptq_block_kernel[grid_dim](
+                W1, worig_t, q_t, Err1, cols_t, U1, p_t, s1, s2, col_idx_t,
+                n, m, i0,
+                W1.stride(0), W1.stride(1),
+                worig_t.stride(0), worig_t.stride(1),
+                q_t.stride(0), q_t.stride(1),
+                Err1.stride(0), Err1.stride(1),
+                cols_t.stride(0), cols_t.stride(1),
+                U1.stride(0), U1.stride(1),
+                p_t.stride(0), p_t.stride(1),
+                s1_sn, s1_sb, s2_sn, s2_sb,
+                MODE=mode,
+                QTYPE=desc["qtype"],
+                QMIN=desc["qmin"],
+                QMAX=desc["qmax"],
+                IS_SCALAR_SCALE=desc["is_scalar"],
+                HAS_COL_IDX=has_col_idx,
+                BLOCK_COLS=block_cols,
+                BLOCK_N=block_n,
+                num_warps=4,
+            )
+        else:
+            # w4a8 keeps [BLOCK_N, BLOCK_COLS] and [BLOCK_N, L_PAD] in registers
+            l_pad = desc["l_pad"]
+            block_n = 16
+            grid_dim = (triton.cdiv(n, block_n),)
+            s_rel = desc["s_rel"]
+            _ptq_block_w4a8_kernel[grid_dim](
+                W1, worig_t, q_t, Err1, cols_t, U1, p_t,
+                s_rel, desc["s_ch"], desc["inv_s_ch"], desc["cb"], col_idx_t,
+                n, m, i0, desc["group_size"], desc["n_levels"],
+                W1.stride(0), W1.stride(1),
+                worig_t.stride(0), worig_t.stride(1),
+                q_t.stride(0), q_t.stride(1),
+                Err1.stride(0), Err1.stride(1),
+                cols_t.stride(0), cols_t.stride(1),
+                U1.stride(0), U1.stride(1),
+                p_t.stride(0), p_t.stride(1),
+                s_rel.stride(0), s_rel.stride(1),
+                MODE=mode,
+                HAS_COL_IDX=has_col_idx,
+                BLOCK_COLS=block_cols,
+                BLOCK_N=block_n,
+                L_PAD=l_pad,
+                num_warps=4,
+            )
+    except Exception as exc:
+        if not is_triton_compile_error(exc):
+            raise
+        fmt_name = str(desc.get("name") or desc.get("kind") or "unknown")
+        mark_triton_kernel_failed(f"ptq_block:{fmt_name}")
+        from ..algo.base import report_runtime_fallback
+
+        report_runtime_fallback(
+            "triton_compile",
+            f"Triton PTQ kernel compile failed for {fmt_name} ({type(exc).__name__}) -> fallback: PyTorch column loop",
+            layer=layer,
+            max_immediate=1,
         )
-    else:
-        # w4a8 keeps [BLOCK_N, BLOCK_COLS] and [BLOCK_N, L_PAD] in registers
-        l_pad = desc["l_pad"]
-        block_n = 16
-        grid_dim = (triton.cdiv(n, block_n),)
-        s_rel = desc["s_rel"]
-        _ptq_block_w4a8_kernel[grid_dim](
-            W1, worig_t, q_t, Err1, cols_t, U1, p_t,
-            s_rel, desc["s_ch"], desc["inv_s_ch"], desc["cb"], col_idx_t,
-            n, m, i0, desc["group_size"], desc["n_levels"],
-            W1.stride(0), W1.stride(1),
-            worig_t.stride(0), worig_t.stride(1),
-            q_t.stride(0), q_t.stride(1),
-            Err1.stride(0), Err1.stride(1),
-            cols_t.stride(0), cols_t.stride(1),
-            U1.stride(0), U1.stride(1),
-            p_t.stride(0), p_t.stride(1),
-            s_rel.stride(0), s_rel.stride(1),
-            MODE=mode,
-            HAS_COL_IDX=has_col_idx,
-            BLOCK_COLS=block_cols,
-            BLOCK_N=block_n,
-            L_PAD=l_pad,
-            num_warps=4,
-        )
+        return False
+    return True

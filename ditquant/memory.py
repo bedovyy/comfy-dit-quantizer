@@ -824,7 +824,7 @@ def estimate_time(
 ):
     """Estimate end-to-end quantization runtime (Tier 1 analytical + Tier 2 local history)."""
     from .config import calibration_settings
-    from .provenance import file_sha16
+    from .provenance import lookup_cached_sha16
     from .selection import quantizable
     from .timing import estimate_quantize_time, header_shape_stats
 
@@ -911,12 +911,7 @@ def estimate_time(
     awq_step = float((cal.get("awq") or {}).get("alpha_step", 0.1))
     awq_steps = max(2, int(round(1.0 / max(0.01, awq_step))) + 1)
 
-    src_sha = None
-    if srcs and Path(srcs[0]).is_file():
-        try:
-            src_sha = file_sha16(srcs[0])
-        except OSError:
-            src_sha = None
+    src_sha = lookup_cached_sha16(srcs[0]) if (srcs and Path(srcs[0]).is_file()) else None
 
     return estimate_quantize_time(
         mode=eff_mode,

@@ -1017,7 +1017,14 @@ def estimate_compare_time(
 # ---------------------------------------------------------------------------
 # Helper: extract timing-relevant summary from a safetensors header (zero-torch)
 # ---------------------------------------------------------------------------
-_BLOCK_NUM_RE = re.compile(r"(?:^|\.)([a-zA-Z0-9_]*blocks?)\.(\d+)(?:\.|$)")
+def _block_id_of(weight_key: str) -> str | None:
+    """Architecture-agnostic indexed block id matching `selection.block_of` (e.g. `blocks.0`, `layers.12`)."""
+    layer = weight_key[: -len(".weight")] if weight_key.endswith(".weight") else weight_key
+    parts = layer.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if part.isdigit():
+            return ".".join(parts[: i + 1])
+    return None
 
 
 def header_shape_stats(src_paths: list[str | Path]) -> dict[str, Any]:
@@ -1050,9 +1057,9 @@ def header_shape_stats(src_paths: list[str | Path]) -> dict[str, Any]:
                 sum_k3 += float(kdim) ** 3
                 if str(info.get("dtype") or "") == "F32":
                     has_fp32 = True
-                m = _BLOCK_NUM_RE.search(k)
-                if m:
-                    blocks.add(f"{m.group(1)}.{m.group(2)}")
+                bid = _block_id_of(k)
+                if bid is not None:
+                    blocks.add(bid)
     return {
         "model_bytes": model_bytes,
         "total_params": total_params,

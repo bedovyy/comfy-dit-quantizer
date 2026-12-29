@@ -17,6 +17,7 @@ from .base import (
     UnsupportedError,
     compute_channel_refit,
     convrot_matrix,
+    load_orig_dtype,
     register,
     validate_convrot_groupsize,
 )
@@ -92,7 +93,7 @@ class Int8Tensorwise(QuantType):
         s = get(f"{prefix}_scale").float()
         params = TensorWiseINT8Layout.Params(
             scale=s,
-            orig_dtype=torch.bfloat16,
+            orig_dtype=load_orig_dtype(conf),
             orig_shape=tuple(q.shape),
             is_weight=True,
             convrot=bool(conf.get("convrot", False)),
@@ -142,5 +143,7 @@ class Int8Tensorwise(QuantType):
         p = getattr(qt, "_params", None)
         if getattr(p, "convrot", False):
             gs = getattr(p, "convrot_groupsize", 256)
-            return {"format": self.comfy_format, "convrot": True, "convrot_groupsize": int(gs)}
-        return {"format": self.comfy_format}
+            conf = {"format": self.comfy_format, "convrot": True, "convrot_groupsize": int(gs)}
+        else:
+            conf = {"format": self.comfy_format}
+        return self._attach_ditquant_meta(conf, qt)

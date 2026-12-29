@@ -662,6 +662,11 @@ def run(
             "merging multiple sharded sources (SRC...) is supported for data-free RTN only"
         )
 
+    if gpus and gpus[0].isdigit() and torch.cuda.is_available():
+        gid = int(gpus[0])
+        if gid < torch.cuda.device_count():
+            torch.cuda.set_device(gid)
+
     est = _announce_memory(
         cfg, srcs, plan, hessian_dir if mode == "global" else None, quiet,
         mode=mode, per_block=per_block, calibrate_only=calibrate_only,
@@ -699,6 +704,7 @@ def run(
             estimate=est,
             tracker=tracker,
             save_metadata=save_metadata,
+            gpus=gpus,
         )
 
     if gpus and len(gpus) >= 2 and not needs_hessian(cfg):
@@ -808,10 +814,6 @@ def run(
     had_awq = bool(awq_stats)
 
     total = _count_weights(srcs, requantize)
-    if gpus and gpus[0].isdigit() and torch.cuda.is_available():
-        gid = int(gpus[0])
-        if gid < torch.cuda.device_count():
-            torch.cuda.set_device(gid)
     device = torch.device(f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu")
     log(f"input: {len(srcs)} file(s), {total} weights, container={cfg.container}, device={device}", quiet)
 

@@ -87,11 +87,7 @@ it for speed.
 - **Preset: keep `adaln_modulation`, quantize every attention and mlp linear.**
   `configs/anima-int8.yaml`. 1.62x faster than bf16 at 4.4 dB above the
   fully-quantized model.
-- **Mixed-precision automation is dropped** (decision 41). Sensitivity is a
-  property of the architecture: the ranking that failed here is a general
-  metric, and the class table that would replace it has to be re-measured for
-  every model family. That is what a preset is. `configs/*.yaml` carries the
-  per-model answer; nothing selects it automatically.
+- **Layer-local `auto:` automation stays dropped** (decision 41; reopened via gradient saliency in decision 52 as standalone `main.py plan` / `tools/plan_mixed.py`, which uses 1-Backward Fisher output sensitivity + target-GPU latency to generate explicit YAML configs rather than layer-local error). `configs/*.yaml` carries the curated presets.
 - `--metrics-json` and `metrics.weighted()` stay as diagnostics. The per-layer
   error is worth seeing when a build looks wrong, even though it does not rank
   layers for exemption.

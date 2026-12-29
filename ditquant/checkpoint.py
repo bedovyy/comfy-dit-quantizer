@@ -93,7 +93,11 @@ class Writer:
                 self._put(f"{layer}.{suffix}", tensor)
         conf = dict(qtype.comfy_conf(qt))
         if conf_extra:
-            conf.update(conf_extra)
+            for ck, cv in conf_extra.items():
+                if ck == "ditquant" and isinstance(cv, dict) and isinstance(conf.get("ditquant"), dict):
+                    conf["ditquant"] = {**conf["ditquant"], **cv}
+                else:
+                    conf[ck] = cv
         if self.container == "metadata":
             self.layers[self._renamed(layer)] = conf
         else:
