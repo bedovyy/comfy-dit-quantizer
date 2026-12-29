@@ -2917,3 +2917,29 @@ def test_detect_gpu_falls_back_to_amd_smi(monkeypatch):
     monkeypatch.setattr(env_mod.subprocess, "run", fake_run)
     assert env_mod.detect_gpu() == "AMD Radeon AI PRO R9700, 32624 MB"
 
+
+def test_webui_quantize_clears_stale_clip_vae_on_rtn_and_algo_switch():
+    """Switching from a calibrated preset to RTN then PTQ must never leak prior CLIP/VAE."""
+    quant_js = (REPO / "webui" / "static" / "js" / "quantize.js").read_text(encoding="utf-8")
+    main_js = (REPO / "webui" / "static" / "js" / "main.js").read_text(encoding="utf-8")
+
+    # 1. renderConfigGui() must reset cfgClipPath/cfgClipType/cfgVaePath unconditionally
+    #    (before entering `if (s.needsCal)`), so hidden DOM inputs never keep a prior preset's values.
+    rg_start = quant_js.index("export function renderConfigGui()")
+    rg_end = quant_js.index("function applyCfgGuiToObj(", rg_start)
+    rg_body = quant_js[rg_start:rg_end]
+    cal_toggle_idx = rg_body.index('calCard.classList.toggle("hidden", !s.needsCal)')
+    if_cal_idx = rg_body.index("if (s.needsCal)", cal_toggle_idx)
+    clip_fill_idx = rg_body.index('fillNamedFileSelect($("cfgClipPath")', cal_toggle_idx)
+    type_fill_idx = rg_body.index('fillNamedFileSelect($("cfgClipType")', cal_toggle_idx)
+    vae_fill_idx = rg_body.index('fillNamedFileSelect($("cfgVaePath")', cal_toggle_idx)
+    assert cal_toggle_idx < clip_fill_idx < if_cal_idx
+    assert cal_toggle_idx < type_fill_idx < if_cal_idx
+    assert cal_toggle_idx < vae_fill_idx < if_cal_idx
+
+    # 2. loadModels() must derive cfgClip/cfgVae solely from state.cfgObj.calibration (never DOM fallback).
+    assert ': $("cfgClipPath").value' not in main_js
+    assert ': $("cfgVaePath").value' not in main_js
+    assert 'fillNamedFileSelect($("cfgClipType"), clipTypes, $("cfgClipType").value' not in main_js
+
+

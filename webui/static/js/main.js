@@ -208,7 +208,8 @@ function populateFromSchema(schema) {
   fillSelectOptions($("cfgComputeDtype"), schema.compute_dtypes || ["auto", "fp32", "bf16"], { preserveValue: false });
   fillSelectOptions($("cfgHessianDtype"), schema.hessian_dtypes || ["fp16", "fp32"], { preserveValue: false });
   const clipTypes = schema.clip_types || [];
-  fillNamedFileSelect($("cfgClipType"), clipTypes, $("cfgClipType").value, "(auto / default)");
+  const cfgClipType = (state.cfgObj && state.cfgObj.calibration && state.cfgObj.calibration.clip && state.cfgObj.calibration.clip.type) || "";
+  fillNamedFileSelect($("cfgClipType"), clipTypes, cfgClipType, "(auto / default)");
   fillNamedFileSelect($("cmpClipType"), clipTypes, $("cmpClipType").value, "(auto / from metadata)");
   const recipes = schema.clip_recipes || "";
   $("cfgRecipeBox").textContent = recipes;
@@ -338,8 +339,8 @@ async function loadModels({ refresh = false } = {}) {
     fillNamedFileSelect($("cmpVaePath"), state.vaes, $("cmpVaePath").value, "(from spec / metadata)");
     restoreSavedCompareRuntime();
     const cfgCal = state.cfgObj && state.cfgObj.calibration ? state.cfgObj.calibration : {};
-    const cfgClip = cfgCal.clip && cfgCal.clip.path ? cfgCal.clip.path : $("cfgClipPath").value;
-    const cfgVae = cfgCal.vae && cfgCal.vae.path ? cfgCal.vae.path : $("cfgVaePath").value;
+    const cfgClip = (cfgCal.clip && cfgCal.clip.path) || "";
+    const cfgVae = (cfgCal.vae && cfgCal.vae.path) || "";
     fillNamedFileSelect($("cfgClipPath"), state.clips, cfgClip, "(none)");
     fillNamedFileSelect($("cfgVaePath"), state.vaes, cfgVae, "(none)");
     renderQuantizeModelList();

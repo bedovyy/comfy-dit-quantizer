@@ -168,9 +168,17 @@ export async function loadPromptPreset(name) {
 // ---------------------------------------------------------------------------
 // Unified Quantize Config Editor (GUI <-> Raw YAML/JSON)
 // ---------------------------------------------------------------------------
+let loadConfigSeq = 0;
+let inspectTimer = null;
+let dumpTimer = null;
+
 export async function openConfigInQuantize(yamlText, modelName = "") {
   if (!yamlText || !String(yamlText).trim()) return;
   if (state.cfgDirty && !window.confirm("Replace current unsaved config in Quantize Editor?")) return;
+  ++loadConfigSeq;
+  clearTimeout(inspectTimer);
+  clearTimeout(dumpTimer);
+  state.cfgDumpPending = false;
   const rawStem = String(modelName || "imported")
     .split(/[\\/]/).pop()
     .replace(/\.(safetensors|gguf|ckpt|pt|pth|bin)$/i, "")
@@ -196,15 +204,22 @@ export async function openConfigInQuantize(yamlText, modelName = "") {
 
 export async function loadConfig(name) {
   if (!name) return;
+  const seq = ++loadConfigSeq;
+  clearTimeout(inspectTimer);
+  clearTimeout(dumpTimer);
+  state.cfgDumpPending = false;
   try {
     const text = await api.getConfig(name);
+    if (seq !== loadConfigSeq) return;
     $("configText").value = text;
     state.cfgDirty = false;
     $("cfgDirtyHint").textContent = "";
     await inspectConfigText(name, text, { syncGui: true });
+    if (seq !== loadConfigSeq) return;
     renderPromptPresetSelect();
     await loadPromptPreset(resolveSelectedPromptName());
   } catch (err) {
+    if (seq !== loadConfigSeq) return;
     $("configText").value = "";
     state.cfgInfo = { ok: false, parse_error: err.message };
     state.cfgObj = null;
@@ -214,7 +229,6 @@ export async function loadConfig(name) {
   }
 }
 
-let inspectTimer = null;
 function scheduleInspect() {
   clearTimeout(inspectTimer);
   inspectTimer = setTimeout(
@@ -413,15 +427,16 @@ export async function inspectConfigText(name, text, { syncGui = false } = {}) {
   updateQuantizeUI();
 }
 
-let dumpTimer = null;
 export async function flushConfigDump() {
   clearTimeout(dumpTimer);
   if (!state.cfgDumpPending || !state.cfgObj) return;
   state.cfgDumpPending = false;
+  const seq = loadConfigSeq;
   const name = $("config").value || "config.yaml";
   const fmt = name.toLowerCase().endsWith(".json") ? "json" : "yaml";
   try {
     const res = await api.dumpConfig(state.cfgObj, fmt, { inspect: true, name });
+    if (seq !== loadConfigSeq) return;
     $("configText").value = res.text;
     if (res.info) {
       state.cfgInfo = res.info;
@@ -1147,40 +1162,44 @@ export function renderConfigGui() {
 
   const calCard = $("qCfgCalibCard");
   calCard.classList.toggle("hidden", !s.needsCal);
+  // Always sync calibration DOM controls (even while hidden for RTN presets) so
+  // stale CLIP/VAE/sampling values from a previously loaded preset cannot linger
+  // in the hidden form and leak when switching to a PTQ algorithm or refreshing models.
+  const cal = (raw.calibration && typeof raw.calibration === "object") ? raw.calibration : {};
+
+  fillNamedFileSelect($("cfgClipPath"), state.clips, cal.clip && cal.clip.path ? cal.clip.path : "", "(none)");
+  fillNamedFileSelect($("cfgClipType"), (schema.clip_types || []), (cal.clip && cal.clip.type) || "", "(auto / default)");
+  fillNamedFileSelect($("cfgVaePath"), state.vaes, cal.vae && cal.vae.path ? cal.vae.path : "", "(none)");
+
+  $("cfgCalMode").value = s.effMode;
+  $("cfgComputeDtype").value = s.effCal.compute_dtype || "auto";
+  $("cfgHessianDir").value = s.effCal.hessian_dir || "";
+  $("cfgHessianDtype").value = s.effCal.hessian_dtype || "fp16";
+  $("cfgGroups").value = s.effCal.groups ?? "";
+  $("cfgPerBlock").value = s.effCal.per_block ?? "";
+  $("cfgActorder").value = s.effCal.actorder === "group" ? "group" : String(Boolean(s.effCal.actorder));
+  $("cfgDamp").value = s.effCal.damp ?? "";
+  $("cfgRefit").value = s.effCal.refit_channel === true ? "ls" : String(s.effCal.refit_channel || "false");
+  $("cfgBlock").value = s.effCal.block ?? "";
+  $("cfgCarry").checked = Boolean(s.effCal.carry ?? true);
+  $("cfgAlpha").value = s.effCal.alpha ?? "";
+  $("cfgTrust").checked = Boolean(s.effCal.trust ?? true);
+  $("cfgAwqStep").value = (s.effCal.awq && s.effCal.awq.alpha_step) ?? "";
+  $("cfgAwqTokens").value = (s.effCal.awq && s.effCal.awq.tokens_per_step) ?? "";
+  $("cfgAwqCalls").value = (s.effCal.awq && s.effCal.awq.max_calls) ?? "";
+
+  $("cfgSteps").value = s.effCal.steps ?? "";
+  const resRaw = s.effCal.resolution;
+  $("cfgRes").value = Array.isArray(resRaw) ? resRaw.join(", ") : (resRaw ?? "");
+  $("cfgCfg").value = s.effCal.cfg ?? "";
+  $("cfgSampler").value = s.effCal.sampler || "";
+  $("cfgScheduler").value = s.effCal.scheduler || "";
+  $("cfgSeed").value = s.effCal.seed ?? "";
+  $("cfgMaxPrompts").value = s.effCal.max_prompts ?? "";
+  $("cfgMaxRamGb").value = s.effCal.max_ram_gb ?? "";
+  $("cfgNegative").value = s.effCal.negative ?? "";
+
   if (s.needsCal) {
-    const cal = (raw.calibration && typeof raw.calibration === "object") ? raw.calibration : {};
-
-    fillNamedFileSelect($("cfgClipPath"), state.clips, cal.clip && cal.clip.path ? cal.clip.path : "", "(none)");
-    fillNamedFileSelect($("cfgClipType"), (schema.clip_types || []), (cal.clip && cal.clip.type) || "", "(auto / default)");
-    fillNamedFileSelect($("cfgVaePath"), state.vaes, cal.vae && cal.vae.path ? cal.vae.path : "", "(none)");
-
-    $("cfgCalMode").value = s.effMode;
-    $("cfgComputeDtype").value = s.effCal.compute_dtype || "auto";
-    $("cfgHessianDir").value = s.effCal.hessian_dir || "";
-    $("cfgHessianDtype").value = s.effCal.hessian_dtype || "fp16";
-    $("cfgGroups").value = s.effCal.groups ?? "";
-    $("cfgPerBlock").value = s.effCal.per_block ?? "";
-    $("cfgActorder").value = s.effCal.actorder === "group" ? "group" : String(Boolean(s.effCal.actorder));
-    $("cfgDamp").value = s.effCal.damp ?? "";
-    $("cfgRefit").value = s.effCal.refit_channel === true ? "ls" : String(s.effCal.refit_channel || "false");
-    $("cfgBlock").value = s.effCal.block ?? "";
-    $("cfgCarry").checked = Boolean(s.effCal.carry ?? true);
-    $("cfgAlpha").value = s.effCal.alpha ?? "";
-    $("cfgTrust").checked = Boolean(s.effCal.trust ?? true);
-    $("cfgAwqStep").value = (s.effCal.awq && s.effCal.awq.alpha_step) ?? "";
-    $("cfgAwqTokens").value = (s.effCal.awq && s.effCal.awq.tokens_per_step) ?? "";
-    $("cfgAwqCalls").value = (s.effCal.awq && s.effCal.awq.max_calls) ?? "";
-
-    $("cfgSteps").value = s.effCal.steps ?? "";
-    const resRaw = s.effCal.resolution;
-    $("cfgRes").value = Array.isArray(resRaw) ? resRaw.join(", ") : (resRaw ?? "");
-    $("cfgCfg").value = s.effCal.cfg ?? "";
-    $("cfgSampler").value = s.effCal.sampler || "";
-    $("cfgScheduler").value = s.effCal.scheduler || "";
-    $("cfgSeed").value = s.effCal.seed ?? "";
-    $("cfgMaxPrompts").value = s.effCal.max_prompts ?? "";
-    $("cfgMaxRamGb").value = s.effCal.max_ram_gb ?? "";
-    $("cfgNegative").value = s.effCal.negative ?? "";
     updatePromptCountDisplays();
     renderRatioChipsAndPreview(s);
 
@@ -1977,9 +1996,13 @@ export function initQuantize({ onHandoffToCompare }) {
   for (const id of ["cfgAlgorithm", "cfgScale", "cfgCalMode", "cfgDefault"]) {
     $(id).addEventListener("change", () => applyCfgGuiToObj({ rerenderGui: true }));
   }
+  $("cfgClipPath").addEventListener("change", () => {
+    if (!$("cfgClipPath").value.trim()) $("cfgClipType").value = "";
+    applyCfgGuiToObj({ rerenderGui: false });
+  });
   for (const id of [
     "cfgDowncast", "cfgContainer", "cfgScope", "cfgRegex",
-    "cfgClipPath", "cfgClipType", "cfgVaePath", "cfgComputeDtype",
+    "cfgClipType", "cfgVaePath", "cfgComputeDtype",
     "cfgHessianDir", "cfgHessianDtype", "cfgGroups", "cfgPerBlock",
     "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",
     "cfgAlpha", "cfgTrust", "cfgAwqStep", "cfgAwqTokens", "cfgAwqCalls",
