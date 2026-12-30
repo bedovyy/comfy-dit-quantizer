@@ -14,7 +14,7 @@ Quantize ComfyUI diffusion transformer checkpoints into `.safetensors` files tha
 
 - Python **3.12+**
 - A ComfyUI checkout and its Python environment (provides PyTorch, `torchvision`, and `comfy_kitchen`; tested on Linux with ComfyUI **v0.48+** and `comfy_kitchen >= 0.2.43`; `w*a8_int8` requires ComfyUI **v0.32+**; optional `torchmetrics` enables full perceptual pixel metrics in `compare --pixels final`)
-- CUDA or AMD ROCm GPU (NVIDIA Blackwell / RTX 50xx for native `nvfp4`/`mxfp8` kernels; RTX 30xx/40xx+ and AMD ROCm RDNA3/4 — tested on Radeon AI PRO R9700 — for `int8_tensorwise`, `float8_*`, `convrot_w4a4`, and `w*a8_int8`; Triton kernels fall back to PyTorch automatically if Triton is unavailable; data-free RTN also runs on CPU)
+- CUDA or AMD ROCm GPU (tested on NVIDIA RTX 5090 Blackwell for native `nvfp4`/`mxfp8`, RTX 3090 Ampere for native `int8`/`convrot_w4a4`/`w*a8_int8`, and AMD Radeon AI PRO R9700 ROCm RDNA 4 for `int8`/`fp8`/`convrot_w4a4`/`w*a8_int8`; Triton kernels fall back to PyTorch automatically if Triton or FP8 is unavailable; data-free RTN also runs on CPU)
 
 Run directly from a repository checkout (`python main.py ...`) or install in editable mode (`-e .`) so `configs/`, `prompts/`, `samples/`, `tools/`, and `webui/` stay resolved from the checkout:
 

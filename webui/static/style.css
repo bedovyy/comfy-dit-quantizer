@@ -564,7 +564,7 @@ nav.sidebar.collapsed .sidebar-status { justify-content: center; padding: 2px 0;
   color: var(--muted);
 }
 
-label.field-lbl {
+.field-lbl {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -573,7 +573,7 @@ label.field-lbl {
   color: var(--muted);
   margin: 6px 0 2px;
 }
-label.field-lbl:first-child { margin-top: 0; }
+.field-lbl:first-child { margin-top: 0; }
 .filter-input { margin-bottom: 4px; }
 
 input, select, textarea {

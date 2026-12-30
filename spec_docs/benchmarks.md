@@ -678,7 +678,7 @@ Commit: `740ffc1`. Cross-architecture per-layer ComfyUI `MixedPrecisionOps.Linea
 
 - **RTX 5090 (Blackwell, `cap=(12, 0)`)**: `PyTorch 2.15.0+cu132` (`CUDA 13.2`), `comfy_kitchen` `cuda` backend enabled (`triton` off, matching ComfyUI default), `fast_matmul: nvfp4=True, mxfp8=True`.
 - **AMD Radeon AI PRO R9700 (RDNA4, `cap=(12, 0)`, `AI-12`)**: `PyTorch 2.12.0+rocm7.14.0` (`HIP 7.14.60850`), `comfy_kitchen` `hip` backend enabled (`triton` off), `fast_matmul: nvfp4=False, mxfp8=False`.
-- **Pending**: RTX 3090 (Ampere, `cap=(8, 6)`) — to be measured with the same script before updating `docs/`.
+- **Follow-up (2026-12-30)**: RTX 3090 (Ampere, `cap=(8, 6)`) plus pipelined re-measurements (`--iters 11 --batch 8`, eliminating single-sync queue-drain bubbles) and `convrot_w4a4` (`linear_dtype: int4` vs `int8`) 3-GPU parity are recorded in the [2026-12-30 section](#2026-12-30--3-architecture-pipelined-format-microbenchmarks-blackwell-vs-ampere-vs-rdna4-w4a4w4a8-parity--rtx-3090-validation) below.
 
 ### 1. Per-Layer Latency Across All Formats (`ms`, median of 35)
 
@@ -839,5 +839,150 @@ All 7 variants quantized with LDLQ + `scale: mse` + `actorder: true` from the ca
 - **`--attention ck` amplifies GEMM speedups identically across both GPUs**: shrinking quadratic attention overhead (`-0.49 s` / `-2.55 s` on R9700, `-0.44 s` @ 1536px on RTX 5090) keeps the exact same optimal format ranking while raising E2E speedups to **`1.91×`** on RTX 5090 1536px (`1.03 s`, within `0.01 s` of `all-nvfp4`), **`1.29×`** on R9700 1024px (`1.67 s` for `plan speed`, `1.74 s` for `plan quality` — both faster than `all-int8` `1.76 s`), and **`1.18×`** on R9700 1536px (`4.37 s`).
 - **Auto-planned `quality` beats hand-tuned & uniform INT8 on both GPUs**: `+0.47 dB` SNR / `+3.50 dB` `snr_min` over hand-tuned `anima-int8` on RTX 5090 (`0.64 vs 0.63 s` SDPA, tied `0.65 s` CK-attn); `+1.47 dB` (RTX 5090) and `+1.84 dB` / `+2.00 dB PSNR` (R9700, `2.24 vs 2.25 s` SDPA and `1.74 vs 1.76 s` CK-attn) over uniform `all-int8-rtn` with zero calibration.
 - **Cross-vendor hardware safety**: R9700 automatically sets `nvfp4_fast_matmul=False`, promotes all 224 attention layers to lossless BF16 for free (`0.76×–0.84×` of all-INT8 GEMM), and cleanly uses `convrot_w4a4` on `mlp.layer1` when `--max-slowdown 0.0` (achieving `2.16 s` SDPA / `1.67 s` CK-attn, fastest of all tested formats on R9700 1024px) while protecting `mlp.layer1` in INT8 under `--max-slowdown 0.05`.
+
+---
+
+## 2026-12-30 — 3-Architecture Pipelined Format Microbenchmarks (Blackwell vs. Ampere vs. RDNA4), W4A4/W4A8 Parity & RTX 3090 Validation
+
+Supersedes the single-sync `bench_formats.py` latency tables above with **pipelined batched measurements** (`tools/bench_formats.py --iters 11 --batch 8`, median of 11 batches of 8 back-to-back calls inside each CUDA/HIP event pair), adds `convrot_w4a4_i8` (`options.linear_dtype: int8`), and completes the RTX 3090 (Ampere, SM 8.6) hardware, PTQ, and E2E validation.
+
+- **Why pipelined (`--batch 8`)**: single-call `torch.cuda.synchronize()` (`--batch 1`) drains the GPU queue after every iteration and injects `+0.5–0.7 ms` of host-launch bubbles into multi-kernel quantized linears on slower hosts (e.g., on RTX 3090 `anima_1536_attn` `int8_convrot` appeared to be `1.188 ms` single-sync vs. `0.589 ms` pipelined; on RTX 5090 `anima_1024_mlp_dn` `nvfp4` dropped `0.358 → 0.201 ms`).
+- **Environments** (all run with the identical updated `tools/bench_formats.py` on `4ec6a81`):
+  - **NVIDIA RTX 3090 (`AI-45`, Ampere `cap=(8, 6)`)**: `AMD Ryzen 7 5700X`, `125 GiB` RAM, `4× RTX 3090 24 GiB`, `PyTorch 2.16.0+cu132` (`CUDA 13.2`), `Triton 3.9.0`, ComfyUI `b1236404b`, `fast_matmul: nvfp4=False, mxfp8=False`.
+  - **NVIDIA RTX 5090 (Blackwell `cap=(12, 0)`)**: `PyTorch 2.15.0+cu132` (`CUDA 13.2`), `fast_matmul: nvfp4=True, mxfp8=True`.
+  - **AMD Radeon AI PRO R9700 (`AI-12`, RDNA4 `cap=(12, 0)`)**: `4× R9700 32 GiB`, `PyTorch 2.15.0+rocm10.2.0` (`HIP 7.17.26434`), `fast_matmul: nvfp4=False, mxfp8=False`.
+
+### 1. Per-Layer Pipelined Latency Across All 13 Formats (`ms`, median of `11 × 8`)
+
+#### A. NVIDIA RTX 3090 (`AI-45`, Ampere / CUDA 13.2 / `cuda` backend)
+
+| Shape (`M × K → N`) | `bf16` | `fp8` | `fp8+ins` | `mxfp8` | `int8_rot` | `int8_pln` | `w6a8` | `w5a8` | `w4a8` | `w3a8` | `w4a4(i4)` | `w4a4(i8)` | `nvfp4` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `anima_1024_attn` (`4096×2048→2048`) | 0.333 | 0.446 | 0.472 | 0.785 | 0.220 | 0.266 | 0.221 | 0.225 | 0.254 | 0.280 | **0.175** | 0.357 | 0.437 |
+| `anima_1024_cross_kv512` (`512×1024→2048`) | **0.042** | 0.279 | 0.271 | 0.521 | 0.121 | 0.114 | 0.132 | 0.131 | 0.135 | 0.135 | 0.124 | 0.152 | 0.350 |
+| `anima_1024_cross_kv77` (`77×1024→2048`) | **0.037** | 0.276 | 0.268 | 0.525 | 0.122 | 0.116 | 0.112 | 0.112 | 0.113 | 0.113 | 0.123 | 0.153 | 0.357 |
+| `anima_1024_mlp_up` (`4096×2048→8192`) | 1.415 | 1.500 | 1.517 | 2.016 | 0.844 | 0.933 | 0.900 | 0.859 | 0.874 | 0.887 | **0.484** | 0.907 | 1.600 |
+| `anima_1024_mlp_dn` (`4096×8192→2048`) | 1.497 | 1.849 | 1.838 | 2.872 | 1.044 | 0.938 | 1.070 | 1.032 | 1.041 | 1.069 | **0.670** | 1.164 | 1.988 |
+| `anima_adaln_m1` (`1×256→6144`) | **0.038** | 0.276 | 0.270 | 0.523 | 0.107 | 0.109 | 0.091 | 0.091 | 0.094 | 0.095 | 0.122 | 0.112 | 0.354 |
+| `anima_1536_attn` (`9216×2048→2048`) | 0.843 | 1.066 | 1.047 | 1.551 | 0.589 | 0.605 | 0.611 | 0.619 | 0.584 | 0.619 | **0.345** | 0.773 | 1.130 |
+| `anima_1536_mlp_up` (`9216×2048→8192`) | 3.213 | 3.387 | 3.419 | 3.974 | 2.417 | 2.204 | 2.290 | 2.302 | 2.319 | 2.321 | **1.209** | 2.208 | 3.460 |
+| `anima_1536_mlp_dn` (`9216×8192→2048`) | 3.209 | 3.936 | 3.915 | 5.728 | 2.228 | 2.208 | 2.263 | 2.313 | 2.279 | 2.326 | **1.514** | 2.460 | 4.165 |
+| `moss_b1_qkv` (`4352×3072→9216`) | 2.667 | 2.561 | 2.595 | 3.383 | 1.639 | 1.566 | 1.623 | 1.601 | 1.615 | 1.640 | **0.801** | 1.644 | 2.774 |
+| `moss_b1_o` (`4352×3072→3072`) | 0.737 | 0.964 | 0.944 | 1.435 | 0.505 | 0.509 | 0.552 | 0.531 | 0.544 | 0.561 | **0.307** | 0.680 | 1.026 |
+| `moss_b1_up` (`4352×3072→16384`) | 4.453 | 4.659 | 4.571 | 5.784 | 2.727 | 2.695 | 2.982 | 2.838 | 2.937 | 2.840 | **1.391** | 2.706 | 4.808 |
+| `moss_b1_dn` (`4352×8192→3072`) | 2.155 | 2.462 | 2.467 | 3.729 | 1.665 | 1.639 | 1.677 | 1.629 | 1.677 | 1.675 | **0.849** | 1.586 | 2.665 |
+| `moss_cfg_qkv` (`8704×3072→9216`) | 5.093 | 5.067 | 5.295 | 6.054 | 3.870 | 3.456 | 3.562 | 3.624 | 3.551 | 3.593 | **1.855** | 3.237 | 5.553 |
+| `moss_cfg_o` (`8704×3072→3072`) | 1.700 | 1.886 | 1.922 | 2.581 | 1.244 | 1.098 | 1.171 | 1.152 | 1.177 | 1.161 | **0.693** | 1.397 | 2.000 |
+| `moss_cfg_up` (`8704×3072→16384`) | 9.322 | 8.959 | 9.073 | 10.178 | 6.198 | 6.206 | 6.577 | 6.253 | 6.332 | 6.559 | **3.110** | 5.472 | 9.514 |
+| `moss_cfg_dn` (`8704×8192→3072`) | 4.414 | 4.863 | 5.023 | 6.801 | 3.253 | 2.983 | 3.114 | 3.134 | 3.130 | 3.097 | **1.808** | 3.161 | 5.605 |
+
+#### B. NVIDIA RTX 5090 (Blackwell / CUDA 13.2 / `cuda` backend)
+
+| Shape (`M × K → N`) | `bf16` | `fp8` | `fp8+ins` | `mxfp8` | `int8_rot` | `int8_pln` | `w6a8` | `w5a8` | `w4a8` | `w3a8` | `w4a4(i4)` | `w4a4(i8)` | `nvfp4` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `anima_1024_attn` (`4096×2048→2048`) | 0.180 | 0.091 | 0.090 | 0.103 | 0.082 | **0.078** | 0.086 | 0.143 | 0.103 | 0.092 | 0.108 | 0.108 | 0.082 |
+| `anima_1024_cross_kv512` (`512×1024→2048`) | **0.017** | 0.079 | 0.075 | 0.105 | 0.071 | 0.067 | 0.084 | 0.085 | 0.086 | 0.086 | 0.088 | 0.086 | 0.086 |
+| `anima_1024_cross_kv77` (`77×1024→2048`) | **0.017** | 0.089 | 0.085 | 0.111 | 0.072 | 0.069 | 0.071 | 0.071 | 0.073 | 0.073 | 0.088 | 0.087 | 0.097 |
+| `anima_1024_mlp_up` (`4096×2048→8192`) | 0.677 | 0.291 | 0.290 | 0.289 | 0.281 | 0.262 | 0.294 | 0.293 | 0.294 | 0.294 | 0.284 | 0.284 | **0.153** |
+| `anima_1024_mlp_dn` (`4096×8192→2048`) | 0.720 | 0.386 | 0.373 | 0.332 | 0.316 | 0.303 | 0.335 | 0.340 | 0.336 | 0.335 | 0.363 | 0.368 | **0.201** |
+| `anima_adaln_m1` (`1×256→6144`) | **0.015** | 0.084 | 0.079 | 0.109 | 0.062 | 0.065 | 0.059 | 0.059 | 0.060 | 0.061 | 0.068 | 0.064 | 0.095 |
+| `anima_1536_attn` (`9216×2048→2048`) | 0.369 | 0.184 | 0.183 | 0.172 | 0.187 | 0.185 | 0.192 | 0.192 | 0.193 | 0.193 | 0.280 | 0.280 | **0.096** |
+| `anima_1536_mlp_up` (`9216×2048→8192`) | 1.412 | 0.612 | 0.608 | 0.732 | 0.643 | 0.606 | 0.652 | 0.631 | 0.636 | 0.646 | 0.624 | 0.616 | **0.396** |
+| `anima_1536_mlp_dn` (`9216×8192→2048`) | 1.764 | 0.847 | 0.864 | 0.820 | 0.793 | 0.745 | 0.799 | 0.792 | 0.800 | 0.803 | 0.915 | 0.917 | **0.444** |
+| `moss_b1_qkv` (`4352×3072→9216`) | 1.321 | 0.513 | 0.490 | 0.531 | 0.481 | 0.468 | 0.535 | 0.548 | 0.536 | 0.537 | 0.535 | 0.538 | **0.293** |
+| `moss_b1_o` (`4352×3072→3072`) | 0.410 | 0.204 | 0.199 | 0.186 | 0.182 | 0.170 | 0.187 | 0.190 | 0.191 | 0.192 | 0.241 | 0.243 | **0.101** |
+| `moss_b1_up` (`4352×3072→16384`) | 2.295 | 0.802 | 0.799 | 0.924 | 0.770 | 0.764 | 0.864 | 0.898 | 0.942 | 0.954 | 0.923 | 0.927 | **0.535** |
+| `moss_b1_dn` (`4352×8192→3072`) | 1.236 | 0.559 | 0.531 | 0.511 | 0.495 | 0.440 | 0.493 | 0.498 | 0.497 | 0.505 | 0.571 | 0.569 | **0.283** |
+| `moss_cfg_qkv` (`8704×3072→9216`) | 2.552 | 1.000 | 1.005 | 1.126 | 0.979 | 0.970 | 1.052 | 1.049 | 1.060 | 1.060 | 1.051 | 1.056 | **0.616** |
+| `moss_cfg_o` (`8704×3072→3072`) | 0.855 | 0.383 | 0.367 | 0.396 | 0.371 | 0.367 | 0.391 | 0.382 | 0.383 | 0.388 | 0.497 | 0.497 | **0.229** |
+| `moss_cfg_up` (`8704×3072→16384`) | 4.577 | 1.657 | 1.627 | 1.853 | 1.542 | 1.536 | 1.783 | 1.862 | 1.846 | 1.856 | 1.782 | 1.793 | **1.039** |
+| `moss_cfg_dn` (`8704×8192→3072`) | 2.309 | 1.140 | 1.145 | 1.090 | 0.984 | 0.961 | 1.014 | 1.009 | 1.016 | 1.025 | 1.076 | 1.081 | **0.585** |
+
+#### C. AMD Radeon AI PRO R9700 (`AI-12`, RDNA4 / ROCm 10.2 / `hip` backend)
+
+| Shape (`M × K → N`) | `bf16` | `fp8` | `fp8+ins` | `mxfp8` | `int8_rot` | `int8_pln` | `w6a8` | `w5a8` | `w4a8` | `w3a8` | `w4a4(i4)` | `w4a4(i8)` | `nvfp4` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `anima_1024_attn` (`4096×2048→2048`) | 0.266 | 0.242 | **0.232** | 1.178 | 0.344 | 0.243 | 0.384 | 0.373 | 0.385 | 0.407 | 0.381 | 0.384 | 2.399 |
+| `anima_1024_cross_kv512` (`512×1024→2048`) | **0.062** | 0.211 | 0.197 | 0.506 | 0.164 | 0.149 | 0.156 | 0.157 | 0.160 | 0.161 | 0.126 | 0.174 | 0.695 |
+| `anima_1024_cross_kv77` (`77×1024→2048`) | **0.063** | 0.207 | 0.197 | 0.566 | 0.165 | 0.149 | 0.157 | 0.157 | 0.160 | 0.162 | 0.125 | 0.173 | 0.746 |
+| `anima_1024_mlp_up` (`4096×2048→8192`) | 1.070 | 0.999 | 0.993 | 2.129 | 0.914 | 0.840 | 1.198 | 1.195 | 1.202 | 1.190 | **0.826** | 0.963 | 3.339 |
+| `anima_1024_mlp_dn` (`4096×8192→2048`) | 1.254 | 1.030 | **1.020** | 4.827 | 1.022 | 1.024 | 1.187 | 1.183 | 1.176 | 1.175 | 1.369 | 1.066 | 12.036 |
+| `anima_adaln_m1` (`1×256→6144`) | **0.064** | 0.203 | 0.191 | 0.562 | 0.150 | 0.135 | 0.146 | 0.145 | 0.149 | 0.149 | 0.123 | 0.156 | 0.732 |
+| `anima_1536_attn` (`9216×2048→2048`) | 0.632 | **0.550** | 0.604 | 2.626 | 0.786 | 0.598 | 0.909 | 0.914 | 0.912 | 0.909 | 0.906 | 0.791 | 6.555 |
+| `anima_1536_mlp_up` (`9216×2048→8192`) | 2.977 | 2.305 | 2.288 | 4.542 | 2.080 | 1.932 | 2.636 | 2.632 | 2.639 | 2.636 | **1.839** | 2.102 | 8.444 |
+| `anima_1536_mlp_dn` (`9216×8192→2048`) | 2.794 | 2.295 | 2.256 | 10.464 | 2.180 | **2.160** | 2.552 | 2.542 | 2.551 | 2.535 | 2.966 | 2.215 | 27.219 |
+| `moss_b1_qkv` (`4352×3072→9216`) | 2.531 | 1.806 | 1.785 | 3.646 | 1.524 | 1.484 | 2.001 | 1.986 | 1.993 | 1.994 | **1.293** | 1.573 | 6.178 |
+| `moss_b1_o` (`4352×3072→3072`) | 0.790 | 0.619 | 0.613 | 2.098 | 0.571 | **0.563** | 0.732 | 0.716 | 0.733 | 0.736 | 0.674 | 0.605 | 4.695 |
+| `moss_b1_up` (`4352×3072→16384`) | 4.555 | 3.177 | 3.173 | 5.460 | 2.649 | 2.631 | 3.470 | 3.459 | 3.470 | 3.461 | **2.036** | 2.758 | 8.029 |
+| `moss_b1_dn` (`4352×8192→3072`) | 2.084 | 1.583 | 1.563 | 5.866 | 1.494 | **1.472** | 1.773 | 1.753 | 1.746 | 1.742 | 1.700 | 1.545 | 13.587 |
+| `moss_cfg_qkv` (`8704×3072→9216`) | 5.123 | 3.623 | 3.603 | 7.173 | 3.025 | 2.975 | 3.931 | 3.927 | 3.940 | 3.935 | **2.586** | 3.077 | 12.721 |
+| `moss_cfg_o` (`8704×3072→3072`) | 1.637 | 1.309 | 1.291 | 4.133 | 1.200 | **1.123** | 1.498 | 1.493 | 1.489 | 1.491 | 1.374 | 1.206 | 9.799 |
+| `moss_cfg_up` (`8704×3072→16384`) | 9.212 | 6.441 | 6.419 | 10.959 | 5.336 | 5.287 | 6.937 | 6.922 | 6.945 | 6.927 | **4.106** | 5.479 | 16.296 |
+| `moss_cfg_dn` (`8704×8192→3072`) | 4.067 | 3.164 | 3.125 | 11.252 | 2.908 | **2.875** | 3.429 | 3.419 | 3.433 | 3.407 | 3.305 | 2.957 | 26.985 |
+
+#### D. 3-GPU Weighted DiT Linear Step Totals (`ms/step`, speedup vs. BF16)
+
+| Model workload | GPU | `bf16` | `fp8+ins` | `mxfp8` | `int8_rot` | `int8_pln` | `w6a8` | `w4a8` | `w4a4(i4)` | `w4a4(i8)` | `nvfp4` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `anima_1024_28blk` | **RTX 3090** | 139.8 (`1.00×`) | 188.4 (`0.74×`) | 297.9 (`0.47×`) | 96.7 (`1.45×`) | 103.5 (`1.35×`) | 99.7 (`1.40×`) | 103.8 (`1.35×`) | **68.7 (`2.04×`)** | 126.5 (`1.10×`) | 193.5 (`0.72×`) |
+| `anima_1024_28blk` | **RTX 5090** | 70.3 (`1.00×`) | 37.9 (`1.86×`) | 40.5 (`1.74×`) | 34.5 (`2.04×`) | 32.6 (`2.16×`) | 36.8 (`1.91×`) | 39.8 (`1.77×`) | 41.2 (`1.71×`) | 41.2 (`1.71×`) | **28.6 (`2.46×`)** |
+| `anima_1024_28blk` | **AMD R9700** | 113.2 (`1.00×`) | 106.3 (`1.06×`) | 421.0 (`0.27×`) | 121.2 (`0.93×`) | **101.3 (`1.12×`)** | 140.1 (`0.81×`) | 140.3 (`0.81×`) | 132.4 (`0.85×`) | 131.1 (`0.86×`) | 872.4 (`0.13×`) |
+| `anima_1536_28blk` | **RTX 3090** | 323.8 (`1.00×`) | 396.5 (`0.82×`) | 561.4 (`0.58×`) | 235.8 (`1.37×`) | 231.5 (`1.40×`) | 237.6 (`1.36×`) | 234.3 (`1.38×`) | **141.1 (`2.29×`)** | 269.2 (`1.20×`) | 422.9 (`0.77×`) |
+| `anima_1536_28blk` | **RTX 5090** | 151.9 (`1.00×`) | 76.1 (`2.00×`) | 78.2 (`1.94×`) | 75.6 (`2.01×`) | 72.6 (`2.09×`) | 77.6 (`1.96×`) | 77.4 (`1.96×`) | 95.0 (`1.60×`) | 94.7 (`1.60×`) | **44.5 (`3.41×`)** |
+| `anima_1536_28blk` | **AMD R9700** | 271.2 (`1.00×`) | 239.7 (`1.13×`) | 889.6 (`0.30×`) | 260.6 (`1.04×`) | **223.4 (`1.21×`)** | 306.8 (`0.88×`) | 307.5 (`0.88×`) | 293.8 (`0.92×`) | 263.5 (`1.03×`) | 2138.8 (`0.13×`) |
+| `moss_b1_42blk` | **RTX 3090** | 420.5 (`1.00×`) | 444.2 (`0.95×`) | 602.0 (`0.70×`) | 274.5 (`1.53×`) | 269.2 (`1.56×`) | 287.0 (`1.47×`) | 284.5 (`1.48×`) | **140.6 (`2.99×`)** | 277.9 (`1.51×`) | 473.4 (`0.89×`) |
+| `moss_b1_42blk` | **RTX 5090** | 221.0 (`1.00×`) | 84.9 (`2.60×`) | 90.4 (`2.44×`) | 81.0 (`2.73×`) | 77.4 (`2.86×`) | 87.3 (`2.53×`) | 91.0 (`2.43×`) | 95.3 (`2.32×`) | 95.7 (`2.31×`) | **50.9 (`4.34×`)** |
+| `moss_b1_42blk` | **AMD R9700** | 418.3 (`1.00×`) | 299.6 (`1.40×`) | 717.0 (`0.58×`) | 262.0 (`1.60×`) | 258.3 (`1.62×`) | 335.0 (`1.25×`) | 333.6 (`1.25×`) | **239.5 (`1.75×`)** | 272.2 (`1.54×`) | 1364.5 (`0.31×`) |
+| `moss_cfg_42blk` | **RTX 3090** | 862.2 (`1.00×`) | 895.1 (`0.96×`) | 1075.8 (`0.80×`) | 611.8 (`1.41×`) | 577.2 (`1.49×`) | 605.8 (`1.42×`) | 596.0 (`1.45×`) | **313.6 (`2.75×`)** | 557.2 (`1.55×`) | 952.2 (`0.91×`) |
+| `moss_cfg_42blk` | **RTX 5090** | 432.3 (`1.00×`) | 174.0 (`2.48×`) | 187.5 (`2.31×`) | 162.8 (`2.66×`) | 161.1 (`2.68×`) | 178.1 (`2.43×`) | 180.8 (`2.39×`) | 185.1 (`2.34×`) | 186.0 (`2.33×`) | **103.7 (`4.17×`)** |
+| `moss_cfg_42blk` | **AMD R9700** | 841.6 (`1.00×`) | 606.4 (`1.39×`) | 1407.7 (`0.60×`) | 523.7 (`1.61×`) | 514.9 (`1.63×`) | 663.4 (`1.27×`) | 663.9 (`1.27×`) | **477.6 (`1.76×`)** | 534.2 (`1.57×`) | 2763.6 (`0.30×`) |
+
+**Key 3-architecture takeaways:**
+- **RTX 3090 (Ampere, SM 8.6)**: native INT4 Tensor Cores make `convrot_w4a4` (`linear_dtype: int4`) the fastest format on **every major DiT layer** (`2.04×–2.99×` vs. BF16, nearly 2× faster than INT8); only tiny `cross_kv` / `adaln_m1` favor BF16. All FP8/MXFP8/NVFP4 formats lack hardware MMA and fall back to dequantization (`0.47×–0.96×`). `int8_tensorwise`, `w6a8_int8`, and `asym_w4a8_int8` cluster tightly at `1.35×–1.53×`, while `convrot_w4a4` with `linear_dtype: int8` runs at `1.51×–1.55×` on MOSS (`1.10×–1.20×` on Anima).
+- **AMD R9700 (RDNA4, ROCm 10.2)**: ROCm 10.2 cut BF16 `mlp_dn` latency in half vs. ROCm 7.14 (`2.779 → 1.254 ms`), making `anima_1024` uniform `int8_convrot` (`121.2 ms`) slower than BF16 (`113.2 ms`) and further raising the benefit of `main.py plan`'s free-speed BF16 promotion (`99.9 ms`, `1.13×`). On MOSS and large-K layers (`mlp_dn`, `moss_dn`), **`convrot_w4a4` with `linear_dtype: int8`** reaches `98%` of `int8_convrot` speed (`534.2 vs 523.7 ms`, `1.57×`) — **24% faster than `asym_w4a8_int8` (`663.9 ms`)** and **12–34% faster than `w4a4(i4)` on `K=8192` down-projections**.
+- **RTX 5090 (Blackwell, SM 12.0)**: `nvfp4` reaches `2.46×–4.34×`, `int8_convrot` reaches `2.01×–2.73×`, and `convrot_w4a4` runs identically under `linear_dtype: int4` and `int8` (`41.2 vs 41.2 ms`, `185.1 vs 186.0 ms`) because Blackwell always uses the W4A8 INT8 fallback path.
+
+### 2. 3-GPU `blocks.10` Fidelity Parity (`convrot_w4a4` `int4` vs `int8` via `comfy_quant`)
+
+Evaluated on the **bit-identical** three `blocks.10` layers of `anima-turbo-v1.2b.safetensors` (`self_attn.q_proj` `4096×2048→2048`, `mlp.layer1` `4096×2048→8192`, `mlp.layer2` `4096×8192→2048`; captured step-1 1024×1024 BF16 activations, RTN quantization) across all 3 GPUs against FP32 `F.linear`:
+
+| Format (RTN) | `bpw` | W SQNR | **RTX 5090** OutSNR / Cos / RelRMSE (`GPU µs`) | **RTX 3090** OutSNR / Cos / RelRMSE (`GPU µs`) | **AMD R9700** OutSNR / Cos / RelRMSE (`GPU µs`) |
+|---|---:|---:|---|---|---|
+| `bf16` *(ref)* | 16.00 | ∞ | `55.68 dB` / `0.999999` / `0.16%` (`1578 µs`) | `55.68 dB` / `0.999999` / `0.16%` (`3151 µs`) | `55.68 dB` / `0.999999` / `0.16%` (`2810 µs`) |
+| `int8_tensorwise` *(row+convrot)* | 8.01 | `40.50 dB`† | `41.42 dB` / `0.999964` / `0.85%` (`654 µs`) | `41.42 dB` / `0.999964` / `0.85%` (`1971 µs`) | `42.23 dB` / `0.999970` / `0.78%` (`2180 µs`) |
+| `int8_tensorwise` *(row, plain)* | 8.01 | `38.89 dB`† | `31.72 dB` / `0.999503` / `2.87%` (`628 µs`) | `31.72 dB` / `0.999503` / `2.87%` (`1907 µs`) | `31.82 dB` / `0.999506` / `2.85%` (`2010 µs`) |
+| `w6a8_int8` | 6.51 | `33.63 dB` | `36.91 dB` / `0.999898` / `1.43%` (`705 µs`) | `36.91 dB` / `0.999898` / `1.43%` (`2011 µs`) | `37.04 dB` / `0.999901` / `1.41%` (`2719 µs`) |
+| `mxfp8` | 8.25 | `31.47 dB` | `33.20 dB` / `0.999758` / `2.20%` (`706 µs`) | `33.20 dB` / `0.999758` / `2.20%` (`5582 µs`) | `33.20 dB` / `0.999758` / `2.20%` (`8681 µs`) |
+| `float8_e4m3fn` (`scale: amax`) | 8.00 | `31.52 dB` | `33.18 dB` / `0.999756` / `2.20%` (`721 µs`) | `33.18 dB` / `0.999756` / `2.20%` (`3778 µs`) | `33.18 dB` / `0.999756` / `2.20%` (`2293 µs`) |
+| `w5a8_int8` | 5.51 | `27.85 dB` | `31.72 dB` / `0.999663` / `2.60%` (`704 µs`) | `31.72 dB` / `0.999663` / `2.60%` (`2087 µs`) | `31.76 dB` / `0.999666` / `2.58%` (`2924 µs`) |
+| `asym_w4a8_int8` | 4.51 | `22.72 dB` | `26.71 dB` / `0.998934` / `4.63%` (`705 µs`) | `26.71 dB` / `0.998934` / `4.63%` (`2102 µs`) | `26.72 dB` / `0.998937` / `4.62%` (`2798 µs`) |
+| `nvfp4` *(4/6 + sweep + `input_scale`)* | 4.50 | `21.79 dB` | `22.70 dB` / `0.997298` / `7.35%` (`519 µs`) | `22.69 dB` / `0.997296` / `7.35%` (`3973 µs`) | `22.69 dB` / `0.997296` / `7.35%` (`18207 µs`) |
+| **`convrot_w4a4`** *(`mse`, `linear_dtype: int8`)* | 4.01 | `19.28 dB` | **`22.60 dB`** / `0.997133` / `7.50%` (`741 µs`) | **`22.60 dB`** / `0.997133` / `7.50%` (`2358 µs`) | **`22.61 dB`** / `0.997136` / `7.50%` (`2507 µs`) |
+| **`convrot_w4a4`** *(`mse`, `linear_dtype: int4`)* | 4.01 | `19.28 dB` | `22.60 dB` *(W4A8 fallback)* (`741 µs`) | **`18.40 dB`** / `0.992572` / `12.10%` (`1173 µs`) | **`18.40 dB`** / `0.992582` / `12.09%` (`2603 µs`) |
+| `convrot_w4a4` *(`amax`, `linear_dtype: int8`)* | 4.01 | `16.20 dB` | `20.34 dB` / `0.995319` / `9.66%` (`736 µs`) | `20.34 dB` / `0.995319` / `9.66%` (`2292 µs`) | `20.37 dB` / `0.995357` / `9.63%` (`2428 µs`) |
+| `convrot_w4a4` *(`amax`, `linear_dtype: int4`)* | 4.01 | `16.20 dB` | `20.34 dB` *(W4A8 fallback)* (`738 µs`) | `17.33 dB` / `0.990717` / `13.65%` (`1267 µs`) | `17.34 dB` / `0.990762` / `13.64%` (`2584 µs`) |
+| `w3a8_int8` | 3.51 | `16.53 dB` | `20.54 dB` / `0.995644` / `9.40%` (`737 µs`) | `20.54 dB` / `0.995644` / `9.40%` (`2139 µs`) | `20.55 dB` / `0.995647` / `9.40%` (`2883 µs`) |
+
+† On AMD R9700 HIP, `quantize_int8_convrot_weight` uses BF16-rounded intermediate rotated rows (`41.07 dB` / `39.27 dB` W SQNR vs. CUDA `40.50 dB` / `38.89 dB`).
+
+- **Parity confirmed**: passing `linear_dtype: "int8"` via `comfy_quant` reproduces Blackwell's W4A8 accuracy **bit-for-bit on RTX 3090** (`22.60 vs 22.60 dB` `mse`, `20.34 vs 20.34 dB` `amax`) and **within `0.01–0.03 dB` on AMD R9700** (`22.61 dB` `mse`, `20.37 dB` `amax`).
+- **True W4A4 cost**: native INT4 activations (`linear_dtype: "int4"`) match identically between RTX 3090 and AMD R9700 (`18.40 dB` `mse`, `17.33–17.34 dB` `amax`), costing **`-4.20 dB`** (`scale: mse`, Rel RMSE `7.50% → 12.10%`) / **`-3.01 dB`** (`scale: amax`, `9.66% → 13.65%`) vs. W4A8.
+
+### 3. RTX 3090 (SM 8.6) PTQ Compatibility, `main.py plan`, & Anima E2E Validation
+
+- **SM 8.6 PTQ matrix (`15/15` passed)**: `triton_fp8_supported(cuda:0) == False` cleanly skips Triton `tl.float8e4nv` kernels and falls back to PyTorch for `float8_e4m3fn` (`ldlq`/`gptq`), `float8_e5m2` (`ldlq`), and `mxfp8` (`ldlq`) with zero compilation crashes; `asym_w4a8_int8` (`ldlq`/`gptq`), `w6a8`/`w5a8`/`w3a8`, `nvfp4` (`ldlq`/`rtn`), `int8_tensorwise`, and `convrot_w4a4` (`int4`/`int8`) all pass cleanly.
+- **`main.py plan` (`anima-turbo-v1.0.safetensors`, `--profile both --max-slowdown 0.05`, RTN)**:
+  - `1024px`: `27.2 s` (`6.15 GiB` VRAM) → `quality`: `84 bf16, 196 int8` (`1.42×` GEMM); `speed`: `56 bf16, 26 int8, 198 convrot_w4a4` (`1.96×` GEMM, auto-detects `convrot_w4a4_int4_act=True` and scores 4-bit activation error).
+  - `1536px`: `26.8 s` (`6.15 GiB` VRAM) → `quality`: `107 bf16, 173 int8` (`1.35×` GEMM); `speed`: `57 bf16, 20 int8, 203 convrot_w4a4` (`1.92×` GEMM).
+- **E2E ComfyUI Speed (`time-inference`, median of 3, 8 steps, `cfg=1.0`) & 8-sample `compare --gpus 2,3` (`anima-turbo-v1.0`, RTN)**:
+
+| Model (RTN, `anima-turbo-v1.0`) | 1024 SDPA | 1024 CK | 1536 SDPA | 1536 CK | 8-sample Final SNR / PSNR / MS-SSIM |
+|---|---:|---:|---:|---:|---|
+| `bf16` (ref) | 1.96 s (`1.00×`) | 1.90 s (`1.00×`) | 5.06 s (`1.00×`) | 4.70 s (`1.00×`) | ref |
+| `all_int8` (`280 int8`) | 1.60 s (`1.23×`) | 1.55 s (`1.22×`) | 4.23 s (`1.19×`) | 3.93 s (`1.19×`) | `15.68 dB` / `22.12` / `0.9103` |
+| `plan quality` (`84 bf16, 196 int8`) | 1.64 s (`1.19×`) | 1.59 s (`1.19×`) | 4.38 s (`1.16×`) | 4.05 s (`1.16×`) | `15.59 dB` / `22.08` / `0.8945` |
+| `plan speed` (`56 bf16, 26 int8, 198 w4a4`) | **1.32 s (`1.48×`)** | **1.27 s (`1.49×`)** | **3.69 s (`1.37×`)** | **3.29 s (`1.43×`)** | `4.64 dB` / `13.31` / `0.5145` |
+| `all_w4a4` (`280 w4a4`, `linear_dtype: int4`) | **1.28 s (`1.53×`)** | **1.21 s (`1.57×`)** | **3.60 s (`1.41×`)** | **3.18 s (`1.48×`)** | `4.46 dB` / `13.16` / `0.5034` (`var_rat 0.67`) |
+| `all_w4a4_i8` (`280 w4a4`, `linear_dtype: int8`) | 1.78 s (`1.10×`) | 1.71 s (`1.11×`) | 4.66 s (`1.09×`) | 4.27 s (`1.10×`) | `4.50 dB` / `12.93` / `0.5142` (`var_rat 0.86`) |
 
 

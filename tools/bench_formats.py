@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import statistics
 import sys
@@ -58,6 +59,7 @@ FORMATS: list[tuple[str, str, dict]] = [
     ("asym_w4a8_int8", "asym_w4a8_int8",  {}),
     ("w3a8_int8",      "w3a8_int8",       {}),
     ("convrot_w4a4",   "convrot_w4a4",    {}),
+    ("convrot_w4a4_i8","convrot_w4a4",    {"linear_dtype": "int8"}),
     ("nvfp4",          "nvfp4",           {"input_scale": True}),
 ]
 
@@ -133,8 +135,23 @@ def _build_linear(ops_cls, fmt: str, n: int, k: int, device: torch.device, extra
 
 
 @torch.inference_mode()
-def _time_linear(lin, m: int, k: int, device: torch.device, warmup: int = 8, iters: int = 35) -> tuple[float, float]:
-    """Return ``(median_ms, iqr_ms)`` for ``lin(x)`` where ``x`` is ``[1, m, k]`` BF16."""
+def _time_linear(
+    lin,
+    m: int,
+    k: int,
+    device: torch.device,
+    warmup: int = 8,
+    iters: int = 11,
+    batch: int = 8,
+) -> tuple[float, float]:
+    """Return ``(median_ms, iqr_ms)`` for ``lin(x)`` where ``x`` is ``[1, m, k]`` BF16.
+
+    Wraps ``batch`` back-to-back calls inside each CUDA/HIP event pair so
+    multi-kernel quantized linears (e.g. ConvRot + GEMM + epilogue) are timed
+    in the pipelined regime of real DiT inference rather than paying a
+    per-call CPU-sync queue-drain bubble. Pass ``batch=1`` for legacy
+    single-sync timing.
+    """
     x = (torch.randn((1, m, k), device=device, dtype=torch.bfloat16) * 0.5).contiguous()
     out = lin(x)
     if not torch.isfinite(out).all():
@@ -143,15 +160,17 @@ def _time_linear(lin, m: int, k: int, device: torch.device, warmup: int = 8, ite
         out = lin(x)
     torch.cuda.synchronize(device)
 
+    n_batch = max(1, int(batch))
     times: list[float] = []
     for _ in range(iters):
         ev0 = torch.cuda.Event(enable_timing=True)
         ev1 = torch.cuda.Event(enable_timing=True)
         ev0.record()
-        out = lin(x)
+        for _ in range(n_batch):
+            out = lin(x)
         ev1.record()
         torch.cuda.synchronize(device)
-        times.append(ev0.elapsed_time(ev1))
+        times.append(ev0.elapsed_time(ev1) / n_batch)
     times.sort()
     med = statistics.median(times)
     q1 = times[len(times) // 4]
@@ -189,7 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to ComfyUI checkout (default: $COMFYUI_PATH)",
     )
     ap.add_argument("--device", default="cuda:0", help="Target GPU device (default: cuda:0)")
-    ap.add_argument("--iters", type=int, default=35, help="Timed iterations per shape/format (default: 35)")
+    ap.add_argument("--iters", type=int, default=11, help="Timed batches per shape/format (default: 11)")
+    ap.add_argument("--batch", type=int, default=8, help="Back-to-back calls per timed batch (default: 8; 1=single-sync)")
     ap.add_argument("--warmup", type=int, default=8, help="Warmup iterations per shape/format (default: 8)")
     ap.add_argument("--triton", action="store_true", help="Enable comfy_kitchen Triton backend")
     ap.add_argument("--formats", default="", help="Comma-separated subset of format labels to run (default: all)")
@@ -250,7 +270,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"GPU: {dev_name} (cap={dev_cap}) | torch={torch.__version__} | cuda={cuda_ver} hip={hip_ver}")
     print(f"Backends: {backends}")
-    print(f"fast_matmul: nvfp4={nvfp4_fast}, mxfp8={mxfp8_fast}")
+    print(f"fast_matmul: nvfp4={nvfp4_fast}, mxfp8={mxfp8_fast} | timing: iters={args.iters} x batch={args.batch}")
+
+    # Silence repetitive per-call fallback warnings (e.g. FP8/MXFP8 on SM 8.6).
+    logging.getLogger("comfy_kitchen.tensor").setLevel(logging.ERROR)
 
     ops_cls = comfy_ops.mixed_precision_ops()
     results: dict[str, dict] = {}
@@ -262,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
         for fname, fmt, opts in active_formats:
             try:
                 lin, info = _build_linear(ops_cls, fmt, n, k, device, opts)
-                med, iqr = _time_linear(lin, m, k, device, warmup=args.warmup, iters=args.iters)
+                med, iqr = _time_linear(lin, m, k, device, warmup=args.warmup, iters=args.iters, batch=args.batch)
                 results[label]["timings"][fname] = {"ms": round(med, 4), "iqr": round(iqr, 4)}
                 if fname not in meta_bits and label == "anima_1024_mlp_up":
                     meta_bits[fname] = info["bits"]
@@ -315,6 +338,7 @@ def main(argv: list[str] | None = None) -> int:
             "hip": hip_ver,
             "backends": backends,
             "fast_matmul": {"nvfp4": nvfp4_fast, "mxfp8": mxfp8_fast},
+            "timing": {"iters": args.iters, "batch": args.batch, "warmup": args.warmup},
             "bits_mlp_up": meta_bits,
             "shapes": results,
             "model_totals": totals,

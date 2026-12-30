@@ -263,10 +263,10 @@
 
               <div class="grid3">
                 <div>
-                  <label class="field-lbl">
-                    <span>CLIP / Text encoder</span>
+                  <div class="field-lbl">
+                    <label for="cfgClipPath">CLIP / Text encoder</label>
                     <button class="tip-btn" id="cfgClipRecipeTip" type="button" title="Common model CLIP / VAE recipes">?</button>
-                  </label>
+                  </div>
                   <select id="cfgClipPath" autocomplete="off"></select>
                 </div>
                 <div>
@@ -288,10 +288,10 @@
               <div id="cfgGlobalFields" class="mt-sm">
                 <div class="grid3">
                   <div>
-                    <label class="field-lbl">
-                      <span>Hessian cache dir</span>
+                    <div class="field-lbl">
+                      <label for="cfgHessianDir">Hessian cache dir</label>
                       <button class="xs" id="openHessiansBtn" type="button" title="Inspect or delete cached Hessian bundles">Manage…</button>
-                    </label>
+                    </div>
                     <input id="cfgHessianDir" placeholder="(default: output/hessians)" spellcheck="false">
                   </div>
                   <div><label class="field-lbl"><span>Hessian dtype</span></label><select id="cfgHessianDtype"></select></div>
@@ -1356,10 +1356,10 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
 
         <div class="grid3">
           <div>
-            <label class="field-lbl">
-              <span>CLIP / Text encoder</span>
+            <div class="field-lbl">
+              <label for="planClip">CLIP / Text encoder</label>
               <button class="tip-btn" id="planClipRecipeTip" type="button" title="Common model CLIP / VAE recipes">?</button>
-            </label>
+            </div>
             <select id="planClip" autocomplete="off"></select>
           </div>
           <div>
@@ -1384,14 +1384,14 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
             </select>
           </div>
           <div>
-            <label class="field-lbl">
-              <span>Max slowdown</span>
+            <div class="field-lbl">
+              <label for="planMaxSlowdown">Max slowdown</label>
               <span class="plan-chip-row">
                 <button class="xs plan-ms-chip" type="button" data-ms="0">0%</button>
                 <button class="xs plan-ms-chip active-toggle" type="button" data-ms="0.05">5%</button>
                 <button class="xs plan-ms-chip" type="button" data-ms="0.1">10%</button>
               </span>
-            </label>
+            </div>
             <input id="planMaxSlowdown" type="number" min="0" max="2" step="0.01" value="0.05">
           </div>
           <div>
