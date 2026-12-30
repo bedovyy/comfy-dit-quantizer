@@ -636,3 +636,37 @@ def test_triton_awq_stats_kernel_and_cuda_collector_match_cpu():
         assert torch.allclose(st_cuda[name].act_scale, st_ref[name].act_scale, rtol=1e-4, atol=1e-4)
         assert torch.allclose(st_cuda[name].act_amax_ch, st_ref[name].act_amax_ch, rtol=1e-5, atol=1e-5)
         assert torch.equal(st_cuda[name].x_sub, st_ref[name].x_sub)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda")
+def test_search_awq_subsampled_two_stage_matches_full():
+    torch.manual_seed(123)
+    n, k = 2048, 128
+    device = torch.device("cuda")
+    x = torch.randn(256, k, device=device, dtype=torch.bfloat16)
+    x[:, :4] *= 30.0
+    w = (torch.randn(n, k, device=device) * 0.05).to(torch.bfloat16)
+    stats = AWQStats(
+        act_scale=x.abs().mean(dim=0, dtype=torch.float32).cpu(),
+        act_amax_ch=x.abs().amax(dim=0).float().cpu(),
+        x_sub=x.cpu(),
+    )
+    nv = get_type("nvfp4")
+    ctx = QuantContext(scale="amax", algorithm="ldlq", options={"awq": True, "input_scale": True})
+
+    pqs_fast, a_fast = search_awq_pre_quant_scale(
+        w, stats, nv, ctx, alpha_step=0.1, input_scale_mult=1.0, max_rows=1024, two_stage=True
+    )
+    pqs_full, a_full = search_awq_pre_quant_scale(
+        w, stats, nv, ctx, alpha_step=0.1, input_scale_mult=1.0, max_rows=0, two_stage=False
+    )
+    assert pqs_fast.shape == (k,) and pqs_fast.dtype == torch.bfloat16
+    assert a_fast > 0.0 and a_full > 0.0
+    assert abs(a_fast - a_full) <= 0.2
+
+    # Exhaustive fallback when len(alphas) < 7 (e.g. alpha_step=0.25 -> 5 points)
+    pqs_coarse, a_coarse = search_awq_pre_quant_scale(
+        w, stats, nv, ctx, alpha_step=0.25, input_scale_mult=1.0, max_rows=1024, two_stage=True
+    )
+    assert pqs_coarse.shape == (k,) and a_coarse > 0.0

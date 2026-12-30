@@ -118,6 +118,17 @@ def _nvfp4_w4a4_linear(
     return F.linear(x_deq, w_deq)
 
 
+def _pick_min_loss(indices: list[int], losses_by_i: dict[int, torch.Tensor]) -> int | None:
+    """Return the index in `indices` with minimum finite loss (ties -> earliest), or None."""
+    stacked = torch.stack([losses_by_i[i] for i in indices])
+    safe = torch.where(torch.isfinite(stacked), stacked, torch.full_like(stacked, float("inf")))
+    best_val, best_pos = safe.min(dim=0)
+    pair = torch.stack([best_val, best_pos.to(best_val.dtype)]).tolist()
+    if math.isfinite(pair[0]):
+        return indices[int(pair[1])]
+    return None
+
+
 @torch.no_grad()
 def search_awq_pre_quant_scale(
     w: torch.Tensor,
@@ -127,12 +138,22 @@ def search_awq_pre_quant_scale(
     *,
     alpha_step: float = 0.1,
     input_scale_mult: float | None = None,
+    max_rows: int = 1024,
+    two_stage: bool = True,
 ) -> tuple[torch.Tensor, float]:
     """Find best BF16 `pre_quant_scale` (`[K]`) minimizing true W4A4 NVFP4 output MSE.
 
     Returns `(pqs_bf16, best_alpha)`. When `best_alpha == 0.0`, smoothing did
     not improve output MSE over baseline (`pqs_bf16` is all-ones) and callers
     should omit `.pre_quant_scale` from the checkpoint.
+
+    When `max_rows > 0` and `w.shape[0] > max_rows`, evaluates candidate output
+    MSE on `max_rows` evenly strided output channels while still computing the
+    per-channel weight scale `w_sc` and global tensor scale `s_global` from the
+    full weight matrix (exact `O(K)` column-amax reduction). When `two_stage`
+    is enabled and `len(alphas) >= 7`, evaluates a stride-2 coarse grid plus
+    both endpoints first, then refines the two immediate neighbors around the
+    coarse optimum (7-8 evaluations instead of 11 at `alpha_step=0.1`).
     """
     device = w.device
     n_orig, k = w.shape
@@ -143,45 +164,86 @@ def search_awq_pre_quant_scale(
     x_dev = stats.x_sub.to(device=device, dtype=torch.bfloat16)
     m_orig = x_dev.shape[0]
     w_bf16 = w.to(torch.bfloat16)
-    y_ref = F.linear(x_dev, w_bf16).float()
 
+    # Full-matrix channel stats so candidate scales and global NVFP4 tensor
+    # scale match the un-subsampled weight exactly.
     w_sc = _get_weight_scale(w_bf16, block_size=16)
+    subsampled = max_rows > 0 and n_orig > max_rows
+    if subsampled:
+        w_col_amax = w.abs().amax(dim=0).float()
+        row_idx = torch.linspace(0, n_orig - 1, steps=max_rows, device=device).round().long()
+        w_eval_bf16 = w_bf16.index_select(0, row_idx)
+        w_eval_f32 = w.index_select(0, row_idx).float()
+    else:
+        w_col_amax = None
+        w_eval_bf16 = w_bf16
+        w_eval_f32 = w.float()
+    n_eval = w_eval_f32.shape[0]
+    y_ref = F.linear(x_dev, w_eval_bf16).float()
+
     a_sc = stats.act_scale.to(device=device, dtype=torch.float32)
     a_am = stats.act_amax_ch.to(device=device, dtype=torch.float32)
+    use_global_scale = subsampled and hasattr(qtype, "make_scale")
 
     alphas = alpha_grid(alpha_step)
-    cands: list[torch.Tensor] = []
-    losses: list[torch.Tensor] = []
-    w_f32 = w.float()
+    cands_by_i: dict[int, torch.Tensor] = {}
+    losses_by_i: dict[int, torch.Tensor] = {}
 
-    for alpha in alphas:
+    def _eval_index(idx: int) -> None:
+        if idx in cands_by_i:
+            return
+        alpha = alphas[idx]
         if alpha == 0.0:
             pqs_bf16 = ones
-            w_scaled = w_f32
+            w_scaled = w_eval_f32
+            s_global = (
+                qtype.make_scale(w_col_amax.unsqueeze(0), ctx)
+                if use_global_scale and w_col_amax is not None
+                else None
+            )
         else:
             s = _candidate_scale(a_sc, w_sc, alpha)
             pqs_bf16 = (1.0 / s).to(torch.bfloat16)
-            w_scaled = w_f32 / pqs_bf16.float().clamp(min=1e-6)[None, :]
+            pqs_safe = pqs_bf16.float().clamp(min=1e-6)
+            w_scaled = w_eval_f32 / pqs_safe[None, :]
+            s_global = (
+                qtype.make_scale((w_col_amax / pqs_safe).unsqueeze(0), ctx)
+                if use_global_scale and w_col_amax is not None
+                else None
+            )
 
-        qt_w = qtype.quantize(w_scaled, ctx, orig_dtype=torch.bfloat16)
+        qt_w = qtype.quantize(w_scaled, ctx, scale=s_global, orig_dtype=torch.bfloat16)
         x_s = (x_dev * pqs_bf16[None, :]).contiguous()
         if input_scale_mult is not None:
             in_amax = (a_am * pqs_bf16.float()).amax() * float(input_scale_mult)
         else:
-            in_amax = x_s.abs().amax().float()
+            in_amax = torch.linalg.vector_norm(x_s, ord=float("inf")).float()
         in_sc = (in_amax / NVFP4_DIV).clamp(min=1e-12).reshape(1)
 
-        y_q = _nvfp4_w4a4_linear(x_s, in_sc, qt_w, m_orig, n_orig)
-        cands.append(pqs_bf16)
-        losses.append((y_q.float() - y_ref).pow(2).mean())
+        y_q = _nvfp4_w4a4_linear(x_s, in_sc, qt_w, m_orig, n_eval)
+        cands_by_i[idx] = pqs_bf16
+        losses_by_i[idx] = (y_q.float() - y_ref).pow(2).mean()
 
-    stacked = torch.stack(losses)
-    safe = torch.where(torch.isfinite(stacked), stacked, torch.full_like(stacked, float("inf")))
-    best_val, best_idx = safe.min(dim=0)
-    pair = torch.stack([best_val, best_idx.to(best_val.dtype)]).tolist()
-    if math.isfinite(pair[0]):
-        i = int(pair[1])
-        return cands[i], alphas[i]
+    if two_stage and len(alphas) >= 7:
+        coarse = sorted(set(range(0, len(alphas), 2)) | {len(alphas) - 1})
+        for idx in coarse:
+            _eval_index(idx)
+        best_coarse = _pick_min_loss(coarse, losses_by_i)
+        if best_coarse is not None:
+            for nb in (best_coarse - 1, best_coarse + 1):
+                if 0 <= nb < len(alphas):
+                    _eval_index(nb)
+        else:
+            for idx in range(len(alphas)):
+                _eval_index(idx)
+    else:
+        for idx in range(len(alphas)):
+            _eval_index(idx)
+
+    ordered = sorted(losses_by_i)
+    best_i = _pick_min_loss(ordered, losses_by_i)
+    if best_i is not None:
+        return cands_by_i[best_i], alphas[best_i]
     return ones, 0.0
 
 
