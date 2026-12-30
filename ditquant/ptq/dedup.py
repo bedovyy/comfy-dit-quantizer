@@ -100,7 +100,7 @@ class SharedInputTracker:
         """Split `alias_name` out of `owner` with exact accumulated state."""
         H[alias_name] = H[owner].clone()
         rec = self._rewind.get(owner)
-        behind = rec is not None and tokens[alias_name] + rec[3] == tokens[owner]
+        behind = rec is not None and rec[3] > 0 and tokens[alias_name] + rec[3] == tokens[owner]
         if behind:
             assert rec is not None
             accum_fn(alias_name, rec[1], -1.0)

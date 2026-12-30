@@ -670,3 +670,29 @@ def test_search_awq_subsampled_two_stage_matches_full():
         w, stats, nv, ctx, alpha_step=0.25, input_scale_mult=1.0, max_rows=1024, two_stage=True
     )
     assert pqs_coarse.shape == (k,) and a_coarse > 0.0
+
+
+def test_search_awq_subsampled_two_stage_cpu():
+    """Non-GPU CI test for max_rows subsampling, exact O(K) global scale, and 2-stage alpha search."""
+    torch.manual_seed(321)
+    n, k = 128, 64
+    x = torch.randn(64, k, dtype=torch.bfloat16)
+    x[:, :4] *= 25.0
+    w = (torch.randn(n, k) * 0.05).to(torch.bfloat16)
+    stats = AWQStats(
+        act_scale=x.abs().mean(dim=0, dtype=torch.float32),
+        act_amax_ch=x.abs().amax(dim=0).float(),
+        x_sub=x,
+    )
+    nv = get_type("nvfp4")
+    ctx = QuantContext(scale="amax", algorithm="ldlq", options={"awq": True, "input_scale": True})
+
+    pqs_fast, a_fast = search_awq_pre_quant_scale(
+        w, stats, nv, ctx, alpha_step=0.1, input_scale_mult=1.0, max_rows=64, two_stage=True
+    )
+    pqs_full, a_full = search_awq_pre_quant_scale(
+        w, stats, nv, ctx, alpha_step=0.1, input_scale_mult=1.0, max_rows=0, two_stage=False
+    )
+    assert pqs_fast.shape == (k,) and pqs_fast.dtype == torch.bfloat16
+    assert a_fast > 0.0 and a_full > 0.0
+    assert abs(a_fast - a_full) <= 0.2

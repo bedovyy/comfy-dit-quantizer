@@ -10,7 +10,7 @@ import torch
 from . import paths
 from .checkpoint import Writer
 from .config import Config, ConfigError, calibration_settings
-from .metrics import measure, storage_bits
+from .metrics import PendingMetrics, measure, measure_async, resolve_metrics, storage_bits
 from .policy import Plan
 from .ptq.comfy_env import ComfyEnv, install_quantized_weight
 from .selection import block_of
@@ -444,6 +444,7 @@ def _quantize_stage(
     state_cache: dict = {}
     h_cache_key = None
     h_cache_val = None
+    pending_rows: list[tuple[str, PendingMetrics]] = []
     with torch.no_grad():
         for layer, key, qtype, ctx, _k in ordered_stage:
             if layer in s.conf:
@@ -559,11 +560,14 @@ def _quantize_stage(
                     deq.float()
                     * pqs_bf16.to(device=deq.device, dtype=torch.float32)[None, :]
                 ).to(w.dtype)
-            if metrics_mode != "off":
+            if metrics_mode == "summary":
+                pending_rows.append(
+                    (layer, measure_async(w, deq, storage_bits(qt, w.numel()), H_gpu))
+                )
+            elif metrics_mode == "layer":
                 m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
                 rows.append((layer, m))
-                if metrics_mode == "layer":
-                    log(f"  {layer}: {m.row()}", quiet)
+                log(f"  {layer}: {m.row()}", quiet)
             # The next stage calibrates against this weight, so install it.
             install_quantized_weight(model, modules[layer], deq)
             del w, qt, deq, H_gpu, pqs_bf16
@@ -576,6 +580,8 @@ def _quantize_stage(
         h_cache_key = None
         h_cache_val = None
         state_cache.clear()
+    if pending_rows:
+        rows.extend(resolve_metrics(pending_rows))
     return fp32_bf16_count
 
 

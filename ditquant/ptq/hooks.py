@@ -1074,7 +1074,7 @@ class _DeltaSharedTracker:
         H[alias_name] = H[owner].clone()
         dXXT[alias_name] = dXXT[owner].clone()
         rec = self._rewind.get(owner)
-        behind = rec is not None and tokens[alias_name] + rec[8] == tokens[owner]
+        behind = rec is not None and rec[8] > 0 and tokens[alias_name] + rec[8] == tokens[owner]
         if behind:
             assert rec is not None
             accum_h_fn(alias_name, rec[1], -1.0)

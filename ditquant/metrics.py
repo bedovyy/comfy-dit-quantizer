@@ -1,9 +1,9 @@
 """Reconstruction metrics. fp32 math, chunked so a 20GB model never doubles."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
 import math
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 import torch
 

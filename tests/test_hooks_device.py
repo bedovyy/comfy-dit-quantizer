@@ -310,3 +310,46 @@ def test_cuda_inference_mode_dedup_zero_probe_and_divergence_amax():
     for name in shapes:
         assert torch.allclose(H_dedup[name], H_ref[name], atol=1e-5, rtol=1e-5)
         assert col_dedup.input_amax[name] == pytest.approx(col_ref.input_amax[name], rel=1e-6)
+
+
+def test_cpu_dedup_divergence_and_zero_token_amax():
+    """CPU regression test for alias divergence input_amax and 0-token step handling."""
+    import types
+
+    class _SharedSiblings(torch.nn.Module):
+        def __init__(self, k=32):
+            super().__init__()
+            self.q = torch.nn.Linear(k, k, bias=False)
+            self.k = torch.nn.Linear(k, k, bias=False)
+            self.v = torch.nn.Linear(k, k, bias=False)
+
+        def forward(self, x, alt_k=None):
+            return self.q(x) + self.k(x if alt_k is None else alt_k) + self.v(x)
+
+    torch.manual_seed(13)
+    net = _SharedSiblings(32).eval()
+    patcher = types.SimpleNamespace(model=net)
+    shapes = {"q": (32, 32), "k": (32, 32), "v": (32, 32)}
+
+    col_d = hooks.HessianCollector(shapes, device="cpu", dedup=True)
+    col_r = hooks.HessianCollector(shapes, device="cpu", dedup=False)
+    col_d.attach(patcher)
+    col_r.attach(patcher)
+
+    x0 = torch.randn(16, 32)
+    x1 = torch.randn(16, 32) * 3.0
+    x_empty = torch.empty(0, 32)
+    x_empty_alt = torch.empty(0, 32)
+    x2_alt = torch.randn(16, 32) * 7.0
+    with torch.inference_mode():
+        net(x0)
+        net(x1)
+        # 0-token step where alias receives a distinct 0-token tensor must not lose x1 amax
+        net(x_empty, alt_k=x_empty_alt)
+        net(x0, alt_k=x2_alt)
+
+    Hd = col_d.finish()
+    Hr = col_r.finish()
+    for name in shapes:
+        assert torch.allclose(Hd[name], Hr[name], atol=1e-5, rtol=1e-5)
+        assert col_d.input_amax[name] == pytest.approx(col_r.input_amax[name], rel=1e-6)
