@@ -57,7 +57,7 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--hessian-dir DIR` | Directory for reusable Hessian bundles (overrides `calibration.global.hessian_dir`). |
 | `--hessian-dtype {fp16,fp32}` | Bundle storage precision (default `fp32`). |
 | `--compute-dtype {auto,fp32,bf16}` | Precision for FP32 layers and Hessian math (`auto` preserves FP32 layers; `bf16` downcasts with a warning). |
-| `-g, --calibration-groups N` | Split global calibration into `N` passes (default: auto). |
+| `-g, --calibration-groups N` | Force global calibration into `N` passes (`1` forces a single pass; omit for auto VRAM-based splitting). |
 | `--gpus SPEC` | GPU ID(s) to use (`0,1,2,3`, `0,2`, `1`, or `all`). With ≥2 GPUs, shards `mode: global` Hessian calibration (and piggybacked AWQ / `input_scale`) across parallel workers and merges shards in FP32. |
 | `--prompts FILE` | Calibration prompt file (one prompt per line; default `prompts/default-64.txt`). |
 | `--calib-steps N` | Sampling steps used during calibration. |

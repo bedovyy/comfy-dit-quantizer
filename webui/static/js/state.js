@@ -37,7 +37,7 @@ export const state = {
   cmpDetectedLoaders: null,
   cmpRightTab: "editor",
   cmpSpecMode: "gui",  // "gui" | "raw"
-  cmpSizeMode: "fixed", // "fixed" | "buckets"
+  cmpSizeMode: "buckets", // "buckets" | "fixed"
   cmpAspectRatios: ["1:1"],
   inspector: {
     ref: "",

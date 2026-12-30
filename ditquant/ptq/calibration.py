@@ -114,7 +114,17 @@ def _passes(
     and the host has to hold the bundle at `finish()`. Splitting costs one
     extra sampling run per pass and changes nothing else.
     """
-    if requested and requested > 1:
+    if requested is not None and requested >= 1:
+        if requested == 1:
+            gpu_need = _estimate_gpu_bytes(shapes)
+            budget = gpu_budget(reserve)
+            if budget is not None and gpu_need > budget:
+                log(
+                    f"warning: calibration forced to 1 pass by groups=1 "
+                    f"({gpu_need / 2**30:.1f} GiB of fp32 accumulators > "
+                    f"{budget / 2**30:.1f} GiB GPU budget; OOM risk)"
+                )
+            return [shapes]
         groups = _split(shapes, requested)
         log(f"calibration: {len(groups)} passes over {len(shapes)} layers (requested)")
         return groups
@@ -1050,7 +1060,7 @@ def _collect(
             passes = _passes(
                 shapes,
                 src,
-                groups or cal.get("groups"),
+                groups if groups is not None else cal.get("groups"),
                 log,
                 reserve=model_reserve(model),
                 dtype=packed_dtype,

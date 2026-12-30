@@ -677,6 +677,15 @@ def run(
         mode=mode, per_block=per_block, calibrate_only=calibrate_only,
     )
     log_config_fallbacks(cfg, quiet=quiet)
+    uses_triton_path = needs_cal or any(
+        r.policy == "nvfp4" for r in cfg.rules
+    ) or cfg.default == "nvfp4"
+    if uses_triton_path:
+        from .ptq.kernels import missing_triton_warning
+
+        triton_warn = missing_triton_warning()
+        if triton_warn:
+            log(triton_warn, quiet)
     from .ptq.algo.base import reset_runtime_fallbacks, runtime_fallback_summary
 
     reset_runtime_fallbacks(quiet=quiet)

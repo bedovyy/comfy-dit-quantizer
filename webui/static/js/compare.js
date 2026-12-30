@@ -26,7 +26,7 @@ function readSavedRuntime() {
 }
 
 function setCompareSizeMode(mode) {
-  state.cmpSizeMode = mode === "buckets" ? "buckets" : "fixed";
+  state.cmpSizeMode = mode === "fixed" ? "fixed" : "buckets";
   const isBuckets = state.cmpSizeMode === "buckets";
   $("cmpSizeFixed")?.classList.toggle("active-toggle", !isBuckets);
   $("cmpSizeBuckets")?.classList.toggle("active-toggle", isBuckets);
@@ -1227,19 +1227,19 @@ export function initCompare() {
     if (samp.cfg != null) $("cmpCfg").value = String(samp.cfg);
     const resArr = Array.isArray(samp.resolution) ? samp.resolution : [];
     const arArr = Array.isArray(samp.aspect_ratios) ? normalizeRatiosClient(samp.aspect_ratios) : ["1:1"];
-    const isMultiBucket = resArr.length > 1 || arArr.some((r) => r !== "1:1");
-    if (isMultiBucket) {
+    const isExplicitFixedRect = !resArr.length && samp.width != null && samp.height != null && samp.width !== samp.height;
+    if (isExplicitFixedRect) {
+      setCompareSizeMode("fixed");
+      $("cmpWidth").value = String(samp.width);
+      $("cmpHeight").value = String(samp.height);
+      $("cmpResolution").value = "";
+      state.cmpAspectRatios = ["1:1"];
+    } else {
       setCompareSizeMode("buckets");
       $("cmpResolution").value = resArr.length ? resArr.join(", ") : (samp.width != null ? String(samp.width) : "");
       state.cmpAspectRatios = arArr;
       $("cmpWidth").value = "";
       $("cmpHeight").value = "";
-    } else {
-      setCompareSizeMode("fixed");
-      if (samp.width != null) $("cmpWidth").value = String(samp.width);
-      if (samp.height != null) $("cmpHeight").value = String(samp.height);
-      $("cmpResolution").value = "";
-      state.cmpAspectRatios = ["1:1"];
     }
     if (samp.sampler) $("cmpSampler").value = String(samp.sampler);
     if (samp.scheduler) $("cmpScheduler").value = String(samp.scheduler);
@@ -1251,7 +1251,7 @@ export function initCompare() {
       if ($(id)) $(id).value = "";
     }
     state.cmpAspectRatios = ["1:1"];
-    setCompareSizeMode("fixed");
+    setCompareSizeMode("buckets");
     saveRuntimeSelection();
     updateCompareUI();
   });

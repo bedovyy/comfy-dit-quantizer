@@ -295,7 +295,7 @@
                     <input id="cfgHessianDir" placeholder="(default: output/hessians)" spellcheck="false">
                   </div>
                   <div><label class="field-lbl"><span>Hessian dtype</span></label><select id="cfgHessianDtype"></select></div>
-                  <div><label class="field-lbl"><span>Pass groups</span></label><input id="cfgGroups" type="number" min="1" placeholder="auto"></div>
+                  <div><label class="field-lbl"><span>Pass groups</span></label><input id="cfgGroups" type="number" min="1" placeholder="auto" title="Leave blank for auto VRAM splitting; set 1 to force a single pass"></div>
                 </div>
               </div>
 
@@ -523,15 +523,15 @@
             <div class="flex-between mt-sm">
               <span class="muted-sm">Resolution</span>
               <div class="seg-toggle" role="radiogroup" aria-label="Compare resolution mode">
-                <button type="button" class="xs active-toggle" id="cmpSizeFixed" role="radio" aria-checked="true">W×H</button>
-                <button type="button" class="xs" id="cmpSizeBuckets" role="radio" aria-checked="false">Buckets</button>
+                <button type="button" class="xs active-toggle" id="cmpSizeBuckets" role="radio" aria-checked="true">Buckets</button>
+                <button type="button" class="xs" id="cmpSizeFixed" role="radio" aria-checked="false">W×H</button>
               </div>
             </div>
-            <div class="grid2 mt-sm" id="cmpFixedSizeWrap">
+            <div class="grid2 hidden mt-sm" id="cmpFixedSizeWrap">
               <div><label class="field-lbl"><span>Width</span></label><input id="cmpWidth" type="number" min="64" step="64" placeholder="spec"></div>
               <div><label class="field-lbl"><span>Height</span></label><input id="cmpHeight" type="number" min="64" step="64" placeholder="spec"></div>
             </div>
-            <div class="hidden mt-sm" id="cmpBucketSizeWrap">
+            <div class="mt-sm" id="cmpBucketSizeWrap">
               <label class="field-lbl" title="Single px (e.g. 1024) or comma-separated list (e.g. 1024, 1536); blank uses spec size"><span>Base resolution(s)</span></label>
               <input id="cmpResolution" placeholder="1024 or 1024, 1536" spellcheck="false">
               <div class="ratio-bar mt-sm">

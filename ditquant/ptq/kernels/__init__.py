@@ -14,6 +14,7 @@ or when `DITQUANT_DISABLE_TRITON=1` is set.
 from __future__ import annotations
 
 import os
+import sys
 
 import torch
 
@@ -31,6 +32,29 @@ except Exception:
 
 
 _FAILED_TRITON_KERNELS: set[str] = set()
+
+
+def triton_install_hint() -> str:
+    """OS-appropriate pip install command for Triton."""
+    pkg = "triton-windows" if sys.platform == "win32" else "triton"
+    return f"pip install {pkg}"
+
+
+def missing_triton_warning(device: torch.device | str | None = None) -> str | None:
+    """Return a one-line warning when running on CUDA without Triton installed, else None."""
+    if HAS_TRITON:
+        return None
+    if os.environ.get("DITQUANT_DISABLE_TRITON", "").lower() in ("1", "true", "yes"):
+        return None
+    if device is not None:
+        if torch.device(device).type != "cuda":
+            return None
+    elif not torch.cuda.is_available():
+        return None
+    return (
+        "warning: triton is not installed — using slower PyTorch fallback and 2x Hessian VRAM "
+        f"(install with `{triton_install_hint()}` for lower VRAM and faster PTQ)"
+    )
 
 
 def triton_available(device: torch.device | str | None = None) -> bool:
@@ -115,6 +139,7 @@ __all__ = [
     "is_triton_compile_error",
     "launch_ptq_block",
     "mark_triton_kernel_failed",
+    "missing_triton_warning",
     "pack_corr16_tril_1d_gpu",
     "packed_tile_bytes",
     "packed_tile_count",
@@ -126,6 +151,7 @@ __all__ = [
     "tiles_to_tril_1d",
     "triton_available",
     "triton_fp8_supported",
+    "triton_install_hint",
     "triton_kernel_failed",
     "unpack_tril_1d_gpu",
 ]

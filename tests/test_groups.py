@@ -132,3 +132,57 @@ def test_sibling_units_and_split_keep_shared_inputs_together(tmp_path):
             mock.patch("ditquant.ptq.calibration.triton_available", lambda *a, **k: True):
         one_pass = _passes(shapes, str(src), None, lambda _m: None)
     assert len(one_pass) == 1
+
+
+def test_requested_one_forces_single_pass_with_warning_if_over_budget(tmp_path):
+    src = tmp_path / "m.safetensors"
+    src.write_bytes(b"")
+    shapes = {f"l{i}": (1, 32768) for i in range(6)}  # 24 GiB dense / 12 GiB packed
+
+    # Explicit groups=1 must NOT auto-split even when accumulators exceed GPU budget,
+    # and should emit an OOM-risk warning.
+    logs: list[str] = []
+    with mock.patch("ditquant.ptq.calibration.gpu_budget", lambda reserve=0: 8 << 30), \
+            mock.patch("ditquant.ptq.calibration._available_bytes", lambda: 1 << 40), \
+            mock.patch("ditquant.ptq.calibration.triton_available", lambda *a, **k: False):
+        groups = _passes(shapes, str(src), 1, logs.append)
+    assert len(groups) == 1
+    assert set(groups[0]) == set(shapes)
+    assert any("forced to 1 pass" in m and "OOM risk" in m for m in logs)
+
+    # When it fits, groups=1 forces 1 pass quietly without warning.
+    logs_ok: list[str] = []
+    with mock.patch("ditquant.ptq.calibration.gpu_budget", lambda reserve=0: 32 << 30), \
+            mock.patch("ditquant.ptq.calibration._available_bytes", lambda: 1 << 40), \
+            mock.patch("ditquant.ptq.calibration.triton_available", lambda *a, **k: True):
+        groups_ok = _passes(shapes, str(src), 1, logs_ok.append)
+    assert len(groups_ok) == 1
+    assert logs_ok == []
+
+
+def test_missing_triton_warning_is_os_aware_and_respects_disable_flag(monkeypatch):
+    from ditquant.ptq import kernels
+
+    monkeypatch.delenv("DITQUANT_DISABLE_TRITON", raising=False)
+    monkeypatch.setattr(kernels, "HAS_TRITON", False)
+
+    # CPU runs stay silent.
+    assert kernels.missing_triton_warning("cpu") is None
+
+    # Windows suggests triton-windows; Linux suggests triton.
+    monkeypatch.setattr(kernels.sys, "platform", "win32")
+    w_win = kernels.missing_triton_warning("cuda")
+    assert w_win is not None and "pip install triton-windows" in w_win
+
+    monkeypatch.setattr(kernels.sys, "platform", "linux")
+    w_lin = kernels.missing_triton_warning("cuda")
+    assert w_lin is not None and "pip install triton`" in w_lin
+
+    # Explicit DITQUANT_DISABLE_TRITON=1 suppresses the install prompt.
+    monkeypatch.setenv("DITQUANT_DISABLE_TRITON", "1")
+    assert kernels.missing_triton_warning("cuda") is None
+
+    # Installed Triton returns None.
+    monkeypatch.delenv("DITQUANT_DISABLE_TRITON", raising=False)
+    monkeypatch.setattr(kernels, "HAS_TRITON", True)
+    assert kernels.missing_triton_warning("cuda") is None
