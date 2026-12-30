@@ -62,13 +62,24 @@ def collect_multigpu(
     awq_shapes: dict[str, tuple[int, ...]] | None = None,
     awq_out: dict[str, Any] | None = None,
     awq_unseen_out: list[str] | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run global Hessian collection across `gpu_ids` and return merged `(H, manifest)`."""
+    stream_to: str | Path | None = None,
+    stream_dtype: str = "fp32",
+    merge_paths: list[Path] | None = None,
+    meta_overrides: dict[str, Any] | None = None,
+    base_amax: dict[str, float] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Run global Hessian collection across `gpu_ids` and return merged `(H, manifest)`.
+
+    When `stream_to` is set, merges all worker shards (plus any `merge_paths`)
+    straight to `stream_to` one canonical layer at a time via `stream_merge_bundles`
+    so parent Host RAM stays O(1 layer) instead of 2x full bundle size.
+    """
     from .. import paths as pathsmod
     from ..config import ConfigError, calibration_settings
-    from . import cumulative
     from .awq import load_awq_cache, merge_awq_stats
-    from .calibration import _manifest, _merge_input_amax, _sum_bundles
+    from .calibration import _manifest, _merge_input_amax
+    from .comfy_env import release_host_memory
+    from .hessian import fold_bundle_into, stream_merge_bundles
     from .progress import Bar
     from .progress import write as _write
 
@@ -96,6 +107,11 @@ def collect_multigpu(
             awq_shapes=awq_shapes,
             awq_out=awq_out,
             awq_unseen_out=awq_unseen_out,
+            stream_to=stream_to,
+            stream_dtype=stream_dtype,
+            merge_paths=merge_paths,
+            meta_overrides=meta_overrides,
+            base_amax=base_amax,
         )
 
     gpu_str = ",".join(gid for gid, _ in shards)
@@ -259,24 +275,18 @@ def collect_multigpu(
                 f"calibration worker on GPU {gid} exited with code {rc}:\n{tail}"
             )
 
-        # Fold shards one by one in packed FP32 and delete each shard immediately.
-        merged_H = None
+        # Fold or stream-merge worker shards without holding 2x bundles in Host RAM.
         shard_metas: list[dict[str, Any]] = []
         awq_shards: list[tuple[dict[str, Any], int]] = []
         awq_unseen_sets: list[set[str]] = []
+        bundle_files: list[Path] = []
 
         for bundle_out, meta_out, awq_shard_out, shard_n in shard_paths:
             if not bundle_out.is_file() or not meta_out.is_file():
                 raise RuntimeError(f"calibration worker missing output {bundle_out.name}")
             s_meta = json.loads(meta_out.read_text(encoding="utf-8"))
             shard_metas.append(s_meta)
-            shard_H = _sum_bundles([bundle_out])
-            merged_H = shard_H if merged_H is None else cumulative.merge(merged_H, shard_H)
-            del shard_H
-            try:
-                bundle_out.unlink(missing_ok=True)
-            except OSError:
-                pass
+            bundle_files.append(bundle_out)
             if awq_shard_out is not None and awq_shard_out.is_file():
                 st_map, _ = load_awq_cache(awq_shard_out)
                 awq_shards.append((st_map, shard_n))
@@ -286,11 +296,63 @@ def collect_multigpu(
                 except OSError:
                     pass
 
-        assert merged_H is not None
         nonlinear = sorted({n for m in shard_metas for n in (m.get("nonlinear") or [])})
         unseen_sets = [set(m.get("unseen") or []) for m in shard_metas]
         unseen = sorted(set.intersection(*unseen_sets)) if unseen_sets else []
-        merged_amax = _merge_input_amax([m.get("input_amax") for m in shard_metas])
+        merged_amax = _merge_input_amax(
+            ([base_amax] if base_amax else []) + [m.get("input_amax") for m in shard_metas]
+        )
+
+        if awq_out is not None and awq_shards:
+            awq_cfg = cal["awq"]
+            max_rows = int(awq_cfg.get("max_calls", 16)) * int(awq_cfg.get("tokens_per_step", 128))
+            awq_out.update(merge_awq_stats(awq_shards, max_rows=max_rows))
+        if awq_unseen_out is not None and awq_unseen_sets:
+            awq_unseen_out.extend(sorted(set.intersection(*awq_unseen_sets)))
+
+        if stream_to is not None:
+            all_paths = [Path(p) for p in (merge_paths or ())] + bundle_files
+            all_layers = sorted({layer for m in shard_metas for layer in (m.get("layers") or [])})
+            if merge_paths:
+                from .hessian import read_manifest as _read_manifest
+
+                for mp in merge_paths:
+                    all_layers = sorted(set(all_layers) | set(_read_manifest(mp).get("layers") or ()))
+                unseen = sorted(set(unseen) - set(all_layers))
+            manifest = _manifest(
+                cfg,
+                identity,
+                all_layers,
+                nonlinear,
+                len(prompts),
+                extra=extra,
+                unseen=unseen,
+                input_amax=merged_amax,
+            )
+            if not manifest.get("attention"):
+                for m in shard_metas:
+                    if m.get("attention"):
+                        manifest["attention"] = m["attention"]
+                        break
+            if meta_overrides:
+                manifest.update(meta_overrides)
+            stream_merge_bundles(all_paths, stream_to, manifest, dtype=stream_dtype)
+            for bp in bundle_files:
+                try:
+                    bp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            release_host_memory()
+            return None, manifest
+
+        merged_H: dict[str, Any] = {}
+        alias_hist: dict[str, list[str | None]] = {}
+        for idx_b, bundle_out in enumerate(bundle_files):
+            fold_bundle_into(merged_H, bundle_out, alias_history=alias_hist, step_idx=idx_b)
+            try:
+                bundle_out.unlink(missing_ok=True)
+            except OSError:
+                pass
         manifest = _manifest(
             cfg,
             identity,
@@ -306,12 +368,6 @@ def collect_multigpu(
                 if m.get("attention"):
                     manifest["attention"] = m["attention"]
                     break
-        if awq_out is not None and awq_shards:
-            awq_cfg = cal["awq"]
-            max_rows = int(awq_cfg.get("max_calls", 16)) * int(awq_cfg.get("tokens_per_step", 128))
-            awq_out.update(merge_awq_stats(awq_shards, max_rows=max_rows))
-        if awq_unseen_out is not None and awq_unseen_sets:
-            awq_unseen_out.extend(sorted(set.intersection(*awq_unseen_sets)))
         return merged_H, manifest
     except KeyboardInterrupt:
         terminate_workers(procs)
@@ -369,9 +425,13 @@ def _run_worker(spec_path: Path) -> int:
         awq_out=awq_buf,
         awq_unseen_out=awq_unseen,
         preencoded_conds=preencoded_conds,
+        stream_to=spec["out_bundle"],
+        stream_dtype="fp32",
     )
-    # Persist intermediate shard in FP32 so summing across GPUs never double-rounds FP16.
-    save_bundle(spec["out_bundle"], H, meta, dtype="fp32")
+    # Persist intermediate shard in FP32 when `_collect` was monkeypatched in tests.
+    if H is not None:
+        save_bundle(spec["out_bundle"], H, meta, dtype="fp32")
+        del H
     if awq_buf and spec.get("out_awq"):
         save_awq_cache(
             spec["out_awq"],

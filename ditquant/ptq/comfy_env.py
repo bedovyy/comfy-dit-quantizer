@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import ctypes
 import gc
 import importlib
 import os
@@ -11,6 +12,56 @@ from pathlib import Path
 import torch
 
 from .. import memory, paths
+
+
+def release_host_memory() -> None:
+    """Collect Python cycles and return freed glibc heap arenas to the OS on Linux."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            libc.malloc_trim.argtypes = [ctypes.c_size_t]
+            libc.malloc_trim(0)
+        except Exception:
+            pass
+
+
+def discard_non_dynamic_patcher(mm, patcher) -> None:
+    """Drop a non-dynamic ModelPatcher directly without copying GPU weights back to CPU RAM."""
+    if patcher is None or getattr(patcher, "is_dynamic", lambda: False)():
+        return
+    uuids = set()
+    base_uuid = getattr(patcher, "clone_base_uuid", None)
+    if base_uuid is not None:
+        uuids.add(base_uuid)
+    get_nested = getattr(patcher, "get_nested_additional_models", None)
+    if callable(get_nested):
+        try:
+            for add_m in get_nested():
+                u = getattr(add_m, "clone_base_uuid", None)
+                if u is not None:
+                    uuids.add(u)
+        except Exception:
+            pass
+    loaded = getattr(mm, "current_loaded_models", None)
+    if isinstance(loaded, list):
+        for i in range(len(loaded) - 1, -1, -1):
+            lm = loaded[i]
+            m = getattr(lm, "model", None)
+            if m is None:
+                continue
+            if m is patcher or (uuids and getattr(m, "clone_base_uuid", None) in uuids):
+                try:
+                    lm.model_unload(unpatch_weights=False)
+                except Exception:
+                    pass
+                loaded.pop(i)
+    cleanup = getattr(patcher, "cleanup", None)
+    if callable(cleanup):
+        try:
+            cleanup()
+        except Exception:
+            pass
 
 
 def _checkpoint_dominant_dtype(path: str | Path) -> str | None:
@@ -498,17 +549,28 @@ class ComfyEnv:
             except Exception:
                 pass
         self._cm.unload_all_models()
-        gc.collect()
+        release_host_memory()
         self._cm.soft_empty_cache()
+
+    def discard_model(self, patcher) -> None:
+        """Permanently drop a loaded model/patcher without offloading non-dynamic weights to CPU."""
+        if patcher is None:
+            return
+        if getattr(patcher, "is_dynamic", lambda: False)():
+            self._cm.unload_model_and_clones(patcher)
+        else:
+            discard_non_dynamic_patcher(self._cm, patcher)
 
     def unload_clip(self, clip) -> None:
         """Free the text encoder's weights once its prompts are encoded.
 
         `load_models_gpu` keeps the patcher in ComfyUI's loaded-models list, so
-        dropping the Python reference alone does not return the VRAM; this is
-        the same unload ComfyUI runs when it swaps models.
+        dropping the Python reference alone does not return VRAM. On non-dynamic
+        loaders we discard without copying weights back from VRAM to host RAM.
         """
-        self._cm.unload_model_and_clones(clip.patcher)
+        self.discard_model(clip.patcher)
+        release_host_memory()
+        self._cm.soft_empty_cache()
 
 
 def model_index(comfyui: str | Path, folders: dict | None = None) -> dict:

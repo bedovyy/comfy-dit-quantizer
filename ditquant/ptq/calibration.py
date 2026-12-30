@@ -39,9 +39,19 @@ from ..safetensors_meta import (
 from ..selection import quantizable, rejected
 from ..source import Source
 from . import cumulative, inputs
-from .comfy_env import ComfyEnv
+from .comfy_env import ComfyEnv, release_host_memory
 from .dedup import estimate_hessian_gpu_bytes, sibling_units
-from .hessian import PackedTriangle, file_sha16, load_bundle, read_manifest, save_bundle
+from .hessian import (
+    MANIFEST_KEY,
+    PackedTriangle,
+    file_sha16,
+    fold_bundle_into,
+    load_bundle,
+    read_manifest,
+    save_bundle,
+    stream_merge_bundles,
+    write_tril_fp32,
+)
 from .hooks import AWQCollector, HessianCollector, InputAmaxCollector, gpu_budget, model_reserve
 from .kernels import triton_available
 
@@ -672,35 +682,34 @@ def calibrate_input_amax(
     collect_shapes = ({**_base_targets(src), **shapes} if cache_path is not None else dict(shapes))
 
     with ComfyEnv(comfyui, cal.get("folders")) as env:
+        negative = None
+        positives = None
+        if cal.get("clip"):
+            clip = env.load_clip(
+                cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
+            )
+            encoded_cache: dict[str, object] = {}
+            negative = encoded_cache.setdefault(
+                sampling["negative"], inputs.encode(clip, sampling["negative"])
+            )
+            positives = []
+            for p in prompts:
+                if p not in encoded_cache:
+                    encoded_cache[p] = inputs.encode(clip, p)
+                positives.append(encoded_cache[p])
+            encoded_cache.clear()
+            env.unload_clip(clip)
+            clip = None
+
         model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
         from .hooks import linear_shapes
 
         lin_shapes, _ = linear_shapes(model, collect_shapes)
         if not lin_shapes:
+            env.discard_model(model)
             del model
             env.unload()
             return {}, []
-
-        clip = None
-        if cal.get("clip"):
-            clip = env.load_clip(
-                cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
-            )
-        if clip is not None:
-            encoded_cache: dict[str, object] = {}
-
-            def _enc(text: str):
-                if text not in encoded_cache:
-                    encoded_cache[text] = inputs.encode(clip, text)
-                return encoded_cache[text]
-
-            negative = _enc(sampling["negative"])
-            positives = [_enc(p) for p in prompts]
-            env.unload_clip(clip)
-            clip = None
-        else:
-            negative = None
-            positives = None
 
         collector = InputAmaxCollector(lin_shapes)
         collector.attach(model)
@@ -735,6 +744,9 @@ def calibrate_input_amax(
             all_unseen = list(collector.unseen_layers)
         finally:
             bars.close()
+        positives = None
+        negative = None
+        env.discard_model(model)
         del model
         env.unload()
 
@@ -896,35 +908,34 @@ def calibrate_awq(
     collect_shapes = ({**_base_targets(src), **shapes} if cache_path is not None else dict(shapes))
 
     with ComfyEnv(comfyui, cal.get("folders")) as env:
+        negative = None
+        positives = None
+        if cal.get("clip"):
+            clip = env.load_clip(
+                cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
+            )
+            encoded_cache: dict[str, object] = {}
+            negative = encoded_cache.setdefault(
+                sampling["negative"], inputs.encode(clip, sampling["negative"])
+            )
+            positives = []
+            for p in prompts:
+                if p not in encoded_cache:
+                    encoded_cache[p] = inputs.encode(clip, p)
+                positives.append(encoded_cache[p])
+            encoded_cache.clear()
+            env.unload_clip(clip)
+            clip = None
+
         model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
         from .hooks import linear_shapes
 
         lin_shapes, _ = linear_shapes(model, collect_shapes)
         if not lin_shapes:
+            env.discard_model(model)
             del model
             env.unload()
             return {}, []
-
-        clip = None
-        if cal.get("clip"):
-            clip = env.load_clip(
-                cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
-            )
-        if clip is not None:
-            encoded_cache: dict[str, object] = {}
-
-            def _enc(text: str):
-                if text not in encoded_cache:
-                    encoded_cache[text] = inputs.encode(clip, text)
-                return encoded_cache[text]
-
-            negative = _enc(sampling["negative"])
-            positives = [_enc(p) for p in prompts]
-            env.unload_clip(clip)
-            clip = None
-        else:
-            negative = None
-            positives = None
 
         collector = AWQCollector(
             lin_shapes,
@@ -965,6 +976,9 @@ def calibrate_awq(
             all_unseen = list(collector.unseen_layers)
         finally:
             bars.close()
+        positives = None
+        negative = None
+        env.discard_model(model)
         del model
         env.unload()
 
@@ -1000,19 +1014,25 @@ def _collect(
     awq_out: dict[str, object] | None = None,
     awq_unseen_out: list[str] | None = None,
     preencoded_conds: dict[str, object] | None = None,
-) -> tuple[dict[str, torch.Tensor], dict]:
-    """Run the sampler over `shapes` and return (H, manifest).
+    stream_to: str | Path | None = None,
+    stream_dtype: str | None = None,
+    merge_paths: list[Path] | None = None,
+    meta_overrides: dict | None = None,
+    base_amax: dict[str, float] | None = None,
+) -> tuple[dict[str, torch.Tensor] | None, dict]:
+    """Run the sampler over `shapes` and return `(H, manifest)`.
 
-    `prompts` defaults to the config's whole prompt list.  Every prompt uses
-    the configured `seed`, so its H does not depend on where it sits in the
-    list: a subset measured alone, appended or summed from another bundle is
-    the same H a full run over the list would give.
+    When `stream_to` is provided, each pass streams its packed lower triangles
+    directly from GPU into a `StreamingSafetensorsWriter` (folding `merge_paths`
+    one layer at a time when extending a cumulative bundle) and returns
+    `(None, manifest)`, avoiding 1x–2x full-bundle Host RAM residency.
     """
     cal = calibration_settings(cfg)
     try:
         comfyui = paths.comfyui_root()
     except FileNotFoundError as exc:
         raise ConfigError(str(exc)) from exc
+    from ..streaming import StreamingSafetensorsWriter
     from .progress import Bars
     from .progress import write as _write
 
@@ -1037,9 +1057,43 @@ def _collect(
     H: dict[str, PackedTriangle] = {}
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     packed_dtype = normalize_hessian_dtype(str(cal.get("hessian_dtype", "fp32")))
+    out_dtype = normalize_hessian_dtype(str(stream_dtype or packed_dtype)) if stream_to is not None else packed_dtype
     unseen: list[str] = []
     input_amax: dict[str, float] = {}
+    written_layers: set[str] = set()
+    streamed_aliases: dict[str, str] = {}
+    stream_path = Path(stream_to) if stream_to is not None else None
+    merge_list = [Path(p) for p in (merge_paths or ())]
+    base_bundles: list = []
+    writer: StreamingSafetensorsWriter | None = None
+
     with ComfyEnv(comfyui, cal.get("folders")) as env:
+        # Encode CLIP BEFORE loading the diffusion model so non-dynamic setups
+        # never hold an 8–18 GiB text encoder and the DiT in Host RAM at once.
+        negative = None
+        positives = None
+        if preencoded_conds is not None and cal.get("clip"):
+            negative = preencoded_conds["negative"]
+            cond_map = preencoded_conds["prompts"]
+            positives = [cond_map[prompt] for prompt in prompts]
+        elif cal.get("clip"):
+            clip = env.load_clip(cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion"))
+            # The negative is encoded even at cfg 1: the sampler never evaluates
+            # it there, but ComfyUI's guider walks both conds when the patcher is
+            # dynamic (`cond_has_hooks`), and None is not iterable.
+            encoded_cache: dict[str, object] = {}
+            negative = encoded_cache.setdefault(
+                sampling["negative"], inputs.encode(clip, sampling["negative"])
+            )
+            positives = []
+            for prompt in prompts:
+                if prompt not in encoded_cache:
+                    encoded_cache[prompt] = inputs.encode(clip, prompt)
+                positives.append(encoded_cache[prompt])
+            encoded_cache.clear()
+            env.unload_clip(clip)
+            clip = None
+
         model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
         from .hooks import linear_shapes
 
@@ -1048,154 +1102,229 @@ def _collect(
         try:
             shapes, nonlinear = linear_shapes(model, shapes)
         except KeyError as exc:
+            env.discard_model(model)
+            del model
+            env.unload()
             raise ConfigError(str(exc)) from exc
         if nonlinear:
             log(f"  keep {len(nonlinear)} layer(s): not a linear module (e.g. {nonlinear[0]})")
         # Every target non-linear: nothing to measure, but the bundle is still
         # written with its `nonlinear` record so those layers stay plain.
-        if shapes:
-            awq_lin_shapes: dict[str, tuple[int, ...]] = {}
-            if awq_shapes:
-                awq_lin_shapes, _ = linear_shapes(model, awq_shapes)
-            passes = _passes(
-                shapes,
-                src,
-                groups if groups is not None else cal.get("groups"),
-                log,
-                reserve=model_reserve(model),
-                dtype=packed_dtype,
-            )
-            clip = None
-            if preencoded_conds is not None and cal.get("clip"):
-                negative = preencoded_conds["negative"]
-                cond_map = preencoded_conds["prompts"]
-                positives = [cond_map[prompt] for prompt in prompts]
-            elif cal.get("clip"):
-                clip = env.load_clip(cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion"))
-                # Encode every prompt up front, then let the text encoder go: it is
-                # several GiB of VRAM (qwen_3_4b is 8) that the Hessian
-                # accumulators and the activations can use while sampling. The
-                # negative is encoded even at cfg 1: the sampler never evaluates it
-                # there, but ComfyUI's guider walks both conds when the patcher is
-                # dynamic (`cond_has_hooks`), and None is not iterable.
-                encoded_cache: dict[str, object] = {}
+        try:
+            if stream_path is not None:
+                if merge_list:
+                    base_bundles = [load_bundle(p) for p in merge_list]
+                n_est = max(len(shapes), max((len(b.keys()) for b in base_bundles), default=0))
+                expected_t = max(16, n_est * (2 if out_dtype in ("fp16", "corr16") else 1))
+                extra_hdr = 65536 + (len(json.dumps(meta_overrides)) if meta_overrides else 0)
+                writer = StreamingSafetensorsWriter(
+                    stream_path,
+                    expected_tensors=expected_t,
+                    extra_header_bytes=extra_hdr,
+                    async_write=True,
+                )
 
-                def _enc(text: str):
-                    if text not in encoded_cache:
-                        encoded_cache[text] = inputs.encode(clip, text)
-                    return encoded_cache[text]
-
-                negative = _enc(sampling["negative"])
-                positives = [_enc(prompt) for prompt in prompts]
-                env.unload_clip(clip)
-                clip = None
-            else:
-                negative = None
-                positives = None
-            from .progress import Bars
-
-            # ComfyUI's own per-call bar is off: one bar over prompts, one over
-            # the steps of the pass that is running, both reused in place.
-            bars = Bars(len(passes) * len(prompts), sampling["steps"], desc="prompts")
-            last_device: str | None = None
-            awq_cfg = cal["awq"]
-            try:
-                for i, group in enumerate(passes):
-                    collector = HessianCollector(
-                        group, max_bytes=max_bytes, compute_dtype=compute_dtype
-                    )
-                    if collector.device.type != last_device:
-                        log(f"  hessians on {collector.device.type}")
-                        last_device = collector.device.type
-                    collector.attach(model)
-                    awq_collector: AWQCollector | None = None
-                    if i == 0 and awq_lin_shapes:
-                        awq_collector = AWQCollector(
-                            awq_lin_shapes,
-                            tokens_per_step=int(awq_cfg["tokens_per_step"]),
-                            max_calls=int(awq_cfg["max_calls"]),
+            if shapes:
+                awq_lin_shapes: dict[str, tuple[int, ...]] = {}
+                if awq_shapes:
+                    awq_lin_shapes, _ = linear_shapes(model, awq_shapes)
+                passes = _passes(
+                    shapes,
+                    src,
+                    groups if groups is not None else cal.get("groups"),
+                    log,
+                    reserve=model_reserve(model),
+                    dtype=out_dtype,
+                )
+                # ComfyUI's own per-call bar is off: one bar over prompts, one over
+                # the steps of the pass that is running, both reused in place.
+                bars = Bars(len(passes) * len(prompts), sampling["steps"], desc="prompts")
+                last_device: str | None = None
+                awq_cfg = cal["awq"]
+                try:
+                    for i, group in enumerate(passes):
+                        collector = HessianCollector(
+                            group, max_bytes=max_bytes, compute_dtype=compute_dtype
                         )
-                        awq_collector.attach(model)
-                    show_compact = not quiet and not bars.enabled and not bars.json_progress and len(passes) == 1
-                    if not quiet and bars.json_progress and len(passes) == 1:
-                        log(f"  prompts: {len(prompts)} x {sampling['steps']} steps")
-                    elif show_compact:
-                        print(f"  Total prompts: {len(prompts)}", flush=True)
-                    order = _bucket_grouped_order(buckets, indices)
-                    compact_col = 0
-                    done_count = 0
-                    try:
-                        for step_i, n in enumerate(order):
-                            latent = inputs.empty_latent(model, bucket_for_prompt(buckets, indices[n]))
-                            positive = positives[n] if positives is not None else None
-                            bars.begin()
-                            inputs.sample(
-                                model,
-                                positive,
-                                negative,
-                                latent,
-                                sampling["steps"],
-                                seed=sampling["seed"],
-                                cfg=sampling["cfg"],
-                                sampler=sampling["sampler"],
-                                scheduler=sampling["scheduler"],
-                                callback=bars.callback,
-                                disable_pbar=True,
+                        if collector.device.type != last_device:
+                            log(f"  hessians on {collector.device.type}")
+                            last_device = collector.device.type
+                        collector.attach(model)
+                        awq_collector: AWQCollector | None = None
+                        if i == 0 and awq_lin_shapes:
+                            awq_collector = AWQCollector(
+                                awq_lin_shapes,
+                                tokens_per_step=int(awq_cfg["tokens_per_step"]),
+                                max_calls=int(awq_cfg["max_calls"]),
                             )
+                            awq_collector.attach(model)
+                        show_compact = not quiet and not bars.enabled and not bars.json_progress and len(passes) == 1
+                        if not quiet and bars.json_progress and len(passes) == 1:
+                            log(f"  prompts: {len(prompts)} x {sampling['steps']} steps")
+                        elif show_compact:
+                            print(f"  Total prompts: {len(prompts)}", flush=True)
+                        order = _bucket_grouped_order(buckets, indices)
+                        compact_col = 0
+                        done_count = 0
+                        try:
+                            for step_i, n in enumerate(order):
+                                latent = inputs.empty_latent(model, bucket_for_prompt(buckets, indices[n]))
+                                positive = positives[n] if positives is not None else None
+                                bars.begin()
+                                inputs.sample(
+                                    model,
+                                    positive,
+                                    negative,
+                                    latent,
+                                    sampling["steps"],
+                                    seed=sampling["seed"],
+                                    cfg=sampling["cfg"],
+                                    sampler=sampling["sampler"],
+                                    scheduler=sampling["scheduler"],
+                                    callback=bars.callback,
+                                    disable_pbar=True,
+                                )
+                                if awq_collector is not None:
+                                    awq_collector.flush_staged()
+                                bars.end()
+                                bars.outer()
+                                bars.reset_inner()
+                                done_count = step_i + 1
+                                if show_compact:
+                                    if compact_col % 5 == 0:
+                                        sys.stdout.write("|")
+                                    sys.stdout.write("■")
+                                    compact_col += 1
+                                    if compact_col % 50 == 0 and done_count < len(prompts):
+                                        sys.stdout.write(f" {done_count}/{len(prompts)}\n")
+                                        compact_col = 0
+                                    sys.stdout.flush()
+                        except BaseException:
+                            collector.detach()
                             if awq_collector is not None:
-                                awq_collector.flush_staged()
-                            bars.end()
-                            bars.outer()
-                            bars.reset_inner()
-                            done_count = step_i + 1
-                            if show_compact:
-                                if compact_col % 5 == 0:
-                                    sys.stdout.write("|")
-                                sys.stdout.write("■")
-                                compact_col += 1
-                                if compact_col % 50 == 0 and done_count < len(prompts):
-                                    sys.stdout.write(f" {done_count}/{len(prompts)}\n")
-                                    compact_col = 0
+                                awq_collector.detach()
+                            raise
+                        finally:
+                            if show_compact and compact_col > 0:
+                                sys.stdout.write(f" ({done_count}/{len(prompts)})\n")
                                 sys.stdout.flush()
-                    except BaseException:
-                        collector.detach()
+                        aliased = collector.aliased_layers
+                        if writer is not None:
+                            collector.stream_packed_to(
+                                writer,
+                                dtype=out_dtype,
+                                base_bundles=base_bundles or None,
+                                aliases_out=streamed_aliases,
+                                layers_out=written_layers,
+                                allow_unseen=True,
+                            )
+                        else:
+                            H.update(collector.finish_packed(dtype=packed_dtype, allow_unseen=True))
+                        input_amax.update(collector.input_amax)
+                        if collector.unseen_layers:
+                            unseen.extend(collector.unseen_layers)
+                        del collector
                         if awq_collector is not None:
-                            awq_collector.detach()
-                        raise
-                    finally:
-                        if show_compact and compact_col > 0:
-                            sys.stdout.write(f" ({done_count}/{len(prompts)})\n")
-                            sys.stdout.flush()
-                    aliased = collector.aliased_layers
-                    H.update(collector.finish_packed(dtype=packed_dtype, allow_unseen=True))
-                    input_amax.update(collector.input_amax)
-                    if collector.unseen_layers:
-                        unseen.extend(collector.unseen_layers)
-                    del collector
-                    if awq_collector is not None:
-                        awq_aliased = awq_collector.aliased_layers
-                        got_awq = awq_collector.finish(allow_unseen=True)
-                        if awq_out is not None:
-                            awq_out.update(got_awq)
-                        if awq_unseen_out is not None:
-                            awq_unseen_out.extend(awq_collector.unseen_layers)
-                        log(
-                            f"  awq piggyback: captured {len(got_awq)} layers on pass 1 "
-                            f"(0 extra passes, {awq_aliased}/{len(awq_lin_shapes)} aliased)"
+                            awq_aliased = awq_collector.aliased_layers
+                            got_awq = awq_collector.finish(allow_unseen=True)
+                            if awq_out is not None:
+                                awq_out.update(got_awq)
+                            if awq_unseen_out is not None:
+                                awq_unseen_out.extend(awq_collector.unseen_layers)
+                            log(
+                                f"  awq piggyback: captured {len(got_awq)} layers on pass 1 "
+                                f"(0 extra passes, {awq_aliased}/{len(awq_lin_shapes)} aliased)"
+                            )
+                            del awq_collector
+                        if len(passes) > 1 and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        if aliased and i == 0:
+                            log(f"  shared-input dedup: {aliased}/{len(group)} layers aliased")
+                        if len(passes) > 1:
+                            log(f"  pass {i + 1}/{len(passes)}: {len(group)} layers")
+                finally:
+                    bars.close()
+
+            # Carry over any base-bundle layers that were unseen in this new prompt slice.
+            if writer is not None and base_bundles:
+                rem = sorted({layer for b in base_bundles for layer in b.keys()} - written_layers)
+                if rem:
+                    use_gpu_corr16 = out_dtype == "corr16" and triton_available("cuda")
+                    by_sig: dict[tuple[str | None, ...], list[str]] = {}
+                    for layer in rem:
+                        sig = tuple(b.canonical(layer) if layer in b else None for b in base_bundles)
+                        by_sig.setdefault(sig, []).append(layer)
+                    for sig, grp in sorted(by_sig.items(), key=lambda kv: kv[1][0]):
+                        acc: torch.Tensor | None = None
+                        for b, canon in zip(base_bundles, sig):
+                            if canon is None:
+                                continue
+                            vb = b.get_tril_fp32(canon)
+                            if acc is None:
+                                acc = vb
+                            else:
+                                acc.add_(vb)
+                                del vb
+                        assert acc is not None
+                        sub_owner = grp[0]
+                        write_tril_fp32(
+                            writer,
+                            sub_owner,
+                            acc,
+                            dtype=out_dtype,
+                            use_gpu_corr16=use_gpu_corr16,
                         )
-                        del awq_collector
-                    if len(passes) > 1 and torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    if aliased and i == 0:
-                        log(f"  shared-input dedup: {aliased}/{len(group)} layers aliased")
-                    if len(passes) > 1:
-                        log(f"  pass {i + 1}/{len(passes)}: {len(group)} layers")
-            finally:
-                bars.close()
-        # Drop the model reference before unloading so Python and aimdo can
-        # release its weights and VBAR mappings immediately.
-        del model
-        env.unload()
+                        del acc
+                        written_layers.update(grp)
+                        for other in grp[1:]:
+                            streamed_aliases[other] = sub_owner
+
+            positives = None
+            negative = None
+            env.discard_model(model)
+            del model
+            env.unload()
+
+            if writer is not None:
+                if base_bundles:
+                    unseen = sorted(set(unseen) - written_layers)
+                elif unseen:
+                    unseen = sorted(set(unseen))
+                if unseen:
+                    log(f"  keep {len(unseen)} layer(s): never executed during calibration (e.g. {unseen[0]})")
+                final_amax = _merge_input_amax([base_amax, input_amax]) if base_amax else input_amax
+                meta = _manifest(
+                    cfg,
+                    identity,
+                    written_layers,
+                    nonlinear,
+                    len(prompts),
+                    extra=extra,
+                    unseen=unseen,
+                    input_amax=final_amax,
+                )
+                if meta_overrides:
+                    meta.update(meta_overrides)
+                if streamed_aliases:
+                    meta["aliases"] = streamed_aliases
+                record = json.dumps(
+                    {**meta, "layout": "triangle", "dtype": out_dtype}, separators=(",", ":")
+                )
+                # Close base readers before atomic rename (required on Windows for in-place cum extend).
+                for b in base_bundles:
+                    b.close()
+                base_bundles.clear()
+                writer.finalize(stream_path, metadata={MANIFEST_KEY: record})
+                writer = None
+                release_host_memory()
+                return None, meta
+        except BaseException:
+            if writer is not None:
+                writer.abort()
+            for b in base_bundles:
+                b.close()
+            base_bundles.clear()
+            raise
 
     if unseen:
         unseen = sorted(set(unseen))
@@ -1203,6 +1332,23 @@ def _collect(
     return H, _manifest(
         cfg, identity, H, nonlinear, len(prompts), extra=extra, unseen=unseen, input_amax=input_amax
     )
+
+
+_REAL_COLLECT = _collect
+
+
+def _accepts_stream_kw(fn) -> bool:
+    if fn is _REAL_COLLECT:
+        return True
+    try:
+        import inspect
+
+        sig = inspect.signature(fn)
+        return "stream_to" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def _manifest(
@@ -1256,44 +1402,14 @@ def _manifest(
 def _sum_bundles(paths: list[Path]) -> dict[str, PackedTriangle]:
     """H of several bundles added together as 1-D packed FP32 triangles.
 
-    Keeps the sum strictly in 1-D lower-triangular form (`2 * sum K^2` bytes
-    instead of `4 * sum K^2` dense) without unpacking or building `_lower_index`.
-    Reads each canonical owner once per bundle and preserves shared-input alias
-    storage whenever layers stay consistently aliased across all summed bundles.
+    Folds one canonical layer at a time from each bundle (`1x` Host RAM instead
+    of `2x`) while preserving shared-input alias storage whenever layers stay
+    consistently aliased across all summed bundles.
     """
     H: dict[str, PackedTriangle] = {}
-    alias_history: dict[str, list[str]] = {}
-    for path in paths:
-        with load_bundle(path) as bundle:
-            loaded_canon: dict[str, torch.Tensor] = {}
-            for layer in bundle.keys():
-                canon = bundle.canonical(layer)
-                if canon not in loaded_canon:
-                    loaded_canon[canon] = bundle.get_tril_fp32(canon)
-                alias_history.setdefault(layer, []).append(canon)
-            # Group layers that have identical alias history across all bundles seen so far.
-            by_hist: dict[tuple[str, ...], list[str]] = {}
-            for layer in bundle.keys():
-                by_hist.setdefault(tuple(alias_history[layer]), []).append(layer)
-            seen_ptrs: set[int] = set()
-            for hist, group in by_hist.items():
-                v = loaded_canon[hist[-1]]
-                first = group[0]
-                if first in H:
-                    cur = H[first]
-                    if cur.data.data_ptr() in seen_ptrs:
-                        data = cur.data.clone().add_(v)
-                    else:
-                        data = cur.data.add_(v)
-                    seen_ptrs.add(data.data_ptr())
-                    pt = PackedTriangle(data=data, scale=None, k=cur.k)
-                else:
-                    data = v.clone()
-                    seen_ptrs.add(data.data_ptr())
-                    k = (math.isqrt(8 * data.numel() + 1) - 1) // 2
-                    pt = PackedTriangle(data=data, scale=None, k=k)
-                for layer in group:
-                    H[layer] = pt
+    alias_history: dict[str, list[str | None]] = {}
+    for idx, path in enumerate(paths):
+        fold_bundle_into(H, path, alias_history=alias_history, step_idx=idx)
     return H
 
 
@@ -1476,7 +1592,7 @@ def prepare_bundle(
                 f"missing layers needed by this config — rebuilding full base set ({len(shapes)} layers)"
             )
 
-    base_H = None
+    base_paths: list[Path] = []
     base_amax: dict[str, float] | None = None
     missing = list(range(len(prompts)))
     picked: list[tuple[Path, list[int]]] = []
@@ -1510,10 +1626,10 @@ def prepare_bundle(
         else:
             verify_bundle(meta, identity, quiet=quiet)
             log(f"extending {cum.name} with {len(gap)} prompt(s) ({len(run_hashes)} total)")
-            base_H = _sum_bundles([cum])
+            base_paths = [cum]
             base_amax = meta.get("input_amax") if isinstance(meta.get("input_amax"), dict) else None
             missing = gap
-    if base_H is None:
+    if not base_paths:
         picked, missing = _cover(
             _seed_candidates(
                 identity,
@@ -1527,7 +1643,7 @@ def prepare_bundle(
         )
         label = "calibrating extras" if extra else "calibrating"
         if picked:
-            base_H = _sum_bundles([path for path, _ in picked])
+            base_paths = [path for path, _ in picked]
             base_amax = _merge_input_amax([read_manifest(path).get("input_amax") for path, _ in picked])
             parts = [f"{len(idxs)} from {path.name}" for path, idxs in picked]
             if missing:
@@ -1537,12 +1653,22 @@ def prepare_bundle(
             log(f"{label} -> {target}")
         if missing:
             log(f"calibration: {len(shapes)} layers, source={src}")
+
+    meta_overrides: dict[str, object] = {
+        "prompts": cumulative.hashes_hash(run_hashes),
+        "prompt_hashes": run_hashes,
+        "n_prompts": len(run_hashes),
+    }
+    if extra:
+        meta_overrides["base_key"] = identity["settings_key"] if target == cum else identity["key"]
+        meta_overrides["extras"] = identity["extras"]
+
     if missing:
-        # When merging into an existing bundle (`base_H is not None`), collect
-        # the new shard in FP32 (when host RAM allows) so `cumulative.merge`
-        # avoids an extra pre-merge 16-bit rounding pass before `save_bundle`.
+        # When merging into an existing bundle (`base_paths` non-empty), the
+        # streaming merge sums each layer in FP32 before packing to `out_dtype`;
+        # keep FP32 collection when a monkeypatched `_collect` returns a dict.
         want_collect_dtype = out_dtype
-        if base_H is not None and out_dtype == "corr16":
+        if base_paths and out_dtype == "corr16":
             avail = _available_bytes()
             fp32_need = _estimate_bytes(shapes, dtype="fp32")
             if avail == 0 or avail >= fp32_need + (2 << 30):
@@ -1559,7 +1685,7 @@ def prepare_bundle(
         if (
             not extra
             and awq_shapes
-            and base_H is None
+            and not base_paths
             and not picked
             and len(missing) == len(prompts)
         ):
@@ -1595,11 +1721,32 @@ def prepare_bundle(
                 awq_shapes=piggyback_shapes,
                 awq_out=piggyback_buf,
                 awq_unseen_out=piggyback_unseen,
+                stream_to=target,
+                stream_dtype=out_dtype,
+                merge_paths=base_paths or None,
+                meta_overrides=meta_overrides,
+                base_amax=base_amax,
             )
         else:
+            stream_kw: dict[str, object] = {}
+            if _accepts_stream_kw(_collect):
+                stream_kw = {
+                    "stream_to": target,
+                    "stream_dtype": out_dtype,
+                    "merge_paths": base_paths or None,
+                    "meta_overrides": meta_overrides,
+                    "base_amax": base_amax,
+                }
             new_H, meta = _collect(
-                collect_cfg, src, shapes, identity, quiet=quiet, groups=groups, extra=extra,
+                collect_cfg,
+                src,
+                shapes,
+                identity,
+                quiet=quiet,
+                groups=groups,
+                extra=extra,
                 prompts=[prompts[i] for i in missing],
+                **stream_kw,
                 **collect_kw,
             )
         if piggyback_buf:
@@ -1614,33 +1761,43 @@ def prepare_bundle(
             log(f"  awq: cached {len(piggyback_buf)} layers -> {awq_path.name}")
             if awq_out is not None:
                 awq_out.update(piggyback_buf)
-        H = cumulative.merge(base_H, new_H) if base_H is not None else new_H
-        if base_H is not None:
-            merged_amax = _merge_input_amax([base_amax, meta.get("input_amax")])
-            if merged_amax:
-                meta["input_amax"] = merged_amax
-            else:
-                meta.pop("input_amax", None)
+        if new_H is not None:
+            # Compatibility fallback when `_collect` is monkeypatched in tests
+            # and returns an in-memory dict instead of streaming directly.
+            H = cumulative.merge(_sum_bundles(base_paths), new_H) if base_paths else new_H
+            new_H = None
+            meta = dict(meta)
+            if base_paths:
+                merged_amax = _merge_input_amax([base_amax, meta.get("input_amax")])
+                if merged_amax:
+                    meta["input_amax"] = merged_amax
+                else:
+                    meta.pop("input_amax", None)
+            meta.update(meta_overrides)
+            save_bundle(target, H, meta, dtype=out_dtype)
+            del H
+            release_host_memory()
     else:
-        assert base_H is not None
-        H = base_H
-        metas = [read_manifest(path) for path, _ in picked]
+        assert base_paths
+        metas = [read_manifest(path) for path in base_paths]
         nonlinear = sorted({n for m in metas for n in (m.get("nonlinear") or [])})
         unseen_sets = [set(m.get("unseen") or []) for m in metas]
         unseen_merged = sorted(set.intersection(*unseen_sets)) if unseen_sets else []
         merged_amax = _merge_input_amax([m.get("input_amax") for m in metas])
+        all_layer_names = sorted({layer for m in metas for layer in (m.get("layers") or [])})
         meta = _manifest(
-            cfg, identity, H, nonlinear, len(run_hashes), extra=extra,
-            unseen=unseen_merged, input_amax=merged_amax,
+            cfg,
+            identity,
+            all_layer_names,
+            nonlinear,
+            len(run_hashes),
+            extra=extra,
+            unseen=unseen_merged,
+            input_amax=merged_amax,
         )
-    meta = dict(meta)
-    meta["prompts"] = cumulative.hashes_hash(run_hashes)
-    meta["prompt_hashes"] = run_hashes
-    meta["n_prompts"] = len(run_hashes)
-    if extra:
-        meta["base_key"] = identity["settings_key"] if target == cum else identity["key"]
-        meta["extras"] = identity["extras"]
-    save_bundle(target, H, meta, dtype=out_dtype)
+        meta.update(meta_overrides)
+        stream_merge_bundles(base_paths, target, meta, dtype=out_dtype)
+        release_host_memory()
     log(f"hessians: {len(meta['layers'])} layers -> {target} in {time.time() - started:.1f}s")
     return target
 
@@ -1692,17 +1849,30 @@ def calibrate(
             groups=groups,
             awq_shapes=awq_shapes,
             awq_out=awq_out,
+            stream_to=out_path,
+            stream_dtype=out_dtype,
         )
     else:
         collect_kw: dict[str, object] = {}
         if awq_shapes:
             collect_kw["awq_shapes"] = awq_shapes
             collect_kw["awq_out"] = awq_out
+        if _accepts_stream_kw(_collect):
+            collect_kw["stream_to"] = out_path
+            collect_kw["stream_dtype"] = out_dtype
         H, meta = _collect(
-            collect_cfg, src, shapes, identity, quiet=quiet, groups=groups,
+            collect_cfg,
+            src,
+            shapes,
+            identity,
+            quiet=quiet,
+            groups=groups,
             **collect_kw,
         )
-    save_bundle(out_path, H, meta, dtype=out_dtype)
+    if H is not None:
+        save_bundle(out_path, H, meta, dtype=out_dtype)
+        del H
+        release_host_memory()
     log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
     return identity
 
@@ -1751,9 +1921,28 @@ def calibrate_extras(
             quiet=quiet,
             groups=groups,
             extra=True,
+            stream_to=out_path,
+            stream_dtype=out_dtype,
         )
     else:
-        H, meta = _collect(collect_cfg, src, extras, identity, quiet=quiet, groups=groups, extra=True)
-    save_bundle(out_path, H, meta, dtype=out_dtype)
+        stream_kw_e: dict[str, object] = (
+            {"stream_to": out_path, "stream_dtype": out_dtype}
+            if _accepts_stream_kw(_collect)
+            else {}
+        )
+        H, meta = _collect(
+            collect_cfg,
+            src,
+            extras,
+            identity,
+            quiet=quiet,
+            groups=groups,
+            extra=True,
+            **stream_kw_e,
+        )
+    if H is not None:
+        save_bundle(out_path, H, meta, dtype=out_dtype)
+        del H
+        release_host_memory()
     log(f"hessians: {len(meta['layers'])} layers -> {out_path} in {time.time() - started:.1f}s")
     return identity

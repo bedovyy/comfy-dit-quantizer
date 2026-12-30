@@ -578,3 +578,140 @@ def test_bucket_grouped_order_largest_first_and_preserves_assignments():
         if not seen_buckets or seen_buckets[-1] != b:
             assert b not in seen_buckets
             seen_buckets.append(b)
+
+
+def test_stream_merge_bundles_and_fold_bundle_into_preserve_and_split_aliases(tmp_path):
+    """Streaming merge matches in-memory sum bit-for-bit, including in-place replace & alias splits."""
+    from ditquant.ptq.hessian import PackedTriangle, fold_bundle_into, pack, stream_merge_bundles
+
+    torch.manual_seed(0)
+    x1 = torch.randn(16, 32)
+    x2 = torch.randn(16, 32)
+    x3 = torch.randn(16, 32)
+    h_ab1 = x1.T @ x1
+    h_ab2 = x2.T @ x2
+    h_c2 = x3.T @ x3
+
+    pt1 = PackedTriangle(data=pack(h_ab1), scale=None, k=32)
+    pt2 = PackedTriangle(data=pack(h_ab2), scale=None, k=32)
+    pt3 = PackedTriangle(data=pack(h_c2), scale=None, k=32)
+
+    p1 = tmp_path / "b1.safetensors"
+    p2 = tmp_path / "b2.safetensors"
+    # In b1: a, b, c share one alias. In b2: a and b stay aliased, c diverges.
+    save_bundle(p1, {"a": pt1, "b": pt1, "c": pt1}, {"layers": ["a", "b", "c"]}, dtype="fp32")
+    save_bundle(p2, {"a": pt2, "b": pt2, "c": pt3}, {"layers": ["a", "b", "c"]}, dtype="fp32")
+
+    # 1. fold_bundle_into matches exact sums and splits c from (a, b).
+    folded: dict[str, PackedTriangle] = {}
+    fold_bundle_into(folded, p1, step_idx=0)
+    fold_bundle_into(folded, p2, step_idx=1)
+    assert folded["a"].data.data_ptr() == folded["b"].data.data_ptr()
+    assert folded["a"].data.data_ptr() != folded["c"].data.data_ptr()
+    assert torch.allclose(folded["a"].unpack(), h_ab1 + h_ab2, atol=1e-5)
+    assert torch.allclose(folded["c"].unpack(), h_ab1 + h_c2, atol=1e-5)
+
+    # 2. stream_merge_bundles in-place onto p1 (Windows-safe close-before-replace) + corr16 check.
+    out_corr = tmp_path / "merged_corr16.safetensors"
+    stream_merge_bundles([p1, p2], out_corr, {"mode": "global"}, dtype="corr16")
+    with load_bundle(out_corr) as bc:
+        assert bc.meta["dtype"] == "corr16"
+        assert bc.meta.get("aliases") == {"b": "a"}
+        assert torch.allclose(bc["a"], h_ab1 + h_ab2, rtol=1e-3, atol=1e-3)
+        assert torch.allclose(bc["c"], h_ab1 + h_c2, rtol=1e-3, atol=1e-3)
+
+    stream_merge_bundles([p1, p2], p1, {"mode": "global"}, dtype="fp32")
+    with load_bundle(p1) as b_in:
+        assert b_in.meta.get("aliases") == {"b": "a"}
+        assert torch.allclose(b_in["a"], h_ab1 + h_ab2, atol=1e-5)
+        assert torch.allclose(b_in["b"], h_ab1 + h_ab2, atol=1e-5)
+        assert torch.allclose(b_in["c"], h_ab1 + h_c2, atol=1e-5)
+
+
+def test_hessian_collector_stream_packed_to_matches_finish_packed_and_merges_base(tmp_path):
+    """HessianCollector.stream_packed_to writes bit-exact triangles and merges base bundles on the fly."""
+    import types
+
+    import torch.nn as nn
+
+    from ditquant.ptq.hessian import MANIFEST_KEY, PackedTriangle, pack
+    from ditquant.ptq.hooks import HessianCollector
+    from ditquant.streaming import StreamingSafetensorsWriter
+
+    class _Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q = nn.Linear(32, 32, bias=False)
+            self.k = nn.Linear(32, 32, bias=False)
+            self.o = nn.Linear(32, 32, bias=False)
+
+        def forward(self, x):
+            return self.o(self.q(x) + self.k(x))
+
+    torch.manual_seed(3)
+    blk = _Block()
+    fake_model = types.SimpleNamespace(model=blk)
+    shapes = {"q": (32, 32), "k": (32, 32), "o": (32, 32)}
+    x_in = torch.randn(12, 32)
+
+    # Reference via finish_packed
+    c_ref = HessianCollector(shapes, max_bytes=1 << 30, device="cpu")
+    c_ref.attach(fake_model)
+    with torch.inference_mode():
+        blk(x_in)
+    ref_H = c_ref.finish_packed(dtype="fp32")
+    ref_amax = dict(c_ref.input_amax)
+
+    # Streaming directly to writer without base
+    p_stream = tmp_path / "streamed.safetensors"
+    aliases: dict[str, str] = {}
+    layers_set: set[str] = set()
+    c_str = HessianCollector(shapes, max_bytes=1 << 30, device="cpu")
+    c_str.attach(fake_model)
+    with torch.inference_mode():
+        blk(x_in)
+    with StreamingSafetensorsWriter(p_stream, expected_tensors=8, async_write=False) as w:
+        c_str.stream_packed_to(w, dtype="fp32", aliases_out=aliases, layers_out=layers_set)
+        rec = json.dumps({"layers": sorted(layers_set), "aliases": aliases, "layout": "triangle", "dtype": "fp32"})
+        w.finalize(p_stream, metadata={MANIFEST_KEY: rec})
+    assert c_str.input_amax == pytest.approx(ref_amax)
+    assert aliases == {"q": "k"}  # sorted(["k", "q"]) -> owner "k", alias "q"
+    with load_bundle(p_stream) as b:
+        for name in shapes:
+            assert torch.allclose(b[name], ref_H[name].unpack(), atol=1e-5)
+
+    # Streaming merge with an existing base bundle where q & k are NOT aliased (alias split!)
+    h_q_base = torch.eye(32) * 2.0
+    h_k_base = torch.eye(32) * 5.0
+    h_o_base = torch.eye(32) * 3.0
+    p_base = tmp_path / "base.safetensors"
+    save_bundle(
+        p_base,
+        {
+            "q": PackedTriangle(data=pack(h_q_base), k=32),
+            "k": PackedTriangle(data=pack(h_k_base), k=32),
+            "o": PackedTriangle(data=pack(h_o_base), k=32),
+        },
+        {"layers": ["k", "o", "q"]},
+        dtype="fp32",
+    )
+
+    p_merged = tmp_path / "merged.safetensors"
+    aliases_m: dict[str, str] = {}
+    layers_m: set[str] = set()
+    c_m = HessianCollector(shapes, max_bytes=1 << 30, device="cpu")
+    c_m.attach(fake_model)
+    with torch.inference_mode():
+        blk(x_in)
+    with load_bundle(p_base) as bb, StreamingSafetensorsWriter(p_merged, expected_tensors=8, async_write=False) as w:
+        c_m.stream_packed_to(
+            w, dtype="fp32", base_bundles=[bb], aliases_out=aliases_m, layers_out=layers_m
+        )
+        rec = json.dumps({"layers": sorted(layers_m), "aliases": aliases_m, "layout": "triangle", "dtype": "fp32"})
+        w.finalize(p_merged, metadata={MANIFEST_KEY: rec})
+    assert aliases_m == {}
+    with load_bundle(p_merged) as bm:
+        assert torch.allclose(bm["q"], ref_H["q"].unpack() + h_q_base, atol=1e-5)
+        assert torch.allclose(bm["k"], ref_H["k"].unpack() + h_k_base, atol=1e-5)
+        assert torch.allclose(bm["o"], ref_H["o"].unpack() + h_o_base, atol=1e-5)
+

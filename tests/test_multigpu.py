@@ -452,3 +452,70 @@ def test_cal_worker_preencoded_conds_roundtrip_and_fallback(tmp_path, monkeypatc
     )
     assert cal_worker._run_encode_worker(enc_spec_bad) == 0
     assert not out_pt_bad.exists()
+
+
+def test_compare_multigpu_encode_worker_roundtrip_and_fallback(tmp_path, monkeypatch):
+    """Multi-GPU compare CLIP pre-encoder saves weights_only-safe conds once and falls back cleanly."""
+    from ditquant.ptq import comfy_env as envmod
+    from ditquant.ptq import inputs as inputsmod
+    from tools import _compare_multigpu as cm
+
+    class _FakeEnv:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def load_clip(self, path, clip_type):
+            return ("fake-clip", path, clip_type)
+
+        def unload_clip(self, clip):
+            pass
+
+    monkeypatch.setattr(envmod, "ComfyEnv", _FakeEnv)
+    monkeypatch.setattr(
+        inputsmod,
+        "encode",
+        lambda _clip, text: [[torch.full((1, 4), float(len(text))), {"pooled_output": torch.ones(1, 2)}]],
+    )
+
+    out_pt = tmp_path / "cmp_encoded.pt"
+    spec = tmp_path / "cmp_enc_spec.json"
+    spec.write_text(
+        json.dumps({
+            "comfyui": str(tmp_path),
+            "clip_spec": {"path": "clip.safetensors", "type": "moss_image"},
+            "texts": ["hello", "world!", ""],
+            "out_path": str(out_pt),
+        }),
+        encoding="utf-8",
+    )
+    assert cm._run_encode_worker(spec) == 0
+    assert out_pt.is_file()
+    loaded = torch.load(out_pt, map_location="cpu", weights_only=True)
+    assert set(loaded) == {"hello", "world!", ""}
+    assert float(loaded["world!"][0][0].mean()) == pytest.approx(6.0)
+
+    # Non-weights_only-safe conditioning falls back cleanly (rc=0, no .pt written).
+    class _Exotic:
+        pass
+
+    monkeypatch.setattr(inputsmod, "encode", lambda _c, _t: [[torch.zeros(1, 2), {"x": _Exotic()}]])
+    out_bad = tmp_path / "cmp_bad.pt"
+    spec_bad = tmp_path / "cmp_enc_bad.json"
+    spec_bad.write_text(
+        json.dumps({
+            "comfyui": str(tmp_path),
+            "clip_spec": {"path": "clip.safetensors", "type": "moss_image"},
+            "texts": ["hello"],
+            "out_path": str(out_bad),
+        }),
+        encoding="utf-8",
+    )
+    assert cm._run_encode_worker(spec_bad) == 0
+    assert not out_bad.exists()
+

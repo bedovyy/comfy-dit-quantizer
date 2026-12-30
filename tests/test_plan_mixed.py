@@ -192,6 +192,7 @@ def test_select_probe_indices() -> None:
 def test_plan_format_scale_and_override_triton_backend_restores(monkeypatch) -> None:
     import sys
     import types
+
     from tools.plan_mixed import _override_triton_backend, _plan_format_scale
 
     assert _plan_format_scale("int8_tensorwise") == "mse"
@@ -211,7 +212,9 @@ def test_plan_format_scale_and_override_triton_backend_restores(monkeypatch) -> 
 def test_quantize_for_plan_with_hessian_runs_ldlq_and_convrot() -> None:
     """_quantize_for_plan must delegate cleanly to layer_runner._quantize with rotated H (no AttributeError)."""
     import torch
-    from ditquant.quant_type import QuantContext, get as get_qt
+
+    from ditquant.quant_type import QuantContext
+    from ditquant.quant_type import get as get_qt
     from tools.plan_mixed import _fmt_specs, _plan_format_scale, _quantize_for_plan
 
     torch.manual_seed(0)
@@ -236,7 +239,9 @@ def test_quantize_for_plan_with_hessian_runs_ldlq_and_convrot() -> None:
 
 def test_fused_linear_input_act_tags_and_interception() -> None:
     import types
+
     import torch
+
     from tools.plan_mixed import (
         _format_shape_key,
         _intercept_linear_input_act,
@@ -317,6 +322,7 @@ def test_fused_linear_input_act_tags_and_interception() -> None:
 
 def test_build_yaml_config_normalizes_and_omits_default_prompts(tmp_path, monkeypatch) -> None:
     from pathlib import Path
+
     from tools.plan_mixed import _portable_prompts_path
 
     repo = Path(__file__).resolve().parents[1]
@@ -358,10 +364,12 @@ def test_build_yaml_config_normalizes_and_omits_default_prompts(tmp_path, monkey
 
 def test_convrot_w4a4_activation_error_scoring_matches_true_w4a4_mse() -> None:
     """_score_layer_format + _convrot_w4_act_err accurately captures 4-bit activation noise and rescales bundle H."""
-    import torch
     import comfy_kitchen.backends.eager.convrot_w4a4 as ck_w4e
     import comfy_kitchen.tensor.convrot_w4a4 as ck_w4t
-    from ditquant.quant_type import QuantContext, get as get_qt
+    import torch
+
+    from ditquant.quant_type import QuantContext
+    from ditquant.quant_type import get as get_qt
     from tools.plan_mixed import _convrot_w4_act_err, _score_layer_format
 
     torch.manual_seed(7)
@@ -415,6 +423,166 @@ def test_convrot_w4a4_activation_error_scoring_matches_true_w4a4_mse() -> None:
     fmt, note = select_fastest_4bit_format(rows, nvfp4_fast_matmul=False, convrot_w4a4_int4_act=True)
     assert fmt == "convrot_w4a4"
     assert "4-bit activation error" in note and "linear_dtype: int8" in note
+
+
+def test_should_isolate_clip_env_and_default(monkeypatch) -> None:
+    from tools.plan_mixed import _should_isolate_clip
+
+    monkeypatch.delenv("DITQUANT_PLAN_ISOLATE_CLIP", raising=False)
+    assert _should_isolate_clip(True) is False
+    assert _should_isolate_clip(False) is True
+
+    monkeypatch.setenv("DITQUANT_PLAN_ISOLATE_CLIP", "1")
+    assert _should_isolate_clip(True) is True
+    assert _should_isolate_clip(False) is True
+
+    monkeypatch.setenv("DITQUANT_PLAN_ISOLATE_CLIP", "0")
+    assert _should_isolate_clip(True) is False
+    assert _should_isolate_clip(False) is False
+
+
+def test_backward_cast_guard_defers_vbar_unpin_and_clones_shared_buffer(monkeypatch) -> None:
+    import sys
+    import types
+
+    import torch
+
+    from tools.plan_mixed import _backward_cast_guard
+
+    w_vbar = torch.randn(4, 4)
+    w_spill = torch.randn(4, 4)
+    w_offload = torch.randn(4, 4)
+    w_gpu = torch.randn(4, 4)
+    b_shared = torch.randn(4)
+    unpinned: list[object] = []
+    compiler_cleaned: list[bool] = []
+
+    def orig_cast(s, *args, **kwargs):
+        return s._ret
+
+    def orig_uncast(st):
+        unpinned.append(st)
+
+    def orig_make_prefetch(*_a, **_kw):
+        return ["active-queue"]
+
+    fake_ops = types.SimpleNamespace(cast_bias_weight=orig_cast)
+    fake_mm = types.SimpleNamespace(uncast_weights=orig_uncast)
+    fake_cli_args = types.SimpleNamespace(args=types.SimpleNamespace(disable_comfy_compiler=False))
+    fake_mp = types.SimpleNamespace(
+        cleanup_malloc_graph=lambda: compiler_cleaned.append(True),
+        make_prefetch_queue=orig_make_prefetch,
+    )
+    fake_comfy = types.SimpleNamespace(cli_args=fake_cli_args, model_prefetch=fake_mp)
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.cli_args", fake_cli_args)
+    monkeypatch.setitem(sys.modules, "comfy.model_prefetch", fake_mp)
+
+    tok = object()
+    st_vbar = (None, torch.device("cpu"), tok)
+    st_spill = (None, None, None)
+    st_offload = (object(), w_offload, b_shared)
+    st_gpu = (None, w_gpu, b_shared)
+
+    s_vbar = types.SimpleNamespace(_v=object(), _ret=(w_vbar, None, st_vbar))
+    s_spill = types.SimpleNamespace(_v=object(), _ret=(w_spill, b_shared, st_spill))
+    s_offload = types.SimpleNamespace(_ret=(w_offload, b_shared, st_offload))
+    s_gpu = types.SimpleNamespace(_ret=(w_gpu, b_shared, st_gpu))
+
+    with _backward_cast_guard(fake_ops, fake_mm), torch.enable_grad():
+        # Inference malloc_graph compiler and prefetch queue are disabled during backward.
+        assert fake_cli_args.args.disable_comfy_compiler is True
+        assert fake_mp.make_prefetch_queue([], None, {}) is None
+        assert compiler_cleaned == [True]
+
+        # 1. Live VBAR pin: no clone, uncast is deferred until guard exit.
+        w1, b1, st1 = fake_ops.cast_bias_weight(s_vbar, offloadable=True)
+        assert w1 is w_vbar and b1 is None and st1 is st_vbar
+        fake_mm.uncast_weights(st1)
+        assert unpinned == []
+
+        # 2. VBAR spilled to shared cast buffer: cloned so scratch overwrite is safe.
+        w2, b2, st2 = fake_ops.cast_bias_weight(s_spill, offloadable=True)
+        assert w2 is not w_spill and torch.equal(w2, w_spill)
+        assert b2 is not b_shared and torch.equal(b2, b_shared)
+        fake_mm.uncast_weights(st2)
+        assert unpinned == [st_spill]
+
+        # 3. Non-dynamic low-VRAM offload into shared cast buffer: cloned.
+        w3, b3, _ = fake_ops.cast_bias_weight(s_offload, offloadable=True)
+        assert w3 is not w_offload and torch.equal(w3, w_offload)
+        assert b3 is not b_shared and torch.equal(b3, b_shared)
+
+        # 4. Already resident on target device: zero clone, zero defer.
+        w4, b4, _ = fake_ops.cast_bias_weight(s_gpu, offloadable=True)
+        assert w4 is w_gpu and b4 is b_shared
+
+    # Deferred VBAR unpin ran on exit and originals are restored.
+    assert st_vbar in unpinned
+    assert fake_ops.cast_bias_weight is orig_cast
+    assert fake_mm.uncast_weights is orig_uncast
+    assert fake_cli_args.args.disable_comfy_compiler is False
+    assert fake_mp.make_prefetch_queue is orig_make_prefetch
+
+
+def test_discard_non_dynamic_patcher_skips_cpu_offload() -> None:
+    import types
+
+    from tools.plan_mixed import _discard_non_dynamic_patcher
+
+    calls: list[tuple[str, object]] = []
+
+    class _FakeLoaded:
+        def __init__(self, m, name):
+            self.model = m
+            self.name = name
+
+        def model_unload(self, unpatch_weights=True):
+            calls.append((self.name, unpatch_weights))
+
+    p_main = types.SimpleNamespace(
+        clone_base_uuid="u1",
+        is_dynamic=lambda: False,
+        get_nested_additional_models=lambda: [],
+        cleanup=lambda: calls.append(("cleanup", True)),
+    )
+    p_other = types.SimpleNamespace(clone_base_uuid="u2", is_dynamic=lambda: False)
+    p_dyn = types.SimpleNamespace(clone_base_uuid="u3", is_dynamic=lambda: True)
+
+    mm = types.SimpleNamespace(
+        current_loaded_models=[
+            _FakeLoaded(p_main, "main"),
+            _FakeLoaded(p_other, "other"),
+            _FakeLoaded(p_dyn, "dyn"),
+        ]
+    )
+
+    # Dynamic patcher is untouched (handled by standard env.unload()).
+    _discard_non_dynamic_patcher(mm, p_dyn)
+    assert len(mm.current_loaded_models) == 3
+
+    # Non-dynamic patcher unloads with unpatch_weights=False (no GPU->CPU copy) and leaves peers intact.
+    _discard_non_dynamic_patcher(mm, p_main)
+    assert calls == [("main", False), ("cleanup", True)]
+    assert [lm.name for lm in mm.current_loaded_models] == ["other", "dyn"]
+
+
+def test_to_plain_cpu_and_release_host_memory(tmp_path) -> None:
+    import torch
+
+    from tools.plan_mixed import _release_host_memory, _to_plain_cpu
+
+    with torch.inference_mode():
+        t = torch.randn(2, 3)
+        payload = {"conds": [[t, {"pooled": t + 1.0}]], "neg": [[t * 0.0, {}]]}
+    plain = _to_plain_cpu(payload)
+    assert not plain["conds"][0][0].is_inference()
+    pt = tmp_path / "conds.pt"
+    torch.save(plain, pt)
+    reloaded = torch.load(pt, map_location="cpu", weights_only=True)
+    assert torch.equal(reloaded["conds"][0][0], plain["conds"][0][0])
+    _release_host_memory()
+
 
 
 

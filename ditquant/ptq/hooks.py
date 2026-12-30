@@ -1862,6 +1862,125 @@ class HessianCollector:
         self.dXXT = None
         return out
 
+    def stream_packed_to(
+        self,
+        writer,
+        *,
+        dtype: str = "fp32",
+        base_bundles: list | None = None,
+        aliases_out: dict[str, str] | None = None,
+        layers_out: set[str] | None = None,
+        allow_unseen: bool = False,
+    ) -> set[str]:
+        """Stream 1-D packed lower triangles directly from GPU into *writer*, one layer at a time.
+
+        Optionally folds each layer with on-disk `base_bundles` in FP32 on the fly
+        before writing in `dtype` (`fp32`, `corr16`, or `fp16`), keeping Host RAM
+        bounded to a single layer (~160 MiB even for K=9216) instead of holding
+        1x–2x full bundles in RAM. Returns the set of layers written in this pass.
+        """
+        from .hessian import pack, write_tril_fp32
+
+        if self._tracker is not None:
+            self._tracker.flush_all(
+                self.H, self.tokens, self._accum_h, on_materialize=self._on_materialize_amax
+            )
+        if self._delta_tracker is not None and self.dXXT is not None:
+            self._delta_tracker.flush_all(
+                self.H,
+                self.dXXT,
+                self.tokens,
+                self._accum_h,
+                self._accum_dxxt,
+                on_materialize=self._on_materialize_amax,
+            )
+        self.detach(clear_ephemeral=True)
+        self._validate_captured(allow_unseen=allow_unseen)
+
+        alias_map = (
+            self._tracker.alias_of
+            if self._tracker is not None
+            else (self._delta_tracker.alias_of if self._delta_tracker is not None else {})
+        )
+        members_by_owner: dict[str, list[str]] = {owner: [owner] for owner in self.H}
+        for alias, owner in alias_map.items():
+            if owner is not None and owner in members_by_owner:
+                members_by_owner[owner].append(alias)
+
+        use_gpu_corr16 = dtype == "corr16" and triton_available("cuda")
+        pass_layers: set[str] = set()
+        merge_list = list(base_bundles) if base_bundles else []
+
+        for owner in sorted(self.H, key=lambda n: self.k[n]):
+            buf = self.H.pop(owner)
+            k = self.k[owner]
+            if self._is_packed[owner]:
+                v = tiles_to_tril_1d(buf, k, SYRK_TILE)
+                del buf
+            else:
+                v = pack(buf.cpu())
+                del buf
+
+            members = sorted(members_by_owner[owner])
+            if not merge_list:
+                canon_out = members[0]
+                write_tril_fp32(
+                    writer,
+                    canon_out,
+                    v.float(),
+                    dtype=dtype,
+                    k=k,
+                    use_gpu_corr16=use_gpu_corr16,
+                )
+                del v
+                pass_layers.update(members)
+                if layers_out is not None:
+                    layers_out.update(members)
+                if aliases_out is not None:
+                    for other in members[1:]:
+                        aliases_out[other] = canon_out
+            else:
+                v_cpu = v.float().cpu()
+                del v
+                by_sig: dict[tuple[str | None, ...], list[str]] = {}
+                for m in members:
+                    sig = tuple(b.canonical(m) if m in b else None for b in merge_list)
+                    by_sig.setdefault(sig, []).append(m)
+                sig_items = sorted(by_sig.items(), key=lambda kv: kv[1][0])
+                for idx_sig, (sig, grp) in enumerate(sig_items):
+                    acc = v_cpu if idx_sig == len(sig_items) - 1 else v_cpu.clone()
+                    for b, b_canon in zip(merge_list, sig):
+                        if b_canon is not None:
+                            vb = b.get_tril_fp32(b_canon)
+                            acc.add_(vb)
+                            del vb
+                    sub_owner = grp[0]
+                    write_tril_fp32(
+                        writer,
+                        sub_owner,
+                        acc,
+                        dtype=dtype,
+                        k=k,
+                        use_gpu_corr16=use_gpu_corr16,
+                    )
+                    del acc
+                    pass_layers.update(grp)
+                    if layers_out is not None:
+                        layers_out.update(grp)
+                    if aliases_out is not None:
+                        for other in grp[1:]:
+                            aliases_out[other] = sub_owner
+                del v_cpu
+
+        self._finalize_input_amax(pass_layers)
+        if self._tracker is not None:
+            self._tracker.clear_all()
+        elif self._delta_tracker is not None:
+            self._delta_tracker.clear_all()
+        self.H = {}
+        self.dXXT = None
+        return pass_layers
+
 
 class InputAmaxCollector:
     """Lightweight activation amax tracker (0 Hessian VRAM) for static `input_scale`.

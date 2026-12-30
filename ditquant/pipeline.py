@@ -822,6 +822,10 @@ def run(
     piggyback_awq.clear()
 
     ran_cal = bool(needs_hessian(cfg) or awq_stats or input_amax_map)
+    if ran_cal:
+        from .ptq.comfy_env import release_host_memory
+
+        release_host_memory()
     cal_peak = tracker.vram() if ran_cal else None
     tracker.reset()
     t_quant_start = time.monotonic()

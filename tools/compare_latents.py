@@ -49,7 +49,7 @@ configure_cuda_allocator()
 import torch  # noqa: E402
 
 from ditquant.ptq import inputs, progress  # noqa: E402
-from ditquant.ptq.comfy_env import ComfyEnv  # noqa: E402
+from ditquant.ptq.comfy_env import ComfyEnv, release_host_memory  # noqa: E402
 from ditquant.ptq.progress import Bar, Bars  # noqa: E402
 from tools import compare_cache as cc  # noqa: E402
 from tools import custom_loaders as cl  # noqa: E402
@@ -1044,16 +1044,17 @@ def main(argv=None) -> int:
             # sampling. Caching by text avoids re-encoding identical negative
             # prompts (usually "") for every sample.
             encoded_cache: dict[str, object] = {}
-
-            def _encode_cached(text: str):
-                if text not in encoded_cache:
-                    encoded_cache[text] = inputs.encode(clip, text)
-                return encoded_cache[text]
-
             for s in samples:
                 if s["name"] in needed:
-                    positive[s["name"]] = _encode_cached(s["prompt"])
-                    negative[s["name"]] = _encode_cached(s["negative"])
+                    pt = s["prompt"]
+                    if pt not in encoded_cache:
+                        encoded_cache[pt] = inputs.encode(clip, pt)
+                    positive[s["name"]] = encoded_cache[pt]
+                    nt = s["negative"]
+                    if nt not in encoded_cache:
+                        encoded_cache[nt] = inputs.encode(clip, nt)
+                    negative[s["name"]] = encoded_cache[nt]
+            encoded_cache.clear()
             env.unload_clip(clip)
             clip = None
             log(f"[clip] ready ({len(needed)} prompt(s) encoded in {time.perf_counter() - t_clip:.1f}s)")
@@ -1066,6 +1067,36 @@ def main(argv=None) -> int:
             tmp_lat = dest_lat.with_name(f".{dest_lat.name}.tmp.{os.getpid()}")
             torch.save(captured, tmp_lat)
             os.replace(tmp_lat, dest_lat)
+
+        ref = names[0]
+        metric_dev = torch.device("cuda") if torch.cuda.is_available() else None
+        prune_steps = (not args.latents) and (not need_all_steps)
+        keep_final_after_score = bool(args.pixels != "none" or args.images)
+        rows_by_pair: dict[tuple[str, str], list[dict]] = {}
+        identical = 0
+
+        def _score_pair_and_prune(cand_name: str, sname: str, *, allow_prune_cand: bool) -> None:
+            nonlocal identical
+            if cand_name == ref or (cand_name, sname) in rows_by_pair:
+                return
+            a = captured.get((ref, sname))
+            b = captured.get((cand_name, sname))
+            if not a or not b:
+                return
+            pair_rows: list[dict] = []
+            for step in sorted(set(a) & set(b)):
+                m = metrics(a[step], b[step], device=metric_dev)
+                if m["mse"] == 0.0:
+                    identical += 1  # the pre-denoise latent is the same noise
+                    continue
+                pair_rows.append({"model": cand_name, "sample": sname, "step": step, **m})
+            rows_by_pair[(cand_name, sname)] = pair_rows
+            if allow_prune_cand:
+                if keep_final_after_score:
+                    last_st = max(b)
+                    captured[(cand_name, sname)] = {last_st: b[last_st]}
+                else:
+                    captured[(cand_name, sname)] = {}
 
         sampling_sec: dict[str, float] = {}
         timing: dict[str, dict] = {}
@@ -1168,6 +1199,8 @@ def main(argv=None) -> int:
                                 f"error: worker output latent missing for {name}/{s['name']}"
                             )
                         captured[(name, s["name"])] = loaded
+                        if m_idx >= 1 and prune_steps:
+                            _score_pair_and_prune(name, s["name"], allow_prune_cand=True)
                         t_entry = m_new_t.get(skey)
                         if isinstance(t_entry, dict) and t_entry.get("sec"):
                             new_records.append((
@@ -1268,6 +1301,8 @@ def main(argv=None) -> int:
                                     }
                                 },
                             )
+                        if m_idx >= 1 and prune_steps:
+                            _score_pair_and_prune(name, s["name"], allow_prune_cand=True)
                         bars.end()
                         bars.outer()
                         done += 1
@@ -1329,6 +1364,11 @@ def main(argv=None) -> int:
                             )
                         except Exception:
                             pass
+                    if m_idx >= 1 and prune_steps:
+                        for s in cached_samples:
+                            _score_pair_and_prune(name, s["name"], allow_prune_cand=True)
+                    if hasattr(env, "discard_model"):
+                        env.discard_model(model)
                     del model
                     env.unload()
                     # Incremental cache save after each model protects long sweeps.
@@ -1336,20 +1376,19 @@ def main(argv=None) -> int:
         finally:
             bars.close()
 
-        ref = names[0]
-        metric_dev = torch.device("cuda") if torch.cuda.is_available() else None
-        rows = []
-        identical = 0
+        # Prompt conditioning tensors are no longer needed once sampling ends.
+        positive.clear()
+        negative.clear()
+
         for name in names[1:]:
             for s in samples:
-                a = captured[(ref, s["name"])]
-                b = captured[(name, s["name"])]
-                for step in sorted(set(a) & set(b)):
-                    m = metrics(a[step], b[step], device=metric_dev)
-                    if m["mse"] == 0.0:
-                        identical += 1  # the pre-denoise latent is the same noise
-                        continue
-                    rows.append({"model": name, "sample": s["name"], "step": step, **m})
+                _score_pair_and_prune(name, s["name"], allow_prune_cand=prune_steps)
+        rows = [
+            r
+            for name in names[1:]
+            for s in samples
+            for r in rows_by_pair.get((name, s["name"]), ())
+        ]
 
         # The per-step rows average to a number that looks near-lossless because
         # most of the trajectory is easy: early steps are all 60+ dB. The step
@@ -1436,6 +1475,24 @@ def main(argv=None) -> int:
                         export_image_triples.append((name, sname, step))
                         needed_image_triples.add((name, sname, step))
 
+        # Prune every latent tensor that will not be decoded (intermediate steps
+        # already scored above, plus steps whose decoded image is already cached)
+        # before loading the VAE and perceptual metric backbones.
+        decode_needed_triples = {
+            triple for triple in needed_image_triples if not _has_cached_img(*triple)
+        }
+        for (m_name, s_name), step_map in list(captured.items()):
+            keep_map = {
+                st: lat
+                for st, lat in step_map.items()
+                if (m_name, s_name, st) in decode_needed_triples
+            }
+            if keep_map:
+                captured[(m_name, s_name)] = keep_map
+            else:
+                captured.pop((m_name, s_name), None)
+        release_host_memory()
+
         vae_box: list[object | None] = [None]
         # Decode where the weights are. `env.device()` answers for ComfyUI's
         # model management, which can report cpu while everything it loaded sits
@@ -1505,6 +1562,16 @@ def main(argv=None) -> int:
                             saved_out_names[key] = fn
                         return pix_cached
 
+            if latent is None and work_cache_dir is not None:
+                reloaded = cc.load_cached_latents(
+                    work_cache_dir,
+                    model_ids[model_name],
+                    sample_keys[sample_name],
+                    need_all_steps=False,
+                )
+                if reloaded is not None:
+                    latent = reloaded.get(step)
+            assert latent is not None, f"missing latent for {model_name}/{sample_name} step {step}"
             pix = decode_pixels(ensure_vae(), latent, pixel_device)
             cpath, crel = _target_cache_img(model_name, sample_name, step)
             if cache_dir is not None and cpath is not None and crel is not None and key not in saved_cache_rels:
@@ -1527,21 +1594,37 @@ def main(argv=None) -> int:
                 try:
                     for s, ordered in sample_plans:
                         sname = s["name"]
-                        ref_steps = captured[(ref, sname)]
-                        last_step = max(ref_steps) if ref_steps else -1
+                        ref_steps = captured.get((ref, sname), {})
+                        last_step = max(
+                            (st for st, _ in ordered),
+                            default=(max(ref_steps) if ref_steps else -1),
+                        )
                         for step, model_names in ordered:
                             save_this_step = images_out is not None and (
                                 images_steps == "all" or step == last_step
                             )
-                            a = _obtain_pixels(ref, sname, step, ref_steps[step], save_this_step)
+                            a = _obtain_pixels(ref, sname, step, ref_steps.get(step), save_this_step)
+                            if (not args.images) or (ref, sname, step) in saved_cache_rels or (ref, sname, step) in saved_out_names:
+                                ref_steps.pop(step, None)
                             ref_feats = (
                                 fns.encode_ref(a) if isinstance(fns, PixelMetricEngine) else None
                             )
                             for name in model_names:
                                 pbar.set_desc(f"{name}/{sname} s{step}")
+                                cand_steps = captured.get((name, sname))
                                 b = _obtain_pixels(
-                                    name, sname, step, captured[(name, sname)][step], save_this_step
+                                    name,
+                                    sname,
+                                    step,
+                                    cand_steps.get(step) if cand_steps else None,
+                                    save_this_step,
                                 )
+                                if cand_steps is not None and (
+                                    (not args.images)
+                                    or (name, sname, step) in saved_cache_rels
+                                    or (name, sname, step) in saved_out_names
+                                ):
+                                    cand_steps.pop(step, None)
                                 if torch.equal(a, b):
                                     del b
                                     pbar.step()
@@ -1629,9 +1712,17 @@ def main(argv=None) -> int:
             if img_writer is not None:
                 img_writer.close()
         if vae_box[0] is not None:
+            vae_obj = vae_box[0]
             vae_box[0] = None
             if _env_box[0] is not None:
+                if hasattr(_env_box[0], "discard_model"):
+                    _env_box[0].discard_model(getattr(vae_obj, "patcher", None))
+                del vae_obj
                 _env_box[0].unload()
+            else:
+                del vae_obj
+        captured.clear()
+        release_host_memory()
 
         active_attention: str | None = None
         if _env_box[0] is not None:

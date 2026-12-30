@@ -210,6 +210,42 @@ def unpack(v: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def write_tril_fp32(
+    writer: StreamingSafetensorsWriter,
+    layer_name: str,
+    v: torch.Tensor,
+    *,
+    dtype: str = "fp32",
+    k: int | None = None,
+    use_gpu_corr16: bool | None = None,
+) -> None:
+    """Write a single 1-D FP32 packed lower triangle to *writer* in `fp32`, `corr16`, or `fp16`."""
+    if dtype == "corr16":
+        if use_gpu_corr16 is None:
+            use_gpu_corr16 = triton_available("cuda")
+        if use_gpu_corr16 and v.numel() >= 32768:
+            try:
+                v_dev = v if v.is_cuda else v.to("cuda")
+                c_gpu, d_gpu = pack_corr16_tril_1d_gpu(v_dev, k)
+                c_i16, diag_f32 = c_gpu.cpu(), d_gpu.cpu()
+                del c_gpu, d_gpu
+            except RuntimeError:
+                c_i16, diag_f32 = pack_corr16_tril_1d(v.cpu(), k)
+        else:
+            c_i16, diag_f32 = pack_corr16_tril_1d(v.cpu(), k)
+        writer.write_tensor(f"{layer_name}.H_diag", diag_f32)
+        writer.write_tensor(f"{layer_name}.H", c_i16)
+    elif dtype == "fp16":
+        vf = v.cpu() if v.is_cuda else v
+        scale = vf.abs().max()
+        if float(scale) > 0:
+            vf = vf / scale
+        writer.write_tensor(f"{layer_name}.H_scale", scale.float().reshape(1))
+        writer.write_tensor(f"{layer_name}.H", vf.to(torch.float16))
+    else:
+        writer.write_tensor(f"{layer_name}.H", v.cpu() if v.is_cuda else v)
+
+
 def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                 dtype: str = "fp32") -> None:
     """Write the triangles and the manifest as one file, atomically.
@@ -259,30 +295,9 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
 
     use_gpu_corr16 = corr16 and triton_available("cuda")
 
-    def _write_tril_fp32(
-        writer: StreamingSafetensorsWriter, layer_name: str, v: torch.Tensor, k: int | None = None
-    ) -> None:
-        if corr16:
-            if use_gpu_corr16 and v.numel() >= 32768:
-                try:
-                    c_gpu, d_gpu = pack_corr16_tril_1d_gpu(v.to("cuda"), k)
-                    c_i16, diag_f32 = c_gpu.cpu(), d_gpu.cpu()
-                except RuntimeError:
-                    c_i16, diag_f32 = pack_corr16_tril_1d(v, k)
-            else:
-                c_i16, diag_f32 = pack_corr16_tril_1d(v, k)
-            writer.write_tensor(f"{layer_name}.H_diag", diag_f32)
-            writer.write_tensor(f"{layer_name}.H", c_i16)
-        elif half:
-            scale = v.abs().max()
-            if float(scale) > 0:
-                v = v / scale
-            writer.write_tensor(f"{layer_name}.H_scale", scale.float().reshape(1))
-            writer.write_tensor(f"{layer_name}.H", v.to(torch.float16))
-        else:
-            writer.write_tensor(f"{layer_name}.H", v)
-
-    with StreamingSafetensorsWriter(out, expected_tensors=expected, async_write=True) as writer:
+    with StreamingSafetensorsWriter(
+        out, expected_tensors=expected, extra_header_bytes=len(record) + 4096, async_write=True
+    ) as writer:
         for layer in ordered:
             m = H.pop(layer)
             if layer in aliases:
@@ -296,9 +311,16 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                     writer.write_tensor(f"{layer}.H_scale", m.scale.float().reshape(1))
                     writer.write_tensor(f"{layer}.H", m.data)
                 else:
-                    _write_tril_fp32(writer, layer, m.to_fp32_tril(), m.k or None)
+                    write_tril_fp32(
+                        writer,
+                        layer,
+                        m.to_fp32_tril(),
+                        dtype=dtype,
+                        k=m.k or None,
+                        use_gpu_corr16=use_gpu_corr16,
+                    )
             elif m.ndim == 1:
-                _write_tril_fp32(writer, layer, m.float())
+                write_tril_fp32(writer, layer, m.float(), dtype=dtype, use_gpu_corr16=use_gpu_corr16)
             elif half:
                 scale = m.abs().max()
                 v = pack(m)
@@ -307,11 +329,171 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                 writer.write_tensor(f"{layer}.H_scale", scale.float().reshape(1))
                 writer.write_tensor(f"{layer}.H", v.to(torch.float16))
             elif corr16:
-                _write_tril_fp32(writer, layer, pack(m).float(), int(m.shape[0]))
+                write_tril_fp32(
+                    writer,
+                    layer,
+                    pack(m).float(),
+                    dtype="corr16",
+                    k=int(m.shape[0]),
+                    use_gpu_corr16=use_gpu_corr16,
+                )
             else:
                 writer.write_tensor(f"{layer}.H", pack(m))
             del m
         writer.finalize(out, metadata={MANIFEST_KEY: record})
+
+
+def fold_bundle_into(
+    target: dict[str, PackedTriangle],
+    bundle_path: str | Path,
+    *,
+    alias_history: dict[str, list[str | None]] | None = None,
+    step_idx: int = 0,
+) -> dict[str, PackedTriangle]:
+    """Fold one on-disk bundle into *target* in-place, reading one canonical layer at a time.
+
+    Avoids loading a second full bundle into Host RAM (`2x -> 1x` RAM during
+    multi-bundle accumulation) while preserving shared-input alias storage when
+    layers share identical canonical histories across all folded bundles.
+    """
+    with load_bundle(bundle_path) as bundle:
+        keys = sorted(bundle.keys())
+        # Group this bundle's layers by (prior_ptr_or_None, canon_in_this_bundle).
+        groups: dict[tuple[int | None, str], list[str]] = {}
+        orig_ptrs: dict[str, int] = {}
+        refcounts: dict[int, int] = {}
+        for l_name, cur in target.items():
+            ptr = cur.data.data_ptr()
+            orig_ptrs[l_name] = ptr
+            refcounts[ptr] = refcounts.get(ptr, 0) + 1
+
+        by_canon: dict[str, list[str]] = {}
+        for layer in keys:
+            canon = bundle.canonical(layer)
+            by_canon.setdefault(canon, []).append(layer)
+            if alias_history is not None:
+                hist = alias_history.setdefault(layer, [None] * step_idx)
+                while len(hist) < step_idx:
+                    hist.append(None)
+                hist.append(canon)
+            groups.setdefault((orig_ptrs.get(layer), canon), []).append(layer)
+
+        ptr_groups: dict[int, int] = {}
+        ptr_hits: dict[int, int] = {}
+        for (ptr, _canon), grp in groups.items():
+            if ptr is not None:
+                ptr_groups[ptr] = ptr_groups.get(ptr, 0) + 1
+                ptr_hits[ptr] = ptr_hits.get(ptr, 0) + len(grp)
+
+        for canon, members in by_canon.items():
+            v = bundle.get_tril_fp32(canon)
+            sub_groups: dict[int | None, list[str]] = {}
+            for layer in members:
+                sub_groups.setdefault(orig_ptrs.get(layer), []).append(layer)
+            for ptr, grp in sub_groups.items():
+                first = grp[0]
+                if ptr is not None and first in target:
+                    cur = target[first]
+                    can_inplace = (
+                        cur.data.dtype == torch.float32
+                        and cur.scale is None
+                        and cur.diag is None
+                        and ptr_groups.get(ptr, 0) == 1
+                        and ptr_hits.get(ptr, 0) == refcounts.get(ptr, 0)
+                    )
+                    if can_inplace:
+                        data = cur.data.add_(v)
+                    else:
+                        data = cur.to_fp32_tril()
+                        if data.data_ptr() == ptr:
+                            data = data.clone()
+                        data.add_(v)
+                    pt = PackedTriangle(data=data, scale=None, k=cur.k or _tril_size_from_len(data.numel()))
+                else:
+                    data = v.clone() if len(sub_groups) > 1 else v
+                    pt = PackedTriangle(data=data, scale=None, k=_tril_size_from_len(data.numel()))
+                for layer in grp:
+                    target[layer] = pt
+            del v
+    return target
+
+
+def stream_merge_bundles(
+    paths: list[str | Path],
+    out_path: str | Path,
+    meta: dict,
+    *,
+    dtype: str = "fp32",
+) -> None:
+    """Sum multiple on-disk bundles directly to *out_path* one canonical layer at a time.
+
+    Peak Host RAM is bounded by a single layer's FP32 lower triangle (~160 MiB
+    even for K=9216) instead of `N * bundle_size`. Closes every input bundle
+    before atomic rename so in-place cumulative extension (`out_path in paths`)
+    works cleanly on both Linux and Windows.
+    """
+    if dtype not in ("fp32", "corr16", "fp16"):
+        raise ValueError(f"unsupported bundle dtype {dtype!r}; expected fp32 or corr16")
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    bundles = [load_bundle(p) for p in paths]
+    try:
+        all_layers = sorted({layer for b in bundles for layer in b.keys()})
+        by_sig: dict[tuple[str | None, ...], list[str]] = {}
+        for layer in all_layers:
+            sig = tuple(b.canonical(layer) if layer in b else None for b in bundles)
+            by_sig.setdefault(sig, []).append(layer)
+
+        aliases: dict[str, str] = {}
+        owner_sigs: list[tuple[str, tuple[str | None, ...]]] = []
+        for sig, grp in sorted(by_sig.items(), key=lambda kv: kv[1][0]):
+            owner = grp[0]
+            owner_sigs.append((owner, sig))
+            for other in grp[1:]:
+                aliases[other] = owner
+
+        meta_out = {k: v for k, v in meta.items() if k not in ("aliases", "layers")}
+        meta_out["layers"] = all_layers
+        if aliases:
+            meta_out["aliases"] = aliases
+        record = json.dumps({**meta_out, "layout": "triangle", "dtype": dtype}, separators=(",", ":"))
+        expected = max(16, len(owner_sigs) * (2 if dtype in ("fp16", "corr16") else 1))
+        use_gpu_corr16 = dtype == "corr16" and triton_available("cuda")
+
+        with StreamingSafetensorsWriter(
+            out, expected_tensors=expected, extra_header_bytes=len(record) + 4096, async_write=True
+        ) as writer:
+            for owner, sig in owner_sigs:
+                acc: torch.Tensor | None = None
+                for b, canon in zip(bundles, sig):
+                    if canon is None:
+                        continue
+                    v = b.get_tril_fp32(canon)
+                    if acc is None:
+                        acc = v
+                    else:
+                        acc.add_(v)
+                        del v
+                assert acc is not None
+                k = _tril_size_from_len(acc.numel())
+                write_tril_fp32(
+                    writer,
+                    owner,
+                    acc,
+                    dtype=dtype,
+                    k=k,
+                    use_gpu_corr16=use_gpu_corr16,
+                )
+                del acc
+            # Close all input readers before atomic os.replace() (required on Windows
+            # when extending a cumulative bundle in place).
+            for b in bundles:
+                b.close()
+            bundles.clear()
+            writer.finalize(out, metadata={MANIFEST_KEY: record})
+    finally:
+        for b in bundles:
+            b.close()
 
 
 def read_manifest(path: str | Path) -> dict:

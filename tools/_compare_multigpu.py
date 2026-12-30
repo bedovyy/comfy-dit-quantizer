@@ -136,6 +136,51 @@ def run_compare_multigpu(
 
     try:
         with sigterm_as_interrupt():
+            preencoded_path: Path | None = None
+            if len(shards) >= 2 and clip_spec.get("path"):
+                unique_texts: list[str] = []
+                seen_texts: set[str] = set()
+                all_needed_sidxs = sorted({si for sh in shards for _, sidxs in sh["tasks"] for si in sidxs})
+                for si in all_needed_sidxs:
+                    for key_t in ("prompt", "negative"):
+                        txt = str(samples[si].get(key_t) or "")
+                        if txt not in seen_texts:
+                            seen_texts.add(txt)
+                            unique_texts.append(txt)
+                if unique_texts:
+                    enc_spec_path = tmp_dir / "encode_spec.json"
+                    enc_out_path = tmp_dir / "encoded_prompts.pt"
+                    enc_spec = {
+                        "comfyui": comfyui,
+                        "clip_spec": clip_spec,
+                        "texts": unique_texts,
+                        "out_path": str(enc_out_path),
+                    }
+                    enc_spec_path.write_text(json.dumps(enc_spec), encoding="utf-8")
+                    enc_gid = shards[0]["gpu_id"]
+                    enc_proc = subprocess.Popen(
+                        [sys.executable, worker_script, "--encode", str(enc_spec_path)],
+                        **spawn_worker_popen_kwargs(_REPO_ROOT, worker_gpu_env(enc_gid)),
+                    )
+                    procs.append(enc_proc)
+                    enc_tail: deque[str] = deque(maxlen=40)
+                    assert enc_proc.stdout is not None
+                    for raw in enc_proc.stdout:
+                        enc_tail.append(raw.rstrip("\r\n"))
+                    enc_rc = enc_proc.wait()
+                    procs.remove(enc_proc)
+                    if enc_rc != 0:
+                        tail = "\n".join(enc_tail)
+                        raise SystemExit(
+                            f"error: compare CLIP encoder on GPU {enc_gid} exited with code {enc_rc}:\n{tail}"
+                        )
+                    if enc_out_path.is_file():
+                        preencoded_path = enc_out_path
+                        log(
+                            f"[multi-gpu] pre-encoded {len(unique_texts)} unique prompt(s) once on GPU {enc_gid} "
+                            f"(shared across {len(shards)} workers)"
+                        )
+
             for w_idx, sh in enumerate(shards):
                 spec_path = tmp_dir / f"worker_{w_idx}_spec.json"
                 out_path = tmp_dir / f"worker_{w_idx}_out.json"
@@ -160,6 +205,7 @@ def run_compare_multigpu(
                         for i in sorted({si for _, sidxs in sh["tasks"] for si in sidxs})
                     ],
                     "clip_spec": clip_spec,
+                    "preencoded_conds": (str(preencoded_path) if preencoded_path is not None else None),
                     "vae_spec": vae_spec,
                     "vae_id": vae_id,
                     "cache_dir": str(work_cache_dir),
@@ -320,22 +366,32 @@ def _run_worker(spec_path: Path) -> int:
         active_attn = getattr(env, "attention_backend", None)
         positive: dict[int, object] = {}
         negative: dict[int, object] = {}
+        pre_path = spec.get("preencoded_conds")
         if needed_sample_idxs and clip_spec.get("path"):
-            clip_type = clip_spec.get("type", "stable_diffusion")
-            clip = env.load_clip(clip_spec["path"], clip_type)
-            enc_cache: dict[str, object] = {}
-
-            def _enc(text: str):
-                if text not in enc_cache:
-                    enc_cache[text] = inputs.encode(clip, text)
-                return enc_cache[text]
-
-            for s_idx in needed_sample_idxs:
-                s = samples_by_idx[s_idx][0]
-                positive[s_idx] = _enc(s["prompt"])
-                negative[s_idx] = _enc(s["negative"])
-            env.unload_clip(clip)
-            clip = None
+            if pre_path and Path(pre_path).is_file():
+                cond_map = torch.load(pre_path, map_location="cpu", weights_only=True)
+                for s_idx in needed_sample_idxs:
+                    s = samples_by_idx[s_idx][0]
+                    positive[s_idx] = cond_map[str(s.get("prompt") or "")]
+                    negative[s_idx] = cond_map[str(s.get("negative") or "")]
+                del cond_map
+            else:
+                clip_type = clip_spec.get("type", "stable_diffusion")
+                clip = env.load_clip(clip_spec["path"], clip_type)
+                enc_cache: dict[str, object] = {}
+                for s_idx in needed_sample_idxs:
+                    s = samples_by_idx[s_idx][0]
+                    pt = str(s.get("prompt") or "")
+                    if pt not in enc_cache:
+                        enc_cache[pt] = inputs.encode(clip, pt)
+                    positive[s_idx] = enc_cache[pt]
+                    nt = str(s.get("negative") or "")
+                    if nt not in enc_cache:
+                        enc_cache[nt] = inputs.encode(clip, nt)
+                    negative[s_idx] = enc_cache[nt]
+                enc_cache.clear()
+                env.unload_clip(clip)
+                clip = None
 
         use_sync = torch.cuda.is_available()
         noop_log = lambda *_a, **_kw: None  # noqa: E731
@@ -374,6 +430,7 @@ def _run_worker(spec_path: Path) -> int:
                     wanted = steps if decode_all_steps else steps[-1:]
                     for st in wanted:
                         to_decode.append((mname, mid, s["name"], skey, int(st), lat_dict[st].detach().cpu()))
+                del lat_dict
                 print(
                     _WORKER_PREFIX
                     + json.dumps({
@@ -383,8 +440,14 @@ def _run_worker(spec_path: Path) -> int:
                     }),
                     flush=True,
                 )
+            if hasattr(env, "discard_model"):
+                env.discard_model(model)
             del model
             env.unload()
+
+        # Prompt conditioning tensors are no longer needed during VAE decoding.
+        positive.clear()
+        negative.clear()
 
         if to_decode and vae_spec.get("path"):
             pixel_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
@@ -399,20 +462,26 @@ def _run_worker(spec_path: Path) -> int:
                 rel = cc.image_rel_path(mid, vae_id, skey, st)
                 cpath = cache_dir / rel
                 pending_dec.append((mname, mid, sname, skey, st, lat, cpath, rel))
+            to_decode.clear()
             if pending_dec:
                 vae = env.load_vae(vae_spec["path"])
                 if pixel_device.type == "cuda" and hasattr(vae, "output_device"):
                     vae.output_device = pixel_device
                 writer = AsyncPngWriter()
                 try:
-                    for mname, _mid, sname, _skey, st, lat, cpath, rel in pending_dec:
+                    while pending_dec:
+                        mname, _mid, sname, _skey, st, lat, cpath, rel = pending_dec.pop(0)
                         pix = decode_pixels(vae, lat, pixel_device)
+                        del lat
                         cpath.parent.mkdir(parents=True, exist_ok=True)
                         _save_pixels_png(pix, cpath, writer=writer)
+                        del pix
                         cache_refs.add(rel)
                         decoded_pngs.append([mname, sname, st])
                 finally:
                     writer.close()
+                if hasattr(env, "discard_model"):
+                    env.discard_model(getattr(vae, "patcher", None))
                 del vae
                 env.unload()
 
@@ -431,7 +500,66 @@ def _run_worker(spec_path: Path) -> int:
     return 0
 
 
+def _to_plain_cpu(obj: Any) -> Any:
+    """Recursively convert nested conditioning objects to plain non-inference CPU tensors."""
+    import torch
+
+    if torch.is_tensor(obj):
+        return obj.detach().cpu().clone().contiguous()
+    if isinstance(obj, list):
+        return [_to_plain_cpu(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_plain_cpu(x) for x in obj)
+    if isinstance(obj, dict):
+        return {k: _to_plain_cpu(v) for k, v in obj.items()}
+    return obj
+
+
+def _run_encode_worker(spec_path: Path) -> int:
+    """Encode all unique compare prompts once on one GPU and save as weights_only-safe .pt."""
+    from ditquant.gpu_env import configure_cuda_allocator
+
+    configure_cuda_allocator()
+
+    import torch
+
+    from ditquant.ptq import inputs
+    from ditquant.ptq.comfy_env import ComfyEnv
+
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    clip_spec = spec.get("clip_spec") or {}
+    if not clip_spec.get("path"):
+        return 0
+    texts = list(spec.get("texts") or ())
+    out_path = Path(spec["out_path"])
+
+    with ComfyEnv(spec["comfyui"]) as env:
+        clip_type = clip_spec.get("type", "stable_diffusion")
+        clip = env.load_clip(clip_spec["path"], clip_type)
+        cond_map: dict[str, Any] = {}
+        for txt in texts:
+            if txt not in cond_map:
+                cond_map[txt] = _to_plain_cpu(inputs.encode(clip, txt))
+        env.unload_clip(clip)
+        clip = None
+
+    tmp_pt = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+    try:
+        torch.save(cond_map, tmp_pt)
+        torch.load(tmp_pt, map_location="cpu", weights_only=True)
+        os.replace(tmp_pt, out_path)
+    except Exception as exc:
+        tmp_pt.unlink(missing_ok=True)
+        print(
+            f"compare pre-encode skipped ({type(exc).__name__}: {exc}); workers will load CLIP individually",
+            flush=True,
+        )
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--encode":
+        raise SystemExit(_run_encode_worker(Path(sys.argv[2])))
     if len(sys.argv) != 2:
-        raise SystemExit("usage: _compare_multigpu.py SPEC_JSON")
+        raise SystemExit("usage: _compare_multigpu.py [--encode] SPEC_JSON")
     raise SystemExit(_run_worker(Path(sys.argv[1])))

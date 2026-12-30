@@ -24,17 +24,20 @@ Works for both PTQ (`ldlq`/`gptq`/`gptaq`) and `rtn` target algorithms.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 import gc
 import heapq
 import json
 import math
 import os
 import re
+import shutil
 import statistics
+import subprocess
 import sys
+import tempfile
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -42,34 +45,303 @@ _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
-import torch
-import yaml
+from ditquant.gpu_env import (  # noqa: E402
+    configure_cuda_allocator,
+    sigterm_as_interrupt,
+    spawn_worker_popen_kwargs,
+    terminate_workers,
+)
 
-from ditquant.config import CALIBRATION_DEFAULTS, parse as parse_config
-from ditquant.metrics import storage_bits
-from ditquant.policy import Plan
-from ditquant.ptq.comfy_env import ComfyEnv, normalize_attention
-from ditquant.ptq.hessian import Bundle
-from ditquant.ptq.hooks import (
+if "torch" not in sys.modules:
+    configure_cuda_allocator()
+
+import torch  # noqa: E402
+import yaml  # noqa: E402
+
+from ditquant.config import CALIBRATION_DEFAULTS  # noqa: E402
+from ditquant.config import parse as parse_config  # noqa: E402
+from ditquant.metrics import storage_bits  # noqa: E402
+from ditquant.policy import Plan  # noqa: E402
+from ditquant.ptq.comfy_env import (  # noqa: E402
+    ComfyEnv,
+    normalize_attention,
+)
+from ditquant.ptq.comfy_env import (  # noqa: E402
+    discard_non_dynamic_patcher as _discard_non_dynamic_patcher,
+)
+from ditquant.ptq.comfy_env import (  # noqa: E402
+    release_host_memory as _release_host_memory,
+)
+from ditquant.ptq.hessian import Bundle  # noqa: E402
+from ditquant.ptq.hooks import (  # noqa: E402
     ModuleIndex,
     disable_force_forward,
     enable_force_forward,
     linear_like,
 )
-from ditquant.ptq.inputs import empty_latent, encode
-from ditquant.quant_type import QuantContext, get as get_qt
-from ditquant.quant_type.base import rotate_weight
-from ditquant.safetensors_meta import (
+from ditquant.ptq.inputs import empty_latent, encode  # noqa: E402
+from ditquant.quant_type import QuantContext  # noqa: E402
+from ditquant.quant_type import get as get_qt  # noqa: E402
+from ditquant.quant_type.base import rotate_weight  # noqa: E402
+from ditquant.safetensors_meta import (  # noqa: E402
     DEFAULT_ASPECT_RATIO,
     normalize_resolutions,
     parse_aspect_ratios_arg,
     parse_resolutions_arg,
     resolution_buckets,
 )
-from ditquant.sample_input import load_prompts
-from ditquant.selection import rejected
-from ditquant.source import Source
-from tools import custom_loaders as cl
+from ditquant.sample_input import load_prompts  # noqa: E402
+from ditquant.selection import rejected  # noqa: E402
+from ditquant.source import Source  # noqa: E402
+from tools import custom_loaders as cl  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Host-RAM lifecycle, DynamicVRAM backward guard, & isolated CLIP encoding
+# ---------------------------------------------------------------------------
+def _to_plain_cpu(obj: Any) -> Any:
+    """Recursively detach and clone tensors to plain non-inference CPU storage."""
+    if torch.is_tensor(obj):
+        return obj.detach().cpu().clone().contiguous()
+    if isinstance(obj, tuple):
+        return tuple(_to_plain_cpu(x) for x in obj)
+    if isinstance(obj, list):
+        return [_to_plain_cpu(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _to_plain_cpu(v) for k, v in obj.items()}
+    return obj
+
+
+@contextmanager
+def _backward_cast_guard(comfy_ops, mm):
+    """Protect autograd saved weights from VBAR eviction, prefetch unpinning, and malloc_graph.
+
+    Under ComfyUI's `ModelPatcherDynamic`, three inference-only mechanisms break
+    autograd backward probing:
+      - `comfy.model_prefetch.malloc_graph` records an inference-only CUDA
+        allocation graph that raises `aimdo memory compile error` under autograd.
+      - `comfy.model_prefetch.make_prefetch_queue` pins/unpins blocks ahead of
+        forward and clears VBAR residency before `loss.backward()` runs.
+      - `CastBiasWeightContext.__exit__` calls `uncast_weights` -> `vbar_unpin()`
+        as soon as each `Linear.forward()` returns, and falls back to a reused
+        shared scratch buffer (`STREAM_AIMDO_CAST_BUFFERS`) on VBAR OOM.
+        Non-dynamic low-VRAM offload similarly reuses `STREAM_CAST_BUFFERS`.
+
+    This guard:
+      1. Temporarily disables ComfyUI's inference `malloc_graph` compiler and
+         block prefetch queue during backward probing.
+      2. Defers `vbar_unpin()` until the surrounding forward+backward probe exits,
+         preventing VBAR eviction with zero extra VRAM copies when weights fit.
+      3. Clones weights only when a layer spilled to a shared scratch buffer
+         (`offload_state[1] is None` under VBAR or `offload_state[0] is not None`
+         under non-dynamic offload), leaving GPU-resident weights untouched.
+    """
+    orig_cast = getattr(comfy_ops, "cast_bias_weight", None)
+    orig_uncast = getattr(mm, "uncast_weights", None)
+    if orig_cast is None or orig_uncast is None:
+        yield
+        return
+
+    cli_args_obj = None
+    prev_disable_compiler = None
+    model_prefetch = None
+    orig_make_prefetch = None
+    try:
+        import comfy.cli_args as _cli_args
+
+        cli_args_obj = getattr(_cli_args, "args", None)
+        if cli_args_obj is not None and hasattr(cli_args_obj, "disable_comfy_compiler"):
+            prev_disable_compiler = cli_args_obj.disable_comfy_compiler
+            cli_args_obj.disable_comfy_compiler = True
+    except Exception:
+        cli_args_obj = None
+    try:
+        import comfy.model_prefetch as _mp
+
+        model_prefetch = _mp
+        if hasattr(_mp, "cleanup_malloc_graph"):
+            _mp.cleanup_malloc_graph()
+        if hasattr(_mp, "make_prefetch_queue"):
+            orig_make_prefetch = _mp.make_prefetch_queue
+            _mp.make_prefetch_queue = lambda *_a, **_kw: None
+    except Exception:
+        model_prefetch = None
+
+    deferred: list[Any] = []
+
+    def _safe_cast(s, *args, **kwargs):
+        res = orig_cast(s, *args, **kwargs)
+        if not torch.is_grad_enabled():
+            return res
+        if isinstance(res, tuple) and len(res) == 3:
+            w, b, st = res
+            if st is None:
+                return res
+            if isinstance(st[1], torch.device):
+                # Live VBAR pin: `_safe_uncast` keeps it pinned until backward completes.
+                return res
+            if st[1] is None or st[0] is not None:
+                # Spilled to shared VBAR/offload cast buffer (or prefetched VBAR): clone
+                # so autograd does not read overwritten scratch during backward.
+                w_safe = w.clone() if torch.is_tensor(w) else w
+                b_safe = b.clone() if torch.is_tensor(b) else b
+                return (w_safe, b_safe, st)
+            return res
+        if isinstance(res, tuple) and len(res) == 2 and hasattr(s, "_v"):
+            w, b = res
+            w_param = getattr(s, "weight", None)
+            if w_param is not None and torch.is_tensor(w) and w_param.device != w.device:
+                w_safe = w.clone()
+                b_safe = b.clone() if torch.is_tensor(b) else b
+                return (w_safe, b_safe)
+        return res
+
+    def _safe_uncast(offload_state):
+        if (
+            torch.is_grad_enabled()
+            and offload_state is not None
+            and isinstance(offload_state[1], torch.device)
+        ):
+            deferred.append(offload_state)
+            return
+        orig_uncast(offload_state)
+
+    comfy_ops.cast_bias_weight = _safe_cast
+    mm.uncast_weights = _safe_uncast
+    try:
+        yield
+    finally:
+        comfy_ops.cast_bias_weight = orig_cast
+        mm.uncast_weights = orig_uncast
+        for st in deferred:
+            try:
+                orig_uncast(st)
+            except Exception:
+                pass
+        deferred.clear()
+        if model_prefetch is not None and orig_make_prefetch is not None:
+            model_prefetch.make_prefetch_queue = orig_make_prefetch
+        if cli_args_obj is not None and prev_disable_compiler is not None:
+            cli_args_obj.disable_comfy_compiler = prev_disable_compiler
+
+
+def _should_isolate_clip(env_dynamic: bool) -> bool:
+    """Decide whether to isolate CLIP prompt encoding in a short-lived subprocess.
+
+    When DynamicVRAM (`comfy-aimdo`) is inactive (e.g. AMD ROCm, Windows without
+    `comfy-aimdo`, or `DITQUANT_DISABLE_DYNAMIC_VRAM=1`), loading a large text
+    encoder (8–18 GiB) in-process fragments the host heap before the DiT loads.
+    Isolating CLIP in a subprocess guarantees 100% OS-level RAM/VRAM return.
+    Override explicitly via `DITQUANT_PLAN_ISOLATE_CLIP=1|0`.
+    """
+    raw = os.environ.get("DITQUANT_PLAN_ISOLATE_CLIP", "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    return not env_dynamic
+
+
+def _run_clip_encode_worker(spec_path: Path) -> int:
+    """Isolated short-lived subprocess that encodes plan prompts and saves a `.pt` payload."""
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    comfyui = str(spec["comfyui"])
+    clip_path = str(spec["clip"])
+    clip_type = str(spec.get("clip_type") or "stable_diffusion")
+    prompts_list = list(spec.get("prompts") or ())
+    neg_text = str(spec.get("negative") or "")
+    out_path = Path(spec["out_path"])
+
+    with ComfyEnv(comfyui, dynamic=True) as env:
+        import comfy.model_management as mm
+
+        clip = env.load_clip(clip_path, clip_type)
+        encoded_cache: dict[str, Any] = {}
+        conds = []
+        for p in prompts_list:
+            if p not in encoded_cache:
+                encoded_cache[p] = _to_plain_cpu(encode(clip, p))
+            conds.append(encoded_cache[p])
+        if neg_text not in encoded_cache:
+            encoded_cache[neg_text] = _to_plain_cpu(encode(clip, neg_text))
+        neg = encoded_cache[neg_text]
+        encoded_cache.clear()
+        if getattr(clip.patcher, "is_dynamic", lambda: False)():
+            env.unload_clip(clip)
+        else:
+            _discard_non_dynamic_patcher(mm, clip.patcher)
+        clip = None
+
+    payload = {"conds": conds, "neg": neg}
+    tmp_pt = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+    try:
+        torch.save(payload, tmp_pt)
+        torch.load(tmp_pt, map_location="cpu", weights_only=True)
+        os.replace(tmp_pt, out_path)
+    except Exception as exc:
+        tmp_pt.unlink(missing_ok=True)
+        print(
+            f"[plan] isolated CLIP save skipped ({type(exc).__name__}: {exc}); "
+            f"falling back to in-process CLIP",
+            flush=True,
+        )
+    return 0
+
+
+def _encode_prompts_subprocess(
+    *,
+    comfy_path: str | Path,
+    clip_path: str,
+    clip_type: str,
+    prompts_list: list[str],
+    neg_text: str,
+) -> tuple[list[Any], Any] | None:
+    """Encode prompts in a short-lived child process so CLIP host RAM returns to the OS."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"ditquant-plan-clip-{os.getpid()}-"))
+    spec_path = tmp_dir / "clip_spec.json"
+    out_path = tmp_dir / "encoded_conds.pt"
+    spec = {
+        "comfyui": str(comfy_path),
+        "clip": str(clip_path),
+        "clip_type": str(clip_type),
+        "prompts": list(prompts_list),
+        "negative": str(neg_text),
+        "out_path": str(out_path),
+    }
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    child_env = dict(os.environ)
+    child_env["PYTHONUNBUFFERED"] = "1"
+    child_env.setdefault("PYTHONUTF8", "1")
+    if getattr(sys.flags, "no_user_site", 0):
+        child_env.setdefault("PYTHONNOUSERSITE", "1")
+
+    procs: list[subprocess.Popen[str]] = []
+    tail: deque[str] = deque(maxlen=40)
+    try:
+        with sigterm_as_interrupt():
+            proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--_encode-clip", str(spec_path)],
+                **spawn_worker_popen_kwargs(_REPO, child_env),
+            )
+            procs.append(proc)
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                tail.append(raw.rstrip("\r\n"))
+            rc = proc.wait()
+            procs.remove(proc)
+        if rc != 0:
+            joined = "\n".join(tail)
+            raise RuntimeError(f"isolated CLIP encoder exited with code {rc}:\n{joined}")
+        if not out_path.is_file():
+            return None
+        payload = torch.load(out_path, map_location="cpu", weights_only=True)
+        return list(payload["conds"]), payload["neg"]
+    except BaseException:
+        terminate_workers(procs)
+        raise
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1281,37 +1553,78 @@ def _run_plan(args: argparse.Namespace) -> int:
     t_bwd = 0.0
     peak_vram_gib = 0.0
 
-    with ComfyEnv(comfy_path, dynamic=False, attention=attn_backend) as env, _override_triton_backend(bool(args.triton)):
+    with ComfyEnv(comfy_path, dynamic=True, attention=attn_backend) as env, _override_triton_backend(bool(args.triton)):
         import comfy.model_management as mm
         import comfy.ops as comfy_ops
         import comfy.quant_ops as qo
         import comfy.sample as cs
 
         dev = env.device()
+        env_dynamic = bool(getattr(env, "_dynamic", False))
         gpu_name = torch.cuda.get_device_name(dev) if torch.cuda.is_available() else "CPU"
         nvfp4_fast_matmul = bool(
             hasattr(qo.TensorCoreNVFP4Layout, "supports_fast_matmul")
             and qo.TensorCoreNVFP4Layout.supports_fast_matmul()
         )
+
+        t0 = time.perf_counter()
+        if not args.clip:
+            raise SystemExit("error: --clip is required to run real forward/backward probing")
+        _emit_progress(0, 7, f"Encoding {len(sel_prompts)} prompt(s) with CLIP…", t0=t_start)
+        clip_type = args.clip_type or "stable_diffusion"
+        neg_text = args.negative if args.negative is not None else str(CALIBRATION_DEFAULTS["negative"])
+        effective_neg = neg_text if cfg_scale > 1.0 else ""
+
+        conds: list[Any] | None = None
+        neg: Any = None
+        enc_mode = "dynamic" if env_dynamic else "in-process"
+        if _should_isolate_clip(env_dynamic):
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            sub_res = _encode_prompts_subprocess(
+                comfy_path=comfy_path,
+                clip_path=args.clip,
+                clip_type=clip_type,
+                prompts_list=sel_prompts,
+                neg_text=effective_neg,
+            )
+            if sub_res is not None:
+                conds, neg = sub_res
+                enc_mode = "isolated"
+        if conds is None:
+            clip = env.load_clip(args.clip, clip_type)
+            encoded_cache: dict[str, Any] = {}
+            conds = []
+            for p in sel_prompts:
+                if p not in encoded_cache:
+                    encoded_cache[p] = _to_plain_cpu(encode(clip, p))
+                conds.append(encoded_cache[p])
+            if effective_neg not in encoded_cache:
+                encoded_cache[effective_neg] = _to_plain_cpu(encode(clip, effective_neg))
+            neg = encoded_cache[effective_neg]
+            encoded_cache.clear()
+            if getattr(clip.patcher, "is_dynamic", lambda: False)():
+                env.unload_clip(clip)
+            else:
+                _discard_non_dynamic_patcher(mm, clip.patcher)
+            clip = None
+            _release_host_memory()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        n_prompts = len(conds)
+
         convrot_w4a4_int4_act = (
             _convrot_w4a4_uses_int4_activations(dev)
             if args.profile in ("speed", "both")
             else False
         )
         w4_tag = f" | convrot_w4a4_int4_act={convrot_w4a4_int4_act}" if args.profile in ("speed", "both") else ""
-        print(f"[plan] GPU: {gpu_name} | nvfp4_fast_matmul={nvfp4_fast_matmul}{w4_tag}", flush=True)
-
-        t0 = time.perf_counter()
-        if not args.clip:
-            raise SystemExit("error: --clip is required to run real forward/backward probing")
-        _emit_progress(0, 7, f"Encoding {len(sel_prompts)} prompt(s) with CLIP…", t0=t_start)
-        clip = env.load_clip(args.clip, args.clip_type or "stable_diffusion")
-        conds = [encode(clip, p) for p in sel_prompts]
-        neg_text = args.negative if args.negative is not None else str(CALIBRATION_DEFAULTS["negative"])
-        neg = encode(clip, neg_text if cfg_scale > 1.0 else "")
-        env.unload_clip(clip)
-        torch.cuda.empty_cache()
-        print(f"[plan] encoded {len(conds)} prompt(s) in {time.perf_counter() - t0:.1f}s", flush=True)
+        print(
+            f"[plan] GPU: {gpu_name} | dynamic_vram={env_dynamic} | "
+            f"nvfp4_fast_matmul={nvfp4_fast_matmul}{w4_tag}",
+            flush=True,
+        )
+        print(f"[plan] encoded {n_prompts} prompt(s) ({enc_mode}) in {time.perf_counter() - t0:.1f}s", flush=True)
 
         t0 = time.perf_counter()
         _emit_progress(1, 7, f"Loading {model_path.name}…", t0=t_start)
@@ -1355,16 +1668,21 @@ def _run_plan(args: argparse.Namespace) -> int:
                 active_fused: dict[int, str] = {}
                 sh_handles = []
 
-                def _mk_sh(name: str, shape_nk: tuple[int, int]):
+                def _mk_sh(
+                    name: str,
+                    shape_nk: tuple[int, int],
+                    af: dict[int, str] = active_fused,
+                    rc: dict[str, list[ShapeCallKey]] = run_calls,
+                ):
                     n_l, k_l = shape_nk
 
-                    def _fn(mod, inp, _out):
+                    def _fn(hook_mod, inp, _out):
                         if inp and torch.is_tensor(inp[0]):
                             x = inp[0]
                             m_tok = int(x.numel() // x.shape[-1])
                             if m_tok > 0:
-                                fused_tag = active_fused.get(id(mod), "")
-                                run_calls[name].append((m_tok, n_l, k_l, fused_tag))
+                                fused_tag = af.get(id(hook_mod), "")
+                                rc[name].append((m_tok, n_l, k_l, fused_tag))
 
                     return _fn
 
@@ -1421,8 +1739,11 @@ def _run_plan(args: argparse.Namespace) -> int:
                 keep_idxs = _select_probe_indices(len(prompt_calls), probe_steps)
                 for ki in keep_idxs:
                     captured_calls.append(prompt_calls[ki])
+                prompt_calls.clear()
+            conds = []
+            neg = None
             print(
-                f"[plan] captured {len(captured_calls)} probe states ({len(conds)}p x "
+                f"[plan] captured {len(captured_calls)} probe states ({n_prompts}p x "
                 f"<={probe_steps}/{steps} steps @ {probe_res}px) in {time.perf_counter() - t0:.2f}s",
                 flush=True,
             )
@@ -1439,7 +1760,11 @@ def _run_plan(args: argparse.Namespace) -> int:
                     b.data = b.data.clone()
 
             def _run_backward_probes(
-                *, use_ckpt: bool
+                dm_mod: torch.nn.Module,
+                mods_map: dict[str, torch.nn.Module],
+                calls_list: list[tuple[Any, Any]],
+                *,
+                use_ckpt: bool,
             ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
                 om_acc: dict[str, torch.Tensor] = {}
                 ia_acc: dict[str, torch.Tensor] = {}
@@ -1487,7 +1812,7 @@ def _run_plan(args: argparse.Namespace) -> int:
 
                     return _fn
 
-                for lname, mod in target_mods.items():
+                for lname, mod in mods_map.items():
                     handles.append(mod.register_forward_hook(_mk_fwd(lname)))
                     handles.append(mod.register_full_backward_hook(_mk_bwd(lname)))
 
@@ -1495,7 +1820,7 @@ def _run_plan(args: argparse.Namespace) -> int:
                 if use_ckpt:
                     from torch.utils.checkpoint import checkpoint as _ckpt
 
-                    for blk in _find_checkpointable_blocks(dm):
+                    for blk in _find_checkpointable_blocks(dm_mod):
                         orig_fwd = blk.forward
                         orig_forwards.append((blk, orig_fwd))
 
@@ -1520,23 +1845,24 @@ def _run_plan(args: argparse.Namespace) -> int:
                 n_done = 0
                 try:
                     with _differentiable_comfy_kitchen(), torch.enable_grad():
-                        for c_args, c_kwargs in captured_calls:
-                            ma = _move_to_dev_grad_safe(c_args, dev)
-                            mkw = _move_to_dev_grad_safe(c_kwargs, dev)
-                            ma, mkw, ok = _mark_floats_requires_grad(ma, mkw)
-                            if not ok:
-                                raise RuntimeError("no floating-point input tensor found for diffusion_model")
-                            state["in_backward"] = False
-                            out = dm(*ma, **mkw)
-                            ot = out[0] if isinstance(out, (tuple, list)) else out
-                            rms = ot.detach().float().pow(2).mean().sqrt().clamp(min=1e-6)
-                            v = torch.randint(0, 2, ot.shape, device=dev, generator=gen, dtype=torch.float32) * 2.0 - 1.0
-                            loss = ((ot.float() / rms) * v).sum() / math.sqrt(ot.numel())
-                            state["in_backward"] = True
-                            loss.backward()
-                            state["in_backward"] = False
-                            n_done += 1
-                            del ma, mkw, out, ot, v, loss
+                        for c_args, c_kwargs in calls_list:
+                            with _backward_cast_guard(comfy_ops, mm):
+                                ma = _move_to_dev_grad_safe(c_args, dev)
+                                mkw = _move_to_dev_grad_safe(c_kwargs, dev)
+                                ma, mkw, ok = _mark_floats_requires_grad(ma, mkw)
+                                if not ok:
+                                    raise RuntimeError("no floating-point input tensor found for diffusion_model")
+                                state["in_backward"] = False
+                                out = dm_mod(*ma, **mkw)
+                                ot = out[0] if isinstance(out, (tuple, list)) else out
+                                rms = ot.detach().float().pow(2).mean().sqrt().clamp(min=1e-6)
+                                v = torch.randint(0, 2, ot.shape, device=dev, generator=gen, dtype=torch.float32) * 2.0 - 1.0
+                                loss = ((ot.float() / rms) * v).sum() / math.sqrt(ot.numel())
+                                state["in_backward"] = True
+                                loss.backward()
+                                state["in_backward"] = False
+                                n_done += 1
+                                del ma, mkw, out, ot, v, loss
                     torch.cuda.synchronize(dev)
                     elapsed = time.perf_counter() - t_b0
                     peak = torch.cuda.max_memory_allocated(dev) / (1024 ** 3)
@@ -1554,7 +1880,9 @@ def _run_plan(args: argparse.Namespace) -> int:
 
             oom = False
             try:
-                omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(use_ckpt=False)
+                omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
+                    dm, target_mods, captured_calls, use_ckpt=False
+                )
             except torch.OutOfMemoryError:
                 oom = True
             if oom:
@@ -1566,7 +1894,9 @@ def _run_plan(args: argparse.Namespace) -> int:
                     flush=True,
                 )
                 used_checkpointing = True
-                omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(use_ckpt=True)
+                omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
+                    dm, target_mods, captured_calls, use_ckpt=True
+                )
 
             print(
                 f"[plan] Fisher backward ({len(captured_calls)} probes, ckpt={used_checkpointing}): "
@@ -1577,9 +1907,21 @@ def _run_plan(args: argparse.Namespace) -> int:
             for mod in forced_mods:
                 disable_force_forward(mod)
 
-        # Unload model before shape microbenchmark so VRAM is clean & fast
+        # Snapshot layer names and release the diffusion model & probe tensors before
+        # Phase B/C so neither VRAM nor host RAM retains the full model.
+        target_layer_names = sorted(target_mods)
+        if not getattr(model, "is_dynamic", lambda: False)():
+            _discard_non_dynamic_patcher(mm, model)
+        captured_calls.clear()
+        forced_mods.clear()
+        target_mods.clear()
+        mod_index = None
+        dm = None
+        model = None
         env.unload()
-        torch.cuda.empty_cache()
+        _release_host_memory()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         # Phase B: Target-GPU microbenchmark on the exact unique (M, N, K) shapes
         cand_fmts = ["bf16", "int8_tensorwise"]
@@ -1610,7 +1952,7 @@ def _run_plan(args: argparse.Namespace) -> int:
 
     # Phase C: Score every layer across candidate formats with 1-Backward Fisher
     t0 = time.perf_counter()
-    _emit_progress(6, 7, f"Scoring {len(target_mods)} layers & allocating profiles…", t0=t_start)
+    _emit_progress(6, 7, f"Scoring {len(target_layer_names)} layers & allocating profiles…", t0=t_start)
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     src = Source(model_path)
     bun_keys = set(bundle.keys()) if bundle is not None else set()
@@ -1631,7 +1973,7 @@ def _run_plan(args: argparse.Namespace) -> int:
 
     rows: list[dict[str, Any]] = []
     with torch.no_grad():
-        for lname in sorted(target_mods):
+        for lname in target_layer_names:
             if lname not in omega_cpu or lname not in in_cpu:
                 continue
             wkey = ckpt_wkey[lname]
@@ -1888,4 +2230,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--_encode-clip":
+        raise SystemExit(_run_clip_encode_worker(Path(sys.argv[2])))
     raise SystemExit(main())
