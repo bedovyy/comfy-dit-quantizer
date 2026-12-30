@@ -13,6 +13,14 @@ Install, quick start, and license live in [../README.md](../README.md).
 | [cli.md](cli.md) | All `main.py` subcommands, options, environment variables, exit codes |
 | [../spec_docs/README.md](../spec_docs/README.md) | Design decisions, architecture internals, benchmarks, studies |
 
+## Tested Environments
+
+- **ComfyUI & Runtime**: ComfyUI **v0.48+** with `comfy_kitchen >= 0.2.43` (`w*a8_int8` requires ComfyUI **v0.32+**), Linux and Windows (ComfyUI Portable).
+- **GPUs**:
+  - NVIDIA **RTX 5090** (Blackwell, SM 12.0) — native `nvfp4`, `mxfp8`, `fp8`, `int8`, `w*a8_int8`
+  - NVIDIA **RTX 3090 / 3060** (Ampere, SM 8.6) — native `int8`, `convrot_w4a4`, `w*a8_int8`
+  - AMD **Radeon AI PRO R9700** (RDNA 4, ROCm `gfx1201`) — native `int8`, `fp8`, `convrot_w4a4`, `w*a8_int8`
+
 ## Running Tests
 
 ```bash

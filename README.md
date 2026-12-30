@@ -6,15 +6,18 @@ Quantize ComfyUI diffusion transformer checkpoints into `.safetensors` files tha
 
 - **10 ComfyUI-native formats**: `int8_tensorwise` (rowwise + ConvRot), `mxfp8`, `float8_e4m3fn`, `float8_e5m2`, `nvfp4` (Four-Over-Six + FP8 scale sweep), `convrot_w4a4`, and `w3a8_int8` / `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8`.
 - **PTQ & calibration**: `rtn` (data-free), `gptq`, `ldlq`, and `gptaq` (sequential asymmetric), with `global` / `sequential` modes, multi-resolution & aspect-ratio calibration buckets, optional NVFP4 AWQ-Lite (`pre_quant_scale`), and static `input_scale`.
-- **Memory-efficient I/O & accumulation**: streaming safetensors read/write, packed lower-triangle Hessian storage, shared-input deduplication, multi-pass calibration, and ComfyUI DynamicVRAM support.
+- **Multi-GPU**: `--gpus` parallelizes global Hessian calibration (with 1-shot shared CLIP pre-encoding) and model/sample-sharded `compare` across CUDA or ROCm GPUs.
+- **Memory-efficient I/O & accumulation**: streaming safetensors read/write, packed lower-triangle (`fp32` / `corr16`) Hessian storage, shared-input deduplication, multi-pass calibration, and ComfyUI DynamicVRAM support.
 - **FP32-safe solver**: `compute_dtype: auto` keeps FP32 checkpoints/layers in FP32/FP64 and runs BF16/FP16 layers with FP32 Cholesky plus automatic FP64 fallback.
-- **WebUI & evaluation tools**: GUI/raw config and sample editors, **Auto-Plan** (`main.py plan`, 1-Backward Fisher + target-GPU latency mixed-precision planner), Safetensors Layer Tree, **Model Compare** (header diff + weight analysis), **Model Patch** (`input_scale` / `comfy_quant` editing and layer swap/drop without re-quantizing), memory/runtime estimation, cached evaluation (`compare`) with perceptual and tail metrics (LPIPS, patch LPIPS, DISTS, MS-SSIM, SNR), and synchronized A/B image comparison.
+- **WebUI**: browser UI with GUI/raw config & sample editors, Safetensors Layer Tree, memory/runtime estimates, **Auto-Plan** (`main.py plan`), **Model Compare**, **Model Patch**, and synchronized A/B image comparison.
+- **Evaluation & model tools**: cached evaluation (`compare`) with SNR, PSNR, MS-SSIM, LPIPS, patch LPIPS, and DISTS; checkpoint diff/weight analysis (`inspect-models`, `compare-weights`); and non-destructive editing (`patch`).
 
 ## Requirements & Installation
 
 - Python **3.12+**
-- A ComfyUI checkout and its Python environment (provides PyTorch, `torchvision`, and `comfy_kitchen`; tested on Linux with ComfyUI **v0.48+** and `comfy_kitchen >= 0.2.43`; `w*a8_int8` requires ComfyUI **v0.32+**; optional `torchmetrics` enables full perceptual pixel metrics in `compare --pixels final`)
-- CUDA or AMD ROCm GPU (tested on NVIDIA RTX 5090 Blackwell for native `nvfp4`/`mxfp8`, RTX 3090 Ampere for native `int8`/`convrot_w4a4`/`w*a8_int8`, and AMD Radeon AI PRO R9700 ROCm RDNA 4 for `int8`/`fp8`/`convrot_w4a4`/`w*a8_int8`; Triton kernels fall back to PyTorch automatically if Triton or FP8 is unavailable; data-free RTN also runs on CPU)
+- A ComfyUI checkout and its Python environment (provides PyTorch, `torchvision`, and `comfy_kitchen`; `w*a8_int8` requires ComfyUI **v0.32+**; see [docs/README.md](docs/README.md) for tested environments)
+- CUDA or AMD ROCm GPU (Triton kernels fall back to PyTorch automatically if Triton or FP8 is unavailable; data-free RTN also runs on CPU)
+- Recommended packages: **`triton`** (halves Hessian VRAM and accelerates PTQ kernels) and **`torchmetrics`** (full perceptual pixel metrics in `compare --pixels final`)
 
 Run directly from a repository checkout (`python main.py ...`) or install in editable mode (`-e .`) so `configs/`, `prompts/`, `samples/`, `tools/`, and `webui/` stay resolved from the checkout:
 
@@ -22,21 +25,15 @@ Run directly from a repository checkout (`python main.py ...`) or install in edi
 git clone https://github.com/bedovyy/comfy-dit-quantizer.git
 cd comfy-dit-quantizer
 
-# Linux / macOS: point to your ComfyUI checkout (not needed for data-free RTN)
-export COMFYUI_PATH=/path/to/ComfyUI
-# Optional: enable perceptual pixel metrics (MS-SSIM, LPIPS, DISTS) in `compare`
-/path/to/ComfyUI/venv/bin/pip install torchmetrics
-# Optional editable install for the `ditquant` command (checkout-only, not wheel)
-/path/to/ComfyUI/venv/bin/pip install --no-build-isolation --no-deps -e .
+export COMFYUI_PATH=/path/to/ComfyUI                                      # not needed for data-free RTN
+/path/to/ComfyUI/venv/bin/pip install triton torchmetrics                 # recommended (faster PTQ + pixel metrics)
+/path/to/ComfyUI/venv/bin/pip install --no-build-isolation --no-deps -e . # optional `ditquant` command
+/path/to/ComfyUI/venv/bin/python main.py webui                            # launch local WebUI
 ```
 
-```powershell
-# Windows (PowerShell / ComfyUI Portable — point COMFYUI_PATH to the inner ComfyUI folder)
-$env:COMFYUI_PATH = "C:\path\to\ComfyUI_windows_portable\ComfyUI"
-C:\path\to\ComfyUI_windows_portable\python_embeded\python.exe -s main.py webui --auto-launch
-```
+### Windows
 
-For double-click launching on Windows Portable, save a local `webui.bat` in the repo root (Git-ignored; adjust the path to match your install):
+Save a local `webui.bat` in the repository root (Git-ignored; adjust paths for your ComfyUI Portable install) and double-click to launch:
 
 ```bat
 @echo off
@@ -44,6 +41,8 @@ set COMFYUI_PATH=C:\path\to\ComfyUI_windows_portable\ComfyUI
 "C:\path\to\ComfyUI_windows_portable\python_embeded\python.exe" -s "%~dp0main.py" webui --auto-launch %*
 pause
 ```
+
+- When installing `triton-windows` into **ComfyUI Portable (`python_embeded`)**, add the missing Python headers and libraries (`include/` and `libs/`) following the [triton-windows ComfyUI embedded Python guide](https://github.com/woct0rdho/triton-windows#8-special-notes-for-comfyui-with-embeded-python) so Triton kernels can compile.
 
 ## Quick Start
 

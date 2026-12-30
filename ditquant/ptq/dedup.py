@@ -15,9 +15,9 @@ Safety invariants:
 """
 from __future__ import annotations
 
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
-import weakref
 
 import torch
 

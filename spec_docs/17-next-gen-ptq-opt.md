@@ -50,6 +50,19 @@ All quality ablations were evaluated on **Anima Turbo** (280 quantized linear la
 
 *Packing speed (`save_bundle` on 169 unique FP32 layers): CPU `13.10s` → GPU Triton fast path `2.28s` (`5.75×`), total `save_bundle(..., dtype="corr16")` = `3.97s`.*
 
+**RTX 5090 (Blackwell SM 12.0, NVMe) Verification (`Anima Turbo v1.2b`, 280L, 32p multi-AR `1024px`)**:
+
+| Workload (NVMe + RTX 5090) | `fp32` bundle (`4.6 GiB`) | `corr16` bundle (`2.4 GiB`, -50%) | Parity / Notes |
+|---|---:|---:|---|
+| Phase 0 calib (`32p + AWQ`, peak RAM) | `70.9 s` (`11.1 GiB`)* | **`60.4 s` (`8.9 GiB`)** | Peak RAM `-2.2 GiB`, disk `-50%` |
+| Phase 1 `int8_tensorwise` (`ldlq`, `mse`, `convrot`) | `14.2 s` | **`10.5 s` (`1.35×`, -26.1%)** | `mean_sqnr 38.83 dB`, `w_err 0.24%`, `0` Cholesky fallbacks |
+| Phase 1 `mxfp8` (`ldlq`) | — | **`10.4 s`** | `mean_sqnr 28.58 dB`, `w_err 0.69%`, `0` fallbacks |
+| Phase 1 `nvfp4 + AWQ` (`ldlq`, `actorder: group`) | `15.0 s` *(in-mem)* | **`17.9 s`** (`1.58×` vs pre-opt `28.3 s`) | `mean_sqnr 18.20 dB`, `w_err 2.18%` (`fp32`: `18.19 dB / 2.18%`) |
+
+*\*First `fp32` run included cold Triton JIT compilation.*
+
+Native Blackwell hardware tensor-core inference compare (`main.py compare`, 16-sample multi-AR `anima-eval32.json`, zero patches): `orig 0.985 s/img`, `int8_corr16 0.661 s/img` (SNR `13.90 dB`, PSNR `20.75`, MS-SSIM `0.8891`), `mxfp8_corr16 0.783 s/img` (SNR `10.05 dB`, PSNR `17.29`, MS-SSIM `0.7719`), `nvfp4_fp32 0.791 s/img` (SNR `6.23 dB`, PSNR `13.97`, MS-SSIM `0.6178`), `nvfp4_corr16 0.789 s/img` (SNR `6.58 dB`, PSNR `14.18`, MS-SSIM `0.6516`). Full SM 12.0 test suite: `818 passed, 1 skipped, 0 failed`.
+
 ---
 
 ### E1a — `refit_channel` `state_cache` Cholesky Reuse (`ditquant/layer_runner.py`)

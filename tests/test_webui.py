@@ -3312,8 +3312,8 @@ def test_webui_auto_gpus_for_hessian_and_compare(tmp_path):
 
 def test_webui_compare_buckets_argv_hints_and_cache_timing(tmp_path):
     """Compare WebUI supports --resolution / --aspect-ratios, multi-bucket hints, and cache hits."""
-    from safetensors.torch import save_file
     import torch
+    from safetensors.torch import save_file
 
     from ditquant.safetensors_meta import bucket_for_prompt, resolution_buckets
     from tools import compare_cache as cc
