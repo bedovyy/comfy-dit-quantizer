@@ -20,6 +20,7 @@ Internal design decisions, low-level architecture specs, benchmark archives, and
 | `05-testing.md` | Verification procedure and known pitfalls |
 | `08-format-algorithm-matrix.md` | Format × algorithm coverage, options, and matrix verification |
 | `15-stage-inference.md` | `gptaq` dependency-stage inference rules |
+| `16-global-hessian-opt.md` | Global Hessian calibration (Phase 0) & PTQ solver / AWQ (Phase 1) optimization ablations and verified results |
 
 ## 3. Benchmarks
 
