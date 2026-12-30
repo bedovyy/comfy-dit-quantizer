@@ -413,6 +413,28 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         )
 
 
+def _bucket_grouped_order(
+    buckets: list[tuple[int, int]],
+    indices: list[int] | range,
+) -> list[int]:
+    """Return positions `0..len(indices)-1` grouped by `(w, h)` largest-area first.
+
+    Preserves each prompt's exact `(w, h)` assignment and seed while avoiding
+    per-prompt shape thrashing (SDPA / allocator block splitting) across
+    multi-resolution and multi-aspect-ratio buckets. Largest-area buckets run
+    first so peak activation allocations are reserved up front and reused.
+    """
+    n = len(indices)
+    if len(buckets) <= 1 or n <= 1:
+        return list(range(n))
+
+    def _key(pos: int) -> tuple[int, int, int, int]:
+        w, h = bucket_for_prompt(buckets, indices[pos])
+        return (-w * h, -w, -h, pos)
+
+    return sorted(range(n), key=_key)
+
+
 def _merge_input_amax(maps: list[dict[str, float] | None]) -> dict[str, float] | None:
     """Elementwise max of per-layer `input_amax` dicts across merged prompt subsets.
 
@@ -676,9 +698,10 @@ def calibrate_input_amax(
 
         buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
         bars = Bars(len(prompts), sampling["steps"], desc="input_scale")
+        order = _bucket_grouped_order(buckets, range(len(prompts)))
         try:
             with torch.inference_mode():
-                for n in range(len(prompts)):
+                for n in order:
                     latent = inputs.empty_latent(model, bucket_for_prompt(buckets, n))
                     positive = positives[n] if positives is not None else None
                     bars.begin()
@@ -903,9 +926,10 @@ def calibrate_awq(
 
         buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
         bars = Bars(len(prompts), sampling["steps"], desc="awq")
+        order = _bucket_grouped_order(buckets, range(len(prompts)))
         try:
             with torch.inference_mode():
-                for n in range(len(prompts)):
+                for n in order:
                     latent = inputs.empty_latent(model, bucket_for_prompt(buckets, n))
                     positive = positives[n] if positives is not None else None
                     bars.begin()
@@ -1084,9 +1108,11 @@ def _collect(
                         log(f"  prompts: {len(prompts)} x {sampling['steps']} steps")
                     elif show_compact:
                         print(f"  Total prompts: {len(prompts)}", flush=True)
+                    order = _bucket_grouped_order(buckets, indices)
                     compact_col = 0
+                    done_count = 0
                     try:
-                        for n in range(len(prompts)):
+                        for step_i, n in enumerate(order):
                             latent = inputs.empty_latent(model, bucket_for_prompt(buckets, indices[n]))
                             positive = positives[n] if positives is not None else None
                             bars.begin()
@@ -1108,13 +1134,14 @@ def _collect(
                             bars.end()
                             bars.outer()
                             bars.reset_inner()
+                            done_count = step_i + 1
                             if show_compact:
                                 if compact_col % 5 == 0:
                                     sys.stdout.write("|")
                                 sys.stdout.write("■")
                                 compact_col += 1
-                                if compact_col % 50 == 0 and (n + 1) < len(prompts):
-                                    sys.stdout.write(f" {n + 1}/{len(prompts)}\n")
+                                if compact_col % 50 == 0 and done_count < len(prompts):
+                                    sys.stdout.write(f" {done_count}/{len(prompts)}\n")
                                     compact_col = 0
                                 sys.stdout.flush()
                     except BaseException:
@@ -1124,8 +1151,7 @@ def _collect(
                         raise
                     finally:
                         if show_compact and compact_col > 0:
-                            done_n = min(len(prompts), n + 1) if len(prompts) else 0
-                            sys.stdout.write(f" ({done_n}/{len(prompts)})\n")
+                            sys.stdout.write(f" ({done_count}/{len(prompts)})\n")
                             sys.stdout.flush()
                     aliased = collector.aliased_layers
                     H.update(collector.finish_packed(dtype=packed_dtype, allow_unseen=True))

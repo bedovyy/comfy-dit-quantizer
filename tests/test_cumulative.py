@@ -556,3 +556,23 @@ def test_fp16_extension_collects_delta_in_fp32_when_ram_allows(tmp_path, monkeyp
     monkeypatch.setattr(cal, "_available_bytes", lambda: 1 << 30)
     cal.prepare_bundle(cfg6, str(src), ident6, out)
     assert fake.calls[-1]["hessian_dtype"] == "fp16"
+
+
+def test_bucket_grouped_order_largest_first_and_preserves_assignments():
+    from ditquant.safetensors_meta import bucket_for_prompt, resolution_buckets
+
+    buckets = resolution_buckets([1024, 1536], ["1:1", "2:3", "3:2"])
+    indices = list(range(12))
+    order = cal._bucket_grouped_order(buckets, indices)
+    assert sorted(order) == list(range(len(indices)))
+
+    areas = [w * h for (w, h) in (bucket_for_prompt(buckets, indices[pos]) for pos in order)]
+    # Monotonically non-increasing area (largest resolution buckets run first)
+    assert areas == sorted(areas, reverse=True)
+    # Contiguous runs per unique bucket, preserving original prompt order within each bucket
+    seen_buckets = []
+    for pos in order:
+        b = bucket_for_prompt(buckets, indices[pos])
+        if not seen_buckets or seen_buckets[-1] != b:
+            assert b not in seen_buckets
+            seen_buckets.append(b)

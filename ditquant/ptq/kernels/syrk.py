@@ -48,15 +48,37 @@ if HAS_TRITON:
         H_tiles_ptr,
         M,
         K,
+        T_TILES,
         stride_xm,
         stride_xk,
         ALPHA,
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
         INPUT_PREC: tl.constexpr,
+        GROUP_M: tl.constexpr,
     ):
         pid = tl.program_id(0)
-        tm, tn = _pid_to_tril_tile(pid)
+        tm_raw, tn_raw = _pid_to_tril_tile(pid)
+        if GROUP_M > 1:
+            # 2D L2 cache swizzling within each GROUP_M-row horizontal strip of the
+            # lower triangle: rectangular tiles iterate column-major so adjacent
+            # programs share X[:, tn] in L2; the h*(h+1)/2 diagonal corner uses
+            # a local triangle mapping. Bijection with zero wasted programs.
+            strip = tm_raw // GROUP_M
+            r0 = strip * GROUP_M
+            h = tl.minimum(GROUP_M, T_TILES - r0)
+            strip_start = (r0 * (r0 + 1)) // 2
+            local = pid - strip_start
+            rect_n = r0 * h
+            in_rect = local < rect_n
+            tri_local = tl.maximum(local - rect_n, 0)
+            dtm, dtn = _pid_to_tril_tile(tri_local)
+            tm = tl.where(in_rect, r0 + (local % h), r0 + dtm)
+            tn = tl.where(in_rect, local // h, r0 + dtn)
+            tile_idx = (tm * (tm + 1)) // 2 + tn
+        else:
+            tm, tn = tm_raw, tn_raw
+            tile_idx = pid
 
         rm = tm * BLOCK_M + tl.arange(0, BLOCK_M)
         rn = tn * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -82,7 +104,7 @@ if HAS_TRITON:
             )
             acc = tl.dot(a, b, acc, input_precision=INPUT_PREC, out_dtype=tl.float32)
 
-        tile_offset = pid.to(tl.int64) * (BLOCK_M * BLOCK_M)
+        tile_offset = tile_idx.to(tl.int64) * (BLOCK_M * BLOCK_M)
         offs = (
             tl.arange(0, BLOCK_M)[:, None].to(tl.int64) * BLOCK_M
             + tl.arange(0, BLOCK_M)[None, :].to(tl.int64)
@@ -213,22 +235,29 @@ def syrk_packed_tiles(
     """
     m, k = x.shape
     n_tiles = h_tiles.shape[0]
+    t_tiles = (k + tile - 1) // tile
     is_fp32 = x.dtype == torch.float32
+    is_rocm = getattr(torch.version, "hip", None) is not None
     block_k = 32 if is_fp32 else 64
     input_prec = "ieee" if (not is_fp32 or ieee_fp32) else "tf32"
-    num_warps = 8 if tile >= 128 else 4
-    num_stages = 2 if is_fp32 else 3
+    # Empirical tuning: 4 warps/3 stages maximizes BF16/FP16 occupancy on NVIDIA
+    # CUDA; 8 warps/2 stages avoids LDS spills on AMD RDNA4 (ROCm).
+    num_warps = 8 if (tile >= 128 and (is_fp32 or is_rocm)) else 4
+    num_stages = 2 if (is_fp32 or is_rocm) else 3
+    group_m = 8 if (tile >= 128 and t_tiles > 4) else 1
     _syrk_packed_tiles_kernel[(n_tiles,)](
         x,
         h_tiles,
         m,
         k,
+        t_tiles,
         x.stride(0),
         x.stride(1),
         float(alpha),
         BLOCK_M=tile,
         BLOCK_K=block_k,
         INPUT_PREC=input_prec,
+        GROUP_M=group_m,
         num_warps=num_warps,
         num_stages=num_stages,
     )

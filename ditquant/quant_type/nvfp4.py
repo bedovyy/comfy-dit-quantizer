@@ -32,6 +32,7 @@ from comfy_kitchen.tensor import QuantizedTensor, TensorCoreNVFP4Layout
 from ..ptq.kernels.nvfp4_sweep import (
     extract_diag_blocks,
     nvfp4_sweep_diag,
+    nvfp4_sweep_diag_inplace,
     nvfp4_sweep_hessian,
     nvfp4_sweep_mse,
 )
@@ -183,6 +184,7 @@ class NVFP4(QuantType):
             "_total": total,
             "_inv": inv,
             "_on_the_fly": sweep,
+            "_scale_zero": bool(float(s) == 0.0),
         }
 
     def on_the_fly_group_size(self, grid) -> int | None:
@@ -198,7 +200,15 @@ class NVFP4(QuantType):
         col_weight: torch.Tensor | None = None,
     ) -> None:
         s = grid["scale"]
-        if float(s.float()) == 0.0:
+        sz = grid.get("_scale_zero")
+        if sz is True:
+            return
+        if sz is None and float(s.float()) == 0.0:
+            grid["_scale_zero"] = True
+            return
+        if col_weight is not None and nvfp4_sweep_diag_inplace(
+            w_group, s, col_weight, grid["block_scale"], grid["_total"], grid["_inv"], g
+        ):
             return
         n = w_group.shape[0]
         if col_weight is not None:

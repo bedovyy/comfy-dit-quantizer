@@ -216,6 +216,11 @@ def _flatten(x: torch.Tensor) -> torch.Tensor:
     return x.reshape(-1, x.shape[-1]) if x.dim() > 2 else x
 
 
+def _abs_amax(x: torch.Tensor) -> torch.Tensor:
+    """Single-pass max(|x|) without allocating an intermediate `x.abs()` tensor."""
+    return torch.linalg.vector_norm(x, ord=float("inf")).float()
+
+
 # Room the sampling pass needs for its activations on top of the accumulators.
 ACCUMULATOR_RESERVE = 2 << 30
 
@@ -260,6 +265,9 @@ def _free_vram() -> int | None:
     return free
 
 
+_NULL_CTX = nullcontext()
+
+
 def _pause_malloc_graph():
     """Pause ComfyUI's aimdo malloc_graph while a calibration hook allocates.
 
@@ -271,12 +279,11 @@ def _pause_malloc_graph():
     outlive the scope and would abort `cuMemFreeAsync` with
     `CUDA_ERROR_INVALID_VALUE` unless the graph is paused.
     """
-    try:
-        import comfy.model_prefetch as mp
-    except Exception:
-        return nullcontext()
+    mp = sys.modules.get("comfy.model_prefetch")
+    if mp is None:
+        return _NULL_CTX
     pause = getattr(mp, "pause_malloc_graph", None)
-    return pause() if callable(pause) else nullcontext()
+    return pause() if callable(pause) else _NULL_CTX
 
 
 def gpu_budget(reserve: int = 0) -> int | None:
@@ -1015,18 +1022,17 @@ class _DeltaSharedTracker:
         self._aliases: dict[str, set[str]] = {}
         # owner -> (x_wref, x_sig, x_probe, ref_wref_or_None, ref_sig_or_None, ref_probe_or_None, n_toks)
         self._discover: OrderedDict[str, tuple] = OrderedDict()
-        # owner -> (x_flat, x_sig, x_probe, ref_flat_or_None, ref_sig_or_None, ref_probe_or_None, n_toks)
+        # owner -> (raw_x, x_flat, x_sig, x_probe, ref_raw_or_None, ref_flat_or_None, ref_sig_or_None, ref_probe_or_None, n_toks)
         self._rewind: dict[str, tuple] = {}
         self.hits = 0
 
     @staticmethod
-    def _ref_sig_probe(ref_raw: torch.Tensor | None):
+    def _ref_sig(ref_raw: torch.Tensor | None):
         if ref_raw is None:
-            return None, None, None
+            return None, None
         rf = _flatten(ref_raw.detach())
         rsig = _input_sig(ref_raw)
-        rprobe = _tensor_probe(rf) if rsig[4] is None else None
-        return rf, rsig, rprobe
+        return rf, rsig
 
     @staticmethod
     def _ref_matches(
@@ -1062,14 +1068,20 @@ class _DeltaSharedTracker:
         tokens: dict[str, int],
         accum_h_fn,
         accum_d_fn,
+        *,
+        on_materialize=None,
     ) -> None:
         H[alias_name] = H[owner].clone()
         dXXT[alias_name] = dXXT[owner].clone()
         rec = self._rewind.get(owner)
-        if rec is not None and tokens[alias_name] + rec[6] == tokens[owner]:
-            accum_h_fn(alias_name, rec[0], -1.0)
-            if rec[3] is not None:
-                accum_d_fn(alias_name, rec[0], rec[3], -1.0)
+        behind = rec is not None and tokens[alias_name] + rec[8] == tokens[owner]
+        if behind:
+            assert rec is not None
+            accum_h_fn(alias_name, rec[1], -1.0)
+            if rec[5] is not None:
+                accum_d_fn(alias_name, rec[1], rec[5], -1.0)
+        if on_materialize is not None:
+            on_materialize(alias_name, owner, behind)
         self.alias_of[alias_name] = None
         group = self._aliases.get(owner)
         if group is not None:
@@ -1086,6 +1098,8 @@ class _DeltaSharedTracker:
         tokens: dict[str, int],
         accum_h_fn,
         accum_d_fn,
+        *,
+        on_materialize=None,
     ) -> None:
         group = self._aliases.get(owner)
         if not group:
@@ -1093,7 +1107,16 @@ class _DeltaSharedTracker:
             return
         owner_toks = tokens[owner]
         for alias_name in [a for a in list(group) if tokens[a] < owner_toks]:
-            self.materialize(alias_name, owner, H, dXXT, tokens, accum_h_fn, accum_d_fn)
+            self.materialize(
+                alias_name,
+                owner,
+                H,
+                dXXT,
+                tokens,
+                accum_h_fn,
+                accum_d_fn,
+                on_materialize=on_materialize,
+            )
         self._maybe_release_rewind(owner, tokens)
 
     def flush_all(
@@ -1103,9 +1126,13 @@ class _DeltaSharedTracker:
         tokens: dict[str, int],
         accum_h_fn,
         accum_d_fn,
+        *,
+        on_materialize=None,
     ) -> None:
         for owner in list(self._aliases):
-            self.flush_lagging(owner, H, dXXT, tokens, accum_h_fn, accum_d_fn)
+            self.flush_lagging(
+                owner, H, dXXT, tokens, accum_h_fn, accum_d_fn, on_materialize=on_materialize
+            )
 
     def try_dedup(
         self,
@@ -1118,9 +1145,11 @@ class _DeltaSharedTracker:
         tokens: dict[str, int],
         accum_h_fn,
         accum_d_fn,
+        *,
+        on_materialize=None,
     ) -> tuple[bool, tuple, torch.Tensor | None, tuple | None]:
         xsig = _input_sig(raw_x)
-        rf, rsig, _ = self._ref_sig_probe(ref_raw)
+        rf, rsig = self._ref_sig(ref_raw)
         n_toks = x.shape[0]
         owner = self.alias_of[name]
         if owner is not None:
@@ -1128,17 +1157,28 @@ class _DeltaSharedTracker:
             if (
                 rec is not None
                 and tokens[name] + n_toks == tokens[owner]
-                and _sig_matches(x, xsig, rec[1], rec[2])
-                and self._ref_matches(ref_raw, rf, rsig, rec[3], rec[4], rec[5])
+                and _sig_matches(x, xsig, rec[2], rec[3])
+                and self._ref_matches(ref_raw, rf, rsig, rec[4], rec[6], rec[7])
             ):
                 tokens[name] += n_toks
                 self.hits += 1
                 self._maybe_release_rewind(owner, tokens)
                 return True, xsig, rf, rsig
-            self.materialize(name, owner, H, dXXT, tokens, accum_h_fn, accum_d_fn)
+            self.materialize(
+                name,
+                owner,
+                H,
+                dXXT,
+                tokens,
+                accum_h_fn,
+                accum_d_fn,
+                on_materialize=on_materialize,
+            )
 
         if name in self._aliases:
-            self.flush_lagging(name, H, dXXT, tokens, accum_h_fn, accum_d_fn)
+            self.flush_lagging(
+                name, H, dXXT, tokens, accum_h_fn, accum_d_fn, on_materialize=on_materialize
+            )
 
         if tokens[name] == 0:
             for cand_owner, drec in reversed(self._discover.items()):
@@ -1171,11 +1211,37 @@ class _DeltaSharedTracker:
         n_toks: int,
         owner_total_tokens: int,
     ) -> None:
-        xprobe = _tensor_probe(x) if xsig[4] is None else None
-        rprobe = (_tensor_probe(rf) if (rsig is not None and rsig[4] is None and rf is not None) else None)
-        if owner in self._aliases:
-            self._rewind[owner] = (x, xsig, xprobe, rf, rsig, rprobe, n_toks)
-        if owner_total_tokens == n_toks:
+        is_first = owner_total_tokens == n_toks
+        has_aliases = owner in self._aliases
+        dxprobe = _tensor_probe(x) if (xsig[4] is None and is_first) else None
+        drprobe = (
+            _tensor_probe(rf)
+            if (is_first and rsig is not None and rsig[4] is None and rf is not None)
+            else None
+        )
+        if has_aliases:
+            rxprobe = (
+                (dxprobe if is_first else _tensor_probe(x))
+                if (xsig[4] is None and not x.is_cuda)
+                else None
+            )
+            rrprobe = (
+                (drprobe if is_first else _tensor_probe(rf))
+                if (rsig is not None and rsig[4] is None and rf is not None and not rf.is_cuda)
+                else None
+            )
+            self._rewind[owner] = (
+                raw_x,
+                x,
+                xsig,
+                rxprobe,
+                ref_raw,
+                rf,
+                rsig,
+                rrprobe,
+                n_toks,
+            )
+        if is_first:
             try:
                 xref = weakref.ref(raw_x)
             except TypeError:
@@ -1187,7 +1253,7 @@ class _DeltaSharedTracker:
                 except TypeError:
                     rref = None
             if xref is not None:
-                self._discover[owner] = (xref, xsig, xprobe, rref, rsig, rprobe, n_toks)
+                self._discover[owner] = (xref, xsig, dxprobe, rref, rsig, drprobe, n_toks)
                 self._discover.move_to_end(owner)
                 for k_old in list(self._discover):
                     if self._discover[k_old][0]() is None:
@@ -1311,7 +1377,7 @@ class HessianCollector:
         # Per-layer activation amax kept on the activation's device (no CPU sync
         # during forward); converted to Python floats once inside finish*().
         self._amax_tensors: dict[str, torch.Tensor] = {}
-        self._last_owner_amax: dict[str, torch.Tensor] = {}
+        self._prev_owner_amax: dict[str, torch.Tensor | None] = {}
         self.input_amax: dict[str, float] = {}
 
     def set_step_native(self, refs: dict[str, list[torch.Tensor]]) -> None:
@@ -1435,14 +1501,21 @@ class HessianCollector:
                 self._forced_modules.append(module)
             self._handles.append(module.register_forward_pre_hook(self._hook(name)))
 
-    def _update_amax(self, name: str, val: torch.Tensor) -> None:
+    def _update_amax(self, name: str, val: torch.Tensor, *, save_prev: bool = False) -> None:
         cur = self._amax_tensors.get(name)
+        if save_prev:
+            self._prev_owner_amax[name] = cur
         if cur is None:
             self._amax_tensors[name] = val
         else:
             if cur.device != val.device:
                 val = val.to(cur.device)
             self._amax_tensors[name] = torch.maximum(cur, val)
+
+    def _on_materialize_amax(self, alias_name: str, owner: str, behind: bool) -> None:
+        src_t = self._prev_owner_amax.get(owner) if behind else self._amax_tensors.get(owner)
+        if src_t is not None:
+            self._amax_tensors[alias_name] = src_t
 
     def _finalize_input_amax(self, active_layers) -> None:
         out: dict[str, float] = {}
@@ -1461,7 +1534,7 @@ class HessianCollector:
                     out[name] = out[owner]
         self.input_amax = out
         self._amax_tensors.clear()
-        self._last_owner_amax.clear()
+        self._prev_owner_amax.clear()
 
     def _next_native_ref(self, name: str, want_shape: tuple[int, ...]) -> torch.Tensor | None:
         if self.streaming_native:
@@ -1509,20 +1582,22 @@ class HessianCollector:
                     tracker = self._tracker
                     if tracker is not None:
                         deduped, sig = tracker.try_dedup(
-                            name, raw_x, x, self.H, self.tokens, self._accum_h
+                            name,
+                            raw_x,
+                            x,
+                            self.H,
+                            self.tokens,
+                            self._accum_h,
+                            on_materialize=self._on_materialize_amax,
                         )
                         if deduped:
-                            owner = tracker.alias_of.get(name)
-                            owner_amax = self._last_owner_amax.get(owner) if owner is not None else None
-                            if owner_amax is not None:
-                                self._update_amax(name, owner_amax)
-                            elif x.numel() > 0:
-                                self._update_amax(name, x.abs().amax().float())
                             return
                         if x.numel() > 0:
-                            v_amax = x.abs().amax().float()
-                            self._update_amax(name, v_amax)
-                            self._last_owner_amax[name] = v_amax
+                            self._update_amax(
+                                name,
+                                _abs_amax(x),
+                                save_prev=(name in tracker._aliases),
+                            )
                         if name not in self.H:
                             self.H[name] = self._alloc_h(name)
                         self._accum_h(name, x, alpha=1.0)
@@ -1531,7 +1606,7 @@ class HessianCollector:
                         return
 
                     if x.numel() > 0:
-                        self._update_amax(name, x.abs().amax().float())
+                        self._update_amax(name, _abs_amax(x))
                     self._accum_h(name, x, alpha=1.0)
                     self.tokens[name] += x.shape[0]
                     return
@@ -1553,19 +1628,16 @@ class HessianCollector:
                         self.tokens,
                         self._accum_h,
                         self._accum_dxxt,
+                        on_materialize=self._on_materialize_amax,
                     )
                     if deduped:
-                        owner = dtracker.alias_of.get(name)
-                        owner_amax = self._last_owner_amax.get(owner) if owner is not None else None
-                        if owner_amax is not None:
-                            self._update_amax(name, owner_amax)
-                        elif x.numel() > 0:
-                            self._update_amax(name, x.abs().amax().float())
                         return
                     if x.numel() > 0:
-                        v_amax = x.abs().amax().float()
-                        self._update_amax(name, v_amax)
-                        self._last_owner_amax[name] = v_amax
+                        self._update_amax(
+                            name,
+                            _abs_amax(x),
+                            save_prev=(name in dtracker._aliases),
+                        )
                     if name not in self.H:
                         self.H[name] = self._alloc_h(name)
                     if name not in self.dXXT:
@@ -1580,7 +1652,7 @@ class HessianCollector:
                     return
 
                 if x.numel() > 0:
-                    self._update_amax(name, x.abs().amax().float())
+                    self._update_amax(name, _abs_amax(x))
                 if not self.delta_only:
                     self._accum_h(name, x, alpha=1.0)
                 if ref_raw is not None and self.dXXT is not None:
@@ -1612,7 +1684,12 @@ class HessianCollector:
             return {}
         if self._delta_tracker is not None:
             self._delta_tracker.flush_all(
-                self.H, self.dXXT, self.tokens, self._accum_h, self._accum_dxxt
+                self.H,
+                self.dXXT,
+                self.tokens,
+                self._accum_h,
+                self._accum_dxxt,
+                on_materialize=self._on_materialize_amax,
             )
         out = {n: t.cpu() for n, t in self.dXXT.items()}
         if self._delta_tracker is not None:
@@ -1665,10 +1742,15 @@ class HessianCollector:
     def finish(self, *, allow_unseen: bool = False) -> dict[str, torch.Tensor]:
         """Return dense CPU FP32 Hessians `[K, K]` and release GPU buffers."""
         if self._tracker is not None:
-            self._tracker.flush_all(self.H, self.tokens, self._accum_h)
+            self._tracker.flush_all(self.H, self.tokens, self._accum_h, on_materialize=self._on_materialize_amax)
         if self._delta_tracker is not None and self.dXXT is not None:
             self._delta_tracker.flush_all(
-                self.H, self.dXXT, self.tokens, self._accum_h, self._accum_dxxt
+                self.H,
+                self.dXXT,
+                self.tokens,
+                self._accum_h,
+                self._accum_dxxt,
+                on_materialize=self._on_materialize_amax,
             )
         self.detach(clear_ephemeral=True)
         self._validate_captured(allow_unseen=allow_unseen)
@@ -1710,10 +1792,15 @@ class HessianCollector:
         from .hessian import PackedTriangle, pack
 
         if self._tracker is not None:
-            self._tracker.flush_all(self.H, self.tokens, self._accum_h)
+            self._tracker.flush_all(self.H, self.tokens, self._accum_h, on_materialize=self._on_materialize_amax)
         if self._delta_tracker is not None and self.dXXT is not None:
             self._delta_tracker.flush_all(
-                self.H, self.dXXT, self.tokens, self._accum_h, self._accum_dxxt
+                self.H,
+                self.dXXT,
+                self.tokens,
+                self._accum_h,
+                self._accum_dxxt,
+                on_materialize=self._on_materialize_amax,
             )
         self.detach(clear_ephemeral=True)
         self._validate_captured(allow_unseen=allow_unseen)
@@ -1794,7 +1881,7 @@ class InputAmaxCollector:
             if not isinstance(raw_x, torch.Tensor) or raw_x.shape[-1] != want or raw_x.numel() == 0:
                 return
             with _pause_malloc_graph():
-                val = raw_x.detach().abs().amax().float()
+                val = _abs_amax(raw_x.detach())
                 cur = self._amax_tensors.get(name)
                 if cur is None:
                     self._amax_tensors[name] = val

@@ -119,3 +119,44 @@ def test_weighted_handles_fp16_nullspace_negative_roundoff():
     # Indefinite tiny negative eigenvalue on channel 0 (simulates FP16 unpack noise).
     H = torch.diag(torch.tensor([-1e-6, 1.0, 1.0, 1.0]))
     assert weighted(W, deq, H) == 0.0
+
+
+def test_measure_async_matches_measure_sync():
+    from ditquant.metrics import measure_async, resolve_metrics
+
+    torch.manual_seed(42)
+    w_small = torch.randn(64, 32)
+    d_small = w_small + torch.randn_like(w_small) * 0.02
+    X = torch.randn(64, 32)
+    H = X.T @ X
+
+    w_big = torch.randn(5000, 16)
+    d_big = w_big + torch.randn_like(w_big) * 0.05
+
+    w_empty = torch.empty(0, 8)
+
+    sync_results = [
+        measure(w_small, d_small, 8.0),
+        measure(w_small, d_small, 4.5, H),
+        measure(w_big, d_big, 8.0),
+        measure(w_empty, w_empty, 8.0),
+    ]
+    pending = [
+        ("small", measure_async(w_small, d_small, 8.0)),
+        ("small_h", measure_async(w_small, d_small, 4.5, H)),
+        ("big", measure_async(w_big, d_big, 8.0)),
+        ("empty", measure_async(w_empty, w_empty, 8.0)),
+    ]
+    resolved = resolve_metrics(pending)
+    assert [name for name, _ in resolved] == ["small", "small_h", "big", "empty"]
+    async_results = [m for _, m in resolved]
+    assert len(async_results) == len(sync_results)
+    for got, want in zip(async_results, sync_results):
+        assert got.bits == want.bits
+        assert got.rel_fro == pytest.approx(want.rel_fro, rel=1e-5, abs=1e-6)
+        assert got.cos == pytest.approx(want.cos, rel=1e-5, abs=1e-6)
+        assert got.w_err == pytest.approx(want.w_err, rel=1e-5, abs=1e-6)
+        if math.isinf(want.sqnr):
+            assert math.isinf(got.sqnr)
+        else:
+            assert got.sqnr == pytest.approx(want.sqnr, rel=1e-5, abs=1e-4)

@@ -13,7 +13,7 @@ from ditquant.ptq import hooks
 class _Net(torch.nn.Module):
     def __init__(self, k=8):
         super().__init__()
-        self.lin = torch.nn.Linear(k, k, bias=False)
+        self.lin = torch.torch.nn.Linear(k, k, bias=False)
 
     def forward(self, x):
         return self.lin(x)
@@ -271,3 +271,42 @@ def test_free_vram_counts_cached_blocks_and_evictable_vbars(monkeypatch):
     # With DynamicVRAM: also includes evictable VBAR pages (+20 GiB = 25 GiB)
     monkeypatch.setattr(hooks, "_dynamic_vram", lambda: True)
     assert hooks._free_vram() == 25 << 30
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_inference_mode_dedup_zero_probe_and_divergence_amax():
+    """Steady-state inference_mode dedup skips GPU probes while preserving exact H and input_amax on divergence."""
+    import types
+
+    class _SharedSiblings(torch.nn.Module):
+        def __init__(self, k=64):
+            super().__init__()
+            self.q = torch.nn.Linear(k, k, bias=False)
+            self.k = torch.nn.Linear(k, k, bias=False)
+            self.v = torch.nn.Linear(k, k, bias=False)
+
+        def forward(self, x, alt_k=None):
+            return self.q(x) + self.k(x if alt_k is None else alt_k) + self.v(x)
+
+    torch.manual_seed(7)
+    net = _SharedSiblings(64).cuda().to(torch.bfloat16).eval()
+    patcher = types.SimpleNamespace(model=net)
+    shapes = {"q": (64, 64), "k": (64, 64), "v": (64, 64)}
+
+    col_dedup = hooks.HessianCollector(shapes, device="cuda", dedup=True)
+    col_ref = hooks.HessianCollector(shapes, device="cuda", dedup=False)
+    col_dedup.attach(patcher)
+    col_ref.attach(patcher)
+
+    batches = [torch.randn(32, 64, device="cuda", dtype=torch.bfloat16) * (i + 1) for i in range(5)]
+    alt_k = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16) * 9.0
+    with torch.inference_mode():
+        for i, x in enumerate(batches):
+            net(x, alt_k=(alt_k if i == 3 else None))
+
+    H_dedup = col_dedup.finish()
+    H_ref = col_ref.finish()
+    for name in shapes:
+        assert torch.allclose(H_dedup[name], H_ref[name], atol=1e-5, rtol=1e-5)
+        assert col_dedup.input_amax[name] == pytest.approx(col_ref.input_amax[name], rel=1e-6)

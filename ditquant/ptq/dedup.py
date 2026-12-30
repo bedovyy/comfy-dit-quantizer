@@ -65,7 +65,11 @@ class SharedInputTracker:
         self._discover: OrderedDict[
             str, tuple[weakref.ref, tuple, int, torch.Tensor | None]
         ] = OrderedDict()
-        self._rewind: dict[str, tuple[torch.Tensor, tuple, int, torch.Tensor | None]] = {}
+        # owner -> (raw_x, flat_x, sig, n_toks, probe_or_None)
+        # Holding `raw_x` prevents CUDA/HIP `data_ptr()` ABA reuse while aliases lag.
+        self._rewind: dict[
+            str, tuple[torch.Tensor, torch.Tensor, tuple, int, torch.Tensor | None]
+        ] = {}
         self.hits = 0
 
     @property
@@ -90,12 +94,18 @@ class SharedInputTracker:
         H: dict[str, torch.Tensor],
         tokens: dict[str, int],
         accum_fn: Callable[[str, torch.Tensor, float], None],
+        *,
+        on_materialize: Callable[[str, str, bool], None] | None = None,
     ) -> None:
         """Split `alias_name` out of `owner` with exact accumulated state."""
         H[alias_name] = H[owner].clone()
         rec = self._rewind.get(owner)
-        if rec is not None and tokens[alias_name] + rec[2] == tokens[owner]:
-            accum_fn(alias_name, rec[0], -1.0)
+        behind = rec is not None and tokens[alias_name] + rec[3] == tokens[owner]
+        if behind:
+            assert rec is not None
+            accum_fn(alias_name, rec[1], -1.0)
+        if on_materialize is not None:
+            on_materialize(alias_name, owner, behind)
         self.alias_of[alias_name] = None
         group = self._aliases.get(owner)
         if group is not None:
@@ -110,6 +120,8 @@ class SharedInputTracker:
         H: dict[str, torch.Tensor],
         tokens: dict[str, int],
         accum_fn: Callable[[str, torch.Tensor, float], None],
+        *,
+        on_materialize: Callable[[str, str, bool], None] | None = None,
     ) -> None:
         group = self._aliases.get(owner)
         if not group:
@@ -117,7 +129,9 @@ class SharedInputTracker:
             return
         owner_toks = tokens[owner]
         for alias_name in [a for a in list(group) if tokens[a] < owner_toks]:
-            self.materialize(alias_name, owner, H, tokens, accum_fn)
+            self.materialize(
+                alias_name, owner, H, tokens, accum_fn, on_materialize=on_materialize
+            )
         self._maybe_release_rewind(owner, tokens)
 
     def flush_all(
@@ -125,9 +139,11 @@ class SharedInputTracker:
         H: dict[str, torch.Tensor],
         tokens: dict[str, int],
         accum_fn: Callable[[str, torch.Tensor, float], None],
+        *,
+        on_materialize: Callable[[str, str, bool], None] | None = None,
     ) -> None:
         for owner in list(self._aliases):
-            self.flush_lagging(owner, H, tokens, accum_fn)
+            self.flush_lagging(owner, H, tokens, accum_fn, on_materialize=on_materialize)
 
     def try_dedup(
         self,
@@ -137,6 +153,8 @@ class SharedInputTracker:
         H: dict[str, torch.Tensor],
         tokens: dict[str, int],
         accum_fn: Callable[[str, torch.Tensor, float], None],
+        *,
+        on_materialize: Callable[[str, str, bool], None] | None = None,
     ) -> tuple[bool, tuple]:
         """Attempt to satisfy `name` via an existing owner; return `(deduped, sig)`."""
         sig = _input_sig(raw_x)
@@ -147,17 +165,19 @@ class SharedInputTracker:
             if (
                 rec is not None
                 and tokens[name] + n_toks == tokens[owner]
-                and _sig_matches(x, sig, rec[1], rec[3])
+                and _sig_matches(x, sig, rec[2], rec[4])
             ):
                 tokens[name] += n_toks
                 self.hits += 1
                 self._maybe_release_rewind(owner, tokens)
                 return True, sig
-            self.materialize(name, owner, H, tokens, accum_fn)
+            self.materialize(
+                name, owner, H, tokens, accum_fn, on_materialize=on_materialize
+            )
 
         # Owner about to advance: split any alias that skipped the previous step.
         if name in self._aliases:
-            self.flush_lagging(name, H, tokens, accum_fn)
+            self.flush_lagging(name, H, tokens, accum_fn, on_materialize=on_materialize)
 
         # First call for this layer: check if a live owner just saw `raw_x`.
         if tokens[name] == 0:
@@ -182,16 +202,26 @@ class SharedInputTracker:
         n_toks: int,
         owner_total_tokens: int,
     ) -> None:
-        probe = _tensor_probe(x) if sig[4] is None else None
-        if owner in self._aliases:
-            self._rewind[owner] = (x, sig, n_toks, probe)
-        if owner_total_tokens == n_toks:
+        is_first = owner_total_tokens == n_toks
+        has_aliases = owner in self._aliases
+        discover_probe = _tensor_probe(x) if (sig[4] is None and is_first) else None
+        if has_aliases:
+            # On CUDA/HIP inside `torch.inference_mode()`, keeping `raw_x` alive
+            # prevents allocator `data_ptr()` ABA reuse, and call-0 discovery
+            # already verified content identity — skip per-step GPU->CPU sync probes.
+            rewind_probe = (
+                (discover_probe if is_first else _tensor_probe(x))
+                if (sig[4] is None and not x.is_cuda)
+                else None
+            )
+            self._rewind[owner] = (raw_x, x, sig, n_toks, rewind_probe)
+        if is_first:
             try:
                 ref = weakref.ref(raw_x)
             except TypeError:
                 ref = None
             if ref is not None:
-                self._discover[owner] = (ref, sig, n_toks, probe)
+                self._discover[owner] = (ref, sig, n_toks, discover_probe)
                 self._discover.move_to_end(owner)
                 for k_old in list(self._discover):
                     if self._discover[k_old][0]() is None:

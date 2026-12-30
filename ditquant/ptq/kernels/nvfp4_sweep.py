@@ -144,22 +144,34 @@ if HAS_TRITON:
 
     @triton.jit
     def _nvfp4_sweep_diag_kernel(
-        w_ptr,            # [COUT * BLOCK_SIZE] float (row-major single 16-col group)
+        w_ptr,            # [COUT, BLOCK_SIZE] float (arbitrary 2D strides)
         d_ptr,            # [BLOCK_SIZE] fp32 positive column weights D_jj
         cand_ptr,         # [NUM_CANDIDATES] fp32 positive FP8 values
         s_global_ptr,     # scalar fp32
-        out_bits_ptr,     # [COUT] uint8 FP8 E4M3 bit pattern
+        out_bits_ptr,     # [COUT] or [COUT_PAD, N_GROUPS] uint8 FP8 E4M3 bit pattern
+        out_tot_ptr,      # [COUT, N_GROUPS] fp32 (used when WRITE_TOT_INV)
+        out_inv_ptr,      # [COUT, N_GROUPS] fp32 (used when WRITE_TOT_INV)
         COUT,
+        G_IDX,
+        stride_wn,
+        stride_wk,
+        stride_bn,
+        stride_bg,
+        stride_tn,
+        stride_tg,
+        stride_in,
+        stride_ig,
+        WRITE_TOT_INV: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         NUM_CANDIDATES: tl.constexpr,
         ROWS_PER_PROGRAM: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
-        rows = pid * ROWS_PER_PROGRAM + tl.arange(0, ROWS_PER_PROGRAM)
+        rows = pid * ROWS_PER_PROGRAM + tl.arange(0, ROWS_PER_PROGRAM).to(tl.int64)
         r_mask = rows < COUT
 
         elem = tl.arange(0, BLOCK_SIZE)
-        offs = rows[:, None] * BLOCK_SIZE + elem[None, :]
+        offs = rows[:, None] * stride_wn + elem.to(tl.int64)[None, :] * stride_wk
         w_abs = tl.abs(tl.load(w_ptr + offs, mask=r_mask[:, None], other=0.0).to(tl.float32))
         is_zero = tl.max(w_abs, axis=1) == 0.0
         d_vec = tl.load(d_ptr + elem).to(tl.float32)[None, :]
@@ -180,8 +192,15 @@ if HAS_TRITON:
             best_loss = tl.where(better, loss, best_loss)
             best_idx = tl.where(better, k, best_idx)
 
-        bits = tl.where(is_zero | (s_glob == 0.0), 0, best_idx + 1).to(tl.uint8)
-        tl.store(out_bits_ptr + rows, bits, mask=r_mask)
+        zero_out = is_zero | (s_glob == 0.0)
+        bits = tl.where(zero_out, 0, best_idx + 1).to(tl.uint8)
+        tl.store(out_bits_ptr + rows * stride_bn + G_IDX * stride_bg, bits, mask=r_mask)
+        if WRITE_TOT_INV:
+            b_best = tl.where(zero_out, 0.0, tl.load(cand_ptr + best_idx).to(tl.float32))
+            tot_best = s_glob * b_best
+            inv_best = tl.where(tot_best == 0.0, 0.0, tl.div_rn(1.0, tot_best))
+            tl.store(out_tot_ptr + rows * stride_tn + G_IDX * stride_tg, tot_best, mask=r_mask)
+            tl.store(out_inv_ptr + rows * stride_in + G_IDX * stride_ig, inv_best, mask=r_mask)
 
     @triton.jit
     def _nvfp4_sweep_hessian_kernel(
@@ -393,25 +412,105 @@ def nvfp4_sweep_diag(
     if not triton_available(w_group.device):
         return _nvfp4_sweep_diag_pytorch(w_group, s_global, col_weight)
 
-    w_flat = w_group.contiguous().view(-1)
-    d_vec = col_weight.to(device=w_group.device, dtype=torch.float32).contiguous().view(-1)
+    d_vec = (
+        col_weight
+        if (col_weight.device == w_group.device and col_weight.dtype == torch.float32 and col_weight.is_contiguous())
+        else col_weight.to(device=w_group.device, dtype=torch.float32).contiguous()
+    )
     s_glob = s_global.detach().to(device=w_group.device, dtype=torch.float32).reshape(1)
     cands = fp8_e4m3_positive_values(str(w_group.device))
     out_bits = torch.empty(n, dtype=torch.uint8, device=w_group.device)
     grid = (triton.cdiv(n, _MSE_BLOCKS_PER_PROGRAM),)
     _nvfp4_sweep_diag_kernel[grid](
-        w_flat,
+        w_group,
         d_vec,
         cands,
         s_glob,
         out_bits,
+        cands,
+        cands,
         n,
+        0,
+        w_group.stride(0),
+        w_group.stride(1),
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        WRITE_TOT_INV=False,
         BLOCK_SIZE=b,
         NUM_CANDIDATES=_NUM_FP8_POS,
         ROWS_PER_PROGRAM=_MSE_BLOCKS_PER_PROGRAM,
         num_warps=_MSE_NUM_WARPS,
     )
     return out_bits.view(torch.float8_e4m3fn)
+
+
+def nvfp4_sweep_diag_inplace(
+    w_group: torch.Tensor,
+    s_global: torch.Tensor,
+    col_weight: torch.Tensor,
+    out_block_scale: torch.Tensor,
+    out_total: torch.Tensor,
+    out_inv: torch.Tensor,
+    g_idx: int,
+) -> bool:
+    """Fused single-kernel NVFP4 group scale sweep writing `block_scale`, `_total`, `_inv` in-place.
+
+    Reads strided `w_group` directly with zero `.contiguous()` copy and zero
+    intermediate tensor allocations. Returns False on CPU / no-Triton.
+    """
+    if not triton_available(w_group.device):
+        return False
+    if (
+        out_block_scale.device != w_group.device
+        or out_total.device != w_group.device
+        or out_inv.device != w_group.device
+        or out_total.dtype != torch.float32
+        or out_inv.dtype != torch.float32
+    ):
+        return False
+    n, b = w_group.shape
+    d_vec = (
+        col_weight
+        if (col_weight.device == w_group.device and col_weight.dtype == torch.float32 and col_weight.is_contiguous())
+        else col_weight.to(device=w_group.device, dtype=torch.float32).contiguous()
+    )
+    s_glob = (
+        s_global
+        if (s_global.device == w_group.device and s_global.dtype == torch.float32 and s_global.numel() == 1)
+        else s_global.detach().to(device=w_group.device, dtype=torch.float32).reshape(1)
+    )
+    cands = fp8_e4m3_positive_values(str(w_group.device))
+    out_u8 = out_block_scale.view(torch.uint8)
+    grid = (triton.cdiv(n, _MSE_BLOCKS_PER_PROGRAM),)
+    _nvfp4_sweep_diag_kernel[grid](
+        w_group,
+        d_vec,
+        cands,
+        s_glob,
+        out_u8,
+        out_total,
+        out_inv,
+        n,
+        g_idx,
+        w_group.stride(0),
+        w_group.stride(1),
+        out_u8.stride(0),
+        out_u8.stride(1),
+        out_total.stride(0),
+        out_total.stride(1),
+        out_inv.stride(0),
+        out_inv.stride(1),
+        WRITE_TOT_INV=True,
+        BLOCK_SIZE=b,
+        NUM_CANDIDATES=_NUM_FP8_POS,
+        ROWS_PER_PROGRAM=_MSE_BLOCKS_PER_PROGRAM,
+        num_warps=_MSE_NUM_WARPS,
+    )
+    return True
 
 
 def nvfp4_sweep_hessian(

@@ -44,7 +44,7 @@ from .memory import (
     format_peak,
     probe_hardware,
 )
-from .metrics import compare, measure, storage_bits
+from .metrics import PendingMetrics, compare, measure, measure_async, resolve_metrics, storage_bits
 from .policy import Plan
 from .ptq.comfy_env import install_quantized_weight as _install_quantized_weight  # noqa: F401
 from .selection import quantizable
@@ -823,6 +823,7 @@ def run(
     log(f"input: {len(srcs)} file(s), {total} weights, container={cfg.container}, device={device}", quiet)
 
     rows = []
+    pending_metrics: list[tuple[str, PendingMetrics]] = []
     resolved: dict[str, dict] = {}
     done = 0
     kept: dict[str, int] = {}
@@ -1105,9 +1106,13 @@ def run(
                                             deq.float()
                                             * pqs_bf16.to(device=deq.device, dtype=torch.float32)[None, :]
                                         ).to(w.dtype)
-                                    m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
-                                    rows.append((layer, m))
-                                    if metrics_mode == "layer":
+                                    if metrics_mode == "summary":
+                                        pending_metrics.append(
+                                            (layer, measure_async(w, deq, storage_bits(qt, w.numel()), H_gpu))
+                                        )
+                                    else:
+                                        m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
+                                        rows.append((layer, m))
                                         log(f"  {layer}: {m.row()}", quiet)
                                     del deq
                                 if not bar.enabled and not bar.json_progress and done % PROGRESS_EVERY == 0:
@@ -1134,6 +1139,9 @@ def run(
                         h_cache_key = None
                         h_cache_val = None
                         state_cache.clear()
+            if pending_metrics:
+                rows.extend(resolve_metrics(pending_metrics))
+                pending_metrics.clear()
             bar.close()
             quant_elapsed = time.monotonic() - t_quant_start
             if quant_elapsed >= 1.0 and resolved:

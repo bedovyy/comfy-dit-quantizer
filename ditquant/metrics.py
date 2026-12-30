@@ -1,12 +1,27 @@
 """Reconstruction metrics. fp32 math, chunked so a 20GB model never doubles."""
 from __future__ import annotations
 
-import math
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+import math
 
 import torch
 
 CHUNK = 4096
+
+
+@contextmanager
+def _tf32(device: torch.device):
+    """Allow TF32 for diagnostic weighted-error matmuls without affecting weights."""
+    if device.type != "cuda":
+        yield
+        return
+    prev = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
 
 
 @dataclass(frozen=True)
@@ -33,38 +48,28 @@ class Metrics:
         return out
 
 
-def compare(orig: torch.Tensor, deq: torch.Tensor, bits: float) -> Metrics:
-    err = sig = max_err = max_abs = dot = norm_b = 0.0
-    for i in range(0, orig.shape[0], CHUNK):
-        a = orig[i : i + CHUNK].float()
-        b = deq[i : i + CHUNK].float()
-        d = a - b
-        # Batch all 6 scalar reductions into one device->host sync per chunk
-        # instead of 7 separate `.item()` stalls, and compute a^2 once.
-        c_err, c_sig, c_max_err, c_max_abs, c_dot, c_norm_b = torch.stack((
-            d.pow(2).sum(),
-            a.pow(2).sum(),
-            d.abs().max(),
-            a.abs().max(),
-            (a * b).sum(),
-            b.pow(2).sum(),
-        )).tolist()
-        err += c_err
-        sig += c_sig
-        if c_max_err > max_err:
-            max_err = c_max_err
-        if c_max_abs > max_abs:
-            max_abs = c_max_abs
-        dot += c_dot
-        norm_b += c_norm_b
-    n = orig.numel()
-    mse = err / n if n > 0 else 0.0
+@dataclass(frozen=True)
+class PendingMetrics:
+    """Unresolved GPU/CPU scalar summary for deferred single-sync metric collection."""
+
+    stats: torch.Tensor  # [8] float32: [err, sig, max_err, max_abs, dot, norm_b, w_num, w_den]
+    numel: int
+    bits: float
+    has_h: bool
+
+
+def _metrics_from_scalars(
+    vals: list[float], numel: int, bits: float, has_h: bool
+) -> Metrics:
+    err, sig, max_err, max_abs, dot, norm_b, w_num, w_den = vals
+    mse = err / numel if numel > 0 else 0.0
     sqnr = (
         10.0 * math.log10(sig / err)
         if err > 0 and sig > 0
         else (0.0 if err > 0 else float("inf"))
     )
     cos = dot / math.sqrt(sig * norm_b) if sig > 0 and norm_b > 0 else (1.0 if err == 0 else 0.0)
+    w_err = math.sqrt(max(0.0, w_num) / w_den) if (has_h and w_den > 0) else 0.0
     return Metrics(
         mse=mse,
         rmse=math.sqrt(mse),
@@ -73,7 +78,101 @@ def compare(orig: torch.Tensor, deq: torch.Tensor, bits: float) -> Metrics:
         rel_max=max_err / max_abs if max_abs else 0.0,
         rel_fro=math.sqrt(err / sig) if sig else 0.0,
         bits=bits,
+        w_err=w_err,
     )
+
+
+def measure_async(
+    orig: torch.Tensor, deq: torch.Tensor, bits: float, H=None
+) -> PendingMetrics:
+    """Accumulate weight-space and optional Hessian-weighted metrics on device with zero CPU syncs."""
+    dev = orig.device
+    numel = orig.numel()
+    if numel == 0:
+        return PendingMetrics(
+            stats=torch.zeros(8, device=dev, dtype=torch.float32),
+            numel=0,
+            bits=bits,
+            has_h=False,
+        )
+
+    nrows = orig.shape[0]
+    err_t: torch.Tensor | None = None
+    sig_t: torch.Tensor | None = None
+    max_err_t: torch.Tensor | None = None
+    max_abs_t: torch.Tensor | None = None
+    dot_t: torch.Tensor | None = None
+    norm_b_t: torch.Tensor | None = None
+    single_chunk = nrows <= CHUNK
+    a_single: torch.Tensor | None = None
+    d_single: torch.Tensor | None = None
+
+    for i in range(0, nrows, CHUNK):
+        a = orig[i : i + CHUNK].float()
+        b = deq[i : i + CHUNK].float()
+        d = a - b
+        c_err = d.pow(2).sum()
+        c_sig = a.pow(2).sum()
+        c_max_err = torch.linalg.vector_norm(d, ord=float("inf"))
+        c_max_abs = torch.linalg.vector_norm(a, ord=float("inf"))
+        c_dot = (a * b).sum()
+        c_norm_b = b.pow(2).sum()
+        if err_t is None:
+            err_t, sig_t, max_err_t, max_abs_t, dot_t, norm_b_t = (
+                c_err, c_sig, c_max_err, c_max_abs, c_dot, c_norm_b,
+            )
+        else:
+            err_t = err_t + c_err
+            sig_t = sig_t + c_sig
+            max_err_t = torch.maximum(max_err_t, c_max_err)
+            max_abs_t = torch.maximum(max_abs_t, c_max_abs)
+            dot_t = dot_t + c_dot
+            norm_b_t = norm_b_t + c_norm_b
+        if single_chunk and H is not None:
+            a_single = a
+            d_single = d
+
+    assert err_t is not None and sig_t is not None and max_err_t is not None
+    assert max_abs_t is not None and dot_t is not None and norm_b_t is not None
+
+    if H is not None:
+        w = a_single if a_single is not None else orig.float()
+        d = d_single if d_single is not None else (w - deq.float())
+        hf = H if (H.device == w.device and H.dtype == torch.float32) else H.to(w.device, torch.float32)
+        with _tf32(w.device):
+            w_num = torch.sum((d @ hf) * d)
+            w_den = torch.sum((w @ hf) * w)
+        has_h = True
+    else:
+        zero = torch.zeros((), device=dev, dtype=torch.float32)
+        w_num = zero
+        w_den = zero
+        has_h = False
+
+    stats = torch.stack((err_t, sig_t, max_err_t, max_abs_t, dot_t, norm_b_t, w_num, w_den))
+    return PendingMetrics(stats=stats, numel=numel, bits=bits, has_h=has_h)
+
+
+def resolve_metrics(
+    pending: list[tuple[str, PendingMetrics]],
+) -> list[tuple[str, Metrics]]:
+    """Materialize a batch of `PendingMetrics` in a single device->host transfer."""
+    if not pending:
+        return []
+    first_dev = pending[0][1].stats.device
+    if all(p.stats.device == first_dev for _, p in pending):
+        rows_vals = torch.stack([p.stats for _, p in pending]).to("cpu").tolist()
+    else:
+        rows_vals = [p.stats.to("cpu").tolist() for _, p in pending]
+    return [
+        (name, _metrics_from_scalars(vals, p.numel, p.bits, p.has_h))
+        for (name, p), vals in zip(pending, rows_vals)
+    ]
+
+
+def compare(orig: torch.Tensor, deq: torch.Tensor, bits: float) -> Metrics:
+    p = measure_async(orig, deq, bits, H=None)
+    return _metrics_from_scalars(p.stats.to("cpu").tolist(), p.numel, p.bits, False)
 
 
 def weighted(orig: torch.Tensor, deq: torch.Tensor, H: torch.Tensor) -> float:
@@ -90,19 +189,18 @@ def weighted(orig: torch.Tensor, deq: torch.Tensor, H: torch.Tensor) -> float:
     w = orig.float()
     d = w - deq.float()
     hf = H if (H.device == w.device and H.dtype == torch.float32) else H.to(w.device, torch.float32)
-    num, den = torch.stack((
-        torch.sum((d @ hf) * d),
-        torch.sum((w @ hf) * w),
-    )).tolist()
+    with _tf32(w.device):
+        num, den = torch.stack((
+            torch.sum((d @ hf) * d),
+            torch.sum((w @ hf) * w),
+        )).tolist()
     return math.sqrt(max(0.0, num) / den) if den > 0 else 0.0
 
 
 def measure(orig: torch.Tensor, deq: torch.Tensor, bits: float, H=None) -> Metrics:
     """Weight-space metrics, plus the activation-weighted error when H is known."""
-    m = compare(orig, deq, bits)
-    if H is None:
-        return m
-    return replace(m, w_err=weighted(orig, deq, H))
+    p = measure_async(orig, deq, bits, H=H)
+    return _metrics_from_scalars(p.stats.to("cpu").tolist(), p.numel, p.bits, p.has_h)
 
 
 def storage_bits(qt, numel: int) -> float:

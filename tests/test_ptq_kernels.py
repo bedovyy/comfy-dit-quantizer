@@ -338,3 +338,97 @@ def test_triton_fused_ptq_matches_pytorch_fallback(policy, algo_name, monkeypatc
     assert abs(rel_tri - rel_ref) <= max(1e-3, 0.02 * rel_ref), (
         f"{policy}/{algo_name}: triton h_rel={rel_tri:.5f} vs pytorch={rel_ref:.5f}"
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not kernels.triton_available("cuda"), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("k", [300, 1024])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_syrk_packed_tiles_l2_swizzle_matches_mm(k, dtype):
+    from ditquant.ptq.kernels.syrk import (
+        SYRK_TILE,
+        packed_tile_count,
+        syrk_packed_tiles,
+        tiles_to_tril_1d,
+    )
+
+    torch.manual_seed(11)
+    x = torch.randn(320, k, device="cuda", dtype=dtype)
+    h_tiles = torch.zeros(
+        (packed_tile_count(k, SYRK_TILE), SYRK_TILE, SYRK_TILE),
+        device="cuda",
+        dtype=torch.float32,
+    )
+    syrk_packed_tiles(x, h_tiles)
+    acc = tiles_to_tril_1d(h_tiles, k)
+
+    ref_full = x.float().T @ x.float()
+    rows, cols = torch.tril_indices(k, k, device="cuda")
+    ref_packed = ref_full[rows, cols]
+    tol = 5e-2 if dtype == torch.bfloat16 else 1e-3
+    rel = (acc - ref_packed).abs().max() / ref_packed.abs().max().clamp_min(1e-12)
+    assert float(rel) < tol
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not kernels.triton_available("cuda"), reason="needs CUDA + Triton")
+def test_nvfp4_sweep_diag_inplace_strided_matches_contiguous():
+    from ditquant.ptq.kernels.nvfp4_sweep import nvfp4_sweep_diag, nvfp4_sweep_diag_inplace
+
+    torch.manual_seed(17)
+    n, k = 96, 128
+    panel = (torch.randn(n, k, device="cuda") * 0.1).contiguous()
+    s = torch.tensor(panel.abs().amax().item() / (256.0 * 6.0), device="cuda", dtype=torch.float32)
+    d_full = (torch.rand(k, device="cuda") + 0.1).contiguous()
+
+    bs_out = torch.zeros(n, k // 16, device="cuda", dtype=torch.float8_e4m3fn)
+    tot_out = torch.zeros(n, k // 16, device="cuda", dtype=torch.float32)
+    inv_out = torch.zeros(n, k // 16, device="cuda", dtype=torch.float32)
+
+    for g in range(k // 16):
+        w_view = panel[:, g * 16 : (g + 1) * 16]
+        d_view = d_full[g * 16 : (g + 1) * 16]
+        nvfp4_sweep_diag_inplace(w_view, s, d_view, bs_out, tot_out, inv_out, g)
+        bs_ref = nvfp4_sweep_diag(w_view.contiguous(), s, d_view.contiguous())
+        assert torch.equal(bs_out[:, g].view(torch.uint8), bs_ref.view(torch.uint8))
+        tot_ref = s.float() * bs_ref.float()
+        inv_ref = torch.where(tot_ref == 0, torch.zeros_like(tot_ref), tot_ref.reciprocal())
+        assert torch.allclose(tot_out[:, g], tot_ref, atol=0.0, rtol=0.0)
+        assert torch.allclose(inv_out[:, g], inv_ref, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not kernels.triton_available("cuda"), reason="needs CUDA + Triton")
+def test_w4a8_fit_triton_binary_search_matches_pytorch(monkeypatch):
+    from ditquant.ptq.kernels.w4a8_fit import w4a8_fit_group_triton
+
+    torch.manual_seed(23)
+    n, k = 160, 256
+    w = (torch.randn(n, k, device="cuda") * 0.08).contiguous()
+    d = (torch.rand(k, device="cuda") + 0.05).contiguous()
+    qt = get_type("asym_w4a8_int8")
+    ctx = QuantContext(scale="amax", algorithm="ldlq")
+
+    monkeypatch.delenv("DITQUANT_DISABLE_TRITON", raising=False)
+    grid_tri = qt.freeze(w, ctx)
+    ran_triton = w4a8_fit_group_triton(
+        w[:, :64],
+        grid_tri["s_channel"],
+        grid_tri["codebook"],
+        grid_tri["s_rel"],
+        grid_tri["s_rel_fp8"],
+        0,
+        uniform=qt.uniform,
+        lmax=0,
+        col_weight=d[:64],
+    )
+    assert ran_triton is True
+    qt.fit_group(w[:, 64:128], grid_tri, 1, col_weight=d[64:128])
+
+    monkeypatch.setenv("DITQUANT_DISABLE_TRITON", "1")
+    grid_ref = qt.freeze(w, ctx)
+    qt.fit_group(w[:, :64], grid_ref, 0, col_weight=d[:64])
+    qt.fit_group(w[:, 64:128], grid_ref, 1, col_weight=d[64:128])
+
+    assert torch.equal(grid_tri["s_rel_fp8"].view(torch.uint8), grid_ref["s_rel_fp8"].view(torch.uint8))
+    assert torch.allclose(grid_tri["s_rel"], grid_ref["s_rel"], atol=1e-6, rtol=1e-5)

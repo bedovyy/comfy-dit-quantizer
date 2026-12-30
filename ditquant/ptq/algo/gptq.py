@@ -96,12 +96,15 @@ def _loop(
                     elif desc.get("qtype") == 1 and "_total" in grid and "_inv" in grid:
                         desc["s1"] = grid["_total"]
                         desc["s2"] = grid["_inv"]
-                    Wg = W1[:, g_off:g_end].contiguous()
-                    Eg = torch.empty_like(Wg)
-                    Ug = U1[g_off:g_end, g_off:g_end].contiguous()
-                    if launch_ptq_block(desc, mode=0, W1=Wg, Err1=Eg, U1=Ug, i0=orig_g * otfg, layer=layer):
-                        W1[:, g_off:g_end] = Wg
-                        Err1[:, g_off:g_end] = Eg
+                    if launch_ptq_block(
+                        desc,
+                        mode=0,
+                        W1=W1[:, g_off:g_end],
+                        Err1=Err1[:, g_off:g_end],
+                        U1=U1[g_off:g_end, g_off:g_end],
+                        i0=orig_g * otfg,
+                        layer=layer,
+                    ):
                         ran_triton = True
                     else:
                         desc = None

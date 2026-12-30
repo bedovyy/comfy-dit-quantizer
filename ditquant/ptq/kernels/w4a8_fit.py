@@ -17,7 +17,7 @@ from . import (
     mark_triton_kernel_failed,
     tl,
     triton,
-    triton_fp8_supported,
+    triton_available,
     triton_kernel_failed,
 )
 
@@ -112,10 +112,22 @@ if HAS_TRITON:
                     den += dj * ql * ql
                 g_scale = tl.maximum(tl.div_rn(num, tl.maximum(den, 1e-8)), 1e-8)
 
-        # Initial FP8 E4M3 bit pattern (0..126)
+        # Initial FP8 E4M3 bit pattern (0..126) via 7-step binary search on the
+        # sorted 127-entry FP8 LUT — avoids `tl.float8e4nv` so this kernel runs
+        # natively on SM 8.0/8.6 (RTX 30xx/A100) and RDNA3 as well as newer GPUs.
         s_rel_f32 = tl.where(is_zero, 0.0, tl.minimum(tl.maximum(tl.div_rn(g_scale, sch_safe), 0.0), 448.0))
-        raw_fp8 = s_rel_f32.to(tl.float8e4nv)
-        raw_i = tl.cast(raw_fp8, tl.uint8, bitcast=True).to(tl.int32)
+        lo = tl.zeros([BLOCK_N], dtype=tl.int32)
+        hi = tl.full([BLOCK_N], 126, dtype=tl.int32)
+        for _ in tl.static_range(7):
+            mid = (lo + hi) >> 1
+            mid_val = tl.load(fp8_tbl_ptr + mid)
+            go_right = mid_val < s_rel_f32
+            lo = tl.where(go_right, mid + 1, lo)
+            hi = tl.where(go_right, hi, mid)
+        lo_prev = tl.maximum(lo - 1, 0)
+        v_hi = tl.load(fp8_tbl_ptr + lo)
+        v_lo = tl.load(fp8_tbl_ptr + lo_prev)
+        raw_i = tl.where(tl.abs(s_rel_f32 - v_lo) <= tl.abs(v_hi - s_rel_f32), lo_prev, lo)
         raw_i = tl.where(is_zero, 0, tl.minimum(tl.maximum(raw_i, 0), 126))
 
         target = tl.div_rn(w_tile, sch_safe[:, None])
@@ -171,7 +183,7 @@ def w4a8_fit_group_triton(
     n_levels = level_table.numel()
     if (
         triton_kernel_failed("w4a8_fit")
-        or not triton_fp8_supported(w_group.device)
+        or not triton_available(w_group.device)
         or g_size not in (8, 16, 32, 64)
         or n_levels > 64
         or out_s_rel_f32.device != w_group.device
@@ -182,11 +194,24 @@ def w4a8_fit_group_triton(
     l_pad = max(8, 1 << (n_levels - 1).bit_length())
     block_n = 16
     fp8_tbl = _fp8_nonneg_table(str(w_group.device))
-    sch = s_channel.to(device=w_group.device, dtype=torch.float32).contiguous()
-    cb = level_table.to(device=w_group.device, dtype=torch.float32).contiguous()
+    dev = w_group.device
+    sch = (
+        s_channel
+        if (s_channel.device == dev and s_channel.dtype == torch.float32 and s_channel.is_contiguous())
+        else s_channel.to(device=dev, dtype=torch.float32).contiguous()
+    )
+    cb = (
+        level_table
+        if (level_table.device == dev and level_table.dtype == torch.float32 and level_table.is_contiguous())
+        else level_table.to(device=dev, dtype=torch.float32).contiguous()
+    )
     has_d = col_weight is not None
     d_t = (
-        col_weight.to(device=w_group.device, dtype=torch.float32).contiguous()
+        (
+            col_weight
+            if (col_weight.device == dev and col_weight.dtype == torch.float32 and col_weight.is_contiguous())
+            else col_weight.to(device=dev, dtype=torch.float32).contiguous()
+        )
         if has_d
         else cb
     )
