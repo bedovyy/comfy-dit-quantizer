@@ -93,7 +93,7 @@ Every GPTQ and GPTAQ number produced before this fix:
 The RTN and LDLQ numbers stand: neither touches `H⁻¹`. The `gptaq` column also
 predates the later block-tail fix, which is worth another +0.57 dB on int8
 (14.66 → 15.23); the current four-arm table is in
-[04-ptq.md](04-ptq.md#gptaq-correct-and-still-behind-gptq).
+[../04-ptq.md](../04-ptq.md#gptaq-correct-and-still-behind-gptq).
 
 Also invalidated: the `carry` decision. Cross-block propagation was measured worse
 and left off, but it was tested with the dense inverse, where the cross-block term

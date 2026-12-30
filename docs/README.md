@@ -20,6 +20,7 @@ Install, quick start, and license live in [../README.md](../README.md).
   - NVIDIA **RTX 5090** (Blackwell, SM 12.0) — native `nvfp4`, `mxfp8`, `fp8`, `int8`, `w*a8_int8`
   - NVIDIA **RTX 3090 / 3060** (Ampere, SM 8.6) — native `int8`, `convrot_w4a4`, `w*a8_int8`
   - AMD **Radeon AI PRO R9700** (RDNA 4, ROCm `gfx1201`) — native `int8`, `fp8`, `convrot_w4a4`, `w*a8_int8`
+  - Intel **Arc B580** (Battlemage Xe2, Windows XPU, inference via [ComfyUI-Intel-Arc-XPU](https://github.com/wildersa/ComfyUI-Intel-Arc-XPU) / `comfy-kitchen-xpu`) — native `int8` (`convrot` + `aimdo` DynamicVRAM); stock ComfyUI emulates quantized ops in BF16 and `ditquant` quantization itself currently runs on CPU on XPU hosts
 
 ## Running Tests
 

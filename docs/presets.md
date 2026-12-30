@@ -52,7 +52,7 @@ Two rules that keep a config honest:
 - Keep modulation layers (`adaln_modulation`, `adaLN`) out of quantization unless
   you intentionally test them — they are protected by the default denylist on
   catch-all rules, and naming them explicitly can cost several dB
-  (`spec_docs/14-keep-list.md`).
+  ([spec_docs/mixed-precision-benchmarks.md](../spec_docs/mixed-precision-benchmarks.md), [spec_docs/history/14-keep-list.md](../spec_docs/history/14-keep-list.md)).
 
 `spec_docs/benchmarks/configs/` keeps the configs that produced the numbers in
 `spec_docs/`. They are records, not recommendations.

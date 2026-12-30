@@ -184,7 +184,7 @@ rather than at the repo root so the decisions and the work left are read togethe
   tensorwise comparison is the `per_channel: false` option on the same policy.
 - `int8_tensorwise` in a checkpoint is ComfyUI's legacy name for the int8 layout
   family, not a statement about granularity; the scale tensor's shape is what
-  decides (`12-third-party-comparison.md`).
+  decides (`history/12-third-party-comparison.md`).
 
 ## Method notes
 

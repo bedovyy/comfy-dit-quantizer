@@ -2,7 +2,7 @@
 
 Structured, reproducible end-to-end quantization benchmarks measuring **RTN vs calibrated PTQ quality** and **cold end-to-end wall-clock cost** (calibration + quantization + file write) across algorithms, prompt counts, modes, and sampling-step budgets.
 
-Each model section records its exact **test date, commit ID, hardware/software environment, model SHA-16, and prompt/eval hashes** so new models can be appended over time without invalidating earlier snapshots. For historical pre-optimization studies and low-level engineering ablations (optimization passes, FITQ comparison, MXFP8 micro-benchmarks, AWQ-Lite/4-over-6, Auto-Chain vs No-Chain), see [benchmarks.md](benchmarks.md).
+Each model section records its exact **test date, commit ID, hardware/software environment, model SHA-16, and prompt/eval hashes** so new models can be appended over time without invalidating earlier snapshots. For other benchmark categories, see [gpu-benchmarks.md](gpu-benchmarks.md) (per-GPU latency & multi-GPU scaling), [mixed-precision-benchmarks.md](mixed-precision-benchmarks.md) (keep-lists & `main.py plan`), [ptq-optimization-benchmarks.md](ptq-optimization-benchmarks.md) (PTQ speed/RAM/storage & solver ablations), and [benchmarks.md](benchmarks.md) (chronological log).
 
 ---
 
@@ -336,6 +336,15 @@ All 9 variants share one cached 64p × 16s `cfg=5.0` 1024px Hessian bundle (`afb
 3. **Mixed `[1024, 1536]` calibration tightens tail stability even at 1024px evaluation**: Because 1536×1536 supplies `2.25×` more spatial tokens per prompt (`9,216` vs `4,096`), both mixed-resolution models (`g64-noob-mix-mse`: `p90 LPIPS 0.0904`, `p10 SNR 8.37 dB`; `g64-def-mix-mse`: `p90 LPIPS 0.1109`, `p10 SNR 7.83 dB`) achieved tighter worst-decile tails than the `1024`-only control (`p90 LPIPS 0.1218`, `p10 SNR 7.36 dB`), while `g64-noob-mix-mse` also won overall mean LPIPS, MS-SSIM, Latent Cos, MSE, and baseline win rate.
 4. **In-domain (`noob2-64`) vs general (`default-64`)**: On a specialized anime/illustration checkpoint evaluated on `noob2prompt-128`, `noob2-64` beat `default-64` cleanly (`-0.0055` LPIPS, `-0.0019` DISTS, `76/128` DISTS wins) and triggered far fewer FP16 Cholesky fallbacks (`2` vs `14`), while `default-64` remained a strong domain-agnostic fallback (`+1.34 dB`, `87/128` wins over baseline).
 5. **Global 64p beats Sequential at 8-bit (even at matched wall-clock time)**: At 8-bit (~`39.2 dB` per-layer SQNR, `cos 0.99992`), cumulative block-to-block activation drift is negligible (even dual-stream `seq gptaq pb=4` did not outperform `seq ldlq pb=4`), so 64-prompt diversity (`Global`) outweighs sequential drift tracking on 4 chained trajectories (`Seq pb=4`: `6m 20s` cold vs `Global 64p`: `27m 47s` cold / `24s` cached). Scaling `seq ldlq` up to `pb=16` to match `Global 64p`'s ~25–28 min budget is also not expected to beat `Global 64p` at 8-bit: auto-chaining still exposes all 41 blocks to only 16 prompts (`8×1024 + 8×1536`, 4× narrower prompt diversity for tails), requires ~38–40 GiB host RAM with no reusable Hessian cache, and already trailed `Global 32p/64p` even at 4-bit NVFP4 in Section 1A where upstream drift is far larger. Reserve `sequential` for tight-VRAM setups or extreme low-bit (3–4 bit) regimes with large upstream drift.
+
+---
+
+## 4. External Baseline Comparison (Third-Party INT8 Checkpoints, Historical)
+
+Measured on 16 prompts (`30 steps`, `cfg=5.0`, `euler`, `1024×1024`, pre-optimization `≤ 13063fc`; full write-up in [history/12-third-party-comparison.md](history/12-third-party-comparison.md)). All checkpoints are per-row `int8_tensorwise` + ConvRot 256.
+
+- **Anima Aesthetic 1.1**: our LDLQ (`amax`: `38.20 dB`, `percentile`: `37.89 dB`) tied third-party LDLQ (`37.80 dB`, `+0.16 dB`, `8/16`) and beat third-party GPTAQ (`35.97 dB`, `+1.82 dB`, `12/16`).
+- **Anima Base 1.0**: our GPTQ + `act_order: true` (`amax`: `39.24 dB`) statistically tied third-party GPTQ (`39.46 dB`, `−0.75 dB`, `p=0.455`), confirming that per-row scale (`+7.2 dB` over scalar `29.43 dB`) and `act_order` (`+0.73 dB` at INT8) account for the gap rather than calibration volume (`1.49M` vs `32k` tokens) or 30-step vs 8-step schedule (`−0.19 dB`).
 
 ---
 

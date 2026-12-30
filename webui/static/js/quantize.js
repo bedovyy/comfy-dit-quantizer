@@ -17,6 +17,8 @@ import {
   syncLayerPaneVisibility, validateRulePatterns,
 } from "./layers.js";
 
+const SAMPLING_DRAWER_KEY = "dq_q_sampling_open";
+
 // ---------------------------------------------------------------------------
 // Quantize Config Picker & Model Picker
 // ---------------------------------------------------------------------------
@@ -2076,6 +2078,21 @@ export function initQuantize({ onHandoffToCompare }) {
       updateQuantizeUI();
     }
   });
+
+  const samplingDrawer = $("cfgSamplingDrawer");
+  if (samplingDrawer) {
+    try {
+      const saved = localStorage.getItem(SAMPLING_DRAWER_KEY);
+      samplingDrawer.open = saved === null ? true : saved === "1";
+    } catch (_) {
+      samplingDrawer.open = true;
+    }
+    samplingDrawer.addEventListener("toggle", () => {
+      try {
+        localStorage.setItem(SAMPLING_DRAWER_KEY, samplingDrawer.open ? "1" : "0");
+      } catch (_) {}
+    });
+  }
 
   $("modelFilter").addEventListener("input", renderQuantizeModelList);
   $("refreshModels").addEventListener("click", () => hooks.loadModels({ refresh: true }));

@@ -263,7 +263,7 @@ and the same layer policy. T2 = final latent vs the original.
 ## v2 (resolved — see `09-todo.md`)
 
 - ~~nvfp4/mxfp8/convrot_w4a4/asym_w4a8_int8 GPTQ~~ — done (`08-format-algorithm-matrix.md`)
-- ~~`auto`: auto-promote sensitive layers by Hessian NMSE~~ — dropped (`01-decisions.md` #41, `14-keep-list.md`)
+- ~~`auto`: auto-promote sensitive layers by Hessian NMSE~~ — dropped (`01-decisions.md` #41, `history/14-keep-list.md`)
 - ~~Sequential propagation (block mode)~~ — done (`calibration.mode: sequential`, DynamicVRAM-enabled in Phase 3)
 
 ## Why 4-bit loses to RTN
@@ -283,7 +283,7 @@ Two levers were measured:
   "costs 5.8 dB end to end" reading was taken while the loop divided by a dense
   `H⁻¹` rather than the triangular factor `U`; with the wrong divisor the
   cross-block term steered the error the wrong way. See
-  `11-gptq-hessian-factor.md`.
+  `history/11-gptq-hessian-factor.md`.
 - The calibration distribution is the remaining suspect: one prompt, one seed,
   8 steps. The reference int8 model for this family was built from 182 images,
   both the caption and the negative prompt, and block-sequential propagation --

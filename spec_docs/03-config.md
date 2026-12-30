@@ -68,7 +68,7 @@ rewriting a model already distributed in that form.
 - `skip:` — top-level skip list was replaced by `selection.py` defaults + explicit `policy: keep` rules (decision 12).
 - `version:` — was never read once. If a schema version becomes needed, it will be introduced then, with meaning.
 - `auto:` — was a reserved key for automatic mixed-precision. Layer-local `auto:` selection does not hold
-  (decision 41, `14-keep-list.md`); hardware-aware mixed-precision planning now lives outside configs as
+  (decision 41, `history/14-keep-list.md`); hardware-aware mixed-precision planning now lives outside configs as
   standalone `main.py plan` (`tools/plan_mixed.py`, decision 52), which emits explicit YAML configs rather
   than reintroducing an implicit `auto:` key.
 

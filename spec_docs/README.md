@@ -1,51 +1,66 @@
 # spec_docs Index
 
-Internal design decisions, low-level architecture specs, benchmark archives, and historical studies. For user-facing guides, see [../docs/README.md](../docs/README.md).
+Internal design decisions, architecture specs, categorized benchmark references, and archived task/experiment provenance. For user-facing guides, see [../docs/README.md](../docs/README.md).
 
 ## 1. Architecture & Decisions (active)
 
 | File | Description |
 |---|---|
-| `01-decisions.md` | Settled design decisions (takes precedence over code) |
-| `02-architecture.md` | Module map, `QuantType` contract, format matrix, error policy |
-| `03-config.md` | Design rationale behind the config schema |
-| `09-todo.md` | Completed, dropped, and open engineering items |
+| [01-decisions.md](01-decisions.md) | Settled design decisions (takes precedence over code) |
+| [02-architecture.md](02-architecture.md) | Module map, `QuantType` contract, format matrix, error policy |
+| [03-config.md](03-config.md) | Design rationale behind the config schema |
+| [09-todo.md](09-todo.md) | Completed, dropped, and open engineering items |
 
 ## 2. PTQ, Formats & Testing Specs (active)
 
 | File | Description |
 |---|---|
-| `04-ptq.md` | Hessian calibration flow and algorithm details (pre-2026-12-22 measurement tables are historical) |
-| `05-paper-deltas.md` | Where implementations differ from the source papers, and why |
-| `05-testing.md` | Verification procedure and known pitfalls |
-| `08-format-algorithm-matrix.md` | Format × algorithm coverage, options, and matrix verification |
-| `15-stage-inference.md` | `gptaq` dependency-stage inference rules |
-| `16-global-hessian-opt.md` | Global Hessian calibration (Phase 0) & PTQ solver / AWQ (Phase 1) optimization ablations and verified results |
-| `17-next-gen-ptq-opt.md` | Next-gen PTQ efficiency (`corr16`, `refit_channel` cache, multi-GPU CLIP pre-encoding) & format quality ablations (NVFP4 W4A4, MXFP8 W8A8, CDQuant) |
+| [04-ptq.md](04-ptq.md) | Hessian calibration flow and algorithm details (pre-2026-12-22 measurement tables are historical) |
+| [05-paper-deltas.md](05-paper-deltas.md) | Where implementations differ from the source papers, and why |
+| [05-testing.md](05-testing.md) | Verification procedure and known pitfalls |
+| [08-format-algorithm-matrix.md](08-format-algorithm-matrix.md) | Format × algorithm coverage, options, and matrix verification |
+| [15-stage-inference.md](15-stage-inference.md) | `gptaq` dependency-stage inference rules |
 
-## 3. Benchmarks
+## 3. Categorized Benchmarks & Measurements (canonical data)
 
-| Path | Description |
+Actual measurement tables are organized by category here so new GPUs, models, and ablations can be checked or appended in one place without digging through chronological logs.
+
+| Path | Category | Contents |
+|---|---|---|
+| [gpu-benchmarks.md](gpu-benchmarks.md) | **GPU Hardware Speed** | End-to-end denoising speed, 17-shape × 13-format pipelined latency per GPU (RTX 5090, RTX 3090, AMD R9700, Intel Arc B580), 3-layer W4A4/W4A8 parity, multi-GPU scaling & cross-vendor Hessian portability |
+| [model-benchmarks.md](model-benchmarks.md) | **Model Quality** | Commit-tagged 64-sample RTN vs. Global / Sequential / GPTAQ trade-off tables per model (`anima`, `flux2`, `moss`, etc.) and third-party baseline summary |
+| [mixed-precision-benchmarks.md](mixed-precision-benchmarks.md) | **Mixed-Precision & Auto-Plan** | Keep-list (`adaln_modulation`) data, early speed gate, Phase-1 local H-MSE vs. LOO & upcast E2E, and Phase-2 `main.py plan` (1-Backward Fisher) validation across GPUs |
+| [ptq-optimization-benchmarks.md](ptq-optimization-benchmarks.md) | **PTQ Pipeline & Solver Opts** | Global Hessian (Phase 0) & solver (Phase 1) speedups, `corr16` / Cholesky cache / host RAM reductions (`a8b5673`), format quality ablations (NVFP4/MXFP8/CDQuant), and calibration diagnostics |
+| `benchmarks/` | **Raw Artifacts** | Archived configs (`configs/`), data manifests (`data/`), raw JSON outputs (`results/`), and benchmark runner scripts (`tools/`) |
+
+## 4. History & Archived Task Studies (provenance)
+
+Chronological experiment logs and per-task studies kept for design provenance (not retroactively rewritten). Headline measurements from these studies are consolidated into Section 3 above.
+
+### Chronological Engineering Log
+| File | Scope |
 |---|---|
-| `model-benchmarks.md` | Current commit-tagged 64-sample RTN vs Global / Sequential / GPTAQ trade-off tables per model |
-| `benchmarks.md` | Engineering ablations & historical optimization proof (tagged by commit) |
-| `benchmarks/configs/` | Archived configs used to produce the benchmark tables |
-| `benchmarks/data/` | Archived calibration/eval data manifest |
-| `benchmarks/results/` | Raw JSON evaluation outputs |
-| `benchmarks/tools/` | Archived benchmark runner scripts |
+| [benchmarks.md](benchmarks.md) | Commit-tagged chronological optimization proofs (2026-12-15 ~ 2026-12-24: `499d7fd`–`40eef68`, FITQ, ModelOpt stages, MXFP8, auto-chain) + dated pointers to Section 3 (2026-12-29+) |
 
-## 4. Historical Studies (archived provenance)
+### Mixed-Precision & Layer Selection Studies
+| File | Scope | Consolidated Data |
+|---|---|---|
+| [history/06-mixed-plan.md](history/06-mixed-plan.md) | Early mixed-precision analysis (superseded by `history/13-mixed-speed-gate.md`) | [mixed-precision-benchmarks.md](mixed-precision-benchmarks.md) |
+| [history/13-mixed-speed-gate.md](history/13-mixed-speed-gate.md) | Blackwell 4-bit activation speed gate (reopened via 1-Backward Fisher in Decision 52 as `main.py plan`) | [mixed-precision-benchmarks.md §2](mixed-precision-benchmarks.md#2-early-mixed-precision-speed-gate-on-blackwell-convrot_w4a4-vs-int8) |
+| [history/14-keep-list.md](history/14-keep-list.md) | Automated keep-list vs. `adaln_modulation` exemption | [mixed-precision-benchmarks.md §1](mixed-precision-benchmarks.md#1-keep-list--adaln_modulation-exemption) |
 
-Measured prior to the optimization passes (`499d7fd` → `c2942f2` → `40eef68`, plus `malloc_graph`/VBAR fixes); retained for design provenance and not retroactively rewritten.
+### PTQ Solvers, Calibration & Optimization Studies
+| File | Scope | Consolidated Data |
+|---|---|---|
+| [history/07-w4a8-why-ptq-loses.md](history/07-w4a8-why-ptq-loses.md) | Root-cause analysis of early 4-bit W4A8 GPTQ regression | [ptq-optimization-benchmarks.md §4](ptq-optimization-benchmarks.md#4-calibration-sensitivity--early-algorithm-diagnostics) |
+| [history/10-calibration-sensitivity.md](history/10-calibration-sensitivity.md) | Prompt set, step count, and `per_block` sensitivity sweep | [ptq-optimization-benchmarks.md §4](ptq-optimization-benchmarks.md#4-calibration-sensitivity--early-algorithm-diagnostics) |
+| [history/11-gptq-hessian-factor.md](history/11-gptq-hessian-factor.md) | Upper-triangular Hessian factor derivation and `carry` fix | [ptq-optimization-benchmarks.md §4](ptq-optimization-benchmarks.md#4-calibration-sensitivity--early-algorithm-diagnostics) |
+| [history/16-global-hessian-opt.md](history/16-global-hessian-opt.md) | `feat/global-hessian-opt` Phase 0 & Phase 1 ablation log (`A-1`..`A-5`, `B-1`, `B-2`, `C`) | [ptq-optimization-benchmarks.md §1](ptq-optimization-benchmarks.md#1-global-hessian-calibration-phase-0--ptq-solver-phase-1-optimizations) |
+| [history/17-next-gen-ptq-opt.md](history/17-next-gen-ptq-opt.md) | Next-gen PTQ efficiency (`corr16`, `refit_channel`, shared CLIP) & format ablations (`Q1`–`Q3`) | [ptq-optimization-benchmarks.md §2–§3](ptq-optimization-benchmarks.md#2-storage-caching--host-ram-optimizations) |
 
-| File | Description |
-|---|---|
-| `06-mixed-plan.md` | Early mixed-precision analysis (superseded by `13-mixed-speed-gate.md`) |
-| `07-w4a8-why-ptq-loses.md` | Root-cause analysis of early 4-bit GPTQ regression |
-| `10-calibration-sensitivity.md` | Prompt set, step count, and CFG sensitivity sweep |
-| `11-gptq-hessian-factor.md` | Hessian factor derivation and carry measurement |
-| `12-third-party-comparison.md` | Early comparison against third-party INT8 checkpoints |
-| `13-mixed-speed-gate.md` | 4-bit activation speed gate (why layer-local `auto:` was dropped; reopened via 1-Backward Fisher in Decision 52 as `main.py plan`) |
-| `14-keep-list.md` | Automated keep-list vs hand-curated `adaln_modulation` exemption |
+### External Baseline Comparisons
+| File | Scope | Consolidated Data |
+|---|---|---|
+| [history/12-third-party-comparison.md](history/12-third-party-comparison.md) | Early comparison against third-party INT8 checkpoints (Anima Aesthetic 1.1 & Base 1.0) | [model-benchmarks.md §4](model-benchmarks.md#4-external-baseline-comparison-third-party-int8-checkpoints-historical) |
 
 *Note: `05-paper-deltas.md` and `05-testing.md` intentionally share prefix `05` to preserve existing links.*

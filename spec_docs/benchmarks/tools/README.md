@@ -1,7 +1,7 @@
 # Benchmark runner scripts (archive)
 
 These are the scripts that produced the numbers in
-[`../benchmarks.md`](../benchmarks.md) on the test machine
+[`../../benchmarks.md`](../../benchmarks.md) on the test machine
 (`bedovyy@172.17.2.11`, ComfyUI under `~/Servers/ComfyUI`).
 
 They are kept as documentation evidence, not as user-facing tools: paths are

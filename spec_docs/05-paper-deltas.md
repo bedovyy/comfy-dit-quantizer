@@ -25,7 +25,7 @@ per block gave 15.33 → 14.52 → 13.76), but at int8 on base 1.0 it went the
 other way (+0.8 dB at 4), so `per_block` is a per-model knob. The default is
 `4` (set `calibration.sequential.per_block: null` in YAML to use every prompt
 in the resolved prompt file). Measured settings vary by preset and model —
-anima-turbo's 16.72 dB headline used `per_block: 2` (see `14-keep-list.md`).
+anima-turbo's 16.72 dB headline used `per_block: 2` (see `history/14-keep-list.md`).
 
 ## LDLQ — Chee et al., arXiv:2307.13304
 
