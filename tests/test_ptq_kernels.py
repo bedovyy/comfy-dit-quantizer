@@ -432,3 +432,48 @@ def test_w4a8_fit_triton_binary_search_matches_pytorch(monkeypatch):
 
     assert torch.equal(grid_tri["s_rel_fp8"].view(torch.uint8), grid_ref["s_rel_fp8"].view(torch.uint8))
     assert torch.allclose(grid_tri["s_rel"], grid_ref["s_rel"], atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not kernels.triton_available("cuda"), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("k", [1, 63, 64, 65, 130, 513])
+def test_corr16_triton_pack_unpack_matches_cpu_exact(tmp_path, k):
+    from ditquant.ptq.hessian import (
+        load_bundle,
+        pack,
+        pack_corr16_tril_1d,
+        save_bundle,
+        unpack_corr16_dense,
+    )
+
+    torch.manual_seed(42 + k)
+    scales = torch.logspace(-2, 2, k, dtype=torch.float32)
+    if k > 2:
+        scales[0] = 0.0
+    x = torch.randn(max(16, k * 2), k, dtype=torch.float32) * scales[None, :]
+    H = (x.T @ x) / max(16, k * 2)
+    if k > 2:
+        # Simulate tiny negative diagonal noise after Copy-on-Divergence rewind.
+        H[0, 0] = -1e-9
+    v_cpu = pack(H)
+
+    c_cpu, d_cpu = pack_corr16_tril_1d(v_cpu, k)
+    c_gpu, d_gpu = kernels.pack_corr16_tril_1d_gpu(v_cpu.cuda(), k)
+    assert torch.equal(d_gpu.cpu(), d_cpu)
+    # Allow at most 1 LSB rounding difference from FMA vs non-FMA float multiply.
+    assert int((c_gpu.cpu().int() - c_cpu.int()).abs().max()) <= 1
+
+    dense_cpu = unpack_corr16_dense(c_cpu, d_cpu)
+    dense_gpu = kernels.unpack_tril_1d_gpu(c_cpu.cuda(), diag=d_cpu.cuda()).cpu()
+    assert torch.equal(dense_gpu.diagonal(), d_cpu)
+    assert torch.allclose(dense_gpu, dense_cpu, atol=1e-5, rtol=1e-5)
+
+    # Full Bundle.get_on_device and read_raw_host -> unpack_raw_to_device round-trip on GPU.
+    p = tmp_path / f"corr16_{k}.safetensors"
+    save_bundle(p, {"L": H}, {"layers": ["L"]}, dtype="corr16")
+    with load_bundle(p) as b:
+        h_dev = b.get_on_device("L", "cuda").cpu()
+        raw = b.read_raw_host("L")
+        h_raw = b.unpack_raw_to_device(raw, "cuda").cpu()
+        assert torch.allclose(h_dev, dense_cpu, atol=1e-5, rtol=1e-5)
+        assert torch.equal(h_dev, h_raw)

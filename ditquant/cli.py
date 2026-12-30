@@ -41,6 +41,16 @@ def _choices(names, shown=4):
     return head
 
 
+def _parse_hessian_dtype(value: str) -> str:
+    if value == "fp16":
+        return "corr16"
+    if value in ("fp32", "corr16"):
+        return value
+    raise argparse.ArgumentTypeError(
+        f"invalid choice: {value!r} (choose from 'fp32', 'corr16')"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="main.py quantize",
@@ -86,8 +96,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--hessian-dtype",
-        choices=["fp16", "fp32"],
-        help="bundle storage dtype (overrides calibration.global.hessian_dtype)",
+        type=_parse_hessian_dtype,
+        metavar="{fp32,corr16}",
+        help="bundle storage dtype: fp32 (default) or corr16 (50%% size, FP32 diag + INT16 corr; legacy 'fp16' maps to corr16)",
     )
     p.add_argument(
         "--compute-dtype",

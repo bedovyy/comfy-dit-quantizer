@@ -62,6 +62,12 @@ CALIBRATION_KEYS = {
 }
 CALIBRATION_MODES = ("global", "sequential")
 COMPUTE_DTYPES = ("auto", "fp32", "bf16")
+HESSIAN_DTYPES = ("fp32", "corr16")
+
+
+def normalize_hessian_dtype(value: str) -> str:
+    """Map legacy `fp16` Hessian storage requests to `corr16`."""
+    return "corr16" if value == "fp16" else value
 REFIT_CHANNEL_MODES = ("ls", "energy", "unit_gain")
 ACTORDER_MODES = ("group",)
 
@@ -238,6 +244,16 @@ def _check_policy(name: str, where: str, *, allow_drop: bool = False) -> None:
         raise ConfigError(f"{where}: unknown policy {name!r} (known: {type_names()})")
 
 
+def _normalize_cal_dict(cal: dict) -> dict:
+    """Return a shallow copy of *cal* with legacy `global.hessian_dtype: fp16` mapped to `corr16`."""
+    glob = cal.get("global")
+    if isinstance(glob, dict) and glob.get("hessian_dtype") == "fp16":
+        out = dict(cal)
+        out["global"] = {**glob, "hessian_dtype": "corr16"}
+        return out
+    return cal
+
+
 def _check_calibration(cal) -> None:
     if cal is None:
         return
@@ -371,9 +387,9 @@ def _check_calibration(cal) -> None:
     if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
         raise ConfigError(f"calibration.seed: expected an integer >= 0, got {seed!r}")
     dtype = glob.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"])
-    if dtype not in ("fp16", "fp32"):
+    if dtype not in (*HESSIAN_DTYPES, "fp16"):
         raise ConfigError(
-            f"calibration.global.hessian_dtype: {dtype!r} not in ['fp16', 'fp32']"
+            f"calibration.global.hessian_dtype: {dtype!r} not in {list(HESSIAN_DTYPES)}"
         )
     compute_dtype = cal.get("compute_dtype", CALIBRATION_DEFAULTS["compute_dtype"])
     if compute_dtype not in COMPUTE_DTYPES:
@@ -467,6 +483,9 @@ def calibration_settings(cfg: Config) -> dict:
                 sub_vals[key] = block[key]
     cal.update(raw)
     cal.update(sub_vals)
+    cal["hessian_dtype"] = normalize_hessian_dtype(
+        str(cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"]))
+    )
     cal["awq"] = {**AWQ_DEFAULTS, **awq_raw}
     return cal
 
@@ -532,7 +551,7 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
         default=default,
         scale=raw.get("scale", "amax"),
         algorithm=raw.get("algorithm", "rtn"),
-        calibration=raw.get("calibration") or {},
+        calibration=_normalize_cal_dict(raw.get("calibration") or {}),
         source=source,
     )
     if base.scale not in ("amax", "mse", "percentile", "none"):

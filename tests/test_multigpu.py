@@ -332,3 +332,123 @@ def test_cal_worker_forces_fp32_collection_for_fp16_config(tmp_path, monkeypatch
     assert rc == 0
     assert seen_dtypes == ["fp32"]
     assert hessian.read_manifest(out_bundle)["dtype"] == "fp32"
+
+
+def test_cal_worker_preencoded_conds_roundtrip_and_fallback(tmp_path, monkeypatch):
+    """_run_encode_worker saves weights_only-safe .pt and gracefully skips non-serializable conds."""
+    from ditquant import config as cfgmod
+    from ditquant.ptq import calibration as calmod
+    from ditquant.ptq import comfy_env as envmod
+    from ditquant.ptq import inputs as inputsmod
+
+    class _FakeEnv:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def load_clip(self, path, clip_type):
+            return ("fake_clip", path, clip_type)
+
+        def unload_clip(self, clip):
+            pass
+
+    monkeypatch.setenv("COMFYUI_PATH", str(tmp_path))
+    monkeypatch.setattr(envmod, "ComfyEnv", _FakeEnv)
+    cfg = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+        "calibration": {
+            "mode": "global",
+            "clip": {"path": "dummy_clip.safetensors", "type": "qwen_image"},
+            "negative": "neg_text",
+        },
+    })
+
+    # 1) Normal ComfyUI conditioning structure (list of [tensor, dict]) saves & loads weights_only=True.
+    def _encode_ok(_clip, text):
+        with torch.inference_mode():
+            val = float(len(text))
+            return [[torch.full((1, 4, 8), val), {"pooled_output": torch.ones(1, 4)}]]
+
+    monkeypatch.setattr(inputsmod, "encode", _encode_ok)
+    out_pt = tmp_path / "encoded.pt"
+    enc_spec = tmp_path / "enc_spec.json"
+    enc_spec.write_text(
+        json.dumps({
+            "cfg_dict": cfg.as_dict(),
+            "cfg_source": "<test>",
+            "comfyui": str(tmp_path),
+            "prompts": ["hello", "world!"],
+            "out_path": str(out_pt),
+        }),
+        encoding="utf-8",
+    )
+    assert cal_worker._run_encode_worker(enc_spec) == 0
+    assert out_pt.is_file()
+    loaded = torch.load(out_pt, map_location="cpu", weights_only=True)
+    assert set(loaded["prompts"]) == {"hello", "world!"}
+    assert float(loaded["prompts"]["hello"][0][0][0, 0, 0]) == 5.0
+    assert not loaded["prompts"]["hello"][0][0].is_inference()
+
+    # Verify _run_worker forwards preencoded_conds to _collect.
+    seen_pre: list = []
+
+    def _fake_collect(cfg, src, shapes, identity, **kw):
+        seen_pre.append(kw.get("preencoded_conds"))
+        return (
+            {"blocks.0.proj": torch.eye(8, dtype=torch.float32)},
+            {"layers": ["blocks.0.proj"], "nonlinear": [], "unseen": [], "n_prompts": 2},
+        )
+
+    monkeypatch.setattr(calmod, "_collect", _fake_collect)
+    w_spec = tmp_path / "w_spec.json"
+    w_spec.write_text(
+        json.dumps({
+            "worker_idx": 0,
+            "gpu_id": "0",
+            "cfg_dict": cfg.as_dict(),
+            "cfg_source": "<test>",
+            "src": str(tmp_path / "m.safetensors"),
+            "shapes": {"blocks.0.proj": [16, 8]},
+            "identity": {"key": "k0", "settings_key": "sk0"},
+            "prompts": ["hello", "world!"],
+            "prompt_indices": [0, 1],
+            "groups": None,
+            "extra": False,
+            "comfyui": None,
+            "out_bundle": str(tmp_path / "s.safetensors"),
+            "out_meta": str(tmp_path / "s.json"),
+            "awq_shapes": None,
+            "out_awq": None,
+            "preencoded_conds": str(out_pt),
+        }),
+        encoding="utf-8",
+    )
+    assert cal_worker._run_worker(w_spec) == 0
+    assert len(seen_pre) == 1 and seen_pre[0] is not None
+    assert set(seen_pre[0]["prompts"]) == {"hello", "world!"}
+
+    # 2) Custom non-weights_only-safe object triggers graceful skip (rc=0, no output file).
+    class _CustomCondObj:
+        pass
+
+    monkeypatch.setattr(inputsmod, "encode", lambda _c, _t: [[torch.zeros(1, 2), {"custom": _CustomCondObj()}]])
+    out_pt_bad = tmp_path / "encoded_bad.pt"
+    enc_spec_bad = tmp_path / "enc_spec_bad.json"
+    enc_spec_bad.write_text(
+        json.dumps({
+            "cfg_dict": cfg.as_dict(),
+            "cfg_source": "<test>",
+            "comfyui": str(tmp_path),
+            "prompts": ["hello"],
+            "out_path": str(out_pt_bad),
+        }),
+        encoding="utf-8",
+    )
+    assert cal_worker._run_encode_worker(enc_spec_bad) == 0
+    assert not out_pt_bad.exists()

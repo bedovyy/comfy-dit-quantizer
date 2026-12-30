@@ -21,6 +21,7 @@ Internal design decisions, low-level architecture specs, benchmark archives, and
 | `08-format-algorithm-matrix.md` | Format × algorithm coverage, options, and matrix verification |
 | `15-stage-inference.md` | `gptaq` dependency-stage inference rules |
 | `16-global-hessian-opt.md` | Global Hessian calibration (Phase 0) & PTQ solver / AWQ (Phase 1) optimization ablations and verified results |
+| `17-next-gen-ptq-opt.md` | Next-gen PTQ efficiency (`corr16`, `refit_channel` cache, multi-GPU CLIP pre-encoding) & format quality ablations (NVFP4 W4A4, MXFP8 W8A8, CDQuant) |
 
 ## 3. Benchmarks
 

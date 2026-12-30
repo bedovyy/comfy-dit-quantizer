@@ -177,14 +177,49 @@ if HAS_TRITON:
         tl.store(Out_ptr + dst_idx, tile, mask=mask)
 
     @triton.jit
+    def _pack_corr16_tril_1d_kernel(
+        In_ptr,
+        InvSd_ptr,
+        Diag_ptr,
+        Out_ptr,
+        K,
+        BLOCK_M: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        tm, tn = _pid_to_tril_tile(pid)
+
+        im = tl.arange(0, BLOCK_M)
+        in_ = tl.arange(0, BLOCK_M)
+        rm = (tm * BLOCK_M + im).to(tl.int64)
+        rn = (tn * BLOCK_M + in_).to(tl.int64)
+        mask = (rm[:, None] < K) & (rn[None, :] < K) & (rm[:, None] >= rn[None, :])
+        idx = (rm[:, None] * (rm[:, None] + 1)) // 2 + rn[None, :]
+
+        val = tl.load(In_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        inv_m = tl.load(InvSd_ptr + rm, mask=rm < K, other=0.0).to(tl.float32)
+        inv_n = tl.load(InvSd_ptr + rn, mask=rn < K, other=0.0).to(tl.float32)
+        corr = val * (inv_m[:, None] * inv_n[None, :])
+        corr = tl.where(corr == corr, corr, 0.0)
+        corr = tl.minimum(tl.maximum(corr, -1.0), 1.0)
+        scaled = corr * 32767.0
+        q = tl.where(scaled >= 0.0, tl.floor(scaled + 0.5), tl.ceil(scaled - 0.5))
+        if tm == tn:
+            dm = tl.load(Diag_ptr + rm, mask=rm < K, other=0.0).to(tl.float32)
+            is_diag = rm[:, None] == rn[None, :]
+            q = tl.where(is_diag, tl.where(dm[:, None] > 0.0, 32767.0, 0.0), q)
+        tl.store(Out_ptr + idx, q.to(tl.int16), mask=mask)
+
+    @triton.jit
     def _unpack_tril_1d_kernel(
         In_ptr,
         Scale_ptr,
+        Diag_ptr,
         Out_ptr,
         K,
         stride_om,
         stride_on,
         HAS_SCALE: tl.constexpr,
+        HAS_DIAG: tl.constexpr,
         BLOCK_M: tl.constexpr,
     ):
         pid = tl.program_id(0)
@@ -202,13 +237,24 @@ if HAS_TRITON:
             r_lo = tl.minimum(rm[:, None], rn[None, :])
             src_idx = (r_hi * (r_hi + 1)) // 2 + r_lo
             val = tl.load(In_ptr + src_idx, mask=mask_mn, other=0.0).to(tl.float32)
-            if HAS_SCALE:
+            if HAS_DIAG:
+                dm = tl.load(Diag_ptr + rm, mask=rm < K, other=0.0).to(tl.float32)
+                sdm = tl.sqrt(tl.maximum(dm, 0.0))
+                val = val * (1.0 / 32767.0) * (sdm[:, None] * sdm[None, :])
+                val = tl.where(rm[:, None] == rn[None, :], dm[:, None], val)
+            elif HAS_SCALE:
                 val = val * scale
             tl.store(Out_ptr + rm[:, None] * stride_om + rn[None, :] * stride_on, val, mask=mask_mn)
         else:
             src_idx = (rm[:, None] * (rm[:, None] + 1)) // 2 + rn[None, :]
             val = tl.load(In_ptr + src_idx, mask=mask_mn, other=0.0).to(tl.float32)
-            if HAS_SCALE:
+            if HAS_DIAG:
+                dm = tl.load(Diag_ptr + rm, mask=rm < K, other=0.0).to(tl.float32)
+                dn = tl.load(Diag_ptr + rn, mask=rn < K, other=0.0).to(tl.float32)
+                sdm = tl.sqrt(tl.maximum(dm, 0.0))
+                sdn = tl.sqrt(tl.maximum(dn, 0.0))
+                val = val * (1.0 / 32767.0) * (sdm[:, None] * sdn[None, :])
+            elif HAS_SCALE:
                 val = val * scale
             tl.store(Out_ptr + rm[:, None] * stride_om + rn[None, :] * stride_on, val, mask=mask_mn)
             mask_nm = (rn[:, None] < K) & (rm[None, :] < K)
@@ -291,26 +337,78 @@ def tiles_to_tril_1d(h_tiles: torch.Tensor, k: int, tile: int = SYRK_TILE) -> to
     return out
 
 
+def pack_corr16_tril_1d_gpu(
+    v: torch.Tensor, k: int | None = None, tile: int = 64
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack 1-D FP32 lower triangle `v` on GPU into `(corr_int16, diag_fp32)`.
+
+    Separates the exact IEEE FP32 diagonal `d = diag(H)` from the unit-bounded
+    correlation matrix `C_ij = H_ij / sqrt(d_i d_j) in [-1, 1]` quantized to
+    signed int16 (`round(C * 32767)`). Cuts storage by 50% vs FP32 without
+    global-scale underflow on high-dynamic-range channels.
+    """
+    n = v.numel()
+    if k is None:
+        k = (math.isqrt(8 * n + 1) - 1) // 2
+    if k * (k + 1) // 2 != n:
+        raise ValueError(f"packed triangle of {n} elements has no integer size")
+    if k == 0:
+        return (
+            torch.empty((0,), dtype=torch.int16, device=v.device),
+            torch.empty((0,), dtype=torch.float32, device=v.device),
+        )
+    idx_d = torch.arange(k, device=v.device, dtype=torch.int64)
+    diag = v[(idx_d * (idx_d + 3)) // 2].to(torch.float32).contiguous()
+    sd = diag.clamp_min(0.0).sqrt()
+    inv_sd = torch.where(sd > 0.0, 1.0 / sd.clamp_min(1e-38), torch.zeros_like(sd)).contiguous()
+    out = torch.empty((n,), dtype=torch.int16, device=v.device)
+    n_tiles = packed_tile_count(k, tile)
+    _pack_corr16_tril_1d_kernel[(n_tiles,)](
+        v,
+        inv_sd,
+        diag,
+        out,
+        k,
+        BLOCK_M=tile,
+        num_warps=4,
+    )
+    return out, diag
+
+
 def unpack_tril_1d_gpu(
-    v: torch.Tensor, scale: torch.Tensor | None = None, tile: int = 64
+    v: torch.Tensor,
+    scale: torch.Tensor | None = None,
+    tile: int = 64,
+    *,
+    diag: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Unpack 1-D lower triangle `v` on GPU into symmetric dense FP32 `[k, k]`."""
+    """Unpack 1-D lower triangle `v` on GPU into symmetric dense FP32 `[k, k]`.
+
+    Supports raw FP32 (`scale=None, diag=None`), global-scaled FP16 (`scale`),
+    and diagonal-separated INT16 correlation (`diag`, exact IEEE FP32 diagonal).
+    """
     n = v.numel()
     k = (math.isqrt(8 * n + 1) - 1) // 2
     if k * (k + 1) // 2 != n:
         raise ValueError(f"packed triangle of {n} elements has no integer size")
+    if k == 0:
+        return torch.empty((0, 0), dtype=torch.float32, device=v.device)
     out = torch.empty((k, k), dtype=torch.float32, device=v.device)
     n_tiles = packed_tile_count(k, tile)
-    has_scale = scale is not None
+    has_diag = diag is not None
+    has_scale = (scale is not None) and not has_diag
     scale_t = scale.to(device=v.device, dtype=torch.float32) if has_scale else v
+    diag_t = diag.to(device=v.device, dtype=torch.float32).contiguous() if has_diag else v
     _unpack_tril_1d_kernel[(n_tiles,)](
         v,
         scale_t,
+        diag_t,
         out,
         k,
         out.stride(0),
         out.stride(1),
         HAS_SCALE=has_scale,
+        HAS_DIAG=has_diag,
         BLOCK_M=tile,
         num_warps=4,
     )

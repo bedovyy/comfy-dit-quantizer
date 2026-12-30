@@ -174,7 +174,6 @@ def _quantize(
         can_cache = (
             state_cache is not None
             and pqs_f is None
-            and not refit
             and ctx.algorithm in ("ldlq", "gptq", "gptaq")
             and canon_key is not None
             and (ctx.algorithm == "gptaq" or extra is None)
@@ -214,10 +213,16 @@ def _quantize(
 
         H = None
         H_for_freeze = None
-        cache_hit = cache_key is not None and state_cache.get("key") == cache_key
+        cache_hit = (
+            cache_key is not None
+            and state_cache.get("key") == cache_key
+            and (not refit or state_cache.get("H_rot") is not None)
+        )
         if cache_hit:
             state = state_cache["state"]
             H_for_freeze = state_cache.get("H_freeze")
+            if refit:
+                H = state_cache["H_rot"]
         else:
             if state_cache is not None:
                 state_cache.clear()
@@ -261,6 +266,8 @@ def _quantize(
                 if cache_key is not None and cache_state:
                     state_cache["key"] = cache_key
                     state_cache["state"] = state
+                    if refit:
+                        state_cache["H_rot"] = H
             H_for_freeze = _state_diag_weights(ctx.algorithm, state, w_work.device)
             freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
             if qtype.freeze_needs_unrotated:
@@ -285,6 +292,8 @@ def _quantize(
                     state_cache["state"] = state
                     if cache_diag16_only or (needs_h_freeze and not use_state_diag_mse):
                         state_cache["H_freeze"] = H_for_freeze
+                    if refit:
+                        state_cache["H_rot"] = H
             elif ctx.algorithm == "gptaq" and extra and extra.get("dXXT") is not None:
                 # Refresh per-layer grid_step while reusing shared (U, perm, H, dXXT, use_double).
                 state = (*state[:5], qtype.grid_step(grid))

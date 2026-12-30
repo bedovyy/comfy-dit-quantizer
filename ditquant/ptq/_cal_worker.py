@@ -130,6 +130,43 @@ def collect_multigpu(
     bar = Bar(len(prompts), desc="prompts", enabled=not quiet)
     try:
         with sigterm_as_interrupt():
+            preencoded_path: Path | None = None
+            if cal.get("clip"):
+                unique_prompts = list(dict.fromkeys(prompts))
+                enc_spec_path = tmp_dir / "encode_spec.json"
+                enc_out_path = tmp_dir / "encoded_prompts.pt"
+                enc_spec = {
+                    "cfg_dict": cfg_dict,
+                    "cfg_source": cfg.source,
+                    "comfyui": comfyui,
+                    "prompts": unique_prompts,
+                    "out_path": str(enc_out_path),
+                }
+                enc_spec_path.write_text(json.dumps(enc_spec), encoding="utf-8")
+                enc_gid = shards[0][0]
+                enc_proc = subprocess.Popen(
+                    [sys.executable, worker_script, "--encode", str(enc_spec_path)],
+                    **spawn_worker_popen_kwargs(_REPO_ROOT, worker_gpu_env(enc_gid)),
+                )
+                procs.append(enc_proc)
+                enc_tail: deque[str] = deque(maxlen=40)
+                assert enc_proc.stdout is not None
+                for raw in enc_proc.stdout:
+                    enc_tail.append(raw.rstrip("\r\n"))
+                enc_rc = enc_proc.wait()
+                procs.remove(enc_proc)
+                if enc_rc != 0:
+                    tail = "\n".join(enc_tail)
+                    raise RuntimeError(
+                        f"calibration CLIP encoder on GPU {enc_gid} exited with code {enc_rc}:\n{tail}"
+                    )
+                if enc_out_path.is_file():
+                    preencoded_path = enc_out_path
+                    log(
+                        f"  multi-gpu calibration: pre-encoded {len(unique_prompts)} unique prompt(s) "
+                        f"once on GPU {enc_gid} (shared across {w_count} workers)"
+                    )
+
             for w_idx, (gid, shard_idxs) in enumerate(shards):
                 spec_path = tmp_dir / f"worker_{w_idx}_spec.json"
                 bundle_out = tmp_dir / f"shard_{w_idx}.safetensors"
@@ -153,6 +190,7 @@ def collect_multigpu(
                     "out_meta": str(meta_out),
                     "awq_shapes": ({k: list(v) for k, v in awq_shapes.items()} if awq_shapes else None),
                     "out_awq": (str(awq_shard_out) if awq_shard_out is not None else None),
+                    "preencoded_conds": (str(preencoded_path) if preencoded_path is not None else None),
                 }
                 spec_path.write_text(json.dumps(spec), encoding="utf-8")
                 env = worker_gpu_env(gid)
@@ -310,6 +348,13 @@ def _run_worker(spec_path: Path) -> int:
     awq_buf: dict[str, Any] | None = {} if awq_shapes else None
     awq_unseen: list[str] = []
 
+    preencoded_conds = None
+    pre_path = spec.get("preencoded_conds")
+    if pre_path:
+        import torch
+
+        preencoded_conds = torch.load(pre_path, map_location="cpu", weights_only=True)
+
     H, meta = _collect(
         collect_cfg,
         spec["src"],
@@ -323,6 +368,7 @@ def _run_worker(spec_path: Path) -> int:
         awq_shapes=awq_shapes,
         awq_out=awq_buf,
         awq_unseen_out=awq_unseen,
+        preencoded_conds=preencoded_conds,
     )
     # Persist intermediate shard in FP32 so summing across GPUs never double-rounds FP16.
     save_bundle(spec["out_bundle"], H, meta, dtype="fp32")
@@ -342,7 +388,79 @@ def _run_worker(spec_path: Path) -> int:
     return 0
 
 
+def _to_plain_cpu(obj: Any) -> Any:
+    """Recursively convert nested conditioning objects to plain non-inference CPU tensors."""
+    import torch
+
+    if torch.is_tensor(obj):
+        return obj.detach().cpu().clone().contiguous()
+    if isinstance(obj, list):
+        return [_to_plain_cpu(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_plain_cpu(x) for x in obj)
+    if isinstance(obj, dict):
+        return {k: _to_plain_cpu(v) for k, v in obj.items()}
+    return obj
+
+
+def _run_encode_worker(spec_path: Path) -> int:
+    """Encode all unique calibration prompts once on one GPU and save as weights_only-safe .pt."""
+    from ditquant.gpu_env import configure_cuda_allocator
+
+    configure_cuda_allocator()
+
+    import torch
+
+    from ditquant import config as cfgmod
+    from ditquant import paths as pathsmod
+    from ditquant.ptq import inputs
+    from ditquant.ptq.comfy_env import ComfyEnv
+
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    if spec.get("comfyui"):
+        os.environ["COMFYUI_PATH"] = str(spec["comfyui"])
+
+    cfg = cfgmod.parse(spec["cfg_dict"], source=str(spec.get("cfg_source") or "<encode-worker>"))
+    cal = cfgmod.calibration_settings(cfg)
+    clip_cfg = cal.get("clip")
+    if not clip_cfg:
+        return 0
+    sampling = inputs.sampling(cal)
+    unique_prompts = list(spec.get("prompts") or ())
+    out_path = Path(spec["out_path"])
+
+    with ComfyEnv(spec.get("comfyui") or str(pathsmod.comfyui_root()), cal.get("folders")) as env:
+        clip = env.load_clip(clip_cfg["path"], clip_cfg.get("type", "stable_diffusion"))
+        encoded_cache: dict[str, Any] = {}
+
+        def _enc(text: str) -> Any:
+            if text not in encoded_cache:
+                encoded_cache[text] = _to_plain_cpu(inputs.encode(clip, text))
+            return encoded_cache[text]
+
+        negative = _enc(sampling["negative"])
+        prompt_conds = {p: _enc(p) for p in unique_prompts}
+        env.unload_clip(clip)
+
+    payload = {"negative": negative, "prompts": prompt_conds}
+    tmp_pt = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+    try:
+        torch.save(payload, tmp_pt)
+        # Verify the saved conditioning structure loads safely under weights_only=True.
+        torch.load(tmp_pt, map_location="cpu", weights_only=True)
+        os.replace(tmp_pt, out_path)
+    except Exception as exc:
+        tmp_pt.unlink(missing_ok=True)
+        print(
+            f"pre-encode skipped ({type(exc).__name__}: {exc}); workers will load CLIP individually",
+            flush=True,
+        )
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--encode":
+        raise SystemExit(_run_encode_worker(Path(sys.argv[2])))
     if len(sys.argv) != 2:
-        raise SystemExit("usage: _cal_worker.py SPEC_JSON")
+        raise SystemExit("usage: _cal_worker.py [--encode] SPEC_JSON")
     raise SystemExit(_run_worker(Path(sys.argv[1])))

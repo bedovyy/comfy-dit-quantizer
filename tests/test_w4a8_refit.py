@@ -106,3 +106,63 @@ def test_pipeline_refit_channel_modes_run_across_rowwise_formats(policy, mode):
     )
     out = _quantize(w, qt, ctx, "L", {"L": H}, cfg, "cuda", True).dequantize().float()
     assert out.shape == w.shape and torch.isfinite(out).all()
+
+
+def test_refit_channel_reuses_state_cache_bit_exact_on_siblings():
+    """Sibling layers with identical canonical H reuse Cholesky state + H_rot under refit_channel."""
+    torch.manual_seed(99)
+    n, k = 64, 256
+    w1 = (torch.randn(n, k) * 0.05).to(torch.bfloat16)
+    w2 = (torch.randn(n, k) * 0.05).to(torch.bfloat16)
+    x = torch.randn(512, k)
+    H = (x.T @ x) / 512.0
+
+    class _CountingHess:
+        def __init__(self, mat):
+            self.mat = mat
+            self.loads = 0
+
+        def canonical(self, layer):
+            return "shared_owner"
+
+        def get(self, layer):
+            self.loads += 1
+            return self.mat.clone()
+
+    qt = get_type("int8_tensorwise")
+    ctx = QuantContext(scale="mse", algorithm="ldlq", options={"convrot": True, "per_channel": True})
+    cfg = types.SimpleNamespace(
+        calibration={
+            "compute_dtype": "auto",
+            "ptq": {"damp": 0.01, "block": 64, "carry": True, "actorder": True, "refit_channel": "ls"},
+            "gptaq": {"alpha": 1.0, "trust": True},
+        }
+    )
+
+    hess_cached = _CountingHess(H)
+    cache: dict = {}
+    q1_cached = _quantize(
+        w1, qt, ctx, "b.0.q", hess_cached, cfg, torch.device("cpu"), True,
+        state_cache=cache, canon_key="shared_owner", cache_state=True,
+    )
+    q2_cached = _quantize(
+        w2, qt, ctx, "b.0.k", hess_cached, cfg, torch.device("cpu"), True,
+        state_cache=cache, canon_key="shared_owner", cache_state=False,
+    )
+    # Second sibling must hit state_cache (only 1 Hessian load, not 2) and store H_rot.
+    assert hess_cached.loads == 1
+    assert "H_rot" in cache
+
+    hess_ref = _CountingHess(H)
+    q1_ref = _quantize(
+        w1, qt, ctx, "b.0.q", hess_ref, cfg, torch.device("cpu"), True,
+        state_cache=None, canon_key="shared_owner", cache_state=False,
+    )
+    q2_ref = _quantize(
+        w2, qt, ctx, "b.0.k", hess_ref, cfg, torch.device("cpu"), True,
+        state_cache=None, canon_key="shared_owner", cache_state=False,
+    )
+    assert hess_ref.loads == 2
+
+    assert torch.equal(q1_cached.dequantize(), q1_ref.dequantize())
+    assert torch.equal(q2_cached.dequantize(), q2_ref.dequantize())

@@ -1804,7 +1804,11 @@ class HessianCollector:
             )
         self.detach(clear_ephemeral=True)
         self._validate_captured(allow_unseen=allow_unseen)
+        from .hessian import pack_corr16_tril_1d
+        from .kernels import pack_corr16_tril_1d_gpu
+
         half = dtype == "fp16"
+        corr16 = dtype == "corr16"
         out: dict[str, PackedTriangle] = {}
         for name in sorted(self.H, key=lambda n: self.k[n]):
             buf = self.H.pop(name)
@@ -1815,7 +1819,18 @@ class HessianCollector:
             else:
                 v = pack(buf.cpu())
                 del buf
-            if half:
+            if corr16:
+                if v.is_cuda and triton_available(v.device):
+                    c_i16, diag_f32 = pack_corr16_tril_1d_gpu(v, k)
+                    out[name] = PackedTriangle(
+                        data=c_i16.cpu(),
+                        diag=diag_f32.cpu(),
+                        k=k,
+                    )
+                else:
+                    c_i16, diag_f32 = pack_corr16_tril_1d(v.cpu(), k)
+                    out[name] = PackedTriangle(data=c_i16, diag=diag_f32, k=k)
+            elif half:
                 scale = v.abs().max()
                 if float(scale) > 0:
                     v.div_(scale)
@@ -1831,14 +1846,14 @@ class HessianCollector:
             for name, owner in self._tracker.alias_of.items():
                 if owner is not None and owner in out:
                     ref = out[owner]
-                    out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k)
+                    out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k, diag=ref.diag)
             self._finalize_input_amax(out)
             self._tracker.clear_all()
         elif self._delta_tracker is not None:
             for name, owner in self._delta_tracker.alias_of.items():
                 if owner is not None and owner in out:
                     ref = out[owner]
-                    out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k)
+                    out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k, diag=ref.diag)
             self._finalize_input_amax(out)
             self._delta_tracker.clear_all()
         else:

@@ -79,7 +79,7 @@ calibration:
   # (1) mode: global only (single-pass Hessian collection & bundle cache)
   global:
     hessian_dir: null           # null (temp dir) | cache directory path (--hessian-dir)
-    hessian_dtype: fp32         # fp32 (default) | fp16 (--hessian-dtype)
+    hessian_dtype: fp32         # fp32 (default) | corr16 (50% size, FP32 diag + INT16 corr)
     groups: null                # null (auto split) | int >= 1 (-g / --calibration-groups)
 
   # (2) mode: sequential only (block-by-block calibration)
@@ -137,7 +137,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 | Key | Default | Meaning |
 |---|---|---|
 | `global.hessian_dir` | temp dir | Bundle cache directory (`--hessian-dir`). |
-| `global.hessian_dtype` | `fp32` | Bundle storage dtype (`fp32` or `fp16`; `--hessian-dtype`). `fp32` keeps cumulative extensions exact and avoids Cholesky damping escalation on high-dynamic-range models; use `fp16` to halve disk and host RAM when tight. |
+| `global.hessian_dtype` | `fp32` | Bundle storage dtype (`fp32` or `corr16`; `--hessian-dtype`). `fp32` keeps cumulative extensions exact; `corr16` stores the exact FP32 diagonal plus 15-bit INT16 normalized correlations — halving disk size and SSD Phase 1 I/O while matching FP32 Cholesky stability and quantization accuracy (`w_err` diff `<0.0002%`). Legacy `fp16` configs/flags automatically map to `corr16` (existing on-disk `fp16` bundles remain readable and are cleanly rebuilt on cache reuse). |
 | `global.groups` | auto | Force splitting global calibration into `N` passes (`-g`). |
 
 ### `calibration.sequential`

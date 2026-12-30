@@ -17,15 +17,135 @@ import torch
 
 from ..provenance import file_sha16  # noqa: F401 (re-exported for callers)
 from ..streaming import ColdSafetensorsReader, StreamingSafetensorsWriter
-from .kernels import triton_available, unpack_tril_1d_gpu
+from .kernels import pack_corr16_tril_1d_gpu, triton_available, unpack_tril_1d_gpu
 
 MANIFEST_KEY = "ditquant"
 SUFFIX = ".safetensors"
+CORR16_MAX = 32767.0
+INV_CORR16_MAX = 1.0 / CORR16_MAX
+_CORR16_ROW_CHUNK_ELEMS = 2_000_000
+
+
+def _tril_size_from_len(n: int) -> int:
+    k = (math.isqrt(8 * n + 1) - 1) // 2
+    if k * (k + 1) // 2 != n:
+        raise ValueError(f"packed triangle of {n} elements has no integer size")
+    return k
+
+
+def _iter_tril_row_chunks(k: int, target_elems: int = _CORR16_ROW_CHUNK_ELEMS):
+    """Yield `(r0, r1)` row ranges whose lower-triangle slice fits in ~`target_elems`."""
+    r0 = 0
+    while r0 < k:
+        lo_elems = r0 * (r0 + 1) // 2
+        hi_target = lo_elems + target_elems
+        r1 = (math.isqrt(8 * hi_target + 1) - 1) // 2
+        r1 = max(r0 + 1, min(k, r1))
+        yield r0, r1
+        r0 = r1
+
+
+def pack_corr16_tril_1d(v: torch.Tensor, k: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack 1-D FP32 lower triangle into `(corr_int16, diag_fp32)` without dense KxK alloc.
+
+    Stores the exact IEEE FP32 diagonal `d = diag(H)` separately and quantizes
+    unit-bounded correlations `C_ij = H_ij / sqrt(d_i d_j) in [-1, 1]` to int16
+    with round-half-away-from-zero (matching `pack_corr16_tril_1d_gpu` bit-for-bit).
+    """
+    n = v.numel()
+    if k is None:
+        k = _tril_size_from_len(n)
+    elif k * (k + 1) // 2 != n:
+        raise ValueError(f"packed triangle of {n} elements does not match k={k}")
+    dev = v.device
+    if k == 0:
+        return (
+            torch.empty((0,), dtype=torch.int16, device=dev),
+            torch.empty((0,), dtype=torch.float32, device=dev),
+        )
+    vf = v if v.dtype == torch.float32 else v.float()
+    idx_d = torch.arange(k, device=dev, dtype=torch.int64)
+    diag = vf[(idx_d * (idx_d + 3)) // 2].contiguous()
+    sd = diag.clamp_min(0.0).sqrt()
+    inv_sd = torch.where(sd > 0.0, 1.0 / sd.clamp_min(1e-38), torch.zeros_like(sd))
+    out = torch.empty((n,), dtype=torch.int16, device=dev)
+
+    for r0, r1 in _iter_tril_row_chunks(k):
+        start = r0 * (r0 + 1) // 2
+        end = r1 * (r1 + 1) // 2
+        counts = torch.arange(r0 + 1, r1 + 1, device=dev, dtype=torch.int64)
+        rows = torch.repeat_interleave(
+            torch.arange(r0, r1, device=dev, dtype=torch.int64), counts
+        )
+        cols = torch.arange(start, end, device=dev, dtype=torch.int64) - (rows * (rows + 1)) // 2
+        chunk = vf[start:end]
+        corr = chunk * (inv_sd[rows] * inv_sd[cols])
+        corr = torch.where(torch.isfinite(corr), corr, torch.zeros_like(corr)).clamp_(-1.0, 1.0)
+        scaled = corr.mul_(CORR16_MAX)
+        q = torch.where(scaled >= 0.0, torch.floor(scaled + 0.5), torch.ceil(scaled - 0.5))
+        out[start:end] = q.to(torch.int16)
+
+    diag_q = torch.where(
+        diag > 0.0,
+        torch.tensor(32767, dtype=torch.int16, device=dev),
+        torch.tensor(0, dtype=torch.int16, device=dev),
+    )
+    out[(idx_d * (idx_d + 3)) // 2] = diag_q
+    return out, diag
+
+
+def unpack_corr16_tril_1d(corr: torch.Tensor, diag: torch.Tensor) -> torch.Tensor:
+    """Decode 1-D `(corr_int16, diag_fp32)` into 1-D FP32 lower triangle (0 dense KxK alloc)."""
+    n = corr.numel()
+    k = _tril_size_from_len(n)
+    dev = corr.device
+    if k == 0:
+        return torch.empty((0,), dtype=torch.float32, device=dev)
+    df = diag.to(device=dev, dtype=torch.float32)
+    if df.numel() != k:
+        raise ValueError(f"corr16 diag length {df.numel()} does not match k={k}")
+    sd = df.clamp_min(0.0).sqrt()
+    out = torch.empty((n,), dtype=torch.float32, device=dev)
+
+    for r0, r1 in _iter_tril_row_chunks(k):
+        start = r0 * (r0 + 1) // 2
+        end = r1 * (r1 + 1) // 2
+        counts = torch.arange(r0 + 1, r1 + 1, device=dev, dtype=torch.int64)
+        rows = torch.repeat_interleave(
+            torch.arange(r0, r1, device=dev, dtype=torch.int64), counts
+        )
+        cols = torch.arange(start, end, device=dev, dtype=torch.int64) - (rows * (rows + 1)) // 2
+        val = corr[start:end].float()
+        val.mul_(INV_CORR16_MAX)
+        val.mul_(sd[rows] * sd[cols])
+        out[start:end] = val
+
+    idx_d = torch.arange(k, device=dev, dtype=torch.int64)
+    out[(idx_d * (idx_d + 3)) // 2] = df
+    return out
+
+
+def unpack_corr16_dense(corr: torch.Tensor, diag: torch.Tensor) -> torch.Tensor:
+    """Decode 1-D `(corr_int16, diag_fp32)` into symmetric dense FP32 `[k, k]`."""
+    n = corr.numel()
+    k = _tril_size_from_len(n)
+    if k == 0:
+        return torch.empty((0, 0), dtype=torch.float32, device=corr.device)
+    df = diag.to(device=corr.device, dtype=torch.float32)
+    if df.numel() != k:
+        raise ValueError(f"corr16 diag length {df.numel()} does not match k={k}")
+    t = unpack(corr.float())
+    sd = df.clamp_min(0.0).sqrt()
+    t.mul_(INV_CORR16_MAX)
+    t.mul_(sd[:, None])
+    t.mul_(sd[None, :])
+    t.diagonal().copy_(df)
+    return t
 
 
 @dataclass
 class PackedTriangle:
-    """1-D packed lower triangle (`k*(k+1)//2` elements), optionally fp16+scale.
+    """1-D packed lower triangle (`k*(k+1)//2` elements), fp32, corr16+diag, or fp16+scale.
 
     Lets `HessianCollector.finish_packed()`, `_sum_bundles()`, `cumulative.merge()`
     and `save_bundle()` pass lower triangles end-to-end without materializing
@@ -35,14 +155,19 @@ class PackedTriangle:
     data: torch.Tensor
     scale: torch.Tensor | None = None
     k: int = 0
+    diag: torch.Tensor | None = None
 
     def to_fp32_tril(self) -> torch.Tensor:
+        if self.diag is not None:
+            return unpack_corr16_tril_1d(self.data, self.diag)
         v = self.data.float()
         if self.scale is not None:
             v = v * self.scale.float()
         return v
 
     def unpack(self) -> torch.Tensor:
+        if self.diag is not None:
+            return unpack_corr16_dense(self.data, self.diag)
         return unpack(self.to_fp32_tril())
 
 
@@ -95,9 +220,12 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
     once under their canonical owner and recorded in `meta["aliases"]`, cutting
     bundle disk size by ~30% and letting Phase 1 reuse Cholesky factors.
     """
+    if dtype not in ("fp32", "corr16", "fp16"):
+        raise ValueError(f"unsupported bundle dtype {dtype!r}; expected fp32 or corr16")
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     half = dtype == "fp16"
+    corr16 = dtype == "corr16"
 
     # Detect shared-storage PackedTriangle aliases while all tensors are alive
     # (preventing any allocator address reuse).
@@ -113,6 +241,7 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                 tuple(m.data.shape),
                 m.data.dtype,
                 None if m.scale is None else (m.scale.data_ptr(), m.scale.storage_offset()),
+                None if m.diag is None else (m.diag.data_ptr(), m.diag.storage_offset()),
             )
             owner = seen_ptrs.get(sig)
             if owner is not None:
@@ -126,7 +255,32 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
     # Serialize metadata first so invalid metadata fails before touching disk.
     record = json.dumps({**meta_out, "layout": "triangle", "dtype": dtype}, separators=(",", ":"))
     unique_count = len(ordered) - len(aliases)
-    expected = max(16, unique_count * (2 if half else 1))
+    expected = max(16, unique_count * (2 if (half or corr16) else 1))
+
+    use_gpu_corr16 = corr16 and triton_available("cuda")
+
+    def _write_tril_fp32(
+        writer: StreamingSafetensorsWriter, layer_name: str, v: torch.Tensor, k: int | None = None
+    ) -> None:
+        if corr16:
+            if use_gpu_corr16 and v.numel() >= 32768:
+                try:
+                    c_gpu, d_gpu = pack_corr16_tril_1d_gpu(v.to("cuda"), k)
+                    c_i16, diag_f32 = c_gpu.cpu(), d_gpu.cpu()
+                except RuntimeError:
+                    c_i16, diag_f32 = pack_corr16_tril_1d(v, k)
+            else:
+                c_i16, diag_f32 = pack_corr16_tril_1d(v, k)
+            writer.write_tensor(f"{layer_name}.H_diag", diag_f32)
+            writer.write_tensor(f"{layer_name}.H", c_i16)
+        elif half:
+            scale = v.abs().max()
+            if float(scale) > 0:
+                v = v / scale
+            writer.write_tensor(f"{layer_name}.H_scale", scale.float().reshape(1))
+            writer.write_tensor(f"{layer_name}.H", v.to(torch.float16))
+        else:
+            writer.write_tensor(f"{layer_name}.H", v)
 
     with StreamingSafetensorsWriter(out, expected_tensors=expected, async_write=True) as writer:
         for layer in ordered:
@@ -135,29 +289,16 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                 del m
                 continue
             if isinstance(m, PackedTriangle):
-                if half and m.data.dtype == torch.float16 and m.scale is not None:
+                if corr16 and m.data.dtype == torch.int16 and m.diag is not None:
+                    writer.write_tensor(f"{layer}.H_diag", m.diag.float())
+                    writer.write_tensor(f"{layer}.H", m.data)
+                elif half and m.data.dtype == torch.float16 and m.scale is not None:
                     writer.write_tensor(f"{layer}.H_scale", m.scale.float().reshape(1))
                     writer.write_tensor(f"{layer}.H", m.data)
                 else:
-                    v = m.to_fp32_tril()
-                    if half:
-                        scale = v.abs().max()
-                        if float(scale) > 0:
-                            v = v / scale
-                        writer.write_tensor(f"{layer}.H_scale", scale.float().reshape(1))
-                        writer.write_tensor(f"{layer}.H", v.to(torch.float16))
-                    else:
-                        writer.write_tensor(f"{layer}.H", v)
+                    _write_tril_fp32(writer, layer, m.to_fp32_tril(), m.k or None)
             elif m.ndim == 1:
-                v = m.float()
-                if half:
-                    scale = v.abs().max()
-                    if float(scale) > 0:
-                        v = v / scale
-                    writer.write_tensor(f"{layer}.H_scale", scale.float().reshape(1))
-                    writer.write_tensor(f"{layer}.H", v.to(torch.float16))
-                else:
-                    writer.write_tensor(f"{layer}.H", v)
+                _write_tril_fp32(writer, layer, m.float())
             elif half:
                 scale = m.abs().max()
                 v = pack(m)
@@ -165,6 +306,8 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                     v.div_(scale)
                 writer.write_tensor(f"{layer}.H_scale", scale.float().reshape(1))
                 writer.write_tensor(f"{layer}.H", v.to(torch.float16))
+            elif corr16:
+                _write_tril_fp32(writer, layer, pack(m).float(), int(m.shape[0]))
             else:
                 writer.write_tensor(f"{layer}.H", pack(m))
             del m
@@ -208,6 +351,7 @@ class Bundle:
         self.meta = json.loads(raw) if raw else {}
         self._triangle = self.meta.get("layout") == "triangle"
         self._scaled = self.meta.get("dtype") == "fp16"
+        self._corr16 = self.meta.get("dtype") == "corr16"
         self._stored = {k[: -len(".H")] for k in self._reader.keys if k.endswith(".H")}
         raw_aliases = self.meta.get("aliases") or {}
         self._aliases: dict[str, str] = {}
@@ -242,6 +386,9 @@ class Bundle:
             raise KeyError(layer)
         target = self.canonical(layer)
         t = self._reader.get_tensor(f"{target}.H")
+        if self._corr16:
+            diag = self._reader.get_tensor(f"{target}.H_diag")
+            return unpack_corr16_dense(t, diag)
         if self._triangle:
             t = unpack(t)
         if self._scaled:
@@ -257,6 +404,9 @@ class Bundle:
             raise KeyError(layer)
         target = self.canonical(layer)
         t = self._reader.get_tensor(f"{target}.H")
+        if self._corr16:
+            diag = self._reader.get_tensor(f"{target}.H_diag")
+            return unpack_corr16_tril_1d(t, diag)
         if self._triangle:
             v = t.float()
             if self._scaled:
@@ -270,25 +420,36 @@ class Bundle:
             return None
         target = self.canonical(layer)
         v = self._reader.get_tensor(f"{target}.H")
-        scale = self._reader.get_tensor(f"{target}.H_scale") if self._scaled else None
-        return (v, scale, self._triangle)
+        if self._corr16:
+            aux = self._reader.get_tensor(f"{target}.H_diag")
+        elif self._scaled:
+            aux = self._reader.get_tensor(f"{target}.H_scale")
+        else:
+            aux = None
+        return (v, aux, self._triangle)
 
     @staticmethod
     def unpack_raw_to_device(
         raw: tuple[torch.Tensor, torch.Tensor | None, bool], device: torch.device | str
     ) -> torch.Tensor:
         """Move prefetched Host raw Hessian tensor(s) to *device* and unpack on GPU when available."""
-        v_cpu, scale_cpu, is_triangle = raw
+        v_cpu, aux_cpu, is_triangle = raw
         dev = torch.device(device)
+        is_corr16 = v_cpu.dtype == torch.int16 and aux_cpu is not None
         if is_triangle:
             if triton_available(dev):
                 v_dev = v_cpu.to(dev, non_blocking=True)
-                return unpack_tril_1d_gpu(v_dev, scale_cpu)
+                if is_corr16:
+                    diag_dev = aux_cpu.to(dev, non_blocking=True)
+                    return unpack_tril_1d_gpu(v_dev, diag=diag_dev)
+                return unpack_tril_1d_gpu(v_dev, aux_cpu)
+            if is_corr16:
+                return unpack_corr16_dense(v_cpu, aux_cpu).to(dev, non_blocking=True)
             t = unpack(v_cpu)
-            if scale_cpu is not None:
-                t = t * scale_cpu
+            if aux_cpu is not None:
+                t = t * aux_cpu
             return t.to(dev, non_blocking=True)
-        t = v_cpu * scale_cpu if scale_cpu is not None else v_cpu
+        t = v_cpu * aux_cpu if aux_cpu is not None else v_cpu
         return t.to(dev, non_blocking=True)
 
     def get_on_device(self, layer: str, device: torch.device | str) -> torch.Tensor | None:
@@ -304,6 +465,9 @@ class Bundle:
         dev = torch.device(device)
         if self._triangle and triton_available(dev):
             v = self._reader.get_tensor_on_device(f"{target}.H", dev)
+            if self._corr16:
+                diag = self._reader.get_tensor_on_device(f"{target}.H_diag", dev)
+                return unpack_tril_1d_gpu(v, diag=diag)
             scale = self._reader.get_tensor(f"{target}.H_scale") if self._scaled else None
             return unpack_tril_1d_gpu(v, scale)
         return self[layer].to(dev, non_blocking=True)

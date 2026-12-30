@@ -98,6 +98,7 @@ from .ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format  #
 from .syrk import (  # noqa: E402
     MIN_PACKED_K,
     SYRK_TILE,
+    pack_corr16_tril_1d_gpu,
     packed_tile_bytes,
     packed_tile_count,
     syrk_packed_tiles,
@@ -114,6 +115,7 @@ __all__ = [
     "is_triton_compile_error",
     "launch_ptq_block",
     "mark_triton_kernel_failed",
+    "pack_corr16_tril_1d_gpu",
     "packed_tile_bytes",
     "packed_tile_count",
     "perm_to_int32",

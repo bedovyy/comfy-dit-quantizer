@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 
 from .. import __version__, paths, provenance
-from ..config import Config, ConfigError, calibration_settings
+from ..config import Config, ConfigError, calibration_settings, normalize_hessian_dtype
 from ..policy import Plan
 from ..safetensors_meta import (
     BASE_RULES_VERSION,
@@ -459,7 +459,7 @@ def _with_hessian_dtype(cfg: Config, out_dtype: str) -> Config:
 
     cal = dict(cfg.calibration or {})
     glob = dict(cal.get("global") or {})
-    glob["hessian_dtype"] = out_dtype
+    glob["hessian_dtype"] = normalize_hessian_dtype(out_dtype)
     cal["global"] = glob
     return dataclasses.replace(cfg, calibration=cal)
 
@@ -989,6 +989,7 @@ def _collect(
     awq_shapes: dict[str, tuple[int, ...]] | None = None,
     awq_out: dict[str, object] | None = None,
     awq_unseen_out: list[str] | None = None,
+    preencoded_conds: dict[str, object] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict]:
     """Run the sampler over `shapes` and return (H, manifest).
 
@@ -1025,7 +1026,7 @@ def _collect(
 
     H: dict[str, PackedTriangle] = {}
     compute_dtype = str(cal.get("compute_dtype", "auto"))
-    packed_dtype = str(cal.get("hessian_dtype", "fp32"))
+    packed_dtype = normalize_hessian_dtype(str(cal.get("hessian_dtype", "fp32")))
     unseen: list[str] = []
     input_amax: dict[str, float] = {}
     with ComfyEnv(comfyui, cal.get("folders")) as env:
@@ -1055,16 +1056,18 @@ def _collect(
                 dtype=packed_dtype,
             )
             clip = None
-            if cal.get("clip"):
+            if preencoded_conds is not None and cal.get("clip"):
+                negative = preencoded_conds["negative"]
+                cond_map = preencoded_conds["prompts"]
+                positives = [cond_map[prompt] for prompt in prompts]
+            elif cal.get("clip"):
                 clip = env.load_clip(cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion"))
-
-            # Encode every prompt up front, then let the text encoder go: it is
-            # several GiB of VRAM (qwen_3_4b is 8) that the Hessian
-            # accumulators and the activations can use while sampling. The
-            # negative is encoded even at cfg 1: the sampler never evaluates it
-            # there, but ComfyUI's guider walks both conds when the patcher is
-            # dynamic (`cond_has_hooks`), and None is not iterable.
-            if clip is not None:
+                # Encode every prompt up front, then let the text encoder go: it is
+                # several GiB of VRAM (qwen_3_4b is 8) that the Hessian
+                # accumulators and the activations can use while sampling. The
+                # negative is encoded even at cfg 1: the sampler never evaluates it
+                # there, but ComfyUI's guider walks both conds when the patcher is
+                # dynamic (`cond_has_hooks`), and None is not iterable.
                 encoded_cache: dict[str, object] = {}
 
                 def _enc(text: str):
@@ -1340,11 +1343,13 @@ def _bundle_covers_layers(meta: dict, needed_layers: set[str]) -> bool:
     return needed_layers <= (stored | ignored)
 
 
+_HESSIAN_DTYPE_RANK = {"fp16": 0, "corr16": 1, "fp32": 2}
+
+
 def _bundle_dtype_ok(meta: dict, want_dtype: str) -> bool:
-    """An fp32 request must not silently reuse a rounded fp16 bundle."""
-    if want_dtype == "fp32" and meta.get("dtype") == "fp16":
-        return False
-    return True
+    """Ensure a higher-precision request does not silently reuse a lower-precision bundle."""
+    have = str(meta.get("dtype") or "fp32")
+    return _HESSIAN_DTYPE_RANK.get(have, 2) >= _HESSIAN_DTYPE_RANK.get(want_dtype, 2)
 
 
 def _seed_candidates(
@@ -1438,7 +1443,7 @@ def prepare_bundle(
     sampling_cfg = inputs.sampling(cal)
     buckets = resolution_buckets(sampling_cfg["resolution"], sampling_cfg.get("aspect_ratios"))
     run_hashes = prompt_hashes_for_buckets(prompts, buckets)
-    out_dtype = dtype or cal.get("hessian_dtype", "fp32")
+    out_dtype = normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
     needed_shapes = dict(identity["shapes"])
     needed_layers = set(needed_shapes)
     # A base bundle always measures the full `_base_targets(src)` set so one
@@ -1452,7 +1457,7 @@ def prepare_bundle(
     if exact.is_file():
         exact_meta = read_manifest(exact)
         if not _bundle_dtype_ok(exact_meta, out_dtype):
-            log(f"  note: {exact.name} is fp16, rebuilding in fp32 as requested")
+            log(f"  note: {exact.name} is {exact_meta.get('dtype')}, rebuilding in {out_dtype} as requested")
         elif _bundle_covers_layers(exact_meta, needed_layers):
             return exact
         else:
@@ -1477,7 +1482,7 @@ def prepare_bundle(
             )
             target = exact
         elif not _bundle_dtype_ok(meta, out_dtype):
-            log(f"  note: {cum.name} is fp16, rebuilding in fp32 as requested")
+            log(f"  note: {cum.name} is {meta.get('dtype')}, rebuilding in {out_dtype} as requested")
         elif not _bundle_covers_layers(meta, needed_layers):
             log(
                 f"  note: {cum.name} covers {len(meta.get('layers') or ())} of {len(shapes)} "
@@ -1494,11 +1499,6 @@ def prepare_bundle(
             )
         else:
             verify_bundle(meta, identity, quiet=quiet)
-            if meta.get("dtype") == "fp16" and out_dtype == "fp16":
-                log(
-                    "  note: fp16 cumulative master: every add re-rounds it; "
-                    "set hessian_dtype: fp32 to keep the sum exact"
-                )
             log(f"extending {cum.name} with {len(gap)} prompt(s) ({len(run_hashes)} total)")
             base_H = _sum_bundles([cum])
             base_amax = meta.get("input_amax") if isinstance(meta.get("input_amax"), dict) else None
@@ -1530,9 +1530,9 @@ def prepare_bundle(
     if missing:
         # When merging into an existing bundle (`base_H is not None`), collect
         # the new shard in FP32 (when host RAM allows) so `cumulative.merge`
-        # avoids an extra pre-merge FP16 rounding pass before `save_bundle`.
+        # avoids an extra pre-merge 16-bit rounding pass before `save_bundle`.
         want_collect_dtype = out_dtype
-        if base_H is not None and out_dtype == "fp16":
+        if base_H is not None and out_dtype == "corr16":
             avail = _available_bytes()
             fp32_need = _estimate_bytes(shapes, dtype="fp32")
             if avail == 0 or avail >= fp32_need + (2 << 30):
@@ -1661,7 +1661,7 @@ def calibrate(
     log(f"calibration: {len(shapes)} layers, source={src}")
     started = time.time()
     cal = calibration_settings(cfg)
-    out_dtype = dtype or cal.get("hessian_dtype", "fp32")
+    out_dtype = normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
     collect_cfg = cfg
     if out_dtype != cal.get("hessian_dtype", "fp32"):
         collect_cfg = _with_hessian_dtype(cfg, out_dtype)
@@ -1721,7 +1721,7 @@ def calibrate_extras(
     log(f"calibration: {len(extras)} extra layers, source={src}")
     started = time.time()
     cal = calibration_settings(cfg)
-    out_dtype = dtype or cal.get("hessian_dtype", "fp32")
+    out_dtype = normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
     collect_cfg = cfg
     if out_dtype != cal.get("hessian_dtype", "fp32"):
         collect_cfg = _with_hessian_dtype(cfg, out_dtype)

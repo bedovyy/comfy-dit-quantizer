@@ -151,9 +151,10 @@ def test_cli_overrides_update_nested_subblocks(tmp_path):
     assert cal["groups"] == 4
     assert cal["actorder"] is True
 
+    # Legacy "fp16" maps transparently to "corr16".
     switched = _with_hessian_dtype(got, "fp16")
     config._check_calibration(switched.calibration)
-    assert config.calibration_settings(switched)["hessian_dtype"] == "fp16"
+    assert config.calibration_settings(switched)["hessian_dtype"] == "corr16"
 
 
 def test_awq_rule_option_only_on_nvfp4():

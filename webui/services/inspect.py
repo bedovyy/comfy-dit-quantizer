@@ -450,10 +450,12 @@ def _split_calibrated_targets(
     return active_base, extras
 
 
+_HESSIAN_DTYPE_RANK = {"fp16": 0, "corr16": 1, "fp32": 2}
+
+
 def _bundle_dtype_matches(meta: dict[str, Any], want_dtype: str) -> bool:
-    if want_dtype == "fp32" and meta.get("dtype") == "fp16":
-        return False
-    return True
+    have = str(meta.get("dtype") or "fp32")
+    return _HESSIAN_DTYPE_RANK.get(have, 2) >= _HESSIAN_DTYPE_RANK.get(want_dtype, 2)
 
 
 def _check_bundle_family(
@@ -810,6 +812,8 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     negative = str(eff_cal.get("negative") or "")
     compute_dtype = str(flags.get("compute_dtype") or eff_cal.get("compute_dtype") or "auto")
     want_hessian_dtype = str(flags.get("hessian_dtype") or eff_cal.get("hessian_dtype") or "fp32")
+    if want_hessian_dtype == "fp16":
+        want_hessian_dtype = "corr16"
 
     parts = hessian_settings_parts(
         source_sha,
