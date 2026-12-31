@@ -1301,6 +1301,7 @@ class HessianCollector:
         dedup: bool = True,
         streaming_native: bool = False,
         consume_native: bool = False,
+        hessian_block: int | None = None,
     ):
         self.compute_dtype = compute_dtype
         self._warned_fp32_bf16 = False
@@ -1314,16 +1315,26 @@ class HessianCollector:
         self._step_calls: dict[str, int] = {}
         self.paused = False
         has_delta = (native is not None) or self.streaming_native
+        self.hessian_block: int | None = (
+            int(hessian_block) if (hessian_block is not None and int(hessian_block) > 0 and not has_delta) else None
+        )
 
         # Packed lower-triangle Triton SYRK cuts GPU accumulator VRAM in half
         # (~2*K^2 vs 4*K^2) and eliminates the temporary fp32 activation cast.
+        # Block-diagonal mode shrinks VRAM another 8x–32x.
         can_triton_cuda = (not delta_only) and triton_available("cuda")
         gpu_total = estimate_hessian_gpu_bytes(
             self.shapes,
             packed=can_triton_cuda,
             dedup=bool(dedup and not delta_only and len(self.k) > 1),
+            hessian_block=self.hessian_block,
         )
-        host_total = sum(k * k * 4 for k in self.k.values())
+        if self.hessian_block is not None:
+            from .block_diag import block_diag_dense_bytes
+
+            host_total = sum(block_diag_dense_bytes(k, self.hessian_block) for k in self.k.values())
+        else:
+            host_total = sum(k * k * 4 for k in self.k.values())
         factor = 2 if has_delta else 1
         if device is None:
             device = "cuda" if _fits_vram(gpu_total * factor) else "cpu"
@@ -1338,9 +1349,12 @@ class HessianCollector:
         self._use_packed = (
             self.device.type == "cuda" and not delta_only and triton_available(self.device)
         )
-        self._is_packed: dict[str, bool] = {
-            n: bool(self._use_packed and k >= MIN_PACKED_K) for n, k in self.k.items()
-        }
+        if self.hessian_block is not None:
+            self._is_packed: dict[str, bool] = {n: bool(self._use_packed) for n in self.k}
+        else:
+            self._is_packed = {
+                n: bool(self._use_packed and k >= MIN_PACKED_K) for n, k in self.k.items()
+            }
         # Shared-input deduplication via Copy-on-Divergence (dedup.py).
         self._tracker: SharedInputTracker | None = (
             SharedInputTracker(self.k)
@@ -1391,6 +1405,16 @@ class HessianCollector:
 
     def _alloc_h(self, name: str) -> torch.Tensor:
         k = self.k[name]
+        if self.hessian_block is not None:
+            B = self.hessian_block
+            if self._is_packed[name]:
+                from .block_diag import block_diag_tile_count, block_diag_tile_size
+
+                nt = block_diag_tile_count(k, B)
+                tile = block_diag_tile_size(B)
+                return torch.zeros((nt, tile, tile), dtype=torch.float32, device=self.device)
+            n_blocks = (k + B - 1) // B
+            return torch.zeros((n_blocks, B, B), dtype=torch.float32, device=self.device)
         if self._is_packed[name]:
             nt = packed_tile_count(k, SYRK_TILE)
             return torch.zeros((nt, SYRK_TILE, SYRK_TILE), dtype=torch.float32, device=self.device)
@@ -1466,6 +1490,51 @@ class HessianCollector:
     def _accum_h(self, name: str, x: torch.Tensor, alpha: float = 1.0) -> None:
         buf = self.H[name]
         want = self.k[name]
+        if self.hessian_block is not None:
+            B = self.hessian_block
+            if self._is_packed[name]:
+                from .kernels import syrk_block_diag_tiles
+
+                xin = x
+                if xin.dtype == torch.float32 and self.compute_dtype == "bf16":
+                    self._warn_fp32_to_bf16()
+                    xin = xin.to(torch.bfloat16)
+                elif xin.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                    xin = xin.float()
+                ieee_fp32 = self.compute_dtype != "bf16"
+                syrk_block_diag_tiles(xin, buf, block_size=B, alpha=alpha, ieee_fp32=ieee_fp32)
+                return
+
+            host = self.device.type == "cpu"
+            step = max(1, self.chunk_bytes // (4 * want))
+            use_tf32 = self._use_tf32(x.dtype, host)
+            ctx = _tf32(self.device) if use_tf32 else _tf32(torch.device("cpu"))
+            n_full, rem = divmod(want, B)
+            with ctx:
+                for a in range(0, x.shape[0], step):
+                    part = x[a : a + step]
+                    if part.dtype == torch.float32 and self.compute_dtype == "bf16":
+                        self._warn_fp32_to_bf16()
+                        part = part.to(torch.bfloat16).float()
+                    else:
+                        part = part.float()
+                    m_c = part.shape[0]
+                    if n_full > 0:
+                        xb = part[:, : n_full * B].reshape(m_c, n_full, B)
+                        xb_t = xb.permute(1, 2, 0)
+                        xb_r = xb.permute(1, 0, 2)
+                        if host:
+                            buf[:n_full].add_(torch.bmm(xb_t, xb_r).cpu(), alpha=alpha)
+                        else:
+                            buf[:n_full].baddbmm_(xb_t, xb_r, alpha=alpha)
+                    if rem > 0:
+                        xt = part[:, n_full * B :]
+                        if host:
+                            buf[n_full, :rem, :rem].add_((xt.T @ xt).cpu(), alpha=alpha)
+                        else:
+                            buf[n_full, :rem, :rem].addmm_(xt.T, xt, alpha=alpha)
+            return
+
         if self._is_packed[name]:
             xin = x
             if xin.dtype == torch.float32 and self.compute_dtype == "bf16":
@@ -1759,7 +1828,19 @@ class HessianCollector:
         # large layers allocate their dense temporary.
         for name in sorted(self.H, key=lambda n: self.k[n]):
             buf = self.H.pop(name)
-            if self._is_packed[name]:
+            if self.hessian_block is not None:
+                from .block_diag import pack_padded_blocks_tril_1d, unpack_block_tril_1d
+                from .kernels import block_tiles_to_tril_1d
+
+                B = self.hessian_block
+                k = self.k[name]
+                if self._is_packed[name]:
+                    v = block_tiles_to_tril_1d(buf, k, B)
+                else:
+                    v = pack_padded_blocks_tril_1d(buf, k, B)
+                out[name] = unpack_block_tril_1d(v, B).to_dense().cpu()
+                del v
+            elif self._is_packed[name]:
                 out[name] = tiles_to_dense(buf, self.k[name], SYRK_TILE).cpu()
             else:
                 out[name] = buf.cpu()
@@ -1809,10 +1890,44 @@ class HessianCollector:
 
         half = dtype == "fp16"
         corr16 = dtype == "corr16"
+        B = self.hessian_block
         out: dict[str, PackedTriangle] = {}
         for name in sorted(self.H, key=lambda n: self.k[n]):
             buf = self.H.pop(name)
             k = self.k[name]
+            if B is not None:
+                from .block_diag import pack_corr16_block_tril_1d, pack_padded_blocks_tril_1d
+                from .kernels import block_tiles_to_tril_1d
+
+                if self._is_packed[name]:
+                    v = block_tiles_to_tril_1d(buf, k, B)
+                else:
+                    v = pack_padded_blocks_tril_1d(buf, k, B)
+                del buf
+                if corr16:
+                    c_i16, diag_f32 = pack_corr16_block_tril_1d(v, B, k)
+                    out[name] = PackedTriangle(
+                        data=c_i16.cpu(),
+                        diag=diag_f32.cpu(),
+                        k=k,
+                        block_size=B,
+                    )
+                elif half:
+                    scale = v.abs().max()
+                    if float(scale) > 0:
+                        v.div_(scale)
+                    out[name] = PackedTriangle(
+                        data=v.to(torch.float16).cpu(),
+                        scale=scale.float().reshape(1).cpu(),
+                        k=k,
+                        block_size=B,
+                    )
+                else:
+                    out[name] = PackedTriangle(
+                        data=v.float().cpu(), scale=None, k=k, block_size=B
+                    )
+                del v
+                continue
             if self._is_packed[name]:
                 v = tiles_to_tril_1d(buf, k, SYRK_TILE)
                 del buf
@@ -1846,14 +1961,18 @@ class HessianCollector:
             for name, owner in self._tracker.alias_of.items():
                 if owner is not None and owner in out:
                     ref = out[owner]
-                    out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k, diag=ref.diag)
+                    out[name] = PackedTriangle(
+                        data=ref.data, scale=ref.scale, k=ref.k, diag=ref.diag, block_size=ref.block_size
+                    )
             self._finalize_input_amax(out)
             self._tracker.clear_all()
         elif self._delta_tracker is not None:
             for name, owner in self._delta_tracker.alias_of.items():
                 if owner is not None and owner in out:
                     ref = out[owner]
-                    out[name] = PackedTriangle(data=ref.data, scale=ref.scale, k=ref.k, diag=ref.diag)
+                    out[name] = PackedTriangle(
+                        data=ref.data, scale=ref.scale, k=ref.k, diag=ref.diag, block_size=ref.block_size
+                    )
             self._finalize_input_amax(out)
             self._delta_tracker.clear_all()
         else:
@@ -1907,6 +2026,7 @@ class HessianCollector:
             if owner is not None and owner in members_by_owner:
                 members_by_owner[owner].append(alias)
 
+        B = self.hessian_block
         use_gpu_corr16 = dtype == "corr16" and triton_available("cuda")
         pass_layers: set[str] = set()
         merge_list = list(base_bundles) if base_bundles else []
@@ -1914,7 +2034,16 @@ class HessianCollector:
         for owner in sorted(self.H, key=lambda n: self.k[n]):
             buf = self.H.pop(owner)
             k = self.k[owner]
-            if self._is_packed[owner]:
+            if B is not None:
+                from .block_diag import pack_padded_blocks_tril_1d
+                from .kernels import block_tiles_to_tril_1d
+
+                if self._is_packed[owner]:
+                    v = block_tiles_to_tril_1d(buf, k, B)
+                else:
+                    v = pack_padded_blocks_tril_1d(buf, k, B)
+                del buf
+            elif self._is_packed[owner]:
                 v = tiles_to_tril_1d(buf, k, SYRK_TILE)
                 del buf
             else:
@@ -1931,6 +2060,7 @@ class HessianCollector:
                     dtype=dtype,
                     k=k,
                     use_gpu_corr16=use_gpu_corr16,
+                    block_size=B,
                 )
                 del v
                 pass_layers.update(members)
@@ -1962,6 +2092,7 @@ class HessianCollector:
                         dtype=dtype,
                         k=k,
                         use_gpu_corr16=use_gpu_corr16,
+                        block_size=B,
                     )
                     del acc
                     pass_layers.update(grp)

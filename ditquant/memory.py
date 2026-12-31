@@ -570,10 +570,26 @@ def estimate_memory(
         packed_tile_bytes = None  # type: ignore[assignment]
         estimate_hessian_gpu_bytes = None  # type: ignore[assignment]
 
+    hessian_block = cal.get("hessian_block") if mode == "global" else None
+
     def _acc_bytes(shapes_obj) -> int:
         if isinstance(shapes_obj, dict) and estimate_hessian_gpu_bytes is not None:
             return estimate_hessian_gpu_bytes(
-                shapes_obj, packed=bool(has_triton_gpu and packed_tile_bytes is not None), dedup=True
+                shapes_obj,
+                packed=bool(has_triton_gpu and packed_tile_bytes is not None),
+                dedup=True,
+                hessian_block=hessian_block,
+            )
+        if hessian_block is not None:
+            from .ptq.block_diag import block_diag_dense_bytes, block_diag_tile_bytes
+
+            return sum(
+                (
+                    block_diag_tile_bytes(s[-1], hessian_block)
+                    if has_triton_gpu
+                    else block_diag_dense_bytes(s[-1], hessian_block)
+                )
+                for s in shapes_obj
             )
         if has_triton_gpu and packed_tile_bytes is not None:
             return sum(packed_tile_bytes(s[-1]) for s in shapes_obj)
@@ -648,10 +664,16 @@ def estimate_memory(
     extras = {layer: shape for layer, shape in calibrated.items() if layer not in base}
     sum_k2 = sum(s[-1] * s[-1] for s in base.values()) + sum(s[-1] * s[-1] for s in extras.values())
     k_max = max([k_max] + [s[-1] for s in base.values()] + [s[-1] for s in extras.values()])
-    phase1 = phase1_mult * k_max * k_max
-    # With Triton GPU unpack, Bundle transfers 1-D triangles straight to CUDA
-    # without allocating the CPU int64 `_lower_index` table.
-    index_cache = 0 if has_triton_gpu else 4 * k_max * k_max
+    if hessian_block is not None:
+        eff_b = min(k_max, hessian_block)
+        n_blk_max = max(1, (k_max + hessian_block - 1) // hessian_block)
+        phase1 = phase1_mult * n_blk_max * eff_b * eff_b
+        index_cache = 0
+    else:
+        phase1 = phase1_mult * k_max * k_max
+        # With Triton GPU unpack, Bundle transfers 1-D triangles straight to CUDA
+        # without allocating the CPU int64 `_lower_index` table.
+        index_cache = 0 if has_triton_gpu else 4 * k_max * k_max
 
     cached, awq_cached, in_amax_cached = _cache_status(
         cfg, srcs[0], hessian_dir, awq_targets, in_targets
@@ -693,16 +715,29 @@ def estimate_memory(
             groups = calmod._passes(
                 pass_shapes, srcs[0], cal.get("groups"), lambda _m: None,
                 reserve=0 if dynamic else model_bytes,
+                dtype=str(cal.get("hessian_dtype", "fp32")),
+                hessian_block=hessian_block,
             )
             n_passes = max(1, len(groups))
         except Exception:
             n_passes = 1
         per_pass_bytes = max(pass_acc / n_passes if pass_acc else 0, other_acc)
         calib_vram = max((0 if dynamic else model_bytes) + per_pass_bytes + margin, clip_vram)
-        # finish_packed stores 1-D lower triangles (~1*K^2 fp16, ~2*K^2 fp32)
-        hess_host = 2 * sum_k2 if str(cal.get("hessian_dtype", "fp32")) == "fp32" else sum_k2
+        # finish_packed stores 1-D lower triangles (~1*K^2 corr16, ~2*K^2 fp32,
+        # or 8x-32x smaller with hessian_block).
+        if hessian_block is not None:
+            from .ptq.block_diag import block_tril_len
+
+            bpe = 4 if str(cal.get("hessian_dtype", "fp32")) == "fp32" else 2
+            hess_host = sum(
+                block_tril_len(s[-1], hessian_block) * bpe
+                for s in list(base.values()) + list(extras.values())
+            )
+        else:
+            hess_host = 2 * sum_k2 if str(cal.get("hessian_dtype", "fp32")) == "fp32" else sum_k2
         notes.append(
             f"calibration: {n_passes} pass(es) over {len(base)} base + {len(extras)} extra layer(s)"
+            + (f" (hessian_block={hessian_block})" if hessian_block is not None else "")
         )
         notes.append(
             f"hessian host buffer {hess_host / GIB:.1f} GiB "
@@ -717,7 +752,7 @@ def estimate_memory(
         notes.append(f"clip encoder ~{clip_b / GIB:.1f} GiB")
     if awq_ram and cached and need_awq_pass:
         notes.append(f"awq stats host buffer {awq_ram / GIB:.1f} GiB")
-    vram = max(calib_vram, phase1)
+    vram = max(calib_vram, phase1, max_layer_bytes * 4)
     ram = stream_buf + hess_host + index_cache + awq_ram
     notes.append(f"phase-1 buffers {phase1_mult}*k_max^2 = {phase1 / GIB:.1f} GiB (k_max={k_max})")
     return MemoryEstimate(

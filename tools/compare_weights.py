@@ -277,7 +277,11 @@ def main(argv: list[str] | None = None) -> int:
                         w_orig = orig.get_on_device(key, device).float()
                         k_dim = int(w_orig.shape[1])
                         has_h = h_gpu is not None and H is not None and h_key_by_canon.get(layer) is not None
-                        base = float((w_orig @ h_gpu * w_orig).sum()) if has_h else None
+                        if has_h:
+                            prod_orig = h_gpu.matmul_right(w_orig) if hasattr(h_gpu, "matmul_right") else (w_orig @ h_gpu)
+                            base = float((prod_orig * w_orig).sum())
+                        else:
+                            base = None
 
                         for ckpt, src in srcs:
                             ckpt_layer = ckpt_layers[ckpt].get(layer)
@@ -300,8 +304,9 @@ def main(argv: list[str] | None = None) -> int:
                                 if has_h:
                                     if base is not None and base > 0.0:
                                         d = w_orig - wq
-                                        row["nmse"] = float((d @ h_gpu * d).sum()) / base
-                                        del d
+                                        prod_d = h_gpu.matmul_right(d) if hasattr(h_gpu, "matmul_right") else (d @ h_gpu)
+                                        row["nmse"] = float((prod_d * d).sum()) / base
+                                        del d, prod_d
                                     else:
                                         row["nmse"] = 0.0
                             per_ckpt[ckpt].append(row)

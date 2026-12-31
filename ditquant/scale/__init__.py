@@ -44,16 +44,19 @@ def percentile(
     return (torch.quantile(a.float(), p, dim=dim) / maxval).float()
 
 
-def _hessian_row_errors(dW: torch.Tensor, Hf: torch.Tensor) -> torch.Tensor:
+def _hessian_row_errors(dW: torch.Tensor, Hf) -> torch.Tensor:
     """Compute per-row `dW_i H dW_i^T` in row chunks to cap temporary VRAM."""
     n = dW.shape[0]
+    is_bd = hasattr(Hf, "matmul_right")
     if n <= _H_MSE_ROW_CHUNK:
-        return ((dW @ Hf) * dW).sum(dim=1)
+        prod = Hf.matmul_right(dW) if is_bd else (dW @ Hf)
+        return (prod * dW).sum(dim=1)
     out = torch.empty(n, dtype=torch.float32, device=dW.device)
     for r0 in range(0, n, _H_MSE_ROW_CHUNK):
         r1 = min(r0 + _H_MSE_ROW_CHUNK, n)
         chunk = dW[r0:r1]
-        out[r0:r1] = ((chunk @ Hf) * chunk).sum(dim=1)
+        prod = Hf.matmul_right(chunk) if is_bd else (chunk @ Hf)
+        out[r0:r1] = (prod * chunk).sum(dim=1)
     return out
 
 
@@ -78,7 +81,11 @@ def mse(
                 d_vec = cand.clamp_min(0.0).view(1, -1)
         elif H.ndim == 2 and H.shape == (w.shape[1], w.shape[1]):
             cand = H.to(device=w.device, dtype=torch.float32)
-            if bool(torch.isfinite(cand).all()) and float(cand.abs().max()) > 0.0:
+            if hasattr(cand, "matmul_right"):
+                diag = cand.diagonal()
+                if bool(torch.isfinite(diag).all()) and float(diag.abs().max()) > 0.0:
+                    Hf = cand
+            elif bool(torch.isfinite(cand).all()) and float(cand.abs().max()) > 0.0:
                 Hf = cand
 
     if dim is None:

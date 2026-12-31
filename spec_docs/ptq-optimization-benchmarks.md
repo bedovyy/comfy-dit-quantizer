@@ -47,6 +47,33 @@ Eliminates OOMs on 32 GiB RAM workstations when quantizing/planning 10B+ DiT + 9
 | **Global Hessian (2× R9700 parent)** | Streaming worker shard fold + shared CLIP pre-encode | `23.32 GiB` | **`1.26 GiB`** | Exact multi-GPU parity |
 | **Compare (`main.py compare`)** | `discard_non_dynamic_patcher()` (no VRAM→CPU copy on discard), incremental latent scoring & pruning, shared multi-GPU CLIP worker | Retained all latents + discarded weights in RAM | Bounded to active batch + incremental scores | Full `pytest` (`825 passed`) |
 
+### 2.3 Block-Diagonal Hessian (`calibration.global.hessian_block: 256`, 2026-12-31)
+
+Fast, low-VRAM alternative to full `K×K` LDLQ/GPTQ for 8–12 GiB GPUs (`RTX 3060`, `Intel B580`, etc.), using Triton packed block-diagonal SYRK, bijective `layout: block_triangle` (`fp32`/`corr16`) bundles, exact `ConvRot-256` block commutation, batched `[K/B, B, B]` Cholesky, and zero-cross-block LDLQ/GPTQ solvers.
+
+**Cold End-to-End Build Resource Footprint (`Anima Turbo v1.2b`, 280L, `1024px` 3-AR, `corr16`, RTX 5090)**:
+
+| Setup | Cold Phase 0+1 Wall | Phase 0 Peak VRAM | Phase 1 Peak VRAM | Bundle Disk Size | Sim 12 GiB GPU Passes |
+|---|---:|---:|---:|---:|---:|
+| **RTN (`amax`)** | `4.7–5.6 s` | — | `0.32–0.43 GiB` | `0` | — |
+| **Block-Diag `B=256`, `8p`** | **`23.1 s`** (`3.0×` vs Full) | **`0.51 GiB`** (`9.6×` less) | **`0.39–0.59 GiB`** | **`129.1 MiB`** (`18.2×` vs corr16 / `36.5×` vs fp32) | **`1` pass** (`est 8.8 GiB`) |
+| **Block-Diag `B=256`, `16p`** | **`30.5 s`** (`2.3×` vs Full) | **`0.51 GiB`** | **`0.39–0.59 GiB`** | **`129.1 MiB`** (`253.7 MiB` fp32) | **`1` pass** |
+| **Full `K×K`, `32p`** | `69.4 s` | `4.92 GiB` | `1.78–2.53 GiB` | `2,355.8 MiB` (`4.6 GiB` fp32) | `2` passes (`est 10.9 GiB`) |
+
+**32-Sample Multi-AR Quality (`Anima Turbo v1.2b`, `1024px` × `1:1, 2:3, 3:2`, native Blackwell W4A4/W8A8)**:
+
+- **Matched 64p `[1024, 1536]` multi-AR prototype** (`B=256` vs RTN vs Full LDLQ):
+  - `nvfp4` (+AWQ): RTN `6.85 dB` (`MS 0.6354`) → Full `7.18 dB` (`MS 0.6584`) → **`B=256` `7.44 dB` (`MS 0.6724`, beats Full `+0.26 dB`)**
+  - `mxfp8`: RTN `9.13 dB` (`MS 0.7484`) → Full `10.01 dB` (`MS 0.7742`) → **`B=256` `10.60 dB` (`MS 0.7970`, beats Full `+0.59 dB`)**
+  - `convrot_w4a4` (W4A4): RTN `5.48 dB` (`amax`) / `4.96 dB` (`mse`) → Full `7.20 dB` (`MS 0.6501`) → **`B=256` `7.26 dB` (`MS 0.6584`, beats Full `+0.06 dB`)**
+  - `asym_w4a8_int8`: RTN `6.65 dB` (`MS 0.6319`) → **`B=256` `9.23 dB` (`MS 0.7399`, `min 4.61`)** vs Full `9.45 dB` (`MS 0.7455`, `min 3.42`)
+  - `int8_tensorwise` (ConvRot): RTN `14.42 dB` (`amax`) / `13.96 dB` (`mse`) → **`B=256` `15.69 dB` (`MS 0.9106`, `ms_min 0.6976`)** vs Full `16.31 dB` (`MS 0.9097`, `ms_min 0.6164`)
+- **Cold Low-Prompt Scaling (`1024px` 3-AR `corr16`, `4p / 8p / 16p / 32p`)**:
+  - `int8_tensorwise`: RTN(`amax`) `14.42 dB` (`PSNR 20.67`) → `B=256 4p` `15.06 dB` (`21.05`) → **`B=256 8p` `15.18 dB` (`21.35`)** → **`B=256 16p` `15.29 dB` (`21.51`)** vs Full `32p` `15.41 dB` (`21.38`)
+  - `convrot_w4a4` (W4A4): RTN(`amax`) `5.48 dB` (`MS 0.5548`) → `B=256 4p` `6.61 dB` (`0.6277`) → `B=256 8p` `6.72 dB` (`0.6349`) → **`B=256 16p` `7.05 dB` (`p10 4.32`, `MS 0.6511`)** vs Full `32p` `7.21 dB` (`p10 3.48`, `MS 0.6591`)
+  - `nvfp4` (+AWQ): RTN(0-cal) `6.77 dB` (`MS 0.6258`) → **`B=256 8p` `6.96 dB` (`PSNR 14.31`, beats Full `8p` `6.79 dB`)** → **`B=256 16p` `7.28 dB` (`min 3.20`, `PSNR 14.51`)** vs Full `32p` `7.42 dB` (`PSNR 14.62`)
+  - `asym_w4a8_int8`: RTN `6.65 dB` (`MS 0.6319`) → **`B=256 8p` `7.89 dB` (`MS 0.6921`, 23/32 wins)** → `B=256 32p` `8.06 dB` (`0.6932`) vs Full `32p` `8.85 dB` (`0.7298`)
+
 ---
 
 ## 3. Format & Solver Quality Ablations
@@ -60,6 +87,7 @@ Full tables & root-cause proofs: [history/17-next-gen-ptq-opt.md](history/17-nex
 | **Q1** | NVFP4 joint `(alpha, input_scale)` sweep & 15-step STE OSFP4 `pqs` | Degrades unseen tails (`snr_p10 4.97 → 4.21..4.58`, `ms_min 0.445 → 0.392..0.433`), loses paired wins (`12–18/32`), adds `+20–46 s` Phase 1 | **Rejected** |
 | **Q2** | MXFP8 `exp` vs `exp - 1` 2-candidate MSE sweep | `E8M0` power-of-2 is bijectively invariant on normal FP8 E4M3 values: only `0.00004%` (RTN) / `0.00055%` (LDLQ) blocks change; true W8A8 LDLQ regressed **`-0.24 dB`** (`10.86 → 10.62 dB`) | **Rejected** |
 | **Q3** | Post-LDLQ fused Triton Coordinate Descent (CDQuant, 2 passes) | Cuts calib `w_err -2.5%..-3.3%` (`+2.9–5.0 s`), but overfits calibration set (`nvfp4` unseen SNR **`7.30 → 7.12 dB`**, weight `sqnr 17.75 → 17.57 dB`) | **Rejected** |
+| **Q5** | Data-Free HQQ ($L_p$ scale search, $p=0.7, 1.0$) vs `amax`/`mse` ($p=2.0$) | Aggressively clips large weights (quadratic output distortion `tr(ΔW H ΔWᵀ)`): regressed across all 4 RTN formats (`int8` `14.42 → 9.10 dB`, `w4a4` `5.48 → 1.62 dB`, `fp8` `10.63 → 9.81 dB`, `nvfp4` `6.77 → 5.91 dB`, 10/32 wins) | **Rejected** |
 
 ### 3.2 Earlier Adopted Solver & Format Upgrades (Chronological Highlights in [benchmarks.md](benchmarks.md))
 

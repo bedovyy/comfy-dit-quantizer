@@ -536,6 +536,41 @@ def effective_resolution_stats(
     return max_eff, mean_eff, buckets
 
 
+def normalize_hessian_block(value: Any) -> int | None:
+    """Validate and normalize `calibration.global.hessian_block`.
+
+    Accepts `None`, `False`, `0`, `""`, or `"full"` for exact full KxK Hessians,
+    or a positive integer multiple of 32 >= 32 (e.g. 64, 128, 256, 512) for
+    block-diagonal Hessians.
+    """
+    if value is None or value is False:
+        return None
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if not s or s in ("full", "none", "null", "0", "off", "false"):
+            return None
+        try:
+            value = int(s)
+        except ValueError:
+            raise ValueError(
+                f"calibration.global.hessian_block: expected null/'full' or a multiple of 32 >= 32 "
+                f"(e.g. 256, 128, 512), got {value!r}"
+            ) from None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"calibration.global.hessian_block: expected null or an integer multiple of 32 >= 32, "
+            f"got {value!r}"
+        )
+    if value == 0:
+        return None
+    if value < 32 or value % 32 != 0:
+        raise ValueError(
+            f"calibration.global.hessian_block: expected null or a multiple of 32 >= 32 "
+            f"(e.g. 256, 128, 512), got {value!r}"
+        )
+    return int(value)
+
+
 def hessian_settings_parts(
     source_sha: str,
     arch: str,
@@ -549,6 +584,7 @@ def hessian_settings_parts(
     negative: str,
     compute_dtype: str = "auto",
     aspect_ratios: list[str] | str | None = None,
+    hessian_block: int | None = None,
 ) -> list[str]:
     """Canonical prompt-free Hessian settings tuple shared by core PTQ and WebUI."""
     clip = clip_rec or {}
@@ -575,6 +611,9 @@ def hessian_settings_parts(
     ]
     if compute_dtype and compute_dtype != "auto":
         parts.append(f"compute={compute_dtype}")
+    hb = normalize_hessian_block(hessian_block)
+    if hb is not None:
+        parts.append(f"hblock={hb}")
     return parts
 
 
@@ -598,6 +637,7 @@ def hessian_settings_parts_from_dict(record: dict[str, Any]) -> list[str]:
         str(record.get("negative", "") or ""),
         str(record.get("compute_dtype") or "auto"),
         aspect_ratios=record.get("aspect_ratios"),
+        hessian_block=record.get("hessian_block"),
     )
 
 

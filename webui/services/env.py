@@ -39,6 +39,7 @@ _FALLBACK_CAL_DEFAULTS: dict[str, Any] = {
     "trust": True,
     "rtn_frozen": False,
     "hessian_dtype": "fp32",
+    "hessian_block": None,
     "compute_dtype": "auto",
 }
 _FALLBACK_AWQ_DEFAULTS: dict[str, Any] = {
@@ -647,11 +648,12 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
         "aspect_ratio_presets": ["1:1", "2:3", "3:2", "4:3", "3:4", "16:9", "9:16"],
         "compute_dtypes": list(lits.get("COMPUTE_DTYPES") or ("auto", "fp32", "bf16")),
         "hessian_dtypes": list(lits.get("HESSIAN_DTYPES") or ("fp32", "corr16")),
+        "hessian_blocks": list(lits.get("HESSIAN_BLOCKS") or (256, 128, 512)),
         "metrics_modes": ["summary", "layer", "off"],
         "refit_channel_modes": list(lits.get("REFIT_CHANNEL_MODES") or ("ls", "energy", "unit_gain")),
         "subblock_keys": {
             k: list(v) for k, v in (lits.get("SUBBLOCK_KEYS") or {
-                "global": ["hessian_dir", "hessian_dtype", "groups"],
+                "global": ["hessian_dir", "hessian_dtype", "hessian_block", "groups"],
                 "sequential": ["per_block"],
                 "ptq": ["damp", "actorder", "block", "carry", "refit_channel", "rtn_frozen"],
                 "gptaq": ["alpha", "trust"],

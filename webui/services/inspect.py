@@ -814,6 +814,13 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     want_hessian_dtype = str(flags.get("hessian_dtype") or eff_cal.get("hessian_dtype") or "fp32")
     if want_hessian_dtype == "fp16":
         want_hessian_dtype = "corr16"
+    from ditquant.safetensors_meta import normalize_hessian_block
+
+    raw_hb = flags.get("hessian_block") if "hessian_block" in flags and flags.get("hessian_block") not in (None, "") else eff_cal.get("hessian_block")
+    try:
+        want_hessian_block = normalize_hessian_block(raw_hb)
+    except ValueError:
+        want_hessian_block = None
 
     parts = hessian_settings_parts(
         source_sha,
@@ -828,6 +835,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         negative,
         compute_dtype,
         aspect_ratios=aspect_ratios,
+        hessian_block=want_hessian_block,
     )
     settings_key = hessian_settings_key(parts)
     exact_key = hessian_exact_key(parts, prompts_hash)
@@ -928,6 +936,11 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
                 diffs.append(f"compute_dtype: cache {m_cd} vs {compute_dtype}")
             if not _bundle_dtype_matches(m, want_hessian_dtype):
                 diffs.append(f"hessian_dtype: cache {m.get('dtype')} vs {want_hessian_dtype}")
+            m_hb = m.get("hessian_block")
+            if m_hb != want_hessian_block:
+                diffs.append(
+                    f"hessian_block: cache {m_hb or 'full'} vs {want_hessian_block or 'full'}"
+                )
             cov = covered_prompt_hashes(m) or (m.get("prompt_hashes") if isinstance(m.get("prompt_hashes"), list) else [])
             overlap = sum((Counter(cov) & want_set).values()) if cov else 0
             if (not diffs and len(cov) != len(run_hashes)) or (cov and overlap < len(run_hashes)):
@@ -1003,6 +1016,7 @@ def list_hessian_bundles(cfg: BridgeConfig) -> dict[str, Any]:
                 "aspect_ratios": m.get("aspect_ratios"),
                 "sampler": str(m.get("sampler") or ""),
                 "dtype": str(m.get("dtype") or ""),
+                "hessian_block": m.get("hessian_block"),
                 "layers": len(layers) if layers else None,
                 "is_cumulative": rel.endswith("-cum.safetensors"),
                 "is_overlay": bool(m.get("extras")),

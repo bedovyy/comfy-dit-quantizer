@@ -275,6 +275,7 @@ def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
             "global": {
                 "hessian_dir": None,
                 "hessian_dtype": cal.get("hessian_dtype"),
+                "hessian_block": cal.get("hessian_block"),
                 "groups": cal.get("groups"),
             },
             "sequential": {
@@ -370,6 +371,11 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                     "refit_channel": cal.get("refit_channel"),
                     "trust": cal.get("trust"),
                     "hessian_dtype": cal.get("hessian_dtype"),
+                    **(
+                        {"hessian_block": cal.get("hessian_block")}
+                        if cal.get("hessian_block") is not None
+                        else {}
+                    ),
                     "compute_dtype": cal.get("compute_dtype"),
                     "alpha": cal.get("alpha"),
                     **({"awq": cal.get("awq")} if cal.get("awq") else {}),

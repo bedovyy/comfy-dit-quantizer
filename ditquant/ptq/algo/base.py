@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -458,6 +459,390 @@ def _damped_cholesky(
     if L is None:
         raise _indefinite_hessian_error(H, damp, base, tries, layer=layer)
     return L
+
+
+@dataclass
+class BlockDiagFactor:
+    """Compact block-diagonal triangular factor (`Lu` for LDLQ or `U` for GPTQ)."""
+
+    blocks: torch.Tensor
+    tail: torch.Tensor | None
+    block_size: int
+    k: int
+    _ldlq_diag: torch.Tensor | None = None
+
+    @property
+    def n_full(self) -> int:
+        return int(self.blocks.shape[0])
+
+    def diagonal(self) -> torch.Tensor:
+        parts: list[torch.Tensor] = []
+        if self.n_full > 0:
+            parts.append(self.blocks.diagonal(dim1=-2, dim2=-1).reshape(-1))
+        if self.tail is not None:
+            parts.append(self.tail.diagonal())
+        if not parts:
+            return torch.empty((0,), dtype=self.blocks.dtype, device=self.blocks.device)
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+    def to(
+        self,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> BlockDiagFactor:
+        b = self.blocks.to(device=device, dtype=dtype)
+        t = None if self.tail is None else self.tail.to(device=device, dtype=dtype)
+        d = (
+            None
+            if self._ldlq_diag is None
+            else self._ldlq_diag.to(device=device, dtype=torch.float32)
+        )
+        return BlockDiagFactor(b, t, self.block_size, self.k, _ldlq_diag=d)
+
+
+def actorder_perm_block_diag(
+    H_bd,
+    actorder: bool | str,
+    group_size: int | None = None,
+    *,
+    descending: bool,
+):
+    """Within-block column permutation for a `BlockDiagHessian`.
+
+    Because cross-block entries of `H_bd` are identically zero, columns in
+    different blocks never couple in Cholesky/LDLQ/GPTQ; sorting within each
+    block is mathematically equivalent to global `actorder` while keeping
+    `H_bd` compactly block-diagonal.
+
+    Returns `(H_permuted, global_perm)` (or `(H_bd, None)` when `not actorder`).
+    """
+    if not actorder:
+        return H_bd, None
+    from ..block_diag import BlockDiagHessian
+
+    B = H_bd.block_size
+    n_full = H_bd.n_full
+    rem = H_bd.rem
+    dev = H_bd.device
+    use_group = (
+        actorder == "group"
+        and group_size is not None
+        and group_size > 1
+        and B % group_size == 0
+        and rem % group_size == 0
+    )
+
+    perm_parts: list[torch.Tensor] = []
+    group_order_parts: list[int] = []
+    if n_full > 0:
+        diag_b = H_bd.blocks.diagonal(dim1=-2, dim2=-1)  # [n_full, B]
+        if use_group:
+            g = int(group_size)
+            mg = B // g
+            dg = diag_b.reshape(n_full, mg, g)
+            g_loc = torch.argsort(dg.sum(dim=2), dim=1, descending=descending)  # [n_full, mg]
+            dg_ord = dg.gather(1, g_loc[:, :, None].expand(-1, -1, g))
+            inner = torch.argsort(dg_ord, dim=2, descending=descending)
+            local_p = (g_loc[:, :, None] * g + inner).reshape(n_full, B)
+            blk_g_off = torch.arange(n_full, device=dev, dtype=torch.int64)[:, None] * mg
+            group_order_parts.extend((g_loc + blk_g_off).reshape(-1).tolist())
+        else:
+            local_p = torch.argsort(diag_b, dim=1, descending=descending)
+        row_idx = local_p[:, :, None].expand(-1, -1, B)
+        col_idx = local_p[:, None, :].expand(-1, B, -1)
+        blocks_p = H_bd.blocks.gather(1, row_idx).gather(2, col_idx)
+        blk_off = torch.arange(n_full, device=dev, dtype=torch.int64)[:, None] * B
+        perm_parts.append((local_p + blk_off).reshape(-1))
+    else:
+        blocks_p = H_bd.blocks
+
+    tail_p = None
+    if H_bd.tail is not None:
+        diag_t = H_bd.tail.diagonal()
+        if use_group:
+            g = int(group_size)
+            mt = rem // g
+            dt = diag_t.reshape(mt, g)
+            g_loc_t = torch.argsort(dt.sum(dim=1), descending=descending)
+            inner_t = torch.argsort(dt[g_loc_t], dim=1, descending=descending)
+            loc_t = (g_loc_t[:, None] * g + inner_t).reshape(-1)
+            base_g = n_full * (B // g)
+            group_order_parts.extend((g_loc_t + base_g).tolist())
+        else:
+            loc_t = torch.argsort(diag_t, descending=descending)
+        tail_p = H_bd.tail[loc_t][:, loc_t]
+        perm_parts.append(loc_t + n_full * B)
+
+    global_perm = perm_parts[0] if len(perm_parts) == 1 else torch.cat(perm_parts, dim=0)
+    if use_group:
+        global_perm._group_order = group_order_parts
+        global_perm._group_size = int(group_size)
+    return BlockDiagHessian(blocks_p, tail_p, B, H_bd.k), global_perm
+
+
+def _batched_freivalds_ok(
+    A: torch.Tensor | None,
+    L: torch.Tensor,
+    B_inv: torch.Tensor | None = None,
+    *,
+    base: float,
+    v: torch.Tensor | None = None,
+    tol: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-block Freivalds residual check for batched `[M, B, B]` factors. Returns `(ok[M], v)`."""
+    m, b, _ = L.shape
+    if v is None:
+        gen = torch.Generator(device=L.device).manual_seed(0)
+        v = torch.randn((m, b, 2), dtype=L.dtype, device=L.device, generator=gen)
+    if B_inv is None:
+        assert A is not None
+        lhs = torch.bmm(L, torch.bmm(L.transpose(-1, -2), v))
+        rhs = torch.bmm(A, v)
+        num = (lhs - rhs).float().norm(dim=(1, 2))
+        den = rhs.float().norm(dim=(1, 2)).clamp_min(base * math.sqrt(b))
+    else:
+        lhs = torch.bmm(L, torch.bmm(B_inv, v))
+        num = (lhs - v).float().norm(dim=(1, 2))
+        den = v.float().norm(dim=(1, 2)).clamp_min(1.0)
+    ok = torch.isfinite(num) & (num <= tol * den)
+    return ok, v
+
+
+def _damped_cholesky_block_diag(
+    H_bd,
+    damp: float,
+    tries: int = 5,
+    *,
+    force_fp64: bool = False,
+    layer: str = "",
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Batched damped Cholesky for a `BlockDiagHessian` with global `base = mean(diag(H))`."""
+    B = H_bd.block_size
+    n_full = H_bd.n_full
+    dev = H_bd.device
+    base = _diag_base(H_bd)
+    out_dt = torch.float64 if force_fp64 else H_bd.dtype
+    if base <= 0.0:
+        report_runtime_fallback(
+            "zero_hessian",
+            "zero Hessian diagonal -> fallback: identity factor (RTN equivalent)",
+            layer=layer,
+        )
+        eye_b = torch.eye(B, dtype=out_dt, device=dev).unsqueeze(0).expand(n_full, B, B).clone()
+        eye_t = (
+            torch.eye(H_bd.rem, dtype=out_dt, device=dev) if H_bd.tail is not None else None
+        )
+        return eye_b, eye_t
+
+    L_blocks: torch.Tensor
+    if n_full == 0:
+        L_blocks = torch.empty((0, B, B), dtype=out_dt, device=dev)
+    else:
+        use_fp32_first = (
+            not force_fp64
+            and H_bd.dtype != torch.float64
+            and not _is_fast_fp64_gpu(dev)
+        )
+        failed_idx: list[int] = list(range(n_full))
+        L_blocks = torch.empty((n_full, B, B), dtype=torch.float32, device=dev)
+        if use_fp32_first:
+            with no_tf32(dev):
+                A32 = H_bd.blocks.to(dtype=torch.float32, copy=True)
+                A32.diagonal(dim1=-2, dim2=-1).add_(damp * base)
+                L32, info = torch.linalg.cholesky_ex(A32)
+                ok = (info == 0) & torch.isfinite(L32).all(dim=(1, 2))
+                if bool(ok.any()):
+                    ok_f, _ = _batched_freivalds_ok(A32, L32, base=base)
+                    ok = ok & ok_f
+                del A32
+                if bool(ok.all()):
+                    L_blocks = L32
+                    failed_idx = []
+                else:
+                    L_blocks = L32
+                    failed_idx = torch.nonzero(~ok, as_tuple=False).reshape(-1).tolist()
+                    report_runtime_fallback(
+                        "cholesky_fp64",
+                        f"FP32 block Cholesky ill-conditioned ({len(failed_idx)}/{n_full} blocks) -> fallback: FP64 factorization",
+                        layer=layer,
+                    )
+        if failed_idx:
+            # Factor remaining (or all, when force_fp64) blocks in batched FP64 at base damp first.
+            sub = H_bd.blocks if len(failed_idx) == n_full else H_bd.blocks[failed_idx]
+            A64 = sub.to(dtype=torch.float64, copy=True)
+            A64.diagonal(dim1=-2, dim2=-1).add_(damp * base)
+            L64, info64 = torch.linalg.cholesky_ex(A64)
+            ok64 = (info64 == 0) & torch.isfinite(L64).all(dim=(1, 2))
+            del A64
+            if len(failed_idx) == n_full and bool(ok64.all()):
+                L_blocks = L64 if force_fp64 else L64.float()
+            else:
+                if force_fp64:
+                    L_blocks = L64
+                else:
+                    for pos, b_idx in enumerate(failed_idx):
+                        if bool(ok64[pos]):
+                            L_blocks[b_idx] = L64[pos].float()
+                still_bad = [
+                    failed_idx[pos] for pos in range(len(failed_idx)) if not bool(ok64[pos])
+                ]
+                del L64
+                for b_idx in still_bad:
+                    Lb = _try_cholesky(
+                        H_bd.blocks[b_idx], damp, base, tries, torch.float64, layer=layer
+                    )
+                    if Lb is None:
+                        raise _indefinite_hessian_error(
+                            H_bd.blocks[b_idx], damp, base, tries, layer=layer
+                        )
+                    L_blocks[b_idx] = Lb if force_fp64 else Lb.float()
+
+    L_tail: torch.Tensor | None = None
+    if H_bd.tail is not None:
+        L_tail = _try_cholesky(
+            H_bd.tail,
+            damp,
+            base,
+            1 if (not force_fp64 and not _is_fast_fp64_gpu(dev)) else tries,
+            torch.float32 if (not force_fp64 and not _is_fast_fp64_gpu(dev)) else torch.float64,
+            verify_residual=not force_fp64,
+            layer=layer,
+        )
+        if L_tail is None:
+            L_tail = _try_cholesky(H_bd.tail, damp, base, tries, torch.float64, layer=layer)
+            if L_tail is None:
+                raise _indefinite_hessian_error(H_bd.tail, damp, base, tries, layer=layer)
+        if not force_fp64:
+            L_tail = L_tail.float()
+    return L_blocks, L_tail
+
+
+def hessian_factor_block_diag(
+    H_bd,
+    damp: float,
+    tries: int = 5,
+    *,
+    force_fp64: bool = False,
+    layer: str = "",
+) -> BlockDiagFactor:
+    """Batched upper-triangular inverse factor `U` (`U^T U = (H + λI)^-1`) for `BlockDiagHessian`."""
+    B = H_bd.block_size
+    n_full = H_bd.n_full
+    dev = H_bd.device
+    base = _diag_base(H_bd)
+    if base <= 0.0:
+        report_runtime_fallback(
+            "zero_hessian",
+            "zero Hessian diagonal -> fallback: identity factor (RTN equivalent)",
+            layer=layer,
+        )
+        eye_b = torch.eye(B, dtype=torch.float32, device=dev).unsqueeze(0).expand(n_full, B, B).clone()
+        eye_t = (
+            torch.eye(H_bd.rem, dtype=torch.float32, device=dev) if H_bd.tail is not None else None
+        )
+        return BlockDiagFactor(eye_b, eye_t, B, H_bd.k)
+
+    U_blocks: torch.Tensor
+    if n_full == 0:
+        U_blocks = torch.empty((0, B, B), dtype=torch.float32, device=dev)
+    else:
+        use_fp32_first = (
+            not force_fp64
+            and H_bd.dtype != torch.float64
+            and not _is_fast_fp64_gpu(dev)
+        )
+        failed_idx: list[int] = list(range(n_full))
+        U_blocks = torch.empty((n_full, B, B), dtype=torch.float32, device=dev)
+        if use_fp32_first:
+            with no_tf32(dev):
+                A32 = H_bd.blocks.flip(-2, -1).to(dtype=torch.float32, copy=True)
+                A32.diagonal(dim1=-2, dim2=-1).add_(damp * base)
+                L32, info = torch.linalg.cholesky_ex(A32)
+                ok = (info == 0) & torch.isfinite(L32).all(dim=(1, 2))
+                v_probe = None
+                if bool(ok.any()):
+                    ok_f, v_probe = _batched_freivalds_ok(A32, L32, base=base)
+                    ok = ok & ok_f
+                del A32
+                if bool(ok.any()):
+                    # Replace non-SPD L slices with identity so batched solve_triangular doesn't NaN out good slices.
+                    L_safe = L32.clone()
+                    if not bool(ok.all()):
+                        L_safe[~ok] = torch.eye(B, dtype=torch.float32, device=dev)
+                    B_eye = torch.eye(B, dtype=torch.float32, device=dev).unsqueeze(0).expand(n_full, B, B).clone()
+                    torch.linalg.solve_triangular(L_safe, B_eye, upper=False, out=B_eye)
+                    ok_inv, _ = _batched_freivalds_ok(None, L_safe, B_eye, base=base, v=v_probe)
+                    ok = ok & ok_inv & torch.isfinite(B_eye).all(dim=(1, 2))
+                    U32 = B_eye.flip(-2, -1)
+                    del L_safe, B_eye
+                    U_blocks = U32
+                    failed_idx = [] if bool(ok.all()) else torch.nonzero(~ok, as_tuple=False).reshape(-1).tolist()
+                else:
+                    failed_idx = list(range(n_full))
+                del L32
+                if failed_idx:
+                    report_runtime_fallback(
+                        "cholesky_fp64",
+                        f"FP32 block Cholesky ill-conditioned ({len(failed_idx)}/{n_full} blocks) -> fallback: FP64 factorization",
+                        layer=layer,
+                    )
+        if failed_idx:
+            sub = H_bd.blocks if len(failed_idx) == n_full else H_bd.blocks[failed_idx]
+            A64 = sub.flip(-2, -1).to(dtype=torch.float64, copy=True)
+            A64.diagonal(dim1=-2, dim2=-1).add_(damp * base)
+            L64, info64 = torch.linalg.cholesky_ex(A64)
+            ok64 = (info64 == 0) & torch.isfinite(L64).all(dim=(1, 2))
+            del A64
+            if bool(ok64.any()):
+                L_safe = L64.clone()
+                if not bool(ok64.all()):
+                    L_safe[~ok64] = torch.eye(B, dtype=torch.float64, device=dev)
+                B_eye = torch.eye(B, dtype=torch.float64, device=dev).unsqueeze(0).expand(len(failed_idx), B, B).clone()
+                torch.linalg.solve_triangular(L_safe, B_eye, upper=False, out=B_eye)
+                U64 = B_eye.flip(-2, -1)
+                ok64 = ok64 & torch.isfinite(U64).all(dim=(1, 2))
+                del L_safe, B_eye
+            else:
+                U64 = None
+            del L64
+            if U64 is not None and len(failed_idx) == n_full and bool(ok64.all()):
+                U_blocks = U64.float()
+            else:
+                if U64 is not None:
+                    for pos, b_idx in enumerate(failed_idx):
+                        if bool(ok64[pos]):
+                            U_blocks[b_idx] = U64[pos].float()
+                still_bad = [
+                    failed_idx[pos] for pos in range(len(failed_idx)) if not bool(ok64[pos])
+                ]
+                del U64
+                for b_idx in still_bad:
+                    Ub = _try_upper_factor(
+                        H_bd.blocks[b_idx], damp, base, tries, torch.float64, layer=layer
+                    )
+                    if Ub is None:
+                        raise _indefinite_hessian_error(
+                            H_bd.blocks[b_idx], damp, base, tries, layer=layer
+                        )
+                    U_blocks[b_idx] = Ub.float()
+
+    U_tail: torch.Tensor | None = None
+    if H_bd.tail is not None:
+        U_tail = _try_upper_factor(
+            H_bd.tail,
+            damp,
+            base,
+            1 if (not force_fp64 and not _is_fast_fp64_gpu(dev)) else tries,
+            torch.float32 if (not force_fp64 and not _is_fast_fp64_gpu(dev)) else torch.float64,
+            verify_residual=not force_fp64,
+            layer=layer,
+        )
+        if U_tail is None:
+            U_tail = _try_upper_factor(H_bd.tail, damp, base, tries, torch.float64, layer=layer)
+            if U_tail is None:
+                raise _indefinite_hessian_error(H_bd.tail, damp, base, tries, layer=layer)
+        U_tail = U_tail.float()
+    return BlockDiagFactor(U_blocks, U_tail, B, H_bd.k)
 
 
 class Algorithm:

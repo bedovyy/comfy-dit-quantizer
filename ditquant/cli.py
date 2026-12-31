@@ -51,6 +51,15 @@ def _parse_hessian_dtype(value: str) -> str:
     )
 
 
+def _parse_hessian_block(value: str) -> int | None:
+    from .safetensors_meta import normalize_hessian_block
+
+    try:
+        return normalize_hessian_block(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="main.py quantize",
@@ -99,6 +108,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_hessian_dtype,
         metavar="{fp32,corr16}",
         help="bundle storage dtype: fp32 (default) or corr16 (50%% size, FP32 diag + INT16 corr; legacy 'fp16' maps to corr16)",
+    )
+    p.add_argument(
+        "--hessian-block",
+        type=_parse_hessian_block,
+        default=argparse.SUPPRESS,
+        metavar="N|full",
+        help="block-diagonal Hessian width (multiple of 32 >= 32, e.g. 256 for 8x-32x lower VRAM/disk and fast single-pass calibration; 'full' for exact KxK)",
     )
     p.add_argument(
         "--compute-dtype",
@@ -253,6 +269,10 @@ def _calibration_overrides(cfg, args):
     if args.hessian_dtype:
         glob = dict(cal.get("global") or {})
         glob["hessian_dtype"] = args.hessian_dtype
+        cal["global"] = glob
+    if hasattr(args, "hessian_block"):
+        glob = dict(cal.get("global") or {})
+        glob["hessian_block"] = args.hessian_block
         cal["global"] = glob
     if args.compute_dtype:
         cal["compute_dtype"] = args.compute_dtype

@@ -140,8 +140,12 @@ def measure_async(
         d = d_single if d_single is not None else (w - deq.float())
         hf = H if (H.device == w.device and H.dtype == torch.float32) else H.to(w.device, torch.float32)
         with _tf32(w.device):
-            w_num = torch.sum((d @ hf) * d)
-            w_den = torch.sum((w @ hf) * w)
+            if hasattr(hf, "matmul_right"):
+                w_num = torch.sum(hf.matmul_right(d) * d)
+                w_den = torch.sum(hf.matmul_right(w) * w)
+            else:
+                w_num = torch.sum((d @ hf) * d)
+                w_den = torch.sum((w @ hf) * w)
         has_h = True
     else:
         zero = torch.zeros((), device=dev, dtype=torch.float32)
@@ -190,10 +194,16 @@ def weighted(orig: torch.Tensor, deq: torch.Tensor, H: torch.Tensor) -> float:
     d = w - deq.float()
     hf = H if (H.device == w.device and H.dtype == torch.float32) else H.to(w.device, torch.float32)
     with _tf32(w.device):
-        num, den = torch.stack((
-            torch.sum((d @ hf) * d),
-            torch.sum((w @ hf) * w),
-        )).tolist()
+        if hasattr(hf, "matmul_right"):
+            num, den = torch.stack((
+                torch.sum(hf.matmul_right(d) * d),
+                torch.sum(hf.matmul_right(w) * w),
+            )).tolist()
+        else:
+            num, den = torch.stack((
+                torch.sum((d @ hf) * d),
+                torch.sum((w @ hf) * w),
+            )).tolist()
     return math.sqrt(max(0.0, num) / den) if den > 0 else 0.0
 
 

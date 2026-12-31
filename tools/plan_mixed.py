@@ -696,8 +696,12 @@ def _score_layer_format(
     if H is not None:
         tr_h = float(H.diagonal().sum(dtype=torch.float64).item())
         tr_a = float(ain.sum(dtype=torch.float64).item())
-        H_tok = (H * (tr_a / tr_h)) if (tr_h > 0.0 and tr_a > 0.0) else H
-        row_err = (d * (d @ H_tok)).sum(dim=1).clamp(min=0.0)
+        scale_h = (tr_a / tr_h) if (tr_h > 0.0 and tr_a > 0.0) else 1.0
+        if hasattr(H, "matmul_right"):
+            row_err = ((d * H.matmul_right(d)) * scale_h).sum(dim=1).clamp(min=0.0)
+        else:
+            H_tok = (H * scale_h) if scale_h != 1.0 else H
+            row_err = (d * (d @ H_tok)).sum(dim=1).clamp(min=0.0)
     else:
         row_err = (d.pow(2) * ain[None, :]).sum(dim=1)
     if act_err_rot is not None and convrot_groupsize is not None and wq_fp32.shape[1] % convrot_groupsize == 0:
@@ -1988,7 +1992,7 @@ def _run_plan(args: argparse.Namespace) -> int:
                 hkey = lname if lname in bun_keys else lname.removeprefix("model.diffusion_model.")
                 if hkey in bun_keys:
                     H = bundle.get_on_device(hkey, device=dev).float()
-                    H = 0.5 * (H + H.T)
+                    H = H.symmetrize() if hasattr(H, "symmetrize") else 0.5 * (H + H.T)
 
             # Expected latency per denoising step: mean across A1 runs of sum(call latencies in step)
             runs_calls = step_calls_by_layer.get(lname) or []

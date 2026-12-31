@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import torch
 
+from ..block_diag import BlockDiagHessian
 from ..kernels.ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format
 from .base import (
     Algorithm,
+    BlockDiagFactor,
     actorder_perm,
+    actorder_perm_block_diag,
     hessian_factor,
+    hessian_factor_block_diag,
     report_runtime_fallback,
     use_fp64_factor,
 )
@@ -206,6 +210,185 @@ def _loop(
     return W
 
 
+def _loop_block_diag(
+    W: torch.Tensor,
+    U_bd: BlockDiagFactor,
+    qtype,
+    grid,
+    block: int,
+    carry: bool,
+    index: torch.Tensor | list[int] | None = None,
+    *,
+    group_order: list[int] | None = None,
+    layer: str = "",
+) -> torch.Tensor:
+    """Zero-cross-block GPTQ loop over a compact `BlockDiagFactor`."""
+    k = W.shape[1]
+    U_bd = U_bd.to(device=W.device, dtype=W.dtype)
+    B = U_bd.block_size
+    otfg = (
+        qtype.on_the_fly_group_size(grid)
+        if ((index is None or group_order is not None) and hasattr(qtype, "on_the_fly_group_size"))
+        else None
+    )
+    if otfg is not None and (
+        otfg <= 0
+        or k % otfg != 0
+        or B % otfg != 0
+        or (U_bd.tail is not None and U_bd.tail.shape[0] % otfg != 0)
+    ):
+        report_runtime_fallback(
+            "fit_group_shape",
+            f"in_features={k} / hessian_block={B} not divisible by fit_group={otfg} -> fallback: on-the-fly fit_group off",
+            layer=layer,
+        )
+        otfg = None
+    if otfg is not None and group_order is not None and len(group_order) * otfg != k:
+        report_runtime_fallback(
+            "fit_group_shape",
+            f"group_order size {len(group_order)}*{otfg} != {k} -> fallback: on-the-fly fit_group off",
+            layer=layer,
+        )
+        otfg = None
+
+    block_slices: list[tuple[int, int, torch.Tensor]] = []
+    for bi in range(U_bd.n_full):
+        s = bi * B
+        block_slices.append((s, s + B, U_bd.blocks[bi]))
+    if U_bd.tail is not None:
+        s = U_bd.n_full * B
+        block_slices.append((s, k, U_bd.tail))
+
+    if otfg is not None:
+        panel = max(otfg, (block // otfg) * otfg)
+        if isinstance(grid, dict):
+            for key in ("s_rel", "_total", "_inv"):
+                if key in grid and torch.is_tensor(grid[key]):
+                    grid[key] = grid[key].to(device=W.device, dtype=torch.float32).contiguous()
+        desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if otfg <= 128 else None
+        if desc is None and W.device.type == "cuda":
+            reason = f"group_size={otfg} > 128" if otfg > 128 else "Triton unavailable/unsupported"
+            report_runtime_fallback(
+                "triton_ptq",
+                f"Triton PTQ kernel skipped ({reason}) -> fallback: PyTorch column loop",
+                layer=layer,
+                max_immediate=1,
+            )
+        d_col = U_bd.diagonal().float().clamp_min(1e-8).pow(-2).contiguous()
+        for b_start, b_end, U_b in block_slices:
+            mb = b_end - b_start
+            W_blk = W[:, b_start:b_end]
+            for i0 in range(0, mb, panel):
+                i1 = min(i0 + panel, mb)
+                m = i1 - i0
+                W1 = W_blk[:, i0:i1].contiguous()
+                Err1 = torch.empty_like(W1)
+                U1 = U_b[i0:i1, i0:i1].contiguous()
+                U1_diag = None if desc is not None else U1.diagonal().clamp_min(1e-8)
+                for g_off in range(0, m, otfg):
+                    g_end = min(g_off + otfg, m)
+                    abs_off = b_start + i0 + g_off
+                    g_idx = abs_off // otfg
+                    orig_g = group_order[g_idx] if group_order is not None else g_idx
+                    qtype.fit_group(
+                        W1[:, g_off:g_end],
+                        grid,
+                        orig_g,
+                        col_weight=d_col[abs_off : abs_off + (g_end - g_off)],
+                    )
+                    ran_triton = False
+                    if desc is not None:
+                        if desc.get("kind") == "w4a8" and "s_rel" in grid:
+                            desc["s_rel"] = grid["s_rel"]
+                        elif desc.get("qtype") == 1 and "_total" in grid and "_inv" in grid:
+                            desc["s1"] = grid["_total"]
+                            desc["s2"] = grid["_inv"]
+                        if launch_ptq_block(
+                            desc,
+                            mode=0,
+                            W1=W1[:, g_off:g_end],
+                            Err1=Err1[:, g_off:g_end],
+                            U1=U1[g_off:g_end, g_off:g_end],
+                            i0=orig_g * otfg,
+                            layer=layer,
+                        ):
+                            ran_triton = True
+                        else:
+                            desc = None
+                            U1_diag = U1.diagonal().clamp_min(1e-8)
+                    if not ran_triton:
+                        for j in range(g_off, g_end):
+                            col = W1[:, j]
+                            q = qtype.quantize_block(col, grid, orig_g * otfg + (j - g_off))
+                            err = (col - q) / U1_diag[j]
+                            Err1[:, j] = err
+                            if j + 1 < g_end:
+                                W1[:, j + 1 : g_end].addmm_(
+                                    err.unsqueeze(1), U1[j : j + 1, j + 1 : g_end], alpha=-1.0
+                                )
+                            W1[:, j] = q
+                    if g_end < m:
+                        W1[:, g_end:].addmm_(
+                            Err1[:, g_off:g_end], U1[g_off:g_end, g_end:], alpha=-1.0
+                        )
+                W_blk[:, i0:i1] = W1
+                if carry and i1 < mb:
+                    W_blk[:, i1:].addmm_(Err1, U_b[i0:i1, i1:], alpha=-1.0)
+        return W
+
+    desc = prepare_triton_format(qtype, grid, W.shape[0], W.device) if block <= 128 else None
+    if desc is None and W.device.type == "cuda":
+        reason = f"block={block} > 128" if block > 128 else "Triton unavailable/unsupported"
+        report_runtime_fallback(
+            "triton_ptq",
+            f"Triton PTQ kernel skipped ({reason}) -> fallback: PyTorch column loop",
+            layer=layer,
+            max_immediate=1,
+        )
+    perm_i32 = perm_to_int32(index, W.device) if desc is not None else None
+    idx_fallback = (
+        None
+        if desc is not None
+        else (
+            None
+            if index is None
+            else (index.tolist() if torch.is_tensor(index) else list(index))
+        )
+    )
+    for b_start, b_end, U_b in block_slices:
+        mb = b_end - b_start
+        W_blk = W[:, b_start:b_end]
+        for i0 in range(0, mb, block):
+            i1 = min(i0 + block, mb)
+            W1 = W_blk[:, i0:i1].contiguous()
+            Err1 = torch.empty_like(W1)
+            U1 = U_b[i0:i1, i0:i1].contiguous()
+            col_idx = None if perm_i32 is None else perm_i32[b_start + i0 : b_start + i1]
+            if desc is not None and launch_ptq_block(
+                desc, mode=0, W1=W1, Err1=Err1, U1=U1, i0=b_start + i0, col_idx=col_idx, layer=layer
+            ):
+                W_blk[:, i0:i1] = W1
+            else:
+                desc = None
+                if idx_fallback is None and index is not None:
+                    idx_fallback = index.tolist() if torch.is_tensor(index) else list(index)
+                m = i1 - i0
+                U1_diag = U1.diagonal().clamp_min(1e-8)
+                for j in range(m):
+                    col = W1[:, j]
+                    at = (b_start + i0 + j) if idx_fallback is None else idx_fallback[b_start + i0 + j]
+                    q = qtype.quantize_block(col, grid, at)
+                    err = (col - q) / U1_diag[j]
+                    Err1[:, j] = err
+                    if j + 1 < m:
+                        W1[:, j + 1 :].addmm_(err.unsqueeze(1), U1[j : j + 1, j + 1 :], alpha=-1.0)
+                    W1[:, j] = q
+                W_blk[:, i0:i1] = W1
+            if carry and i1 < mb:
+                W_blk[:, i1:].addmm_(Err1, U_b[i0:i1, i1:], alpha=-1.0)
+    return W
+
+
 class GPTQ(Algorithm):
     name = "gptq"
     family = "gptq"
@@ -233,6 +416,23 @@ class GPTQ(Algorithm):
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
+        fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
+        if isinstance(H, BlockDiagHessian):
+            if (
+                self.actorder == "group"
+                and self.actorder_group is not None
+                and self.actorder_group > 1
+                and (H.block_size % self.actorder_group != 0 or H.rem % self.actorder_group != 0)
+            ):
+                report_runtime_fallback(
+                    "actorder_group_shape",
+                    f"in_features={k} / hessian_block={H.block_size} not divisible by group={self.actorder_group} -> fallback: within-block actorder (fit_group off)",
+                    layer=self.layer,
+                )
+            H_p, perm = actorder_perm_block_diag(
+                H, self.actorder, self.actorder_group, descending=True
+            )
+            return hessian_factor_block_diag(H_p, self.damp, force_fp64=fp64, layer=self.layer), perm
         perm = actorder_perm(H, self.actorder, self.actorder_group, descending=True)
         if (
             self.actorder == "group"
@@ -247,12 +447,23 @@ class GPTQ(Algorithm):
             )
         if perm is not None:
             H = H[perm][:, perm]
-        fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         return hessian_factor(H, self.damp, force_fp64=fp64, layer=self.layer), perm
 
     def run(self, w, grid, qtype, state):
         U, perm = state
         W = w.detach().float().clone()
+        if isinstance(U, BlockDiagFactor):
+            if perm is None:
+                out = _loop_block_diag(W, U, qtype, grid, self.block, self.carry, layer=self.layer)
+                return out.to(w.dtype)
+            g_order = getattr(perm, "_group_order", None)
+            idx = perm.to(W.device)
+            permuted = _loop_block_diag(
+                W[:, idx].clone(), U, qtype, grid, self.block, self.carry, idx, group_order=g_order, layer=self.layer
+            )
+            full = torch.empty_like(permuted)
+            full[:, idx] = permuted
+            return full.to(w.dtype)
         if perm is None:
             out = _loop(W, U, qtype, grid, self.block, self.carry, layer=self.layer)
             return out.to(w.dtype)

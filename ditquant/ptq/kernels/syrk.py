@@ -264,6 +264,94 @@ if HAS_TRITON:
                 mask=mask_nm,
             )
 
+    @triton.jit
+    def _syrk_block_diag_tiles_kernel(
+        X_ptr,
+        H_tiles_ptr,
+        M,
+        K,
+        BLOCK_SIZE,
+        TRI_PER_BLK,
+        stride_xm,
+        stride_xk,
+        ALPHA,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        INPUT_PREC: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        blk_id = pid // TRI_PER_BLK
+        local_tid = pid % TRI_PER_BLK
+        ltm, ltn = _pid_to_tril_tile(local_tid)
+
+        blk_start = blk_id * BLOCK_SIZE
+        blk_end = tl.minimum(blk_start + BLOCK_SIZE, K)
+        rm = blk_start + ltm * BLOCK_M + tl.arange(0, BLOCK_M)
+        rn = blk_start + ltn * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = rm < blk_end
+        mask_n = rn < blk_end
+        rm64 = rm.to(tl.int64)
+        rn64 = rn.to(tl.int64)
+        acc = tl.zeros((BLOCK_M, BLOCK_M), dtype=tl.float32)
+
+        for k0 in range(0, M, BLOCK_K):
+            rk = k0 + tl.arange(0, BLOCK_K)
+            mask_k = rk < M
+            rk64 = rk.to(tl.int64)
+            a = tl.load(
+                X_ptr + rk64[None, :] * stride_xm + rm64[:, None] * stride_xk,
+                mask=mask_k[None, :] & mask_m[:, None],
+                other=0.0,
+            )
+            b = tl.load(
+                X_ptr + rk64[:, None] * stride_xm + rn64[None, :] * stride_xk,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(a, b, acc, input_precision=INPUT_PREC, out_dtype=tl.float32)
+
+        tile_offset = pid.to(tl.int64) * (BLOCK_M * BLOCK_M)
+        offs = (
+            tl.arange(0, BLOCK_M)[:, None].to(tl.int64) * BLOCK_M
+            + tl.arange(0, BLOCK_M)[None, :].to(tl.int64)
+        )
+        ptrs = H_tiles_ptr + tile_offset + offs
+        prev = tl.load(ptrs)
+        tl.store(ptrs, prev + ALPHA * acc)
+
+    @triton.jit
+    def _block_tiles_to_tril_1d_kernel(
+        Tiles_ptr,
+        Out_ptr,
+        K,
+        BLOCK_SIZE,
+        TRI_PER_BLK,
+        TRI_B_LEN,
+        BLOCK_M: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        blk_id = pid // TRI_PER_BLK
+        local_tid = pid % TRI_PER_BLK
+        ltm, ltn = _pid_to_tril_tile(local_tid)
+
+        blk_start = blk_id * BLOCK_SIZE
+        blk_len = tl.minimum(BLOCK_SIZE, K - blk_start)
+        tile_offset = pid.to(tl.int64) * (BLOCK_M * BLOCK_M)
+        im = tl.arange(0, BLOCK_M)
+        in_ = tl.arange(0, BLOCK_M)
+        tile = tl.load(
+            Tiles_ptr
+            + tile_offset
+            + im[:, None].to(tl.int64) * BLOCK_M
+            + in_[None, :].to(tl.int64)
+        )
+        lm = (ltm * BLOCK_M + im).to(tl.int64)
+        ln = (ltn * BLOCK_M + in_).to(tl.int64)
+        mask = (lm[:, None] < blk_len) & (ln[None, :] < blk_len) & (lm[:, None] >= ln[None, :])
+        base_off = blk_id.to(tl.int64) * TRI_B_LEN
+        dst_idx = base_off + (lm[:, None] * (lm[:, None] + 1)) // 2 + ln[None, :]
+        tl.store(Out_ptr + dst_idx, tile, mask=mask)
+
 
 def syrk_packed_tiles(
     x: torch.Tensor,
@@ -409,6 +497,72 @@ def unpack_tril_1d_gpu(
         out.stride(1),
         HAS_SCALE=has_scale,
         HAS_DIAG=has_diag,
+        BLOCK_M=tile,
+        num_warps=4,
+    )
+    return out
+
+
+def syrk_block_diag_tiles(
+    x: torch.Tensor,
+    h_tiles: torch.Tensor,
+    *,
+    block_size: int,
+    alpha: float = 1.0,
+    ieee_fp32: bool = True,
+) -> None:
+    """Accumulate block-diagonal lower-tri tiles `h_tiles += alpha * bdiag_tril(x^T @ x)` on GPU."""
+    from ..block_diag import block_diag_tile_size
+
+    m, k = x.shape
+    tile = block_diag_tile_size(block_size)
+    t_per_blk = (block_size + tile - 1) // tile
+    tri_per_blk = t_per_blk * (t_per_blk + 1) // 2
+    n_tiles = h_tiles.shape[0]
+    is_fp32 = x.dtype == torch.float32
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    block_k = 32 if is_fp32 else 64
+    input_prec = "ieee" if (not is_fp32 or ieee_fp32) else "tf32"
+    num_warps = 4
+    num_stages = 2 if (is_fp32 or is_rocm) else 3
+    _syrk_block_diag_tiles_kernel[(n_tiles,)](
+        x,
+        h_tiles,
+        m,
+        k,
+        block_size,
+        tri_per_blk,
+        x.stride(0),
+        x.stride(1),
+        float(alpha),
+        BLOCK_M=tile,
+        BLOCK_K=block_k,
+        INPUT_PREC=input_prec,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+
+
+def block_tiles_to_tril_1d(
+    h_tiles: torch.Tensor,
+    k: int,
+    block_size: int,
+) -> torch.Tensor:
+    """Extract bijective 1-D FP32 block lower triangles directly on GPU."""
+    from ..block_diag import block_diag_tile_size, block_tril_len
+
+    tile = block_diag_tile_size(block_size)
+    t_per_blk = (block_size + tile - 1) // tile
+    tri_per_blk = t_per_blk * (t_per_blk + 1) // 2
+    tri_b_len = block_size * (block_size + 1) // 2
+    out = torch.empty((block_tril_len(k, block_size),), dtype=torch.float32, device=h_tiles.device)
+    _block_tiles_to_tril_1d_kernel[(h_tiles.shape[0],)](
+        h_tiles,
+        out,
+        k,
+        block_size,
+        tri_per_blk,
+        tri_b_len,
         BLOCK_M=tile,
         num_warps=4,
     )

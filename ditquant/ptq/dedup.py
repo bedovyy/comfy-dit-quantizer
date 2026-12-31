@@ -298,6 +298,7 @@ def estimate_hessian_gpu_bytes(
     packed: bool,
     dedup: bool = True,
     safety: float = 1.05,
+    hessian_block: int | None = None,
 ) -> int:
     """Estimate FP32 Hessian accumulator bytes on GPU, accounting for sibling dedup.
 
@@ -307,10 +308,20 @@ def estimate_hessian_gpu_bytes(
     """
     if not shapes:
         return 0
-    from .kernels import packed_tile_bytes
+    if hessian_block is not None and hessian_block > 0:
+        from .block_diag import block_diag_dense_bytes, block_diag_tile_bytes
 
-    def _layer_bytes(k: int) -> int:
-        return packed_tile_bytes(k) if packed else k * k * 4
+        def _layer_bytes(k: int) -> int:
+            return (
+                block_diag_tile_bytes(k, hessian_block)
+                if packed
+                else block_diag_dense_bytes(k, hessian_block)
+            )
+    else:
+        from .kernels import packed_tile_bytes
+
+        def _layer_bytes(k: int) -> int:
+            return packed_tile_bytes(k) if packed else k * k * 4
 
     raw_total = sum(_layer_bytes(int(s[-1])) for s in shapes.values())
     if not dedup or len(shapes) <= 1:

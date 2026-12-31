@@ -1089,6 +1089,17 @@ export function renderConfigGui() {
   $("cfgHessianDir").value = s.effCal.hessian_dir || "";
   const rawHDtype = s.effCal.hessian_dtype || "fp32";
   $("cfgHessianDtype").value = rawHDtype === "fp16" ? "corr16" : rawHDtype;
+  const hbEl = $("cfgHessianBlock");
+  if (hbEl) {
+    const hbVal = s.effCal.hessian_block != null ? String(s.effCal.hessian_block) : "";
+    if (hbVal && !Array.from(hbEl.options).some((o) => o.value === hbVal)) {
+      const opt = document.createElement("option");
+      opt.value = hbVal;
+      opt.textContent = hbVal;
+      hbEl.appendChild(opt);
+    }
+    hbEl.value = hbVal;
+  }
   $("cfgGroups").value = s.effCal.groups ?? "";
   $("cfgPerBlock").value = s.effCal.per_block ?? "";
   $("cfgActorder").value = s.effCal.actorder === "group" ? "group" : String(Boolean(s.effCal.actorder));
@@ -1214,6 +1225,8 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       delete cal.sequential;
       setSub("global", "hessian_dir", $("cfgHessianDir").value.trim(), "");
       setSub("global", "hessian_dtype", $("cfgHessianDtype").value, defs.hessian_dtype || "fp32");
+      const hbRaw = $("cfgHessianBlock") ? $("cfgHessianBlock").value.trim() : "";
+      setSub("global", "hessian_block", hbRaw ? parseInt(hbRaw, 10) : null, null);
       const g = $("cfgGroups").value.trim();
       setSub("global", "groups", g ? parseInt(g, 10) : null, null);
     } else {
@@ -1930,7 +1943,7 @@ export function initQuantize({ onHandoffToCompare }) {
   for (const id of [
     "cfgDowncast", "cfgContainer", "cfgScope", "cfgRegex",
     "cfgClipType", "cfgVaePath", "cfgComputeDtype",
-    "cfgHessianDir", "cfgHessianDtype", "cfgGroups", "cfgPerBlock",
+    "cfgHessianDir", "cfgHessianDtype", "cfgHessianBlock", "cfgGroups", "cfgPerBlock",
     "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",
     "cfgAlpha", "cfgTrust", "cfgAwqStep", "cfgAwqTokens", "cfgAwqCalls",
     "cfgSteps", "cfgRes", "cfgCfg", "cfgSampler", "cfgScheduler", "cfgSeed",

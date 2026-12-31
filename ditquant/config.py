@@ -63,11 +63,22 @@ CALIBRATION_KEYS = {
 CALIBRATION_MODES = ("global", "sequential")
 COMPUTE_DTYPES = ("auto", "fp32", "bf16")
 HESSIAN_DTYPES = ("fp32", "corr16")
+HESSIAN_BLOCKS = (256, 128, 512)
 
 
 def normalize_hessian_dtype(value: str) -> str:
     """Map legacy `fp16` Hessian storage requests to `corr16`."""
     return "corr16" if value == "fp16" else value
+
+
+def normalize_hessian_block(value) -> int | None:
+    """Validate and normalize `calibration.global.hessian_block`."""
+    from .safetensors_meta import normalize_hessian_block as _norm
+
+    try:
+        return _norm(value)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
 REFIT_CHANNEL_MODES = ("ls", "energy", "unit_gain")
 ACTORDER_MODES = ("group",)
 
@@ -99,7 +110,7 @@ def normalize_refit_channel(value) -> str | None:
 # Keys scoped to a specific mode or algorithm family live strictly under their
 # own sub-block so a config file shows at a glance which phase reads each knob.
 SUBBLOCK_KEYS = {
-    "global": ("hessian_dir", "hessian_dtype", "groups"),
+    "global": ("hessian_dir", "hessian_dtype", "hessian_block", "groups"),
     "sequential": ("per_block",),
     "ptq": ("damp", "actorder", "block", "carry", "refit_channel", "rtn_frozen"),
     "gptaq": ("alpha", "trust"),
@@ -142,6 +153,7 @@ CALIBRATION_DEFAULTS = {
     "trust": True,
     "rtn_frozen": False,
     "hessian_dtype": "fp32",
+    "hessian_block": None,
     "compute_dtype": "auto",
 }
 
@@ -391,6 +403,8 @@ def _check_calibration(cal) -> None:
         raise ConfigError(
             f"calibration.global.hessian_dtype: {dtype!r} not in {list(HESSIAN_DTYPES)}"
         )
+    if "hessian_block" in glob:
+        normalize_hessian_block(glob.get("hessian_block"))
     compute_dtype = cal.get("compute_dtype", CALIBRATION_DEFAULTS["compute_dtype"])
     if compute_dtype not in COMPUTE_DTYPES:
         raise ConfigError(
@@ -486,6 +500,7 @@ def calibration_settings(cfg: Config) -> dict:
     cal["hessian_dtype"] = normalize_hessian_dtype(
         str(cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"]))
     )
+    cal["hessian_block"] = normalize_hessian_block(cal.get("hessian_block"))
     cal["awq"] = {**AWQ_DEFAULTS, **awq_raw}
     return cal
 

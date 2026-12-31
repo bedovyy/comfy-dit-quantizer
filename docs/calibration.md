@@ -80,6 +80,7 @@ calibration:
   global:
     hessian_dir: null           # null (temp dir) | cache directory path (--hessian-dir)
     hessian_dtype: fp32         # fp32 (default) | corr16 (50% size, FP32 diag + INT16 corr)
+    hessian_block: null         # null (full KxK) | multiple of 32 >= 32, e.g. 256 (fast / low-VRAM block-diagonal)
     groups: null                # null (auto split) | 1 (force 1 pass) | N >= 2 (-g / --calibration-groups)
 
   # (2) mode: sequential only (block-by-block calibration)
@@ -138,6 +139,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 |---|---|---|
 | `global.hessian_dir` | temp dir | Bundle cache directory (`--hessian-dir`). |
 | `global.hessian_dtype` | `fp32` | Bundle storage dtype (`fp32` or `corr16`; `--hessian-dtype`). `fp32` keeps cumulative extensions exact; `corr16` stores the exact FP32 diagonal plus 15-bit INT16 normalized correlations — halving disk size and SSD Phase 1 I/O while matching FP32 Cholesky stability and quantization accuracy (`w_err` diff `<0.0002%`). Legacy `fp16` configs/flags automatically map to `corr16` (existing on-disk `fp16` bundles remain readable and are cleanly rebuilt on cache reuse). |
+| `global.hessian_block` | `null` | Block-diagonal Hessian width (`--hessian-block`; `null`/`full` for exact K×K, or a multiple of 32 ≥ 32 such as `256`). Setting `256` matches `convrot_groupsize: 256` (exact algebraic commutation), cuts Phase 0 accumulator VRAM by ~8×–32× (fitting single-pass calibration on 8–12 GiB GPUs), shrinks on-disk bundles by ~18×–36× (`~129 MiB` in `corr16` / `~254 MiB` in `fp32` on Anima), and speeds up both SYRK and Phase 1 LDLQ/GPTQ while staying near (or beating on 4-bit/MXFP8) full LDLQ quality. Combined with `max_prompts: 8..16` and `hessian_dtype: corr16`, it gives a fast low-VRAM alternative to full 32–64 prompt LDLQ that strongly outperforms RTN. Stored under a separate cache key (`layout: block_triangle`) so full and block-diagonal bundles never collide. |
 | `global.groups` | auto | Force global calibration into `N` passes (`-g`; `1` forces a single pass, `null`/omitted splits automatically to fit GPU VRAM). Installing `triton` (`triton-windows` on Windows) halves GPU accumulator VRAM via packed lower-triangle SYRK. |
 
 ### `calibration.sequential`

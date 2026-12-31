@@ -340,12 +340,15 @@ class QuantType:
             k = m.shape[0]
             if k % gs:
                 raise UnsupportedError(f"{self.name}: in_features {k} must be divisible by {gs}")
+            if hasattr(m, "rotate_convrot"):
+                return m.rotate_convrot(gs)
             return rotate_matrix(m, gs)
         a = self.rotation(m.shape[0], ctx)
         if a is None:
             return m.float()
         af = a.to(device=m.device, dtype=torch.float32)
-        return af.T @ m.float() @ af
+        md = m.to_dense().float() if hasattr(m, "to_dense") else m.float()
+        return af.T @ md @ af
 
     def grid_step(self, grid) -> float | None:
         """A representative quantization step, for callers that need a scale.
@@ -536,7 +539,8 @@ def compute_channel_refit(
     wf = w.float()
     qf = wq.float()
     Hf = H.to(device=wf.device, dtype=torch.float32)
-    qH = (Hf @ qf.T).T
+    is_bd = hasattr(Hf, "matmul_right")
+    qH = Hf.matmul_right(qf) if is_bd else (Hf @ qf.T).T
     qq = (qf * qH).sum(1)
     if mode == "ls":
         qw = (wf * qH).sum(1)
@@ -546,11 +550,13 @@ def compute_channel_refit(
         valid = torch.isfinite(qq) & torch.isfinite(qw) & (qq > 0) & (qw > 0)
         mul = torch.where(valid, qw / qq.clamp_min(1e-30), torch.ones_like(qq))
     elif mode == "energy":
-        ww = (wf * (Hf @ wf.T).T).sum(1)
+        wH = Hf.matmul_right(wf) if is_bd else (Hf @ wf.T).T
+        ww = (wf * wH).sum(1)
         valid = torch.isfinite(qq) & torch.isfinite(ww) & (qq > 0) & (ww > 0)
         mul = torch.where(valid, (ww.clamp_min(0.0) / qq.clamp_min(1e-30)).sqrt(), torch.ones_like(qq))
     elif mode == "unit_gain":
-        ww = (wf * (Hf @ wf.T).T).sum(1)
+        wH = Hf.matmul_right(wf) if is_bd else (Hf @ wf.T).T
+        ww = (wf * wH).sum(1)
         qw = (wf * qH).sum(1)
         valid = torch.isfinite(qw) & torch.isfinite(ww) & (qw > 0) & (ww > 0)
         mul = torch.where(valid, ww / qw.clamp_min(1e-30), torch.ones_like(qw))

@@ -301,6 +301,7 @@ def build_flag_args(flags: dict | None) -> list[str]:
         for key, opt in (
             ("hessian_dir", "--hessian-dir"),
             ("hessian_dtype", "--hessian-dtype"),
+            ("hessian_block", "--hessian-block"),
             ("calibration_groups", "--calibration-groups"),
         ):
             val = f.get(key)

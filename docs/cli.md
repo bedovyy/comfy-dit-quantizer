@@ -55,7 +55,8 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--per-block N` | Prompts per block in `sequential` mode (default: `4`; set `calibration.sequential.per_block: null` in YAML for all prompts). |
 | `--calibrate-only` | Collect Hessians and write only the bundle (`CONFIG` or `--policy` with one `SRC`, no `DST`; requires `--hessian-dir` or `calibration.global.hessian_dir`). |
 | `--hessian-dir DIR` | Directory for reusable Hessian bundles (overrides `calibration.global.hessian_dir`). |
-| `--hessian-dtype {fp16,fp32}` | Bundle storage precision (default `fp32`). |
+| `--hessian-dtype {fp32,corr16}` | Bundle storage precision: `fp32` (default) or `corr16` (50% size, FP32 diag + INT16 corr; legacy `fp16` maps to `corr16`). |
+| `--hessian-block N\|full` | Block-diagonal Hessian width (multiple of 32 ≥ 32, e.g. `256` for 8×–32× lower VRAM/disk and fast single-pass calibration on 8–12 GiB GPUs; `full` for exact K×K). |
 | `--compute-dtype {auto,fp32,bf16}` | Precision for FP32 layers and Hessian math (`auto` preserves FP32 layers; `bf16` downcasts with a warning). |
 | `-g, --calibration-groups N` | Force global calibration into `N` passes (`1` forces a single pass; omit for auto VRAM-based splitting). |
 | `--gpus SPEC` | GPU ID(s) to use (`0,1,2,3`, `0,2`, `1`, or `all`). With ≥2 GPUs, shards `mode: global` Hessian calibration (and piggybacked AWQ / `input_scale`) across parallel workers and merges shards in FP32. |

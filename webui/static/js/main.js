@@ -210,6 +210,21 @@ function populateFromSchema(schema) {
   fillSelectOptions($("cfgCalMode"), schema.calibration_modes || ["global", "sequential"], { preserveValue: false });
   fillSelectOptions($("cfgComputeDtype"), schema.compute_dtypes || ["auto", "fp32", "bf16"], { preserveValue: false });
   fillSelectOptions($("cfgHessianDtype"), schema.hessian_dtypes || ["fp32", "corr16"], { preserveValue: false });
+  const hbSel = $("cfgHessianBlock");
+  if (hbSel) {
+    const blocks = schema.hessian_blocks || [256, 128, 512];
+    hbSel.innerHTML = "";
+    const optFull = document.createElement("option");
+    optFull.value = "";
+    optFull.textContent = "full (exact)";
+    hbSel.appendChild(optFull);
+    for (const b of blocks) {
+      const opt = document.createElement("option");
+      opt.value = String(b);
+      opt.textContent = b === 256 ? "256 (fast / low VRAM)" : String(b);
+      hbSel.appendChild(opt);
+    }
+  }
   const clipTypes = schema.clip_types || [];
   const cfgClipType = (state.cfgObj && state.cfgObj.calibration && state.cfgObj.calibration.clip && state.cfgObj.calibration.clip.type) || "";
   fillNamedFileSelect($("cfgClipType"), clipTypes, cfgClipType, "(auto / default)");

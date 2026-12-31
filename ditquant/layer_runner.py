@@ -244,7 +244,10 @@ def _quantize(
                 # AWQ-Lite activation scaling X' = X diag(pqs):
                 # H' = diag(pqs) H diag(pqs), dXXT' = diag(pqs) dXXT diag(pqs).
                 # Creates fresh tensors so any cached unscaled H stays intact.
-                H = H.float() * pqs_f[:, None] * pqs_f[None, :]
+                if hasattr(H, "scale_channels"):
+                    H = H.scale_channels(pqs_f)
+                else:
+                    H = H.float() * pqs_f[:, None] * pqs_f[None, :]
                 if extra and extra.get("dXXT") is not None:
                     extra = {
                         **extra,
@@ -255,6 +258,8 @@ def _quantize(
                 if extra and extra.get("dXXT") is not None:
                     # The activations went through the same rotation, so does the pair.
                     extra = {**extra, "dXXT": qtype.rotate_matrix(extra["dXXT"], ctx)}
+            if ctx.algorithm == "gptaq" and hasattr(H, "to_dense"):
+                H = H.to_dense()
             if cache_diag16_only:
                 H_for_freeze = extract_diag_blocks(H, 16)
             elif needs_h_freeze and not use_state_diag_mse:

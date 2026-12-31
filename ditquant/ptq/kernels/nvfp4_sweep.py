@@ -34,6 +34,8 @@ def extract_diag_blocks(H: torch.Tensor, block_size: int = 16) -> torch.Tensor:
     Replaces any all-zero diagonal block with identity so dead/padded columns
     fall back cleanly to unweighted MSE instead of picking arbitrary scales.
     """
+    if hasattr(H, "extract_diag_blocks"):
+        return H.extract_diag_blocks(block_size)
     if H.ndim == 3 and H.shape[1] == block_size and H.shape[2] == block_size:
         return H.float().contiguous()
     k = H.shape[0]

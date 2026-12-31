@@ -56,16 +56,34 @@ from .hooks import AWQCollector, HessianCollector, InputAmaxCollector, gpu_budge
 from .kernels import triton_available
 
 
-def _estimate_bytes(shapes: dict[str, tuple[int, ...]], dtype: str = "fp16") -> int:
-    """Packed lower triangle is ~K^2 bytes for fp16, ~2*K^2 bytes for fp32."""
+def _estimate_bytes(
+    shapes: dict[str, tuple[int, ...]],
+    dtype: str = "fp16",
+    *,
+    hessian_block: int | None = None,
+) -> int:
+    """Packed lower triangle bytes (~2*K^2 fp32 / ~K^2 corr16, or 8x-32x less with hessian_block)."""
+    if hessian_block is not None and hessian_block > 0:
+        from .block_diag import block_tril_len
+
+        bpe = 4 if dtype == "fp32" else 2
+        return sum(block_tril_len(shape[-1], hessian_block) * bpe for shape in shapes.values())
     elem = 2 if dtype == "fp32" else 1
     return sum(shape[-1] * shape[-1] for shape in shapes.values()) * elem
 
 
-def _estimate_gpu_bytes(shapes: dict[str, tuple[int, ...]], *, dedup: bool = True) -> int:
-    """GPU FP32 accumulator bytes: packed lower-triangle tiles (~2*K^2) with Triton, else 4*K^2."""
+def _estimate_gpu_bytes(
+    shapes: dict[str, tuple[int, ...]],
+    *,
+    dedup: bool = True,
+    hessian_block: int | None = None,
+) -> int:
+    """GPU FP32 accumulator bytes: packed lower-triangle tiles with Triton, else dense."""
     return estimate_hessian_gpu_bytes(
-        shapes, packed=triton_available("cuda"), dedup=dedup
+        shapes,
+        packed=triton_available("cuda"),
+        dedup=dedup,
+        hessian_block=hessian_block,
     )
 
 
@@ -115,7 +133,14 @@ def _split(shapes: dict[str, tuple[int, ...]], n: int) -> list[dict[str, tuple[i
 
 
 def _passes(
-    shapes, src, requested, log, reserve: int = 0, *, dtype: str = "fp32"
+    shapes,
+    src,
+    requested,
+    log,
+    reserve: int = 0,
+    *,
+    dtype: str = "fp32",
+    hessian_block: int | None = None,
 ) -> list[dict[str, tuple[int, ...]]]:
     """One pass when the Hessians fit, otherwise as many as needed.
 
@@ -126,7 +151,7 @@ def _passes(
     """
     if requested is not None and requested >= 1:
         if requested == 1:
-            gpu_need = _estimate_gpu_bytes(shapes)
+            gpu_need = _estimate_gpu_bytes(shapes, hessian_block=hessian_block)
             budget = gpu_budget(reserve)
             if budget is not None and gpu_need > budget:
                 log(
@@ -138,8 +163,8 @@ def _passes(
         groups = _split(shapes, requested)
         log(f"calibration: {len(groups)} passes over {len(shapes)} layers (requested)")
         return groups
-    need = _estimate_bytes(shapes, dtype=dtype)
-    gpu_need = _estimate_gpu_bytes(shapes)
+    need = _estimate_bytes(shapes, dtype=dtype, hessian_block=hessian_block)
+    gpu_need = _estimate_gpu_bytes(shapes, hessian_block=hessian_block)
     budget = gpu_budget(reserve)
     n_gpu = math.ceil(gpu_need / budget) if budget else 1
     avail = _available_bytes()
@@ -273,11 +298,13 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
     sampling = inputs.sampling(cal)
     buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
     compute_dtype = str(cal.get("compute_dtype", "auto"))
+    hessian_block = cal.get("hessian_block")
     parts = _settings_parts({
         "source": source,
         "arch": arch,
         "clip": clip,
         "compute_dtype": compute_dtype,
+        "hessian_block": hessian_block,
         **sampling,
     })
     return {
@@ -286,6 +313,7 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
         "source": source,
         "clip": clip,
         "compute_dtype": compute_dtype,
+        "hessian_block": hessian_block,
         **sampling,
         "prompts": prompts_hash,
         "prompt_hashes": prompt_hashes_for_buckets(prompts, buckets),
@@ -368,6 +396,11 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         wrong.append("the model's layer set or a layer's shape differs")
     elif not meta.get("arch"):
         odd.append("the bundle records no architecture hash")
+
+    have_hb = meta.get("hessian_block")
+    want_hb = identity.get("hessian_block")
+    if have_hb != want_hb:
+        wrong.append(f"hessian_block mismatch (bundle={have_hb!r}, run={want_hb!r})")
 
     if identity.get("extras"):
         # A cumulative overlay names the prompt-free base settings it belongs
@@ -1056,6 +1089,7 @@ def _collect(
 
     H: dict[str, PackedTriangle] = {}
     compute_dtype = str(cal.get("compute_dtype", "auto"))
+    hessian_block = cal.get("hessian_block")
     packed_dtype = normalize_hessian_dtype(str(cal.get("hessian_dtype", "fp32")))
     out_dtype = normalize_hessian_dtype(str(stream_dtype or packed_dtype)) if stream_to is not None else packed_dtype
     unseen: list[str] = []
@@ -1135,7 +1169,10 @@ def _collect(
                     log,
                     reserve=model_reserve(model),
                     dtype=out_dtype,
+                    hessian_block=hessian_block,
                 )
+                if hessian_block is not None:
+                    log(f"  hessian_block: {hessian_block} (block-diagonal)")
                 # ComfyUI's own per-call bar is off: one bar over prompts, one over
                 # the steps of the pass that is running, both reused in place.
                 bars = Bars(len(passes) * len(prompts), sampling["steps"], desc="prompts")
@@ -1144,7 +1181,10 @@ def _collect(
                 try:
                     for i, group in enumerate(passes):
                         collector = HessianCollector(
-                            group, max_bytes=max_bytes, compute_dtype=compute_dtype
+                            group,
+                            max_bytes=max_bytes,
+                            compute_dtype=compute_dtype,
+                            hessian_block=hessian_block,
                         )
                         if collector.device.type != last_device:
                             log(f"  hessians on {collector.device.type}")
@@ -1273,6 +1313,7 @@ def _collect(
                             acc,
                             dtype=out_dtype,
                             use_gpu_corr16=use_gpu_corr16,
+                            block_size=hessian_block,
                         )
                         del acc
                         written_layers.update(grp)
@@ -1307,8 +1348,9 @@ def _collect(
                     meta.update(meta_overrides)
                 if streamed_aliases:
                     meta["aliases"] = streamed_aliases
+                layout = "block_triangle" if hessian_block is not None else "triangle"
                 record = json.dumps(
-                    {**meta, "layout": "triangle", "dtype": out_dtype}, separators=(",", ":")
+                    {**meta, "layout": layout, "dtype": out_dtype}, separators=(",", ":")
                 )
                 # Close base readers before atomic rename (required on Windows for in-place cum extend).
                 for b in base_bundles:
@@ -1384,6 +1426,7 @@ def _manifest(
         "scheduler": sampling["scheduler"],
         "negative": sampling["negative"],
         "compute_dtype": str(cal.get("compute_dtype", "auto")),
+        **({"hessian_block": cal["hessian_block"]} if cal.get("hessian_block") is not None else {}),
         "damp": float(cal.get("damp", 0.01)),
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
