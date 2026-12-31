@@ -368,8 +368,11 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                     ),
                     "damp": cal.get("damp"),
                     **(
-                        {"hessian_shrinkage": float(cal.get("hessian_shrinkage"))}
-                        if float(cal.get("hessian_shrinkage") or 0.0) > 0.0
+                        {"hessian_shrinkage": cal.get("hessian_shrinkage")}
+                        if (
+                            cal.get("hessian_shrinkage") == "auto"
+                            or float(cal.get("hessian_shrinkage") or 0.0) > 0.0
+                        )
                         else {}
                     ),
                     "block": cal.get("block"),

@@ -809,3 +809,216 @@ def test_diag_hessian_cuda_collector_and_nvfp4_fast_path(tmp_path):
             q_ref.dequantize().float().norm().item(), 1e-8
         )
         assert rel < 1e-2, f"CUDA NVFP4 diag fast path mismatch: {rel:.4e}"
+
+
+def test_cumulative_merge_preserves_block_size_and_diag():
+    from ditquant.ptq import cumulative
+
+    # Block-diagonal (including tail k=100, and k=0 inferred via block_tril_k_from_len)
+    B = 64
+    h1 = from_dense(_rand_spd_dense(100, seed=1), B)
+    h2 = from_dense(_rand_spd_dense(100, seed=2), B)
+    v1 = pack_block_tril_1d(h1.blocks, h1.tail, 100, B)
+    v2 = pack_block_tril_1d(h2.blocks, h2.tail, 100, B)
+    pt1 = PackedTriangle(data=v1, k=0, block_size=B)
+    pt2 = PackedTriangle(data=v2, k=0, block_size=B)
+    merged = cumulative.merge({"a": pt1, "a_alias": pt1}, {"a": pt2, "a_alias": pt2})
+    assert merged["a"].block_size == B
+    assert merged["a"].k == 100
+    assert merged["a"].data.data_ptr() == merged["a_alias"].data.data_ptr()
+    assert torch.allclose(merged["a"].unpack(), h1.to_dense() + h2.to_dense(), atol=1e-5)
+
+    # 1-D diag merge (note: merge mutates `d1` in-place when refcount == 1)
+    d1 = torch.linspace(1.0, 4.0, 64)
+    d2 = torch.linspace(2.0, 5.0, 64)
+    expected_d = d1 + d2
+    md = cumulative.merge(
+        {"x": PackedTriangle(data=d1, k=0, block_size="diag")},
+        {"x": PackedTriangle(data=d2, k=0, block_size="diag")},
+    )
+    assert md["x"].block_size == "diag"
+    assert md["x"].k == 64
+    assert torch.allclose(md["x"].unpack(), torch.diag(expected_d))
+
+    # Mismatched block_size must raise
+    with pytest.raises(ValueError, match="different hessian_block"):
+        cumulative.merge(
+            {"x": PackedTriangle(data=v1.clone(), k=100, block_size=B)},
+            {"x": PackedTriangle(data=d1.clone(), k=64, block_size="diag")},
+        )
+
+
+def test_nvfp4_sweep_diag_all_and_single_sweep_in_layer_runner(monkeypatch):
+    from ditquant.layer_runner import _quantize
+    from ditquant.ptq.kernels.nvfp4_sweep import nvfp4_sweep_diag_all, nvfp4_sweep_hessian
+
+    # 1. Exact CPU (and CUDA when available) parity with 2-D nvfp4_sweep_hessian(diag_embed(d))
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        gen = torch.Generator(device="cpu").manual_seed(202)
+        w = torch.randn((48, 128), generator=gen, dtype=torch.float32).to(dev)
+        w[3] = 0.0  # zero-row edge case
+        d = (torch.rand((128,), generator=gen, dtype=torch.float32) * 5.0 + 0.05).to(dev)
+        d[16:32] = 0.0  # dead block -> falls back to unweighted MSE (eye)
+        s = w.abs().amax() / (256.0 * 6.0)
+        h_blk = DiagHessian(d).extract_diag_blocks(16)
+        bs_1d = nvfp4_sweep_diag_all(w, s, d, block_size=16)
+        bs_2d = nvfp4_sweep_hessian(w, s, h_blk, block_size=16)
+        assert torch.equal(bs_1d.view(torch.uint8), bs_2d.view(torch.uint8)), f"mismatch on {dev}"
+
+    # 2. Verify layer_runner runs ONLY ONE 1-D sweep (0 fit_all_diag calls) on owner + cached sibling
+    qtype = get_type("nvfp4")
+    fit_calls = []
+    orig_fit_all = qtype.fit_all_diag
+
+    def _spy_fit(*args, **kwargs):
+        fit_calls.append(1)
+        return orig_fit_all(*args, **kwargs)
+
+    monkeypatch.setattr(qtype, "fit_all_diag", _spy_fit)
+    cfg = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": ["q", "k"], "policy": "nvfp4", "options": {"four_over_six": True, "scale_sweep": True}}],
+        "calibration": {"ptq": {"actorder": "group"}},
+    })
+    ctx = cfg.context(cfg.rules[0])
+    gen = torch.Generator().manual_seed(7)
+    W1 = torch.randn((32, 128), generator=gen, dtype=torch.bfloat16)
+    W2 = torch.randn((32, 128), generator=gen, dtype=torch.bfloat16)
+    H_d = DiagHessian(torch.rand((128,), generator=gen) + 0.1)
+    cache: dict = {}
+    q1 = _quantize(W1, qtype, ctx, "q", None, cfg, torch.device("cpu"), True, H_preloaded=H_d, state_cache=cache, canon_key="q", cache_state=True)
+    q2_cached = _quantize(W2, qtype, ctx, "k", None, cfg, torch.device("cpu"), True, H_preloaded=H_d, state_cache=cache, canon_key="q", cache_state=True)
+    q2_fresh = _quantize(W2, qtype, ctx, "k", None, cfg, torch.device("cpu"), True, H_preloaded=H_d, state_cache={}, canon_key="k", cache_state=False)
+    assert fit_calls == [], "nvfp4 + DiagHessian must not run duplicate fit_all_diag sweep"
+    assert torch.equal(q2_cached.dequantize(), q2_fresh.dequantize())
+    assert q1.dequantize().shape == W1.shape
+
+
+def test_diag_convrot_scale_mse_avoids_djj_collapse():
+    from ditquant.layer_runner import _quantize
+
+    # Strong outlier channel inside a 64-wide ConvRot block creates high D_jj dynamic range;
+    # verify layer_runner uses H_rot.diagonal() instead of D_jj for both owner & cached sibling.
+    gen = torch.Generator().manual_seed(19)
+    W = torch.randn((32, 128), generator=gen, dtype=torch.bfloat16)
+    d = torch.full((128,), 0.01, dtype=torch.float32)
+    d[0] = 500.0
+    d[64] = 50.0
+    H_d = DiagHessian(d)
+
+    cfg = cfgmod.parse({
+        "algorithm": "ldlq",
+        "scale": "mse",
+        "rules": [{"match": ["q", "k"], "policy": "int8_tensorwise", "options": {"convrot": True, "convrot_groupsize": 64}}],
+        "calibration": {"ptq": {"damp": 0.01, "actorder": False}},
+    })
+    qtype = get_type("int8_tensorwise")
+    ctx = cfg.context(cfg.rules[0])
+
+    # Manual reference using H_rot.diagonal()
+    w_rot = qtype.rotate_weight(W, ctx).float()
+    H_rot = qtype.rotate_matrix(H_d, ctx)
+    algo = LDLQ(block=128, damp=0.01, actorder=False)
+    st = algo.prepare(w_rot, H_rot)
+    g_hdiag = qtype.freeze(w_rot, ctx, rotated=True, H=H_rot.diagonal().clamp_min(1e-12))
+    q_ref = qtype.quantize(algo.run(w_rot, g_hdiag, qtype, st), ctx, scale=g_hdiag, prepared=True, orig_dtype=W.dtype)
+
+    cache: dict = {}
+    q_owner = _quantize(W, qtype, ctx, "q", None, cfg, torch.device("cpu"), True, H_preloaded=H_d, state_cache=cache, canon_key="q", cache_state=True)
+    q_sibling = _quantize(W, qtype, ctx, "k", None, cfg, torch.device("cpu"), True, H_preloaded=H_d, state_cache=cache, canon_key="q", cache_state=True)
+    assert torch.equal(q_owner.dequantize(), q_ref.dequantize())
+    assert torch.equal(q_sibling.dequantize(), q_ref.dequantize())
+
+
+def test_auto_oas_shrinkage_dual_scope_nvfp4_and_timing(monkeypatch):
+    import json as _json
+    from pathlib import Path
+
+    from ditquant import provenance
+    from ditquant.layer_runner import _quantize
+    from ditquant.ptq.block_diag import auto_shrink_hessian
+    from ditquant.timing import estimate_quantize_time
+    from webui.services.config_cli import inspect_config_text
+
+    # 1. OAS per-block adaptivity: noisy near-diagonal block shrinks MORE than strongly correlated block
+    gen = torch.Generator().manual_seed(303)
+    B = 64
+    x_weak = torch.randn((256, B), generator=gen)
+    h_weak = (x_weak.T @ x_weak) / 256.0
+    z = torch.randn((256, 3), generator=gen)
+    w_strong = torch.randn((3, B), generator=gen)
+    x_strong = z @ w_strong + 0.1 * torch.randn((256, B), generator=gen)
+    h_strong = (x_strong.T @ x_strong) / 256.0
+    H_bd = BlockDiagHessian(torch.stack([h_weak, h_strong], dim=0), None, B, 2 * B)
+    orig_blocks = H_bd.blocks.clone()
+
+    s_4p = auto_shrink_hessian(H_bd, n_prompts=4)
+    s_64p = auto_shrink_hessian(H_bd, n_prompts=64)
+    assert torch.equal(H_bd.blocks, orig_blocks)  # non-destructive
+    assert torch.equal(s_4p.diagonal(), H_bd.diagonal())  # exact diagonal invariance
+    assert torch.linalg.eigvalsh(s_4p.to_dense()).min().item() >= -1e-6
+
+    # Measure effective off-diagonal retention (1 - lam_b) per block
+    off_mask = ~torch.eye(B, dtype=torch.bool)
+    ret_weak_4 = (s_4p.blocks[0][off_mask].abs().mean() / h_weak[off_mask].abs().mean()).item()
+    ret_strong_4 = (s_4p.blocks[1][off_mask].abs().mean() / h_strong[off_mask].abs().mean()).item()
+    ret_weak_64 = (s_64p.blocks[0][off_mask].abs().mean() / h_weak[off_mask].abs().mean()).item()
+    assert ret_weak_4 < ret_strong_4, "weakly correlated block should shrink more than structured block"
+    assert ret_weak_4 < ret_weak_64, "fewer prompts should shrink more than 64 prompts"
+
+    # Commutes with positive diagonal AWQ scaling `pqs`
+    pqs = torch.rand((2 * B,), generator=gen) + 0.5
+    assert torch.allclose(
+        auto_shrink_hessian(H_bd.scale_channels(pqs), n_prompts=8).to_dense(),
+        auto_shrink_hessian(H_bd, n_prompts=8).scale_channels(pqs).to_dense(),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    # DiagHessian is a no-op
+    hd = DiagHessian(torch.ones(64))
+    assert shrink_hessian(hd, "auto", n_prompts=8) is hd
+
+    # 2. Config, CLI, provenance, WebUI schema checks for "auto" & invalid hessian_block
+    cfg_auto = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": ["q"], "policy": "nvfp4"}],
+        "calibration": {"ptq": {"hessian_shrinkage": "auto"}},
+    })
+    assert cfgmod.calibration_settings(cfg_auto)["hessian_shrinkage"] == "auto"
+    assert _json.loads(provenance.build(cfg_auto)["ditquant"])["calibration"]["hessian_shrinkage"] == "auto"
+    args_a = build_parser().parse_args(["--policy", "nvfp4", "-a", "ldlq", "--hessian-shrinkage", "auto", "a", "b"])
+    assert cfgmod.calibration_settings(_overrides(cfgmod.single_policy("nvfp4", "amax", "ldlq"), args_a))["hessian_shrinkage"] == "auto"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ok_auto = inspect_config_text(repo_root, "algorithm: ldlq\nrules: [{match: ['q'], policy: nvfp4}]\ncalibration:\n  ptq:\n    hessian_shrinkage: auto\n")
+    assert ok_auto["ok"] and not ok_auto["schema_errors"]
+    bad_hb = inspect_config_text(repo_root, "algorithm: ldlq\nrules: [{match: ['q'], policy: nvfp4}]\ncalibration:\n  global:\n    hessian_block: 50\n")
+    assert any("hessian_block" in e for e in bad_hb["schema_errors"])
+
+    # 3. Dual-scope NVFP4 shrinkage: freeze() receives UNSHRUNK 16x16 blocks while prepare() gets SHRUNK H
+    qtype = get_type("nvfp4")
+    seen_freeze_H = []
+    orig_freeze = qtype.freeze
+
+    def _spy_freeze(w, ctx, *, rotated=False, H=None):
+        seen_freeze_H.append(H.clone() if H is not None else None)
+        return orig_freeze(w, ctx, rotated=rotated, H=H)
+
+    monkeypatch.setattr(qtype, "freeze", _spy_freeze)
+    cfg_s = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": ["q"], "policy": "nvfp4", "options": {"four_over_six": True, "scale_sweep": True}}],
+        "calibration": {"ptq": {"hessian_shrinkage": 0.3, "actorder": True}},
+    })
+    W = torch.randn((32, 2 * B), generator=gen, dtype=torch.bfloat16)
+    _quantize(W, qtype, cfg_s.context(cfg_s.rules[0]), "q", None, cfg_s, torch.device("cpu"), True, H_preloaded=H_bd)
+    assert len(seen_freeze_H) == 1 and seen_freeze_H[0] is not None
+    assert torch.allclose(seen_freeze_H[0], H_bd.extract_diag_blocks(16), atol=1e-6)
+
+    # 4. Timing estimator reflects hessian_block speedups
+    common = dict(mode="global", algorithm="ldlq", model_bytes=4 << 30, total_params=2_000_000_000, sum_k3=1e13, n_prompts=8, steps=8, cfg_val=1.0, needs_hessian=True)
+    t_full = estimate_quantize_time(**common, hessian_block=None).mid_s
+    t_b256 = estimate_quantize_time(**common, hessian_block=256).mid_s
+    t_diag = estimate_quantize_time(**common, hessian_block="diag").mid_s
+    assert t_diag < t_b256 < t_full

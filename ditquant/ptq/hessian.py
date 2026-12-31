@@ -250,9 +250,20 @@ def write_tril_fp32(
         return
     if isinstance(block_size, int):
         if dtype == "corr16":
-            c_i16, diag_f32 = pack_corr16_block_tril_1d(v, block_size, k)
-            writer.write_tensor(f"{layer_name}.H_diag", diag_f32.cpu())
-            writer.write_tensor(f"{layer_name}.H", c_i16.cpu())
+            if use_gpu_corr16 is None:
+                use_gpu_corr16 = triton_available("cuda")
+            if use_gpu_corr16 and not v.is_cuda and v.numel() >= 32768 and torch.cuda.is_available():
+                try:
+                    c_gpu, d_gpu = pack_corr16_block_tril_1d(v.to("cuda"), block_size, k)
+                    c_i16, diag_f32 = c_gpu.cpu(), d_gpu.cpu()
+                    del c_gpu, d_gpu
+                except RuntimeError:
+                    c_i16, diag_f32 = pack_corr16_block_tril_1d(v, block_size, k)
+            else:
+                c_i16, diag_f32 = pack_corr16_block_tril_1d(v, block_size, k)
+                c_i16, diag_f32 = c_i16.cpu(), diag_f32.cpu()
+            writer.write_tensor(f"{layer_name}.H_diag", diag_f32)
+            writer.write_tensor(f"{layer_name}.H", c_i16)
         elif dtype == "fp16":
             vf = v.cpu() if v.is_cuda else v
             scale = vf.abs().max()

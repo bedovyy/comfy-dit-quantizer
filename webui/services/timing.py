@@ -139,9 +139,16 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
 
     from ditquant.safetensors_meta import (
         effective_resolution_stats,
+        normalize_hessian_block,
         parse_aspect_ratios_arg,
         parse_resolutions_arg,
     )
+
+    raw_hb = _pick(flags.get("hessian_block"), eff_cal.get("hessian_block"))
+    try:
+        eff_hb = normalize_hessian_block(raw_hb) if eff_mode == "global" else None
+    except ValueError:
+        eff_hb = None
 
     steps_raw = _pick(flags.get("calib_steps"), eff_cal.get("steps"), default=8)
     try:
@@ -200,6 +207,7 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         uses_input_scale=uses_in,
         calibrate_only=bool(flags.get("calibrate_only")),
         needs_hessian=needs_hess,
+        hessian_block=eff_hb,
         has_nvfp4=has_nvfp4,
         actorder=bool(
             flags.get("actorder") in (True, "true", "group")

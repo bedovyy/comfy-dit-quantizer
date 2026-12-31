@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -595,6 +594,7 @@ def estimate_quantize_time(
     uses_input_scale: bool = False,
     calibrate_only: bool = False,
     needs_hessian: bool = False,
+    hessian_block: int | str | None = None,
     has_nvfp4: bool = False,
     actorder: bool = False,
     scale: str = "amax",
@@ -651,18 +651,26 @@ def estimate_quantize_time(
             if "history" in src_lbl:
                 cal_hits += 1
             total_steps = max(1, n_prompts) * max(1, steps) * cfg_mult * max(1, n_passes)
+            # `diag` skips 2-D SYRK completely (~38% faster per step); block-diagonal
+            # (`B=256`) cuts SYRK tiles ~16x (~28% faster per step).
+            hb_cal_mult = (
+                0.62 if hessian_block == "diag"
+                else (0.72 if isinstance(hessian_block, int) else 1.0)
+            )
             piggy_mult = 1.0 + (0.12 / max(1, n_passes)) if awq_piggyback else 1.0
             clip_oh = (float(clip_bytes) / (1500 * MIB)) + 0.08 * n_prompts if clip_bytes else 2.0
             load_oh = max(2.0, float(model_bytes) / (1200 * MIB))
+            hb_note = f" · block={hessian_block}" if hessian_block is not None else ""
             stages.append(
                 TimeStage(
                     name="calibration",
                     label="Global Hessian calibration",
-                    low_s=lo1 * rf * total_steps * piggy_mult + clip_oh + load_oh * 0.7,
-                    mid_s=mid1 * rf * total_steps * piggy_mult + clip_oh + load_oh,
-                    high_s=hi1 * rf * total_steps * piggy_mult + clip_oh + load_oh * 1.5,
+                    low_s=lo1 * rf * total_steps * hb_cal_mult * piggy_mult + clip_oh + load_oh * 0.7,
+                    mid_s=mid1 * rf * total_steps * hb_cal_mult * piggy_mult + clip_oh + load_oh,
+                    high_s=hi1 * rf * total_steps * hb_cal_mult * piggy_mult + clip_oh + load_oh * 1.5,
                     detail=(
                         f"{n_prompts}p × {steps}s × cfg{'2' if cfg_mult > 1 else '1'} × {max(1, n_passes)} pass(es)"
+                        + hb_note
                         + (" + AWQ pass-1 piggyback" if awq_piggyback else "")
                     ),
                 )
@@ -751,11 +759,21 @@ def estimate_quantize_time(
                 q_mid = gparams * per_gp * gfac
             else:
                 per_gp = 2.4 if has_nvfp4 else 1.5
-                if actorder:
+                if hessian_block == "diag":
+                    # Zero-Cholesky RTN-speed path on unrotated NVFP4; compact B=256 on ConvRot.
+                    per_gp = 0.65 if has_nvfp4 else 0.95
+                elif isinstance(hessian_block, int):
+                    per_gp *= 0.72
+                if actorder and hessian_block != "diag":
                     per_gp *= 1.25
                 if has_fp32_cal:
                     per_gp *= 2.0
-                chol_s = (float(sum_k3) * 1.2e-12 * gfac) if sum_k3 > 0 else 0.0
+                if hessian_block == "diag":
+                    chol_s = 0.0
+                elif isinstance(hessian_block, int):
+                    chol_s = (float(sum_k3) * 1.2e-12 * gfac) * 0.05 if sum_k3 > 0 else 0.0
+                else:
+                    chol_s = (float(sum_k3) * 1.2e-12 * gfac) if sum_k3 > 0 else 0.0
                 q_mid = gparams * per_gp * gfac + chol_s
             if uses_awq:
                 q_mid += gparams * max(2, awq_alpha_steps) * 0.28 * gfac

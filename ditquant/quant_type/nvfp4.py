@@ -32,6 +32,7 @@ from comfy_kitchen.tensor import QuantizedTensor, TensorCoreNVFP4Layout
 from ..ptq.kernels.nvfp4_sweep import (
     extract_diag_blocks,
     nvfp4_sweep_diag,
+    nvfp4_sweep_diag_all,
     nvfp4_sweep_diag_inplace,
     nvfp4_sweep_hessian,
     nvfp4_sweep_mse,
@@ -74,6 +75,7 @@ def _block_scales(
     *,
     scale_sweep: bool = False,
     H_blocks: torch.Tensor | None = None,
+    H_diag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-16 FP8 E4M3 block scales of `w` under tensor scale `s`.
 
@@ -84,6 +86,8 @@ def _block_scales(
     if float(s.float()) == 0.0:
         return torch.zeros(shape, dtype=torch.float8_e4m3fn, device=w.device)
     if scale_sweep:
+        if H_diag is not None:
+            return nvfp4_sweep_diag_all(wp, s, H_diag, block_size=BLOCK)
         if H_blocks is not None:
             return nvfp4_sweep_hessian(wp, s, H_blocks, block_size=BLOCK)
         return nvfp4_sweep_mse(wp, s, block_size=BLOCK)
@@ -171,11 +175,13 @@ class NVFP4(QuantType):
         return self._scale_sweep(ctx)
 
     def freeze(self, w, ctx, *, rotated: bool = False, H: torch.Tensor | None = None):
-        """Tensor scale and per-16 FP8 block scales (126-candidate MSE / Local-Hessian sweep)."""
+        """Tensor scale and per-16 FP8 block scales (126-candidate MSE / 1-D diag / Local-Hessian sweep)."""
         sweep = self._scale_sweep(ctx)
-        H_blocks = extract_diag_blocks(H, BLOCK) if (H is not None and sweep) else None
+        is_1d = H is not None and sweep and torch.is_tensor(H) and H.ndim == 1
+        H_diag = H if is_1d else None
+        H_blocks = extract_diag_blocks(H, BLOCK) if (H is not None and sweep and not is_1d) else None
         s = self.make_scale(w, ctx).float()
-        bs = _block_scales(w, s, scale_sweep=sweep, H_blocks=H_blocks)
+        bs = _block_scales(w, s, scale_sweep=sweep, H_blocks=H_blocks, H_diag=H_diag)
         total = (s * bs[: w.shape[0]].float()).contiguous()
         inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal()).contiguous()
         return {
@@ -185,6 +191,7 @@ class NVFP4(QuantType):
             "_inv": inv,
             "_on_the_fly": sweep,
             "_scale_zero": bool(float(s) == 0.0),
+            "_diag_fitted": bool(is_1d),
         }
 
     def on_the_fly_group_size(self, grid) -> int | None:
@@ -227,7 +234,7 @@ class NVFP4(QuantType):
         grid,
         col_weight: torch.Tensor,
     ) -> None:
-        """Refit all 16-column block scales in one fused Triton sweep under 1-D diagonal weights."""
+        """Refit all 16-column block scales in one fused 1-D Triton sweep under diagonal weights."""
         s = grid["scale"]
         sz = grid.get("_scale_zero")
         if sz is True:
@@ -235,23 +242,15 @@ class NVFP4(QuantType):
         if sz is None and float(s.float()) == 0.0:
             grid["_scale_zero"] = True
             return
-        wp, _n_pad, k_pad = _padded(w)
+        wp, _n_pad, _k_pad = _padded(w)
         n = w.shape[0]
-        d = col_weight.to(device=w.device, dtype=torch.float32)
-        if d.numel() < k_pad:
-            d = F.pad(d, (0, k_pad - d.numel()))
-        d_blk = d[:k_pad].view(-1, BLOCK)
-        h_blocks = torch.diag_embed(d_blk)
-        zero_blk = d_blk.abs().amax(dim=1) == 0
-        if bool(zero_blk.any()):
-            h_blocks = h_blocks.clone()
-            h_blocks[zero_blk] = torch.eye(BLOCK, dtype=torch.float32, device=w.device)
-        bs = nvfp4_sweep_hessian(wp, s, h_blocks, block_size=BLOCK)
+        bs = nvfp4_sweep_diag_all(wp, s, col_weight, block_size=BLOCK)
         total = (s.float() * bs[:n].float()).contiguous()
         inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal()).contiguous()
         grid["block_scale"] = bs.contiguous()
         grid["_total"] = total
         grid["_inv"] = inv
+        grid["_diag_fitted"] = True
 
     def quantize_all(self, w: torch.Tensor, grid) -> torch.Tensor:
         """Vectorized zero-feedback quantization of `[N, K]` onto the frozen NVFP4 block grid."""

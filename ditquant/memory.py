@@ -982,6 +982,7 @@ def estimate_time(
         hessian_cached=cached,
         awq_cached=awq_cached,
         in_amax_cached=in_amax_cached,
+        hessian_block=cal.get("hessian_block") if eff_mode == "global" else None,
         uses_awq=bool(awq_targets),
         uses_input_scale=bool(in_targets),
         calibrate_only=bool(calibrate_only),

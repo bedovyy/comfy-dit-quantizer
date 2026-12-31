@@ -32,7 +32,7 @@ export COMFYUI_PATH=/opt/ComfyUI          # Windows: set COMFYUI_PATH=C:\ComfyUI
 | **4-bit balanced** (`nvfp4`, `asym_w4a8_int8`) | `algorithm: ldlq`, `mode: global`, `32` prompts, `ptq.actorder: group` | Captures ~97% of 64p SNR gain in ~63% of the time; `group` keeps on-the-fly `fit_group` active. |
 | **4-bit max tail stability** | Same as above with `64` prompts | Extra time mainly improves worst-case outliers (`LPIPS max`, `SNR min`). |
 | **High-step CFG models** (`steps: 20–50`, `cfg > 1`) | Keep native `cfg`, use `steps: 8–15` (fast: `4–8`) | `steps: 4–8` captures ~75–85% of full 30-step gain in 3–4× less time. Do not drop `cfg` to `1.0` to save time — cutting `steps` at native `cfg` is strictly better at the same budget. |
-| **Fast low-VRAM / quality-first** (`8–12 GiB` GPUs) | `global.hessian_block: 256`, `hessian_dtype: corr16`, `8–16` prompts (`+ ptq.hessian_shrinkage: 0.15` for `nvfp4`/`mxfp8`/`w4a8`, `0.05` for ConvRot) | **`3.0×–3.5×` faster cold**, `0.5 GiB` VRAM (single pass on 8–12 GiB GPUs), `129 MiB` disk; matches or beats full 32p LDLQ on `nvfp4` & `mxfp8`. |
+| **Fast low-VRAM / quality-first** (`8–12 GiB` GPUs) | `global.hessian_block: 256`, `hessian_dtype: corr16`, `8–16` prompts, `ptq.hessian_shrinkage: auto` (or explicit `0.15` for `nvfp4`/`mxfp8`/`w4a8`, `0.05` for ConvRot) | **`3.0×–3.5×` faster cold**, `0.5 GiB` VRAM (single pass on 8–12 GiB GPUs), `129 MiB` disk; `"auto"` adapts per-block OAS shrinkage automatically (`~0.15–0.22` on attention, `~0.02–0.06` on MLP). |
 | **Ultra-fast / 0 SYRK** (`6–12 GiB` GPUs, faster than full LDLQ, beats RTN) | `global.hessian_block: diag`, `4–8` prompts, `steps: 4–8` (`scale: amax` for ConvRot `int8`/`w4a4`; `nvfp4` works with or without `awq`) | **`5.0×–6.9×` faster cold**, **`0.2–0.4 GiB` VRAM**, **`2.2 MiB` disk** (0 SYRK, zero-Cholesky fast path on unrotated formats). |
 | **Tight VRAM / `gptaq`** | `mode: sequential`, `sequential.per_block: 4` | Fits under default `max_ram_gb: 8` at `steps: 8` with auto-chained block propagation. |
 
@@ -92,7 +92,7 @@ calibration:
   # (3) PTQ algorithms (gptq / ldlq / gptaq; rtn_frozen is for RTN comparison)
   ptq:
     damp: 0.01                  # float >= 0 — Hessian diagonal damping
-    hessian_shrinkage: 0.0      # float in [0, 1] — off-diagonal correlation shrinkage (0 = off; 0.15 for low-prompt/OOD NVFP4 & MXFP8)
+    hessian_shrinkage: 0.0      # float in [0, 1] or "auto" (analytic per-block OAS shrinkage; 0 = off)
     actorder: false             # false (default) | true (global) | "group" (group-preserving + fit)
     block: 128                  # int >= 1 — column block width
     carry: true                 # true (exact GPTQ) | false (block-local)
@@ -156,7 +156,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 | Key | Default | Meaning |
 |---|---|---|
 | `ptq.damp` | `0.01` | Relative diagonal damping added to `H` (raised 10× on Cholesky failure). |
-| `ptq.hessian_shrinkage` | `0.0` | Off-diagonal Hessian correlation shrinkage `λ ∈ [0, 1]`: replaces `H` with `(1 − λ) H + λ diag(H)` before rotation/Cholesky (`--hessian-shrinkage`, zero re-calibration needed, works on both full and `hessian_block` bundles). Preserves exact channel energies while damping noisy sample correlations on low-prompt (`8p`) or out-of-domain calibrations: `0.15` strongly boosts `nvfp4`, `mxfp8`, and `asym_w4a8_int8` (rescuing worst-case tails); `0.0` (or `0.05`) is best for in-domain ConvRot (`int8_tensorwise`, `convrot_w4a4`). |
+| `ptq.hessian_shrinkage` | `0.0` | Off-diagonal Hessian correlation shrinkage (`--hessian-shrinkage`): `0.0` (off), `"auto"`, or a float `λ ∈ [0, 1]`. Replaces `H` with `(1 − λ) H + λ diag(H)` before rotation/Cholesky on both full and `hessian_block` bundles (0 re-calibration, preserves exact channel energies, commutes with AWQ `pqs`). On `nvfp4`, `16×16` Local-Hessian scale sweeps use unshrunk local blocks while shrinkage regularizes the wider `B=256`/full error-feedback factorization (dual-scope shrinkage). **`"auto"`** computes closed-form per-block Oracle Approximating Shrinkage (OAS) from each block's off-diagonal correlation energy and `n_prompts` (automatically shrinking noisy attention blocks ~`0.15–0.22` while keeping structured MLP blocks light ~`0.02–0.06`, and decaying as prompts grow). |
 | `ptq.actorder` | `false` | Column order: `false` (sequential), `true` (global Hessian-ordered), or `"group"` (sorts scale groups while keeping on-the-fly `fit_group` active for NVFP4/W4A8; falls back to global on formats without `fit_group` such as MXFP8, INT8, or FP8). CLI: `--actorder`, `--no-actorder`, `--actorder-group`. |
 | `ptq.block` | `128` | Column block size for GPTQ/GPTAQ feedback. |
 | `ptq.carry` | `true` | Carry error across blocks (exact GPTQ). `false` runs block-local feedback capped at group size. |

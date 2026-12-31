@@ -79,6 +79,31 @@ def normalize_hessian_block(value) -> int | str | None:
         return _norm(value)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+
+
+def normalize_hessian_shrinkage(value) -> float | str:
+    """Validate and normalize `calibration.ptq.hessian_shrinkage` (`0.0..1.0` or `'auto'`)."""
+    if value is None or value is False:
+        return 0.0
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if not s or s in ("off", "none", "null", "false"):
+            return 0.0
+        if s == "auto":
+            return "auto"
+        raise ConfigError(
+            f"calibration.ptq.hessian_shrinkage: expected a number in [0, 1] or 'auto', got {value!r}"
+        )
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or not (0.0 <= float(value) <= 1.0)
+    ):
+        raise ConfigError(
+            f"calibration.ptq.hessian_shrinkage: expected a number in [0, 1] or 'auto', got {value!r}"
+        )
+    return float(value)
 REFIT_CHANNEL_MODES = ("ls", "energy", "unit_gain")
 ACTORDER_MODES = ("group",)
 
@@ -419,16 +444,9 @@ def _check_calibration(cal) -> None:
         or float(damp) < 0.0
     ):
         raise ConfigError(f"calibration.ptq.damp: expected a number >= 0, got {damp!r}")
-    shrink = ptq.get("hessian_shrinkage", CALIBRATION_DEFAULTS["hessian_shrinkage"])
-    if (
-        isinstance(shrink, bool)
-        or not isinstance(shrink, (int, float))
-        or not math.isfinite(float(shrink))
-        or not (0.0 <= float(shrink) <= 1.0)
-    ):
-        raise ConfigError(
-            f"calibration.ptq.hessian_shrinkage: expected a number in [0, 1], got {shrink!r}"
-        )
+    normalize_hessian_shrinkage(
+        ptq.get("hessian_shrinkage", CALIBRATION_DEFAULTS["hessian_shrinkage"])
+    )
     block_sz = ptq.get("block", CALIBRATION_DEFAULTS["block"])
     if not isinstance(block_sz, int) or isinstance(block_sz, bool) or block_sz < 1:
         raise ConfigError(
@@ -512,6 +530,7 @@ def calibration_settings(cfg: Config) -> dict:
         str(cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"]))
     )
     cal["hessian_block"] = normalize_hessian_block(cal.get("hessian_block"))
+    cal["hessian_shrinkage"] = normalize_hessian_shrinkage(cal.get("hessian_shrinkage"))
     cal["awq"] = {**AWQ_DEFAULTS, **awq_raw}
     return cal
 

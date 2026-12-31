@@ -145,6 +145,50 @@ if HAS_TRITON:
         tl.store(out_bits_ptr + b_idx, bits, mask=b_mask)
 
     @triton.jit
+    def _nvfp4_sweep_diag_all_kernel(
+        w_ptr,            # [COUT * N_CIN_BLOCKS * BLOCK_SIZE] float (row-major)
+        d_ptr,            # [N_CIN_BLOCKS * BLOCK_SIZE] fp32 positive column weights
+        cand_ptr,         # [NUM_CANDIDATES] fp32 positive FP8 values
+        s_global_ptr,     # scalar fp32
+        out_bits_ptr,     # [COUT * N_CIN_BLOCKS] uint8 FP8 E4M3 bit pattern
+        N_BLOCKS,
+        N_CIN_BLOCKS,
+        BLOCK_SIZE: tl.constexpr,
+        NUM_CANDIDATES: tl.constexpr,
+        BLOCKS_PER_PROGRAM: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        b_idx = pid * BLOCKS_PER_PROGRAM + tl.arange(0, BLOCKS_PER_PROGRAM)
+        b_mask = b_idx < N_BLOCKS
+        cin_blk = b_idx % N_CIN_BLOCKS
+
+        elem = tl.arange(0, BLOCK_SIZE)[None, :]
+        w_offs = b_idx[:, None] * BLOCK_SIZE + elem
+        d_offs = cin_blk[:, None] * BLOCK_SIZE + elem
+        w_abs = tl.abs(tl.load(w_ptr + w_offs, mask=b_mask[:, None], other=0.0).to(tl.float32))
+        d_vec = tl.load(d_ptr + d_offs, mask=b_mask[:, None], other=1.0).to(tl.float32)
+        is_zero = tl.max(w_abs, axis=1) == 0.0
+
+        s_glob = tl.load(s_global_ptr).to(tl.float32)
+        best_loss = tl.full([BLOCKS_PER_PROGRAM], float("inf"), dtype=tl.float32)
+        best_idx = tl.zeros([BLOCKS_PER_PROGRAM], dtype=tl.int32)
+
+        for k in tl.range(NUM_CANDIDATES):
+            b_val = tl.load(cand_ptr + k).to(tl.float32)
+            tot = s_glob * b_val
+            tot_safe = tl.where(tot == 0.0, 1.0, tot)
+            ax = tl.div_rn(w_abs, tot_safe)
+            q_mag = _e2m1_round_mag(ax)
+            diff = w_abs - q_mag * tot_safe
+            loss = tl.sum(d_vec * diff * diff, axis=1)
+            better = loss < best_loss
+            best_loss = tl.where(better, loss, best_loss)
+            best_idx = tl.where(better, k, best_idx)
+
+        bits = tl.where(is_zero | (s_glob == 0.0), 0, best_idx + 1).to(tl.uint8)
+        tl.store(out_bits_ptr + b_idx, bits, mask=b_mask)
+
+    @triton.jit
     def _nvfp4_sweep_diag_kernel(
         w_ptr,            # [COUT, BLOCK_SIZE] float (arbitrary 2D strides)
         d_ptr,            # [BLOCK_SIZE] fp32 positive column weights D_jj
@@ -513,6 +557,96 @@ def nvfp4_sweep_diag_inplace(
         num_warps=_MSE_NUM_WARPS,
     )
     return True
+
+
+def _nvfp4_sweep_diag_all_pytorch(
+    w: torch.Tensor,
+    s_global: torch.Tensor,
+    col_weight: torch.Tensor,
+    block_size: int = 16,
+) -> torch.Tensor:
+    n, k = w.shape
+    m = k // block_size
+    cands = fp8_e4m3_positive_values(str(w.device))
+    s_glob = s_global.detach().to(device=w.device, dtype=torch.float32).reshape(())
+    if float(s_glob) == 0.0:
+        return torch.zeros((n, m), dtype=torch.float8_e4m3fn, device=w.device)
+    d = col_weight.to(device=w.device, dtype=torch.float32).reshape(1, m, 1, block_size)
+    out = torch.empty((n, m), dtype=torch.uint8, device=w.device)
+    row_chunk = max(1, min(n, (32 << 20) // max(1, m * block_size * 21 * 4)))
+    for r0 in range(0, n, row_chunk):
+        r1 = min(r0 + row_chunk, n)
+        w_abs = w[r0:r1].float().abs().reshape(r1 - r0, m, block_size)
+        is_zero = w_abs.amax(dim=-1) == 0.0
+        best_loss = torch.full((r1 - r0, m), float("inf"), dtype=torch.float32, device=w.device)
+        best_idx = torch.zeros((r1 - r0, m), dtype=torch.int32, device=w.device)
+        for k0 in range(0, _NUM_FP8_POS, 21):
+            k1 = min(k0 + 21, _NUM_FP8_POS)
+            tots = (s_glob * cands[k0:k1]).view(1, 1, -1, 1)
+            tot_zero = tots == 0.0
+            tot_safe = torch.where(tot_zero, torch.ones_like(tots), tots)
+            ax = w_abs.unsqueeze(2) / tot_safe
+            q_mag = torch.where(tot_zero, torch.zeros_like(ax), _e2m1_round_mag_pt(ax))
+            loss = (d * (w_abs.unsqueeze(2) - q_mag * tots).pow_(2)).sum(dim=-1)
+            min_loss, argmin = loss.min(dim=2)
+            better = min_loss < best_loss
+            best_loss = torch.where(better, min_loss, best_loss)
+            best_idx = torch.where(better, argmin.to(torch.int32) + k0, best_idx)
+        bits = torch.where(is_zero, torch.zeros_like(best_idx), best_idx + 1).to(torch.uint8)
+        out[r0:r1] = bits
+    return out.view(torch.float8_e4m3fn)
+
+
+def nvfp4_sweep_diag_all(
+    w: torch.Tensor,
+    s_global: torch.Tensor,
+    col_weight: torch.Tensor,
+    block_size: int = 16,
+) -> torch.Tensor:
+    """Return `[N, K // block_size]` FP8 E4M3 scales minimizing `sum_j d_j (w_j - q_j)^2` across all blocks.
+
+    Runs in one fused O(block_size)-per-candidate Triton launch with zero 3-D
+    `[K // 16, 16, 16]` matrix allocation (replacing `diag_embed` + 2-D `nvfp4_sweep_hessian`).
+    """
+    n, k = w.shape
+    if k % block_size != 0:
+        raise ValueError(f"K={k} must be divisible by block_size={block_size}")
+    m = k // block_size
+    d = col_weight.to(device=w.device, dtype=torch.float32).reshape(-1)
+    if d.numel() < k:
+        d = torch.cat([d, torch.zeros(k - d.numel(), dtype=torch.float32, device=w.device)])
+    d = d[:k].contiguous()
+    # Guard all-zero blocks identically to `extract_diag_blocks` (fall back to unweighted MSE).
+    d_blk = d.view(m, block_size)
+    zero_blk = d_blk.abs().amax(dim=1) == 0.0
+    if bool(zero_blk.any()):
+        d_blk = d_blk.clone()
+        d_blk[zero_blk] = 1.0
+        d = d_blk.reshape(k).contiguous()
+
+    if not triton_available(w.device):
+        return _nvfp4_sweep_diag_all_pytorch(w, s_global, d, block_size)
+
+    w_flat = w.contiguous().view(-1)
+    s_glob = s_global.detach().to(device=w.device, dtype=torch.float32).reshape(1)
+    cands = fp8_e4m3_positive_values(str(w.device))
+    n_blocks = n * m
+    out_bits = torch.empty(n_blocks, dtype=torch.uint8, device=w.device)
+    grid = (triton.cdiv(n_blocks, _MSE_BLOCKS_PER_PROGRAM),)
+    _nvfp4_sweep_diag_all_kernel[grid](
+        w_flat,
+        d,
+        cands,
+        s_glob,
+        out_bits,
+        n_blocks,
+        m,
+        BLOCK_SIZE=block_size,
+        NUM_CANDIDATES=_NUM_FP8_POS,
+        BLOCKS_PER_PROGRAM=_MSE_BLOCKS_PER_PROGRAM,
+        num_warps=_MSE_NUM_WARPS,
+    )
+    return out_bits.view(torch.float8_e4m3fn).reshape(n, m)
 
 
 def nvfp4_sweep_hessian(

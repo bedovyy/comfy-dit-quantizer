@@ -1105,8 +1105,13 @@ export function renderConfigGui() {
   $("cfgActorder").value = s.effCal.actorder === "group" ? "group" : String(Boolean(s.effCal.actorder));
   $("cfgDamp").value = s.effCal.damp ?? "";
   if ($("cfgShrinkage")) {
-    const shVal = Number(s.effCal.hessian_shrinkage || 0);
-    $("cfgShrinkage").value = shVal > 0 ? String(shVal) : "";
+    const rawSh = s.effCal.hessian_shrinkage;
+    if (rawSh === "auto") {
+      $("cfgShrinkage").value = "auto";
+    } else {
+      const shVal = Number(rawSh || 0);
+      $("cfgShrinkage").value = shVal > 0 ? String(shVal) : "";
+    }
   }
   $("cfgRefit").value = s.effCal.refit_channel === true ? "ls" : String(s.effCal.refit_channel || "false");
   $("cfgBlock").value = s.effCal.block ?? "";
@@ -1249,10 +1254,15 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       const damp = $("cfgDamp").value.trim();
       setSub("ptq", "damp", damp ? parseFloat(damp) : defs.damp, defs.damp ?? 0.01);
       if ($("cfgShrinkage")) {
-        const sh = $("cfgShrinkage").value.trim();
+        const sh = $("cfgShrinkage").value.trim().toLowerCase();
         const shDef = defs.hessian_shrinkage ?? 0.0;
-        const shParsed = sh ? parseFloat(sh) : shDef;
-        setSub("ptq", "hessian_shrinkage", Number.isFinite(shParsed) ? shParsed : shDef, shDef);
+        let shVal = shDef;
+        if (sh === "auto") shVal = "auto";
+        else if (sh) {
+          const parsed = parseFloat(sh);
+          shVal = Number.isFinite(parsed) ? parsed : sh;
+        }
+        setSub("ptq", "hessian_shrinkage", shVal, shDef);
       }
       const refit = $("cfgRefit").value;
       setSub("ptq", "refit_channel", refit === "false" ? false : refit, false);

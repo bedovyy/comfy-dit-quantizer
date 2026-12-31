@@ -147,13 +147,23 @@ def _quantize(
 
         refit_mode = normalize_refit_channel(cal.get("refit_channel", False))
         refit = refit_mode is not None
-        shrink_lam = float(cal.get("hessian_shrinkage", 0.0))
+        shrink_spec = cal.get("hessian_shrinkage", 0.0)
+        shrink_active = shrink_spec == "auto" or (
+            isinstance(shrink_spec, (int, float)) and float(shrink_spec) > 0.0
+        )
+        shrink_n_prompts: int | None = None
+        if shrink_spec == "auto":
+            raw_np = (getattr(hess, "meta", None) or {}).get("n_prompts")
+            if raw_np is None:
+                raw_np = cal.get("max_prompts")
+            shrink_n_prompts = max(1, int(raw_np)) if raw_np else 8
         needs_h_freeze = qtype.freeze_needs_hessian(ctx)
         # Compact Hessian summaries for `freeze(..., H=...)` keep peak VRAM flat:
-        # - NVFP4 needs `[K/16, 16, 16]` (~0.5 MiB) for Local-Hessian sweep (+ its diagonal for mse).
+        # - NVFP4 needs `[K/16, 16, 16]` (~0.5 MiB) for Local-Hessian sweep (or 1-D `d_eff` on `diag`).
         # - Other formats with `scale: mse` under LDLQ/GPTQ use exact 1-D compensated
-        #   diagonal weights `D_jj` (`[K]`, ~32 KiB) derived directly from `state`,
-        #   avoiding full `[K, K]` GEMMs and matching post-feedback column errors.
+        #   diagonal weights `D_jj` (`[K]`, ~32 KiB) derived directly from `state`
+        #   (except ConvRot-rotated `DiagHessian`, which uses `H_rot.diagonal()` to avoid
+        #   Schur-complement `D_jj` collapse over-clipping low-rank rotated blocks).
         cache_diag16_only = needs_h_freeze and qtype.name == "nvfp4"
         use_state_diag_mse = (
             needs_h_freeze
@@ -164,7 +174,7 @@ def _quantize(
         freeze_h_sig = (
             "diag16"
             if cache_diag16_only
-            else ("diag" if (needs_h_freeze and not use_state_diag_mse) else "none")
+            else ("state_diag" if use_state_diag_mse else ("diag" if needs_h_freeze else "none"))
         )
         dxxt_raw = extra.get("dXXT") if extra else None
         dxxt_key = (
@@ -188,7 +198,7 @@ def _quantize(
                 dxxt_key,
                 ctx.algorithm,
                 float(getattr(algorithm, "damp", 0.01)),
-                shrink_lam,
+                (shrink_spec, shrink_n_prompts),
                 (getattr(algorithm, "actorder", False), getattr(algorithm, "actorder_group", None)),
                 use_fp64_factor(orig_dtype, compute_dtype),
                 rot_sig,
@@ -213,8 +223,12 @@ def _quantize(
                 return inv_d
             return d
 
+        from .ptq.algo.base import DiagFactor
+        from .ptq.block_diag import DiagHessian
+
         H = None
         H_for_freeze = None
+        prepare_first = use_state_diag_mse
         cache_hit = (
             cache_key is not None
             and state_cache.get("key") == cache_key
@@ -222,9 +236,22 @@ def _quantize(
         )
         if cache_hit:
             state = state_cache["state"]
-            H_for_freeze = state_cache.get("H_freeze")
             if refit:
                 H = state_cache["H_rot"]
+            if cache_diag16_only and isinstance(state[0], DiagFactor):
+                H_for_freeze = state[0].d_eff.to(w_work.device)
+            elif state_cache.get("use_state_diag"):
+                H_for_freeze = _state_diag_weights(ctx.algorithm, state, w_work.device)
+            else:
+                H_for_freeze = state_cache.get("H_freeze")
+            freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
+            if qtype.freeze_needs_unrotated:
+                grid = qtype.freeze(w_in, ctx, **freeze_kw)
+            else:
+                grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
+            if ctx.algorithm == "gptaq" and extra and extra.get("dXXT") is not None:
+                # Refresh per-layer grid_step while reusing shared (U, perm, H, dXXT, use_double).
+                state = (*state[:5], qtype.grid_step(grid))
         else:
             if state_cache is not None:
                 state_cache.clear()
@@ -238,10 +265,7 @@ def _quantize(
                 raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
             if H.device != device:
                 H = H.to(device, non_blocking=True)
-            if shrink_lam > 0.0:
-                from .ptq.block_diag import shrink_hessian
-
-                H = shrink_hessian(H, shrink_lam)
+            from_diag_hessian = isinstance(H, DiagHessian)
             if extra and extra.get("dXXT") is not None:
                 # The cross product follows the weight to the device, and later through
                 # the rotation; a format without a rotation still needs the first step.
@@ -250,6 +274,7 @@ def _quantize(
                 # AWQ-Lite activation scaling X' = X diag(pqs):
                 # H' = diag(pqs) H diag(pqs), dXXT' = diag(pqs) dXXT diag(pqs).
                 # Creates fresh tensors so any cached unscaled H stays intact.
+                # Correlation shrinkage commutes with positive diagonal scaling `pqs`.
                 if hasattr(H, "scale_channels"):
                     H = H.scale_channels(pqs_f)
                 else:
@@ -259,6 +284,15 @@ def _quantize(
                         **extra,
                         "dXXT": extra["dXXT"].float() * pqs_f[:, None] * pqs_f[None, :],
                     }
+            # Dual-scope shrinkage for NVFP4 (NVIDIA ModelOpt Local-Hessian principle):
+            # extract the low-dimensional 16x16 local block Hessians BEFORE shrinking
+            # the wider B=256 / KxK matrix used for LDLQ/GPTQ error-feedback factorization.
+            if cache_diag16_only and not from_diag_hessian:
+                H_for_freeze = extract_diag_blocks(H, 16)
+            if shrink_active:
+                from .ptq.block_diag import shrink_hessian
+
+                H = shrink_hessian(H, shrink_spec, n_prompts=shrink_n_prompts)
             if qtype.rotation_block_size(ctx) is not None or qtype.rotation(w_work.shape[1], ctx) is not None:
                 H = qtype.rotate_matrix(H, ctx)
                 if extra and extra.get("dXXT") is not None:
@@ -266,34 +300,41 @@ def _quantize(
                     extra = {**extra, "dXXT": qtype.rotate_matrix(extra["dXXT"], ctx)}
             if ctx.algorithm == "gptaq" and hasattr(H, "to_dense"):
                 H = H.to_dense()
-            if cache_diag16_only:
-                H_for_freeze = extract_diag_blocks(H, 16)
-            elif needs_h_freeze and not use_state_diag_mse:
-                H_for_freeze = H.diagonal().clamp_min(1e-12)
 
-        if use_state_diag_mse:
-            if not cache_hit:
+            is_unrotated_diag = isinstance(H, DiagHessian)
+            is_rotated_diag = from_diag_hessian and not is_unrotated_diag
+            eff_use_state_diag = use_state_diag_mse and not is_rotated_diag
+            # For unrotated DiagHessian + NVFP4, prepare first (1 us, zero Cholesky)
+            # and pass 1-D damped `d_eff` straight into a single 1-D sweep in `freeze()`.
+            prepare_first = eff_use_state_diag or (cache_diag16_only and is_unrotated_diag)
+
+            if prepare_first:
                 state = algorithm.prepare(w_work, H, extra)
+                if cache_diag16_only and isinstance(state[0], DiagFactor):
+                    H_for_freeze = state[0].d_eff.to(w_work.device)
+                elif eff_use_state_diag:
+                    H_for_freeze = _state_diag_weights(ctx.algorithm, state, w_work.device)
+                freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
+                if qtype.freeze_needs_unrotated:
+                    grid = qtype.freeze(w_in, ctx, **freeze_kw)
+                else:
+                    grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
+                if ctx.algorithm == "gptaq" and extra and extra.get("dXXT") is not None:
+                    state = (*state[:5], qtype.grid_step(grid))
                 if cache_key is not None and cache_state:
                     state_cache["key"] = cache_key
                     state_cache["state"] = state
+                    state_cache["use_state_diag"] = bool(eff_use_state_diag)
                     if refit:
                         state_cache["H_rot"] = H
-            H_for_freeze = _state_diag_weights(ctx.algorithm, state, w_work.device)
-            freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
-            if qtype.freeze_needs_unrotated:
-                grid = qtype.freeze(w_in, ctx, **freeze_kw)
             else:
-                grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
-            if ctx.algorithm == "gptaq" and extra and extra.get("dXXT") is not None:
-                state = (*state[:5], qtype.grid_step(grid))
-        else:
-            freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
-            if qtype.freeze_needs_unrotated:
-                grid = qtype.freeze(w_in, ctx, **freeze_kw)
-            else:
-                grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
-            if not cache_hit:
+                if H_for_freeze is None and needs_h_freeze:
+                    H_for_freeze = H.diagonal().clamp_min(1e-12)
+                freeze_kw = {"H": H_for_freeze} if H_for_freeze is not None else {}
+                if qtype.freeze_needs_unrotated:
+                    grid = qtype.freeze(w_in, ctx, **freeze_kw)
+                else:
+                    grid = qtype.freeze(w_work, ctx, rotated=True, **freeze_kw)
                 if extra and extra.get("dXXT") is not None:
                     # The trust region bounds the correction against the grid it lands on.
                     extra = {**extra, "grid_step": qtype.grid_step(grid)}
@@ -301,13 +342,11 @@ def _quantize(
                 if cache_key is not None and cache_state:
                     state_cache["key"] = cache_key
                     state_cache["state"] = state
-                    if cache_diag16_only or (needs_h_freeze and not use_state_diag_mse):
+                    state_cache["use_state_diag"] = False
+                    if H_for_freeze is not None:
                         state_cache["H_freeze"] = H_for_freeze
                     if refit:
                         state_cache["H_rot"] = H
-            elif ctx.algorithm == "gptaq" and extra and extra.get("dXXT") is not None:
-                # Refresh per-layer grid_step while reusing shared (U, perm, H, dXXT, use_double).
-                state = (*state[:5], qtype.grid_step(grid))
 
         wq = algorithm.run(w_work, grid, qtype, state)
         if refit_mode:

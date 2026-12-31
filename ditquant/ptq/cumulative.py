@@ -52,28 +52,35 @@ def cumulative_path(hessian_dir: str | Path, identity: dict) -> Path:
     return Path(hessian_dir) / f"{name}-cum.safetensors"
 
 
-def _as_fp32_tril(val) -> tuple[torch.Tensor, int]:
-    from .hessian import PackedTriangle, pack
+def _as_fp32_tril(val) -> tuple[torch.Tensor, int, int | str | None]:
+    from .block_diag import block_tril_k_from_len
+    from .hessian import PackedTriangle, _tril_size_from_len, pack
 
     if isinstance(val, PackedTriangle):
         v = val.to_fp32_tril()
-        k = val.k or (int((8 * v.numel() + 1) ** 0.5) - 1) // 2
-        return v, k
+        bs = val.block_size
+        if val.k:
+            k = int(val.k)
+        elif bs == "diag":
+            k = int(v.numel())
+        elif isinstance(bs, int):
+            k = block_tril_k_from_len(v.numel(), bs)
+        else:
+            k = _tril_size_from_len(v.numel())
+        return v, k, bs
     if val.ndim == 1:
         v = val.float()
-        k = (int((8 * v.numel() + 1) ** 0.5) - 1) // 2
-        return v, k
-    return pack(val).float(), val.shape[0]
+        return v, _tril_size_from_len(v.numel()), None
+    return pack(val).float(), int(val.shape[0]), None
 
 
 def merge(base: dict, new: dict) -> dict:
     """H_base + H_new in fp32, in place on `base`.
 
     Supports both dense 2-D tensors (legacy callers/tests) and 1-D
-    `PackedTriangle` entries (staying in 1-D packed form to cut host RAM in
-    half and avoid `unpack`/`pack` overhead). Preserves shared-input alias
-    storage whenever both `base` and `new` share the exact same underlying
-    tensors for a pair of layers.
+    `PackedTriangle` entries (full, block-diagonal, or 1-D diag) while
+    preserving `block_size` and shared-input alias storage whenever both `base`
+    and `new` share the exact same underlying tensors for a pair of layers.
     """
     from .hessian import PackedTriangle
 
@@ -114,12 +121,17 @@ def merge(base: dict, new: dict) -> dict:
             if psig in merged_pairs:
                 base[layer] = merged_pairs[psig]
                 continue
-            v_cur, k = _as_fp32_tril(cur)
-            v_new, _ = _as_fp32_tril(h)
+            v_cur, k, bs_cur = _as_fp32_tril(cur)
+            v_new, _k_new, bs_new = _as_fp32_tril(h)
+            if bs_cur != bs_new:
+                raise ValueError(
+                    f"cannot merge Hessians with different hessian_block layouts for {layer}: "
+                    f"{bs_cur!r} vs {bs_new!r}"
+                )
             if (not can_inplace) and v_cur.data_ptr() == psig[0]:
                 v_cur = v_cur.clone()
             v_cur = v_cur.add_(v_new)
-            pt = PackedTriangle(data=v_cur, scale=None, k=k)
+            pt = PackedTriangle(data=v_cur, scale=None, k=k, block_size=bs_cur)
             base[layer] = pt
             merged_pairs[psig] = pt
         else:

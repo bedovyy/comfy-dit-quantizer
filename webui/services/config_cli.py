@@ -200,6 +200,13 @@ def inspect_config_text(
             normalize_aspect_ratios(cal_raw["aspect_ratios"])
         except ValueError as exc:
             schema_errors.append(str(exc))
+    if "hessian_block" in glob:
+        from ditquant.safetensors_meta import normalize_hessian_block
+
+        try:
+            normalize_hessian_block(glob["hessian_block"])
+        except ValueError as exc:
+            schema_errors.append(str(exc))
     if "actorder" in ptq:
         ao_val = ptq["actorder"]
         if not (isinstance(ao_val, bool) or ao_val == "group"):
@@ -208,14 +215,16 @@ def inspect_config_text(
             )
     if "hessian_shrinkage" in ptq:
         sh_val = ptq["hessian_shrinkage"]
-        if (
-            isinstance(sh_val, bool)
-            or not isinstance(sh_val, (int, float))
-            or not math.isfinite(float(sh_val))
-            or not (0.0 <= float(sh_val) <= 1.0)
-        ):
+        ok_auto = isinstance(sh_val, str) and sh_val.strip().lower() in ("auto", "off", "none", "null", "false", "")
+        ok_num = (
+            not isinstance(sh_val, bool)
+            and isinstance(sh_val, (int, float))
+            and math.isfinite(float(sh_val))
+            and (0.0 <= float(sh_val) <= 1.0)
+        )
+        if not (sh_val is None or sh_val is False or ok_auto or ok_num):
             schema_errors.append(
-                f"calibration.ptq.hessian_shrinkage: expected a number in [0, 1], got {sh_val!r}"
+                f"calibration.ptq.hessian_shrinkage: expected a number in [0, 1] or 'auto', got {sh_val!r}"
             )
     gptaq = cal_raw.get("gptaq") if isinstance(cal_raw.get("gptaq"), dict) else {}
     awq = cal_raw.get("awq") if isinstance(cal_raw.get("awq"), dict) else {}

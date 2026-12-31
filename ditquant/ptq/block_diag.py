@@ -455,12 +455,87 @@ class DiagHessian:
         return torch.diag(self.diag)
 
 
-def shrink_hessian(H: BlockDiagHessian | DiagHessian | torch.Tensor, lam: float):
+def _oas_block_lambda(blocks: torch.Tensor, n_eff: float, max_lam: float) -> torch.Tensor:
+    """Closed-form Oracle Approximating Shrinkage (OAS, Chen et al. 2010) on `[..., p, p]` correlation blocks."""
+    p = float(blocks.shape[-1])
+    if p <= 1.0:
+        return torch.zeros(blocks.shape[:-2], dtype=torch.float32, device=blocks.device)
+    bf = blocks.float()
+    d = bf.diagonal(dim1=-2, dim2=-1).clamp_min(0.0)
+    inv_sd = torch.where(d > 0.0, d.clamp_min(1e-38).rsqrt(), torch.zeros_like(d))
+    C = (bf * inv_sd.unsqueeze(-1) * inv_sd.unsqueeze(-2)).clamp(-1.0, 1.0)
+    tr_c2 = (C * C).sum(dim=(-2, -1))
+    off2 = (tr_c2 - p).clamp_min(1e-6)
+    num = (1.0 - 2.0 / p) * tr_c2 + p * p
+    den = (float(n_eff) + 1.0 - 2.0 / p) * off2
+    lam = (num / den).clamp(0.0, float(max_lam))
+    # Leave dead / all-zero blocks untouched.
+    dead = d.amax(dim=-1) <= 0.0
+    return torch.where(dead, torch.zeros_like(lam), lam)
+
+
+def auto_shrink_hessian(
+    H: BlockDiagHessian | DiagHessian | torch.Tensor,
+    *,
+    n_prompts: int = 8,
+    max_lam: float = 0.5,
+):
+    """Analytic per-block OAS correlation shrinkage (`calibration.ptq.hessian_shrinkage: "auto"`).
+
+    Adapts shrinkage strength automatically per block from its sample off-diagonal
+    correlation energy and calibration prompt count `n_prompts` (`n_eff = max(16, 32 * n_prompts)`):
+    weakly correlated / under-sampled attention blocks receive stronger shrinkage
+    (`~0.15–0.25` at 8p), while strongly structured MLP blocks stay light (`~0.02–0.06`),
+    and all shrinkage naturally decays as `n_prompts` grows. Preserves exact diagonal
+    entries, PSD structure, and commutes with diagonal AWQ scaling `pqs`.
+    """
+    if isinstance(H, DiagHessian):
+        return H
+    n_eff = max(16.0, 32.0 * max(1, int(n_prompts)))
+    if isinstance(H, BlockDiagHessian):
+        if H.n_full > 0:
+            bf = H.blocks.float()
+            diag_b = bf.diagonal(dim1=-2, dim2=-1)
+            lam_b = _oas_block_lambda(bf, n_eff, max_lam)
+            b_out = bf * (1.0 - lam_b)[:, None, None]
+            b_out.diagonal(dim1=-2, dim2=-1).copy_(diag_b)
+        else:
+            b_out = H.blocks.float()
+        if H.tail is not None:
+            tf = H.tail.float()
+            diag_t = tf.diagonal()
+            lam_t = float(_oas_block_lambda(tf, n_eff, max_lam).item())
+            t_out = tf * (1.0 - lam_t)
+            t_out.diagonal().copy_(diag_t)
+        else:
+            t_out = None
+        return BlockDiagHessian(b_out, t_out, H.block_size, H.k)
+    hf = H.float()
+    diag = hf.diagonal()
+    lam = float(_oas_block_lambda(hf, n_eff, max_lam).item())
+    if lam <= 0.0:
+        return H
+    out = hf * (1.0 - lam)
+    out.diagonal().copy_(diag)
+    return out
+
+
+def shrink_hessian(
+    H: BlockDiagHessian | DiagHessian | torch.Tensor,
+    lam: float | str,
+    *,
+    n_prompts: int | None = None,
+):
     """Apply correlation shrinkage `(1 - lam) * H + lam * diag(diag(H))` non-destructively.
 
-    Works uniformly on `BlockDiagHessian` and dense `[K, K]` tensors. A value of
-    `0.0` is a zero-copy no-op.
+    Accepts a float in `[0, 1]` (`0.0` is a zero-copy no-op) or `"auto"` for
+    per-block analytic OAS shrinkage. Works uniformly on `BlockDiagHessian`,
+    `DiagHessian`, and dense `[K, K]` tensors.
     """
+    if isinstance(lam, str):
+        if lam.strip().lower() == "auto":
+            return auto_shrink_hessian(H, n_prompts=n_prompts if n_prompts is not None else 8)
+        raise ValueError(f"unknown hessian_shrinkage mode {lam!r}")
     lam_f = float(lam)
     if lam_f <= 0.0:
         return H

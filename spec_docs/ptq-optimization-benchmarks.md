@@ -79,7 +79,7 @@ Fast, low-VRAM alternative to full `K×K` LDLQ/GPTQ for 8–12 GiB GPUs (`RTX 30
 
 ### 2.4 Hessian Correlation Shrinkage (`calibration.ptq.hessian_shrinkage`, 2026-12-31)
 
-Phase 1 regularization `H^(λ) = (1 - λ) H + λ diag(H)` (`λ ∈ [0, 1]`, default `0.0`) applied non-destructively before rotation/Cholesky on both full `K×K` and `BlockDiagHessian` bundles (0 re-calibration, exact PSD & diagonal preservation, commutes with AWQ `pqs`).
+Phase 1 regularization `H^(λ) = (1 - λ) H + λ diag(H)` (`λ ∈ [0, 1]` or `"auto"`, default `0.0`) applied non-destructively before rotation/Cholesky on both full `K×K` and `BlockDiagHessian` bundles (0 re-calibration, exact PSD & diagonal preservation, commutes with AWQ `pqs`). On `nvfp4`, `16×16` Local-Hessian scale sweeps use unshrunk blocks while shrinkage applies to the wider error-feedback matrix (dual-scope shrinkage). `"auto"` applies closed-form per-block OAS correlation shrinkage (`n_eff = max(16, 32 * n_prompts)`), automatically adapting per layer/block (e.g. Anima 8p: attention blocks `λ ≈ 0.15–0.22` vs structured MLP blocks `λ ≈ 0.02–0.06`).
 
 **32-Sample Multi-AR Quality Impact on `B=256` (`8p×8s`, `Anima Turbo v1.2b`, RTX 5090 + 4× R9700)**:
 

@@ -60,6 +60,27 @@ def _parse_hessian_block(value: str) -> int | str | None:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _parse_hessian_shrinkage(value: str) -> float | str:
+    s = value.strip().lower()
+    if s == "auto":
+        return "auto"
+    if s in ("off", "none", "false"):
+        return 0.0
+    try:
+        f = float(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected a float in [0, 1] or 'auto', got {value!r}"
+        ) from None
+    import math
+
+    if not math.isfinite(f) or not (0.0 <= f <= 1.0):
+        raise argparse.ArgumentTypeError(
+            f"expected a float in [0, 1] or 'auto', got {value!r}"
+        )
+    return f
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="main.py quantize",
@@ -118,9 +139,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--hessian-shrinkage",
-        type=float,
-        metavar="F",
-        help="off-diagonal Hessian correlation shrinkage in [0, 1] (default: 0.0; e.g. 0.15 boosts low-prompt/OOD NVFP4 & MXFP8, 0.05 gently regularizes ConvRot; overrides calibration.ptq.hessian_shrinkage)",
+        type=_parse_hessian_shrinkage,
+        metavar="F|auto",
+        help="off-diagonal Hessian correlation shrinkage in [0, 1] or 'auto' (analytic per-block OAS; default: 0.0; overrides calibration.ptq.hessian_shrinkage)",
     )
     p.add_argument(
         "--compute-dtype",
