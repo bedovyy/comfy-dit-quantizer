@@ -14,6 +14,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -323,8 +324,21 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
         "hessian_block": hessian_block,
         **sampling,
     })
+    act_parts = (
+        parts
+        if hessian_block is None
+        else _settings_parts({
+            "source": source,
+            "arch": arch,
+            "clip": clip,
+            "compute_dtype": compute_dtype,
+            "hessian_block": None,
+            **sampling,
+        })
+    )
     return {
         "key": _key(parts, prompts_hash),
+        "activation_key": _key(act_parts, prompts_hash),
         "settings_key": hessian_settings_key(parts),
         "source": source,
         "clip": clip,
@@ -533,9 +547,25 @@ def _with_hessian_dtype(cfg: Config, out_dtype: str) -> Config:
     return dataclasses.replace(cfg, calibration=cal)
 
 
+def _activation_key(identity: dict) -> str:
+    """Prompt/sampling cache key independent of `hessian_block` (for AWQ & input_amax caches).
+
+    Matches `identity['key']` when `hessian_block is None`, so existing full-Hessian
+    AWQ caches stay valid while `full`, `B=256`, and `diag` runs all share one file.
+    """
+    if identity.get("activation_key"):
+        return str(identity["activation_key"])
+    if identity.get("hessian_block") is None:
+        return str(identity["key"])
+    if all(k in identity for k in ("source", "arch", "steps", "resolution", "prompts")):
+        parts = _settings_parts({**identity, "hessian_block": None})
+        return _key(parts, str(identity["prompts"]))
+    return str(identity["key"])
+
+
 def input_amax_cache_path(hessian_dir: str | Path, identity: dict) -> Path:
-    """`<dir>/<model>-<exact_key>-amax.json` lightweight cache for RTN `input_scale` runs."""
-    return Path(hessian_dir) / f"{identity['source']['sha256_16']}-{identity['key']}-amax.json"
+    """`<dir>/<model>-<act_key>-amax.json` lightweight cache for RTN `input_scale` runs."""
+    return Path(hessian_dir) / f"{identity['source']['sha256_16']}-{_activation_key(identity)}-amax.json"
 
 
 def _manifest_matches_amax_settings(meta: dict, identity: dict) -> bool:
@@ -814,10 +844,13 @@ def calibrate_input_amax(
 def awq_cache_path(
     hessian_dir: str | Path, identity: dict, awq_cfg: dict
 ) -> Path:
-    """`<dir>/<model>-<awq_key>-awq.safetensors` keyed by prompts + sampling + AWQ collector params."""
-    tps = int(awq_cfg.get("tokens_per_step", 128))
+    """`<dir>/<model>-<awq_key>-awq.safetensors` keyed by prompts + sampling + AWQ collector params.
+
+    Excludes `hessian_block` so `full`, `B=256`, and `diag` share a single AWQ cache.
+    """
+    tps = int(awq_cfg.get("tokens_per_step", 32))
     mc = int(awq_cfg.get("max_calls", 16))
-    awq_key = hashlib.sha256(f"{identity['key']}|awq|{tps}|{mc}".encode()).hexdigest()[:12]
+    awq_key = hashlib.sha256(f"{_activation_key(identity)}|awq|{tps}|{mc}".encode()).hexdigest()[:12]
     return Path(hessian_dir) / f"{identity['source']['sha256_16']}-{awq_key}-awq.safetensors"
 
 
@@ -915,16 +948,20 @@ def calibrate_awq(
     hessian_dir: str | Path | None = None,
     identity: dict | None = None,
     quiet: bool = False,
-) -> tuple[dict[str, object], list[str]]:
+    streaming: bool = False,
+) -> tuple[Any, list[str]]:
     """Collect (or load cached) per-channel activation stats + token subsamples for NVFP4 AWQ-Lite.
 
     Runs one calibration pass with zero Hessian VRAM overhead. When `hessian_dir`
     is set, caches the deduplicated base-layer stats under `<hessian_dir>` so
     subsequent runs with different rules reuse them without re-running diffusion.
+    When `streaming=True` and a disk cache exists (hit or freshly written),
+    returns a cold-streaming `AWQBundle` instead of loading every layer's `x_sub`
+    into host RAM at once.
     """
     if not shapes:
         return {}, []
-    from .awq import load_awq_cache, save_awq_cache
+    from .awq import AWQBundle, load_awq_cache, save_awq_cache
 
     cal = calibration_settings(cfg)
     awq_cfg = cal["awq"]
@@ -946,8 +983,15 @@ def calibrate_awq(
         if cache_path.is_file():
             meta = read_manifest(cache_path)
             if verify_awq_cache(meta, identity, awq_cfg, needed_set):
-                stats, _ = load_awq_cache(cache_path, needed_layers=needed_set)
                 unseen = sorted(needed_set & set(meta.get("unseen") or ()))
+                if streaming:
+                    bundle = AWQBundle(cache_path, needed_layers=needed_set)
+                    log(
+                        f"  awq: streaming cached stats from {cache_path.name} "
+                        f"({len(bundle)} layer(s))"
+                    )
+                    return bundle, unseen
+                stats, _ = load_awq_cache(cache_path, needed_layers=needed_set)
                 log(
                     f"  awq: reusing cached stats from {cache_path.name} "
                     f"({len(stats)} layer(s))"
@@ -1040,6 +1084,13 @@ def calibrate_awq(
             _awq_manifest(cfg, identity, len(prompts), all_unseen),
         )
         log(f"  awq: cached {len(all_stats)} layers -> {cache_path.name}")
+        if streaming:
+            del all_stats
+            release_host_memory()
+            unseen = sorted(u for u in all_unseen if u in needed_set)
+            if unseen:
+                log(f"  awq: {len(unseen)} layer(s) unseen during calibration (skipped)")
+            return AWQBundle(cache_path, needed_layers=needed_set), unseen
 
     stats = {k: v for k, v in all_stats.items() if k in needed_set}
     unseen = sorted(u for u in all_unseen if u in needed_set)

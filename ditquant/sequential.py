@@ -144,7 +144,7 @@ def stage_hessian(
         cfg_awq = awq_cfg or {}
         awq_col = AWQCollector(
             awq_shapes,
-            tokens_per_step=int(cfg_awq.get("tokens_per_step", 128)),
+            tokens_per_step=int(cfg_awq.get("tokens_per_step", 32)),
             max_calls=int(cfg_awq.get("max_calls", 16)),
         )
     try:
@@ -225,7 +225,7 @@ def stage_hessian_block_replay(
         cfg_awq = awq_cfg or {}
         awq_col = AWQCollector(
             awq_shapes,
-            tokens_per_step=int(cfg_awq.get("tokens_per_step", 128)),
+            tokens_per_step=int(cfg_awq.get("tokens_per_step", 32)),
             max_calls=int(cfg_awq.get("max_calls", 16)),
         )
     n_calls = len(block_cap.calls)

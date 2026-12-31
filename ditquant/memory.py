@@ -341,13 +341,13 @@ def _clip_bytes(cfg) -> int:
 
 
 def _awq_host_bytes(shapes: dict[str, tuple[int, ...]], awq_cfg: dict) -> int:
-    """Deduplicated CPU RAM held by `AWQCollector` / loaded `AWQStats`."""
+    """Deduplicated CPU RAM held by `AWQCollector` during calibration."""
     if not shapes:
         return 0
     from .ptq.dedup import sibling_units
 
     rows = max(1, int(awq_cfg.get("max_calls", 16))) * max(
-        1, int(awq_cfg.get("tokens_per_step", 128))
+        1, int(awq_cfg.get("tokens_per_step", 32))
     )
     total = 0
     for unit in sibling_units(shapes):
@@ -355,6 +355,17 @@ def _awq_host_bytes(shapes: dict[str, tuple[int, ...]], awq_cfg: dict) -> int:
         # x_sub: [rows, k] bf16 (2 B) + act_scale & act_amax_ch: 2 * [k] fp32 (8 B)
         total += rows * k * 2 + k * 8
     return total
+
+
+def _awq_streaming_host_bytes(shapes: dict[str, tuple[int, ...]], awq_cfg: dict) -> int:
+    """Peak CPU RAM held by cold-streaming `AWQBundle` (1 canonical owner + scalar amax cache)."""
+    if not shapes:
+        return 0
+    rows = max(1, int(awq_cfg.get("max_calls", 16))) * max(
+        1, int(awq_cfg.get("tokens_per_step", 32))
+    )
+    k_max = max(int(s[-1]) for s in shapes.values())
+    return rows * k_max * 2 + k_max * 8
 
 
 def _cache_status(
@@ -535,7 +546,11 @@ def estimate_memory(
             if (need_awq_pass and hessian_dir)
             else awq_targets
         )
-        awq_ram = _awq_host_bytes(awq_shapes, cal["awq"]) if awq_targets else 0
+        awq_ram = (
+            _awq_streaming_host_bytes(awq_targets, cal["awq"])
+            if (awq_targets and awq_cached)
+            else (_awq_host_bytes(awq_shapes, cal["awq"]) if awq_targets else 0)
+        )
         vram_est = max_layer_bytes * 4
         if need_awq_pass or need_in_pass:
             clip_b = _clip_bytes(cfg)
@@ -547,7 +562,7 @@ def estimate_memory(
             if clip_b:
                 notes.append(f"clip encoder ~{clip_b / GIB:.1f} GiB")
         elif awq_targets:
-            notes.append(f"awq cache hit: stats buffer {awq_ram / GIB:.1f} GiB")
+            notes.append(f"awq cache hit: streaming buffer {awq_ram / (1 << 20):.1f} MiB")
         if awq_ram and need_awq_pass:
             notes.append(f"awq stats host buffer {awq_ram / GIB:.1f} GiB")
         return MemoryEstimate(
@@ -711,7 +726,11 @@ def estimate_memory(
         if (need_awq_pass and hessian_dir)
         else awq_targets
     )
-    awq_ram = _awq_host_bytes(awq_shapes, cal["awq"]) if awq_targets else 0
+    awq_ram = (
+        _awq_streaming_host_bytes(awq_targets, cal["awq"])
+        if (awq_targets and awq_cached)
+        else (_awq_host_bytes(awq_shapes, cal["awq"]) if awq_targets else 0)
+    )
 
     n_passes = 0
     calib_vram = 0
@@ -728,7 +747,7 @@ def estimate_memory(
             kind = "awq" if need_awq_pass else "input_scale"
             notes.append(f"{kind} calibration pass (cache miss): ~{act_vram / GIB:.1f} GiB VRAM")
         elif awq_targets:
-            notes.append(f"awq cache hit: stats buffer {awq_ram / GIB:.1f} GiB")
+            notes.append(f"awq cache hit: streaming buffer {awq_ram / (1 << 20):.1f} MiB")
     else:
         base_acc = _acc_bytes(base)
         extra_acc = _acc_bytes(extras)
@@ -787,7 +806,7 @@ def estimate_memory(
         )
         if awq_targets:
             if awq_cached:
-                notes.append(f"awq cache hit: stats buffer {awq_ram / GIB:.1f} GiB")
+                notes.append(f"awq cache hit: streaming buffer {awq_ram / (1 << 20):.1f} MiB")
             else:
                 notes.append(f"awq piggyback on pass 1: stats buffer {awq_ram / GIB:.1f} GiB")
     if clip_b:

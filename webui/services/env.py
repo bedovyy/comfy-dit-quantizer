@@ -45,7 +45,7 @@ _FALLBACK_CAL_DEFAULTS: dict[str, Any] = {
 }
 _FALLBACK_AWQ_DEFAULTS: dict[str, Any] = {
     "alpha_step": 0.1,
-    "tokens_per_step": 128,
+    "tokens_per_step": 32,
     "max_calls": 16,
 }
 

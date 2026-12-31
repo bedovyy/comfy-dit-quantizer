@@ -1119,7 +1119,7 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       delete cal.gptaq;
     }
     if (s.usesAwq) {
-      const awqDefs = defs.awq || { alpha_step: 0.1, tokens_per_step: 128, max_calls: 16 };
+      const awqDefs = defs.awq || { alpha_step: 0.1, tokens_per_step: 32, max_calls: 16 };
       const aStep = $("cfgAwqStep").value.trim();
       const aTok = $("cfgAwqTokens").value.trim();
       const aCalls = $("cfgAwqCalls").value.trim();

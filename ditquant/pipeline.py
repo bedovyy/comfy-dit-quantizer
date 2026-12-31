@@ -569,19 +569,36 @@ def _calibrate_activation_options(
     *,
     hessian_dir: str | None = None,
     awq_precollected: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], dict[str, float]]:
-    """Collect optional AWQ-Lite stats and static `input_scale` activation amax."""
+) -> tuple[Any, dict[str, float]]:
+    """Collect optional AWQ-Lite stats (cold-streaming `AWQBundle` when cached) and static `input_scale` amax."""
     awq_targets, in_targets = _scan_activation_targets(src, plan, nonlinear, unseen)
 
-    awq_stats: dict[str, Any] = {}
+    awq_stats: Any = {}
     input_amax_map: dict[str, float] = {}
     if awq_targets:
         if awq_precollected and set(awq_targets) <= (set(awq_precollected) | unseen):
-            awq_stats = {
-                layer: awq_precollected[layer]
-                for layer in awq_targets
-                if layer in awq_precollected
-            }
+            # Prefer cold-streaming from the freshly written AWQ cache so all
+            # precollected `x_sub` tensors can be released before Phase 1.
+            if hessian_dir:
+                try:
+                    from .ptq.awq import AWQBundle
+                    from .ptq.calibration import awq_cache_path, bundle_identity, verify_awq_cache
+                    from .ptq.hessian import read_manifest
+
+                    _ident = bundle_identity(cfg, src)
+                    _ap = awq_cache_path(hessian_dir, _ident, cal["awq"])
+                    if _ap.is_file() and verify_awq_cache(
+                        read_manifest(_ap), _ident, cal["awq"], set(awq_targets)
+                    ):
+                        awq_stats = AWQBundle(_ap, needed_layers=set(awq_targets))
+                except Exception:
+                    awq_stats = {}
+            if not awq_stats:
+                awq_stats = {
+                    layer: awq_precollected[layer]
+                    for layer in awq_targets
+                    if layer in awq_precollected
+                }
             log(
                 f"awq: reusing {len(awq_stats)} layer(s) captured during Hessian pass "
                 f"(alpha_step={cal['awq']['alpha_step']:g})",
@@ -596,11 +613,22 @@ def _calibrate_activation_options(
                 quiet,
             )
             awq_stats, _ = calibrate_awq(
-                cfg, src, awq_targets, hessian_dir=hessian_dir, quiet=quiet
+                cfg,
+                src,
+                awq_targets,
+                hessian_dir=hessian_dir,
+                quiet=quiet,
+                streaming=bool(hessian_dir),
             )
-        for layer, st in awq_stats.items():
-            if layer in in_targets and st.act_amax_ch.numel():
-                input_amax_map[layer] = float(st.act_amax_ch.max().item())
+        if hasattr(awq_stats, "get_amax"):
+            for layer in in_targets:
+                val = awq_stats.get_amax(layer)
+                if val is not None:
+                    input_amax_map[layer] = val
+        else:
+            for layer, st in awq_stats.items():
+                if layer in in_targets and st.act_amax_ch.numel():
+                    input_amax_map[layer] = float(st.act_amax_ch.max().item())
 
     if in_targets:
         missing_in: dict[str, tuple[int, ...]] = {}
@@ -913,7 +941,10 @@ def run(
                 for idx_src, src in enumerate(srcs):
                     want_sha = idx_src == 0 and not provenance.has_cached_sha16(src)
                     with Source(src, compute_sha=want_sha) as s:
-                        ordered_keys, canon_counts = _group_by_canonical(list(s.weights()), hess)
+                        group_source = hess if hess is not None else (
+                            awq_stats if hasattr(awq_stats, "canonical") else None
+                        )
+                        ordered_keys, canon_counts = _group_by_canonical(list(s.weights()), group_source)
                         canon_seen: dict[str, int] = {}
                         state_cache: dict[str, Any] = {}
                         h_cache_key: str | None = None
@@ -1263,6 +1294,8 @@ def run(
                            save_metadata=save_metadata)
     finally:
         bar.close()
+        if hasattr(awq_stats, "close"):
+            awq_stats.close()
         if hasattr(hess, "close"):
             hess.close()
 

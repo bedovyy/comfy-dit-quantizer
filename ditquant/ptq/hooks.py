@@ -2303,7 +2303,7 @@ class AWQCollector:
         self,
         shapes: dict[str, tuple[int, ...]],
         *,
-        tokens_per_step: int = 128,
+        tokens_per_step: int = 32,
         max_calls: int = 16,
         dedup: bool = True,
     ):
@@ -2430,15 +2430,24 @@ class AWQCollector:
         # CUDA `data_ptr()` ABA reuse, and call-0 discovery already probed content.
         return True
 
-    def _stage_x_sub(self, name: str, x: torch.Tensor, slot: int, tok_cap: int, want: int) -> None:
+    def _stage_x_sub(
+        self, name: str, x: torch.Tensor, slot: int, tok_cap: int, want: int, call_idx: int = 0
+    ) -> None:
         subs = self._x_subs[name]
         m_tok = x.shape[0]
+        if m_tok > tok_cap:
+            stride = max(1, m_tok // tok_cap)
+            # Prime-stepped phase offset breaks spatial column-0 aliasing when stride
+            # divides the 2-D patch width (e.g. 64x64 latent -> stride=128 at tok_cap=32).
+            offset = (int(call_idx) * 17) % stride
+        else:
+            stride = 1
+            offset = 0
         if not x.is_cuda or self._pin_failed:
             if m_tok <= tok_cap:
                 sub = x.to(device="cpu", dtype=torch.bfloat16, copy=True)
             else:
-                stride = max(1, m_tok // tok_cap)
-                sub = x[::stride][:tok_cap].to(device="cpu", dtype=torch.bfloat16, copy=True)
+                sub = x[offset::stride][:tok_cap].to(device="cpu", dtype=torch.bfloat16, copy=True)
             if slot == -1:
                 subs.append(sub)
             else:
@@ -2449,8 +2458,7 @@ class AWQCollector:
             if m_tok <= tok_cap:
                 src_gpu = x.to(dtype=torch.bfloat16).contiguous()
             else:
-                stride = max(1, m_tok // tok_cap)
-                src_gpu = x[::stride][:tok_cap].to(dtype=torch.bfloat16).contiguous()
+                src_gpu = x[offset::stride][:tok_cap].to(dtype=torch.bfloat16).contiguous()
             n_rows = src_gpu.shape[0]
             need = n_rows * want
 
@@ -2579,7 +2587,7 @@ class AWQCollector:
                 prev_sub = subs[slot]
 
             if slot is not None:
-                self._stage_x_sub(name, x, slot, tok_cap, want)
+                self._stage_x_sub(name, x, slot, tok_cap, want, call_idx)
 
             if self._dedup:
                 assert sig is not None

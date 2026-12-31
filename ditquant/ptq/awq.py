@@ -29,6 +29,8 @@ from ..streaming import ColdSafetensorsReader, StreamingSafetensorsWriter
 
 NVFP4_DIV = 448.0 * 6.0  # F8_E4M3_MAX * F4_E2M1_MAX = 2688.0
 AWQ_MANIFEST_KEY = "ditquant"
+AWQ_INT8_MAX = 127.0
+AWQ_FP8_MAX = 448.0
 
 
 @dataclass
@@ -247,20 +249,59 @@ def search_awq_pre_quant_scale(
     return ones, 0.0
 
 
+def _encode_x_sub(x_sub: torch.Tensor, act_amax_ch: torch.Tensor, x_sub_dtype: str) -> torch.Tensor:
+    """Pack `x_sub` to compact on-disk representation reusing existing `act_amax_ch` (0 extra scale bytes)."""
+    mode = str(x_sub_dtype or "int8").lower()
+    if mode == "bf16":
+        return x_sub.to(torch.bfloat16).contiguous()
+    if x_sub.numel() == 0:
+        dt = torch.float8_e4m3fn if mode == "fp8" else torch.int8
+        return torch.empty(x_sub.shape, dtype=dt)
+    amax = act_amax_ch.float()
+    valid = torch.isfinite(amax) & (amax > 0.0)
+    safe_amax = torch.where(valid, amax, torch.ones_like(amax))
+    if mode == "fp8":
+        inv = torch.where(valid, AWQ_FP8_MAX / safe_amax, torch.zeros_like(amax))
+        return (x_sub.float() * inv[None, :]).clamp(-AWQ_FP8_MAX, AWQ_FP8_MAX).to(torch.float8_e4m3fn).contiguous()
+    if mode == "int8":
+        inv = torch.where(valid, AWQ_INT8_MAX / safe_amax, torch.zeros_like(amax))
+        return (x_sub.float() * inv[None, :]).round().clamp(-AWQ_INT8_MAX, AWQ_INT8_MAX).to(torch.int8).contiguous()
+    raise ValueError(f"unsupported AWQ x_sub_dtype {x_sub_dtype!r} (expected 'int8', 'fp8', or 'bf16')")
+
+
+def _decode_x_sub(raw_x: torch.Tensor, act_amax_ch: torch.Tensor) -> torch.Tensor:
+    """Restore BF16 `x_sub` from `int8`, `float8_e4m3fn`, or legacy `bfloat16` cache tensors."""
+    if raw_x.numel() == 0:
+        return torch.empty(raw_x.shape, dtype=torch.bfloat16)
+    if raw_x.dtype == torch.int8:
+        scale = act_amax_ch.float() / AWQ_INT8_MAX
+        return (raw_x.float() * scale[None, :]).to(torch.bfloat16).contiguous()
+    if raw_x.dtype == torch.float8_e4m3fn:
+        scale = act_amax_ch.float() / AWQ_FP8_MAX
+        return (raw_x.float() * scale[None, :]).to(torch.bfloat16).contiguous()
+    return raw_x.to(torch.bfloat16).contiguous()
+
+
 def save_awq_cache(
     path: str | Path,
     stats: dict[str, AWQStats],
     meta: dict,
+    *,
+    x_sub_dtype: str = "int8",
 ) -> None:
     """Persist `AWQStats` to one safetensors file with shared-input alias dedup.
 
     Mirrors `hessian.save_bundle`: stores each canonical owner's `act_scale`,
-    `act_amax_ch`, and `x_sub` once and records shared-input aliases in
-    `__metadata__["ditquant"]["aliases"]`. Does not mutate `stats` so callers
-    can reuse the in-memory dict immediately.
+    `act_amax_ch`, and channel-normalized `x_sub` (1-byte `int8` by default,
+    reusing `act_amax_ch` with zero extra scale tensors) once and records
+    shared-input aliases in `__metadata__["ditquant"]["aliases"]`. Does not
+    mutate `stats` so callers can reuse the in-memory dict immediately.
     """
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    mode = str(x_sub_dtype or "int8").lower()
+    if mode not in ("int8", "fp8", "bf16"):
+        raise ValueError(f"unsupported AWQ x_sub_dtype {x_sub_dtype!r}")
 
     ordered = sorted(stats)
     aliases: dict[str, str] = {}
@@ -285,7 +326,7 @@ def save_awq_cache(
 
     meta_out = {k: v for k, v in meta.items() if k not in ("aliases", "layers", "kind", "dtype")}
     meta_out["kind"] = "awq"
-    meta_out["dtype"] = "awq"
+    meta_out["dtype"] = "awq" if mode == "bf16" else f"awq_{mode}"
     meta_out["layers"] = ordered
     if aliases:
         meta_out["aliases"] = aliases
@@ -298,10 +339,119 @@ def save_awq_cache(
             if layer in aliases:
                 continue
             st = stats[layer]
+            amax_f32 = st.act_amax_ch.float().contiguous()
             writer.write_tensor(f"{layer}.act_scale", st.act_scale.float().contiguous())
-            writer.write_tensor(f"{layer}.act_amax_ch", st.act_amax_ch.float().contiguous())
-            writer.write_tensor(f"{layer}.x_sub", st.x_sub.to(torch.bfloat16).contiguous())
+            writer.write_tensor(f"{layer}.act_amax_ch", amax_f32)
+            writer.write_tensor(f"{layer}.x_sub", _encode_x_sub(st.x_sub, amax_f32, mode))
         writer.finalize(out, metadata={AWQ_MANIFEST_KEY: record})
+
+
+class AWQBundle:
+    """Cold-streaming reader for `*-awq.safetensors` holding at most one canonical owner in RAM.
+
+    Pairs with `pipeline._group_by_canonical` so shared-input siblings (`q/k/v`,
+    `gate/up`) reuse the cached owner's `AWQStats` back-to-back and drop `x_sub`
+    immediately when moving to the next canonical unit. Supports `awq_int8`,
+    `awq_fp8`, and legacy `bfloat16` caches seamlessly.
+    """
+
+    def __init__(self, path: str | Path, needed_layers: set[str] | None = None):
+        p = Path(path)
+        if not p.is_file():
+            raise FileNotFoundError(f"AWQ cache missing: {p}")
+        self.path = p
+        self._reader = ColdSafetensorsReader(p, evict=True)
+        try:
+            raw = self._reader.meta.get(AWQ_MANIFEST_KEY)
+            meta = json.loads(raw) if raw else {}
+            if meta.get("kind") != "awq":
+                raise ValueError(f"{p.name}: not an AWQ cache file (kind={meta.get('kind')!r})")
+            self.meta: dict = meta
+            stored = {k[: -len(".act_scale")] for k in self._reader.keys if k.endswith(".act_scale")}
+            raw_aliases = meta.get("aliases") or {}
+            aliases: dict[str, str] = {}
+            if isinstance(raw_aliases, dict):
+                for alias, owner in raw_aliases.items():
+                    if isinstance(alias, str) and isinstance(owner, str) and owner in stored:
+                        aliases[alias] = owner
+            all_layers = stored | set(aliases)
+            self._layers: set[str] = (all_layers & needed_layers) if needed_layers is not None else all_layers
+            self._aliases = aliases
+            self._cached_owner: str | None = None
+            self._cached_stats: AWQStats | None = None
+            self._amax_cache: dict[str, float] = {}
+        except BaseException:
+            self._reader.close()
+            raise
+
+    def close(self) -> None:
+        self._cached_owner = None
+        self._cached_stats = None
+        self._reader.close()
+
+    def __enter__(self) -> AWQBundle:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __contains__(self, layer: object) -> bool:
+        return isinstance(layer, str) and layer in self._layers
+
+    def __len__(self) -> int:
+        return len(self._layers)
+
+    def __bool__(self) -> bool:
+        return bool(self._layers)
+
+    def keys(self) -> set[str]:
+        return set(self._layers)
+
+    def canonical(self, layer: str) -> str:
+        """Canonical owner key for `pipeline._group_by_canonical`."""
+        return self._aliases.get(layer, layer)
+
+    def get_amax(self, layer: str) -> float | None:
+        """Return max(|act_amax_ch|) for *layer* without reading `x_sub`."""
+        if layer not in self._layers:
+            return None
+        owner = self._aliases.get(layer, layer)
+        if owner in self._amax_cache:
+            return self._amax_cache[owner]
+        if self._cached_owner == owner and self._cached_stats is not None:
+            amax_t = self._cached_stats.act_amax_ch
+        else:
+            amax_t = self._reader.get_tensor(f"{owner}.act_amax_ch").float()
+        if amax_t.numel() == 0:
+            return None
+        val = float(amax_t.max().item())
+        self._amax_cache[owner] = val
+        return val
+
+    def get(self, layer: str, default=None) -> AWQStats | None:
+        """Stream one canonical owner's `AWQStats` on demand (1-owner LRU cache)."""
+        if layer not in self._layers:
+            return default
+        owner = self._aliases.get(layer, layer)
+        if self._cached_owner == owner and self._cached_stats is not None:
+            return self._cached_stats
+        # Drop previous owner's `x_sub` before allocating the next one.
+        self._cached_owner = None
+        self._cached_stats = None
+        act_scale = self._reader.get_tensor(f"{owner}.act_scale").float()
+        act_amax_ch = self._reader.get_tensor(f"{owner}.act_amax_ch").float()
+        raw_x = self._reader.get_tensor(f"{owner}.x_sub")
+        x_sub = _decode_x_sub(raw_x, act_amax_ch)
+        del raw_x
+        st = AWQStats(act_scale=act_scale, act_amax_ch=act_amax_ch, x_sub=x_sub)
+        self._cached_owner = owner
+        self._cached_stats = st
+        if act_amax_ch.numel() > 0:
+            self._amax_cache[owner] = float(act_amax_ch.max().item())
+        return st
+
+    def pop(self, layer: str, default=None) -> AWQStats | None:
+        return self.get(layer, default)
 
 
 def load_awq_cache(
@@ -332,10 +482,13 @@ def load_awq_cache(
         owners_needed = sorted({aliases.get(layer, layer) for layer in want})
         owner_stats: dict[str, AWQStats] = {}
         for owner in owners_needed:
+            act_scale = reader.get_tensor(f"{owner}.act_scale").float()
+            act_amax_ch = reader.get_tensor(f"{owner}.act_amax_ch").float()
+            raw_x = reader.get_tensor(f"{owner}.x_sub")
             owner_stats[owner] = AWQStats(
-                act_scale=reader.get_tensor(f"{owner}.act_scale").float(),
-                act_amax_ch=reader.get_tensor(f"{owner}.act_amax_ch").float(),
-                x_sub=reader.get_tensor(f"{owner}.x_sub").to(torch.bfloat16),
+                act_scale=act_scale,
+                act_amax_ch=act_amax_ch,
+                x_sub=_decode_x_sub(raw_x, act_amax_ch),
             )
 
     stats: dict[str, AWQStats] = {}
@@ -349,7 +502,7 @@ def load_awq_cache(
 def merge_awq_stats(
     shards: list[tuple[dict[str, AWQStats], int]],
     *,
-    max_rows: int = 2048,
+    max_rows: int = 512,
 ) -> dict[str, AWQStats]:
     """Merge per-shard `AWQStats` dictionaries weighted by each shard's prompt count."""
     non_empty = [(st_map, max(1, int(w))) for st_map, w in shards if st_map]
@@ -360,6 +513,7 @@ def merge_awq_stats(
 
     all_layers = sorted({layer for st_map, _ in non_empty for layer in st_map})
     merged: dict[str, AWQStats] = {}
+    seen_parts: dict[tuple[tuple[int, int], ...], AWQStats] = {}
     cap = max(1, int(max_rows))
     for layer in all_layers:
         parts = [(st_map[layer], w) for st_map, w in non_empty if layer in st_map]
@@ -367,6 +521,11 @@ def merge_awq_stats(
             continue
         if len(parts) == 1:
             merged[layer] = parts[0][0]
+            continue
+        parts_sig = tuple((id(st), w) for st, w in parts)
+        prev = seen_parts.get(parts_sig)
+        if prev is not None:
+            merged[layer] = prev
             continue
         total_w = float(sum(w for _, w in parts))
         act_scale = sum(st.act_scale.float() * (w / total_w) for st, w in parts)
@@ -382,10 +541,12 @@ def merge_awq_stats(
             x_sub = cat.contiguous()
         else:
             x_sub = parts[0][0].x_sub
-        merged[layer] = AWQStats(
+        out_st = AWQStats(
             act_scale=act_scale.contiguous(),
             act_amax_ch=act_amax.contiguous(),
             x_sub=x_sub,
         )
+        seen_parts[parts_sig] = out_st
+        merged[layer] = out_st
     return merged
 

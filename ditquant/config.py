@@ -143,7 +143,7 @@ SUBBLOCK_KEYS = {
 AWQ_KEYS = ("alpha_step", "tokens_per_step", "max_calls")
 AWQ_DEFAULTS = {
     "alpha_step": 0.1,
-    "tokens_per_step": 128,
+    "tokens_per_step": 32,
     "max_calls": 16,
 }
 

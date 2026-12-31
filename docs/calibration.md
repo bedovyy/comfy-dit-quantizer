@@ -145,7 +145,7 @@ calibration:
   # (5) NVFP4 AWQ-Lite tuning (only read when a rule sets options.awq: true)
   awq:
     alpha_step: 0.1             # float in (0, 1] — alpha grid step across [0.0..1.0]
-    tokens_per_step: 128        # int >= 1 — strided tokens kept per forward call
+    tokens_per_step: 32         # int >= 1 — phase-offset strided tokens kept per forward call
     max_calls: 16               # int >= 1 — max reservoir-sampled forward calls per layer
 ```
 
@@ -208,7 +208,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored and o
 | `gptaq.alpha` | `0.25` | Asymmetric correction strength (`0.25`–`0.5` typical under dual-stream `FP+Q` propagation). |
 | `gptaq.trust` | `true` | Per-row L2 trust-region cap on weight shift. |
 | `awq.alpha_step` | `0.1` | Grid step across `alpha ∈ [0.0, 1.0]` under W4A4 NVFP4 output MSE. |
-| `awq.tokens_per_step` | `128` | Strided tokens kept per forward call. |
+| `awq.tokens_per_step` | `32` | Phase-offset strided tokens kept per forward call (`int8` channel-normalized on disk). |
 | `awq.max_calls` | `16` | Max reservoir-sampled forward calls per layer. |
 
 In `mode: global`, AWQ-Lite stats piggyback onto pass 1 of fresh Hessian calibration (0 extra diffusion passes) and are cached alongside Hessian bundles in `--hessian-dir` (`<model>-<key>-awq.safetensors`, deduplicated across shared-input siblings) so rule changes and `alpha_step` sweeps reuse them directly.

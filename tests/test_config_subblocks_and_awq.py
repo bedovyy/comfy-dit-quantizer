@@ -473,15 +473,19 @@ def test_awq_cache_roundtrip_dedup_and_seed_isolation(tmp_path):
     }
     awq_cfg = config.calibration_settings(cfg)["awq"]
 
+    torch.manual_seed(7)
+    x_shared = torch.randn(64, 32, dtype=torch.bfloat16) * 2.0
+    x_shared[:, 0] = 0.0  # dead channel -> zero act_amax_ch must not produce NaN
+    x_uniq = torch.randn(64, 32, dtype=torch.bfloat16) * 1.5
     shared = AWQStats(
-        act_scale=torch.rand(32, dtype=torch.float32),
-        act_amax_ch=torch.rand(32, dtype=torch.float32) * 4.0,
-        x_sub=torch.randn(64, 32, dtype=torch.bfloat16),
+        act_scale=x_shared.abs().mean(dim=0, dtype=torch.float32),
+        act_amax_ch=x_shared.abs().amax(dim=0).float(),
+        x_sub=x_shared,
     )
     uniq = AWQStats(
-        act_scale=torch.rand(32, dtype=torch.float32),
-        act_amax_ch=torch.rand(32, dtype=torch.float32) * 2.0,
-        x_sub=torch.randn(64, 32, dtype=torch.bfloat16),
+        act_scale=x_uniq.abs().mean(dim=0, dtype=torch.float32),
+        act_amax_ch=x_uniq.abs().amax(dim=0).float(),
+        x_sub=x_uniq,
     )
     stats = {
         "blocks.0.attn.wq": shared,
@@ -494,14 +498,17 @@ def test_awq_cache_roundtrip_dedup_and_seed_isolation(tmp_path):
     meta = _awq_manifest(cfg, ident, n_prompts=2, unseen=["blocks.0.dead"])
     save_awq_cache(path, stats, meta)
 
-    # Shared-input aliases must only be written once on disk.
+    # Shared-input aliases must only be written once on disk, with 1-byte int8 x_sub.
     with safe_open(str(path), framework="pt") as sf:
         keys = set(sf.keys())
+        assert sf.get_tensor("blocks.0.attn.wk.x_sub").dtype == torch.int8
+        assert sf.get_tensor("blocks.0.attn.wo.x_sub").dtype == torch.int8
     assert "blocks.0.attn.wk.act_scale" in keys
     assert "blocks.0.attn.wq.act_scale" not in keys
     assert "blocks.0.attn.wo.act_scale" in keys
 
     disk_meta = read_manifest(path)
+    assert disk_meta["dtype"] == "awq_int8"
     assert verify_awq_cache(disk_meta, ident, awq_cfg, set(stats) | {"blocks.0.dead"})
     # Changing alpha_step alone still hits the cache.
     assert verify_awq_cache(disk_meta, ident, {**awq_cfg, "alpha_step": 0.2}, set(stats))
@@ -516,7 +523,50 @@ def test_awq_cache_roundtrip_dedup_and_seed_isolation(tmp_path):
     for k, ref_st in stats.items():
         assert torch.equal(loaded[k].act_scale, ref_st.act_scale)
         assert torch.equal(loaded[k].act_amax_ch, ref_st.act_amax_ch)
-        assert torch.equal(loaded[k].x_sub, ref_st.x_sub)
+        assert loaded[k].x_sub.dtype == torch.bfloat16
+        assert torch.isfinite(loaded[k].x_sub).all()
+        tol = (ref_st.act_amax_ch / 127.0)[None, :] + 2e-2
+        assert ((loaded[k].x_sub.float() - ref_st.x_sub.float()).abs() <= tol).all()
+    assert (loaded["blocks.0.attn.wk"].x_sub[:, 0] == 0).all()
+
+    # Cold-streaming AWQBundle: 1-owner cache, sibling reuse, zero-x_sub get_amax.
+    from ditquant.ptq.awq import AWQBundle, merge_awq_stats
+
+    with AWQBundle(path, needed_layers=set(stats)) as bundle:
+        assert bundle.canonical("blocks.0.attn.wq") == "blocks.0.attn.wk"
+        assert bundle.canonical("blocks.0.attn.wk") == "blocks.0.attn.wk"
+        assert bundle.canonical("blocks.0.attn.wo") == "blocks.0.attn.wo"
+        amax_wq = bundle.get_amax("blocks.0.attn.wq")
+        assert amax_wq == pytest.approx(float(shared.act_amax_ch.max().item()))
+        assert bundle._cached_stats is None  # get_amax must not load x_sub
+        st_wq = bundle.get("blocks.0.attn.wq")
+        st_wk = bundle.get("blocks.0.attn.wk")
+        assert st_wq is st_wk
+        assert torch.equal(st_wq.x_sub, loaded["blocks.0.attn.wq"].x_sub)
+        st_wo = bundle.get("blocks.0.attn.wo")
+        assert bundle._cached_owner == "blocks.0.attn.wo"
+        assert torch.equal(st_wo.x_sub, loaded["blocks.0.attn.wo"].x_sub)
+
+    # Multi-GPU merge preserves shared-input alias identity so disk dedup stays intact.
+    merged = merge_awq_stats([(loaded, 2), (loaded, 2)], max_rows=64)
+    assert merged["blocks.0.attn.wq"] is merged["blocks.0.attn.wk"]
+    assert merged["blocks.0.attn.wq"] is not merged["blocks.0.attn.wo"]
+
+    # Legacy BF16 cache format remains writable and bit-exact readable.
+    bf16_path = tmp_path / "legacy-awq.safetensors"
+    save_awq_cache(bf16_path, stats, meta, x_sub_dtype="bf16")
+    assert bf16_path.stat().st_size > path.stat().st_size
+    assert read_manifest(bf16_path)["dtype"] == "awq"
+    loaded_bf16, _ = load_awq_cache(bf16_path, needed_layers=set(stats))
+    for k, ref_st in stats.items():
+        assert torch.equal(loaded_bf16[k].x_sub, ref_st.x_sub)
+
+    # tools/patch_checkpoint.py inspects awq_int8 caches cleanly via act_amax_ch.
+    from tools import patch_checkpoint
+
+    binfo = patch_checkpoint._load_bundle_info(path)
+    assert binfo.kind == "awq"
+    assert set(stats) <= binfo.layers
 
     # Hessian cumulative seed scan must completely ignore `-awq.safetensors` files.
     assert _seed_candidates(ident, ["p1", "p2"], tmp_path) == []
@@ -697,3 +747,76 @@ def test_search_awq_subsampled_two_stage_cpu():
     assert pqs_fast.shape == (k,) and pqs_fast.dtype == torch.bfloat16
     assert a_fast > 0.0 and a_full > 0.0
     assert abs(a_fast - a_full) <= 0.2
+
+
+def test_awq_and_amax_cache_paths_ignore_hessian_block(tmp_path):
+    """AWQ and input_amax cache filenames must be shared across full, B=256, and diag."""
+    from safetensors.torch import save_file
+
+    from ditquant.ptq import calibration as calmod
+
+    src = tmp_path / "toy.safetensors"
+    save_file({"blocks.0.proj.weight": torch.randn(16, 32, dtype=torch.bfloat16)}, str(src))
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("cat\ndog\n", encoding="utf-8")
+
+    idents = {}
+    for hb in (None, 256, "diag"):
+        cal_dict: dict = {"prompts": str(pfile), "steps": 4, "cfg": 1.0}
+        if hb is not None:
+            cal_dict["global"] = {"hessian_block": hb}
+        cfg = config.parse(
+            {
+                "algorithm": "ldlq",
+                "calibration": cal_dict,
+                "rules": [{"match": [""], "policy": "nvfp4", "options": {"awq": True}}],
+            }
+        )
+        idents[hb] = calmod.bundle_identity(cfg, str(src))
+
+    hdir = tmp_path / "hessians"
+    awq_cfg = {"tokens_per_step": 32, "max_calls": 16}
+
+    # Hessian bundle paths must differ across full / 256 / diag.
+    bundle_paths = {calmod.bundle_path(hdir, idents[hb]) for hb in (None, 256, "diag")}
+    assert len(bundle_paths) == 3
+
+    # AWQ and input_amax cache paths must be identical across all three modes,
+    # and match the legacy full-Hessian activation key.
+    awq_paths = {calmod.awq_cache_path(hdir, idents[hb], awq_cfg) for hb in (None, 256, "diag")}
+    amax_paths = {calmod.input_amax_cache_path(hdir, idents[hb]) for hb in (None, 256, "diag")}
+    assert len(awq_paths) == 1
+    assert len(amax_paths) == 1
+    assert idents[None]["activation_key"] == idents[None]["key"]
+    assert idents[256]["activation_key"] == idents[None]["key"]
+    assert idents["diag"]["activation_key"] == idents[None]["key"]
+
+
+def test_awq_collector_phase_offset_avoids_column_zero_aliasing():
+    """Successive AWQ calls must rotate spatial phase offsets instead of repeating x[::stride]."""
+
+    class Tiny(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 4, bias=False)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    m = Tiny().to(torch.bfloat16).eval()
+    patcher = types.SimpleNamespace(model=m)
+    col = AWQCollector({"proj": (4, 8)}, tokens_per_step=8, max_calls=4, dedup=False)
+    col.attach(patcher)
+
+    # 64 tokens, cap=8 -> stride=8. Each row encodes its exact row index in column 0.
+    row_ids = torch.arange(64, dtype=torch.bfloat16)[:, None].expand(64, 8).contiguous()
+    with torch.inference_mode():
+        for _ in range(4):
+            m(row_ids)
+    st = col.finish()["proj"]
+    assert st.x_sub.shape == (32, 8)
+    picked = st.x_sub[:, 0].to(torch.int64).tolist()
+    # 4 calls at stride=8 with prime step 17 -> residues (0, 1, 2, 3) mod 8
+    residues = {r % 8 for r in picked}
+    assert residues == {0, 1, 2, 3}
+    assert len(set(picked)) == 32

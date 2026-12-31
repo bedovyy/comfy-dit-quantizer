@@ -305,7 +305,7 @@ def collect_multigpu(
 
         if awq_out is not None and awq_shards:
             awq_cfg = cal["awq"]
-            max_rows = int(awq_cfg.get("max_calls", 16)) * int(awq_cfg.get("tokens_per_step", 128))
+            max_rows = int(awq_cfg.get("max_calls", 16)) * int(awq_cfg.get("tokens_per_step", 32))
             awq_out.update(merge_awq_stats(awq_shards, max_rows=max_rows))
         if awq_unseen_out is not None and awq_unseen_sets:
             awq_unseen_out.extend(sorted(set.intersection(*awq_unseen_sets)))

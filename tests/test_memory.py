@@ -482,6 +482,7 @@ def test_estimate_accounts_for_awq_input_scale_and_clip(tmp_path, monkeypatch):
     )
     assert est_hit.vram_est == memory.PHASE1_BYTES_PER_K2 * 64 * 64
     assert est_hit.ram_est > est_hit.model_bytes
+    assert est_hit.ram_est < est_miss.ram_est
     assert any("awq cache hit" in n for n in est_hit.notes)
 
     # 4. Global LDLQ + input_scale (no AWQ) with legacy cached Hessian lacking `input_amax`: must include input_scale pass!
