@@ -32,9 +32,9 @@ import torch
 
 from .base import (
     Algorithm,
-    actorder_perm,
     hessian_factor,
     no_tf32,
+    prepare_actorder,
     report_runtime_fallback,
     use_fp64_factor,
 )
@@ -219,19 +219,9 @@ class GPTAQ(Algorithm):
         dXXT = extra["dXXT"]
         if dXXT is not None and dXXT.shape != (k, k):
             raise ValueError(f"dXXT {tuple(dXXT.shape)} does not match in_features {k}")
-        perm = actorder_perm(H, self.actorder, self.actorder_group, descending=True)
-        if (
-            self.actorder == "group"
-            and self.actorder_group is not None
-            and self.actorder_group > 1
-            and k % self.actorder_group != 0
-        ):
-            report_runtime_fallback(
-                "actorder_group_shape",
-                f"in_features={k} not divisible by group={self.actorder_group} -> fallback: global actorder (fit_group off)",
-                layer=self.layer,
-            )
-        H_work = H[perm][:, perm] if perm is not None else H
+        H_work, perm = prepare_actorder(
+            H, self.actorder, self.actorder_group, descending=True, layer=self.layer
+        )
         use_double = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         U = hessian_factor(H_work, self.damp, force_fp64=use_double, layer=self.layer)
         return U, perm, H, dXXT, use_double, extra.get("grid_step")

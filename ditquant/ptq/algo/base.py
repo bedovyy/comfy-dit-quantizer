@@ -528,7 +528,9 @@ def run_diag_factor(
         else None
     )
     if otfg is not None and otfg > 0:
-        if hasattr(qtype, "fit_all_diag"):
+        if isinstance(grid, dict) and grid.get("_diag_fitted"):
+            pass  # Already swept once under `d_eff` in `freeze()`.
+        elif hasattr(qtype, "fit_all_diag"):
             qtype.fit_all_diag(W, grid, d_eff)
         elif W.shape[1] % otfg == 0:
             n_groups = W.shape[1] // otfg
@@ -536,6 +538,173 @@ def run_diag_factor(
                 s0 = g * otfg
                 qtype.fit_group(W[:, s0 : s0 + otfg], grid, g, col_weight=d_eff[s0 : s0 + otfg])
     return qtype.quantize_all(W, grid)
+
+
+def factor_block_slices(
+    factor: torch.Tensor | BlockDiagFactor, k: int
+) -> list[tuple[int, int, torch.Tensor]]:
+    """Uniform `(start, end, factor_block)` slices for both dense `[K, K]` and `BlockDiagFactor`."""
+    if isinstance(factor, BlockDiagFactor):
+        B = factor.block_size
+        slices: list[tuple[int, int, torch.Tensor]] = [
+            (bi * B, (bi + 1) * B, factor.blocks[bi]) for bi in range(factor.n_full)
+        ]
+        if factor.tail is not None:
+            slices.append((factor.n_full * B, k, factor.tail))
+        return slices
+    return [(0, k, factor)]
+
+
+def resolve_otfg(
+    qtype,
+    grid: Any,
+    k: int,
+    index: torch.Tensor | list[int] | None,
+    group_order: list[int] | None,
+    factor: torch.Tensor | BlockDiagFactor,
+    *,
+    layer: str = "",
+) -> int | None:
+    """Validate on-the-fly `fit_group` width across dense and block-diagonal factors."""
+    otfg = (
+        qtype.on_the_fly_group_size(grid)
+        if ((index is None or group_order is not None) and hasattr(qtype, "on_the_fly_group_size"))
+        else None
+    )
+    if otfg is None:
+        return None
+    if isinstance(factor, BlockDiagFactor):
+        B = factor.block_size
+        bad = (
+            otfg <= 0
+            or k % otfg != 0
+            or B % otfg != 0
+            or (factor.tail is not None and factor.tail.shape[0] % otfg != 0)
+        )
+        if bad:
+            report_runtime_fallback(
+                "fit_group_shape",
+                f"in_features={k} / hessian_block={B} not divisible by fit_group={otfg} -> fallback: on-the-fly fit_group off",
+                layer=layer,
+            )
+            return None
+    elif otfg <= 0 or k % otfg != 0:
+        report_runtime_fallback(
+            "fit_group_shape",
+            f"in_features={k} not divisible by fit_group={otfg} -> fallback: on-the-fly fit_group off",
+            layer=layer,
+        )
+        return None
+    if group_order is not None and len(group_order) * otfg != k:
+        report_runtime_fallback(
+            "fit_group_shape",
+            f"group_order size {len(group_order)}*{otfg} != {k} -> fallback: on-the-fly fit_group off",
+            layer=layer,
+        )
+        return None
+    return otfg
+
+
+def prepare_triton_desc(
+    qtype,
+    grid: Any,
+    n_rows: int,
+    device: torch.device,
+    width: int,
+    *,
+    is_otfg: bool = False,
+    layer: str = "",
+) -> dict | None:
+    """Prepare mutable `grid` tensors (when `is_otfg`) and fused Triton PTQ descriptor."""
+    from ..kernels.ptq_block import prepare_triton_format
+
+    if is_otfg and isinstance(grid, dict):
+        for key in ("s_rel", "_total", "_inv"):
+            if key in grid and torch.is_tensor(grid[key]):
+                grid[key] = grid[key].to(device=device, dtype=torch.float32).contiguous()
+    desc = prepare_triton_format(qtype, grid, n_rows, device) if width <= 128 else None
+    if desc is None and device.type == "cuda":
+        kind = "group_size" if is_otfg else "block"
+        reason = f"{kind}={width} > 128" if width > 128 else "Triton unavailable/unsupported"
+        report_runtime_fallback(
+            "triton_ptq",
+            f"Triton PTQ kernel skipped ({reason}) -> fallback: PyTorch column loop",
+            layer=layer,
+            max_immediate=1,
+        )
+    return desc
+
+
+def sync_triton_grid(desc: dict, grid: Any) -> None:
+    """Refresh mutable Triton descriptor pointers after `qtype.fit_group` updates `grid`."""
+    if not isinstance(grid, dict):
+        return
+    if desc.get("kind") == "w4a8" and "s_rel" in grid:
+        desc["s_rel"] = grid["s_rel"]
+    elif desc.get("qtype") == 1 and "_total" in grid and "_inv" in grid:
+        desc["s1"] = grid["_total"]
+        desc["s2"] = grid["_inv"]
+
+
+def index_list(index: torch.Tensor | list[int] | None, k: int) -> list[int]:
+    """Host `list[int]` column map (avoids per-column GPU->CPU syncs in PyTorch fallbacks)."""
+    if index is None:
+        return list(range(k))
+    return index.tolist() if torch.is_tensor(index) else list(index)
+
+
+def prepare_actorder(
+    H,
+    actorder: bool | str,
+    actorder_group: int | None,
+    *,
+    descending: bool,
+    layer: str = "",
+):
+    """Apply `actorder` uniformly to `BlockDiagHessian` or dense `[K, K]` `H`. Returns `(H_perm, perm)`."""
+    from ..block_diag import BlockDiagHessian
+
+    k = H.shape[0]
+    if isinstance(H, BlockDiagHessian):
+        if (
+            actorder == "group"
+            and actorder_group is not None
+            and actorder_group > 1
+            and (H.block_size % actorder_group != 0 or H.rem % actorder_group != 0)
+        ):
+            report_runtime_fallback(
+                "actorder_group_shape",
+                f"in_features={k} / hessian_block={H.block_size} not divisible by group={actorder_group} -> fallback: within-block actorder (fit_group off)",
+                layer=layer,
+            )
+        return actorder_perm_block_diag(H, actorder, actorder_group, descending=descending)
+    perm = actorder_perm(H, actorder, actorder_group, descending=descending)
+    if (
+        actorder == "group"
+        and actorder_group is not None
+        and actorder_group > 1
+        and k % actorder_group != 0
+    ):
+        report_runtime_fallback(
+            "actorder_group_shape",
+            f"in_features={k} not divisible by group={actorder_group} -> fallback: global actorder (fit_group off)",
+            layer=layer,
+        )
+    if perm is not None:
+        H = H[perm][:, perm]
+    return H, perm
+
+
+def run_with_perm(W: torch.Tensor, perm: torch.Tensor | None, loop_fn) -> torch.Tensor:
+    """Permute columns of `W` by `perm`, invoke `loop_fn(W_in, idx, group_order)`, and unpermute."""
+    if perm is None:
+        return loop_fn(W, None, None)
+    g_order = getattr(perm, "_group_order", None)
+    idx = perm.to(W.device)
+    permuted = loop_fn(W[:, idx].clone(), idx, g_order)
+    out = torch.empty_like(permuted)
+    out[:, idx] = permuted
+    return out
 
 
 @dataclass
