@@ -193,14 +193,14 @@ def _tensor_fingerprint(x: torch.Tensor) -> tuple:
     n = flat.numel()
     if n == 0:
         return (id(x), x.data_ptr(), tuple(x.shape), tuple(x.stride()), 0.0, 0.0, 0.0)
-    s1 = float(flat.sum(dtype=torch.float32).item())
     # Strided sample (<= 4096 elements) catches mean-preserving in-place mutations
     # (e.g. zero-mean residual add or channel scale) with < 16 KiB temporary memory.
     step = max(1, n // 4096)
     sub = flat[::step].to(torch.float32)
-    s2 = float((sub * sub).sum().item())
-    first = float(sub[0].item())
-    return (id(x), x.data_ptr(), tuple(x.shape), tuple(x.stride()), s1, s2, first)
+    s1, s2, first = torch.stack(
+        (flat.sum(dtype=torch.float32), (sub * sub).sum(), sub[0])
+    ).tolist()
+    return (id(x), x.data_ptr(), tuple(x.shape), tuple(x.stride()), float(s1), float(s2), float(first))
 
 
 class StageProbe:

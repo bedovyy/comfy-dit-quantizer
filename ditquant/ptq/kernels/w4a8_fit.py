@@ -101,7 +101,7 @@ if HAS_TRITON:
             for _ in tl.static_range(2):
                 num = tl.zeros([BLOCK_N], dtype=tl.float32)
                 den = tl.zeros([BLOCK_N], dtype=tl.float32)
-                for j in tl.static_range(G_SIZE):
+                for j in tl.range(G_SIZE):
                     wj = tl.sum(tl.where(rg[None, :] == j, w_tile, 0.0), axis=1)
                     dj = tl.sum(tl.where(rg == j, d_vec, 0.0), axis=0)
                     nj = tl.div_rn(wj, g_scale)
@@ -146,7 +146,7 @@ if HAS_TRITON:
                 127.0,
             )
             err = tl.zeros([BLOCK_N], dtype=tl.float32)
-            for j in tl.static_range(G_SIZE):
+            for j in tl.range(G_SIZE):
                 tj = tl.sum(tl.where(rg[None, :] == j, target, 0.0), axis=1)
                 dj = tl.sum(tl.where(rg == j, d_vec, 0.0), axis=0)
                 dists = tl.where(mask_l[None, :], tl.abs(tj[:, None] - lv), 1e30)

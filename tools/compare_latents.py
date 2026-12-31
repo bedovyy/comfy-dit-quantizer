@@ -408,14 +408,18 @@ def pixel_metrics(a: torch.Tensor, b: torch.Tensor, fns, ref_feats=None) -> dict
 
 
 def _quantile(values: list[float], q: float) -> float:
-    s = sorted(values)
-    if not s:
+    if not values:
         return 0.0
+    if any(math.isnan(v) for v in values):
+        return float("nan")
+    s = sorted(values)
     if len(s) == 1:
         return s[0]
     pos = max(0.0, min(1.0, q)) * (len(s) - 1)
     lo = int(math.floor(pos))
     hi = min(len(s) - 1, lo + 1)
+    if s[lo] == s[hi]:
+        return s[lo]
     return s[lo] + (pos - lo) * (s[hi] - s[lo])
 
 
@@ -425,16 +429,23 @@ def aggregate_latents(rows: list[dict], names: list[str]) -> list[dict]:
         mine = [r for r in rows if r["model"] == name]
         if not mine:
             continue
-        row: dict[str, float | str] = {"model": name}
+        row: dict[str, float | int | str] = {"model": name}
         for m in METRICS:
             values = [float(r[m]) for r in mine]
             fin = [v for v in values if math.isfinite(v)]
             row[m] = (sum(fin) / len(fin)) if fin else values[0]
         snrs = [float(r["snr_db"]) for r in mine]
-        fin_snrs = [v for v in snrs if math.isfinite(v)]
-        snr_pool = fin_snrs if fin_snrs else snrs
+        # Exclude only exact-match +inf from tail SNR; keep -inf and NaN so collapsed
+        # samples surface in snr_min/snr_p10 instead of being silently hidden.
+        nonfinite_bad = sum(
+            1 for v in snrs if math.isnan(v) or (math.isinf(v) and v < 0.0)
+        )
+        non_pos_inf = [v for v in snrs if not (math.isinf(v) and v > 0.0)]
+        snr_pool = non_pos_inf if non_pos_inf else snrs
         row["snr_p10"] = _quantile(snr_pool, 0.10)
-        row["snr_min"] = min(snr_pool)
+        row["snr_min"] = float("nan") if any(math.isnan(v) for v in snr_pool) else min(snr_pool)
+        if nonfinite_bad:
+            row["nonfinite_samples"] = nonfinite_bad
         out.append(row)
     return out
 

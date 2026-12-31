@@ -758,15 +758,14 @@ def project_dense_to_block_diag(H: torch.Tensor, block_size: int) -> BlockDiagHe
     k = int(H.shape[0])
     bs = int(block_size)
     n_full, rem = divmod(k, bs)
-    hf = H.float()
     if n_full > 0:
         blocks = torch.stack(
-            [hf[i * bs : (i + 1) * bs, i * bs : (i + 1) * bs] for i in range(n_full)],
+            [H[i * bs : (i + 1) * bs, i * bs : (i + 1) * bs].float() for i in range(n_full)],
             dim=0,
         ).contiguous()
     else:
-        blocks = torch.empty((0, bs, bs), dtype=torch.float32, device=hf.device)
-    tail = hf[n_full * bs :, n_full * bs :].contiguous() if rem > 0 else None
+        blocks = torch.empty((0, bs, bs), dtype=torch.float32, device=H.device)
+    tail = H[n_full * bs :, n_full * bs :].float().contiguous() if rem > 0 else None
     return BlockDiagHessian(blocks, tail, bs, k)
 
 

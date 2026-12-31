@@ -342,13 +342,34 @@ def _try_upper_factor(
         return U
 
 
+def _check_diag_base(base: float, *, layer: str = "") -> bool:
+    """Validate `base = mean(diag(H))`; return True iff `base == 0.0` (dead layer).
+
+    A true Gram matrix `H = X^T X` is PSD, so `mean(diag(H))` can never be
+    negative or non-finite unless the Hessian is corrupted or overflowed.
+    Silently treating `base < 0` as a dead layer would mask corrupt bundles.
+    """
+    prefix = f"{layer}: " if layer else ""
+    if not math.isfinite(base):
+        raise RuntimeError(
+            f"{prefix}Hessian diagonal is non-finite (mean_diag={base}); "
+            "recalibrate (try hessian_dtype: fp32)"
+        )
+    if base < 0.0:
+        raise RuntimeError(
+            f"{prefix}Hessian diagonal mean is negative (mean_diag={base:.3e}); "
+            "Hessian appears corrupted — recalibrate"
+        )
+    return base == 0.0
+
+
 def _upper_inverse_factor(
     H: torch.Tensor, damp: float, tries: int = 5, *, force_fp64: bool = False, layer: str = ""
 ) -> torch.Tensor:
     """Upper-triangular `U` with `UᵀU = H⁻¹` in working precision (fp32 or fp64)."""
     k = H.shape[0]
     base = _diag_base(H)
-    if base <= 0.0:
+    if _check_diag_base(base, layer=layer):
         report_runtime_fallback(
             "zero_hessian",
             "zero Hessian diagonal -> fallback: identity factor (RTN equivalent)",
@@ -432,7 +453,7 @@ def _damped_cholesky(
     # indexes the dense inverse, where a zero row still couples.
     k = H.shape[0]
     base = _diag_base(H)
-    if base <= 0.0:
+    if _check_diag_base(base, layer=layer):
         # An all-zero Hessian means the layer never saw a nonzero activation:
         # the objective is flat, any quantization is optimal. The identity
         # factor makes every loop reduce to plain rounding (RTN) instead of a
@@ -868,7 +889,7 @@ def _damped_cholesky_block_diag(
     dev = H_bd.device
     base = _diag_base(H_bd)
     out_dt = torch.float64 if force_fp64 else H_bd.dtype
-    if base <= 0.0:
+    if _check_diag_base(base, layer=layer):
         report_runtime_fallback(
             "zero_hessian",
             "zero Hessian diagonal -> fallback: identity factor (RTN equivalent)",
@@ -976,7 +997,7 @@ def hessian_factor_block_diag(
     n_full = H_bd.n_full
     dev = H_bd.device
     base = _diag_base(H_bd)
-    if base <= 0.0:
+    if _check_diag_base(base, layer=layer):
         report_runtime_fallback(
             "zero_hessian",
             "zero Hessian diagonal -> fallback: identity factor (RTN equivalent)",
@@ -1012,8 +1033,9 @@ def hessian_factor_block_diag(
                 del A32
                 if bool(ok.any()):
                     # Replace non-SPD L slices with identity so batched solve_triangular doesn't NaN out good slices.
-                    L_safe = L32.clone()
-                    if not bool(ok.all()):
+                    all_ok = bool(ok.all())
+                    L_safe = L32 if all_ok else L32.clone()
+                    if not all_ok:
                         L_safe[~ok] = torch.eye(B, dtype=torch.float32, device=dev)
                     B_eye = torch.eye(B, dtype=torch.float32, device=dev).unsqueeze(0).expand(n_full, B, B).clone()
                     torch.linalg.solve_triangular(L_safe, B_eye, upper=False, out=B_eye)

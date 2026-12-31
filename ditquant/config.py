@@ -648,17 +648,18 @@ def load(path: str | Path) -> Config:
             raise ConfigError(f"{path}: {exc}") from None
     else:
         raise ConfigError(f"{path}: expected .yaml/.yml/.json")
-    raw = raw or {}
+    raw = {} if raw is None else raw
     # Resolve relative calibration.prompts next to the config first, then
     # `user/prompts/` (or `$DITQUANT_USER_DIR/prompts/`), then repo `prompts/`.
-    cal = raw.get("calibration") or {}
-    if isinstance(cal, dict):
-        prompts = cal.get("prompts")
-        if isinstance(prompts, str) and prompts.strip() and not Path(prompts).expanduser().is_absolute():
-            resolved = resolve_prompts_path(prompts, config_path=path)
-            if resolved.is_file():
-                cal["prompts"] = str(resolved)
-                raw["calibration"] = cal
+    if isinstance(raw, dict):
+        cal = raw.get("calibration") or {}
+        if isinstance(cal, dict):
+            prompts = cal.get("prompts")
+            if isinstance(prompts, str) and prompts.strip() and not Path(prompts).expanduser().is_absolute():
+                resolved = resolve_prompts_path(prompts, config_path=path)
+                if resolved.is_file():
+                    cal["prompts"] = str(resolved)
+                    raw["calibration"] = cal
     return parse(raw, source=str(path))
 
 

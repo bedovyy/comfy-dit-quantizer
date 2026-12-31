@@ -211,6 +211,12 @@ class GPTAQ(Algorithm):
         self.weight_dtype = weight_dtype
 
     def prepare(self, w, H, extra=None):
+        from ..block_diag import BlockDiagHessian, DiagHessian
+
+        if isinstance(H, (BlockDiagHessian, DiagHessian)):
+            raise ValueError(
+                "gptaq requires a full dense Hessian; block-diagonal/diag Hessians are not supported"
+            )
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
@@ -249,7 +255,12 @@ class GPTAQ(Algorithm):
         if perm is not None:
             idx = perm.to(base.device)
             base_work = base[:, idx].clone()
-            dXXT_work = dXXT.to(base.device)[idx][:, idx]
+            dXXT_dev = dXXT if dXXT.device == base.device else dXXT.to(base.device)
+            tmp = dXXT_dev.index_select(0, idx)
+            if dXXT_dev is not dXXT:
+                del dXXT_dev
+            dXXT_work = tmp.index_select(1, idx)
+            del tmp
         else:
             base_work = base.clone()
             dXXT_work = dXXT
@@ -268,6 +279,8 @@ class GPTAQ(Algorithm):
             double=use_double,
             layer=self.layer,
         )
+        if dXXT_work is not dXXT:
+            del dXXT_work
         if capped:
             STATS["capped"] += 1
 
@@ -280,10 +293,11 @@ class GPTAQ(Algorithm):
         grid_fixed = _clone_grid(grid) if on_the_fly else grid
 
         plain = self._run_branch(base_work, U, perm, qtype, grid_plain, group_order=g_order)
+        del base_work
         fixed = self._run_branch(shifted, U, perm, qtype, grid_fixed, group_order=g_order)
+        del shifted
 
-        plain_obj = objective(w, plain, H, dXXT)
-        fixed_obj = objective(w, fixed, H, dXXT)
+        plain_obj, fixed_obj = _objectives_pair(base, plain, fixed, H, dXXT)
         accept = fixed_obj < plain_obj
         trace = os.environ.get("DITQUANT_TRACE", "")
         if trace and trace in self.layer:
@@ -301,6 +315,20 @@ class GPTAQ(Algorithm):
         if on_the_fly:
             _copy_grid_back(grid, grid_plain)
         return plain.to(w.dtype)
+
+
+def _objectives_pair(wf: torch.Tensor, plain: torch.Tensor, fixed: torch.Tensor, H, dXXT) -> tuple[float, float]:
+    """Evaluate `objective()` for two candidates while computing `Hf` and `wf @ dXXT` once."""
+    Hf = H.to(device=wf.device, dtype=torch.float32)
+    wd = wf @ dXXT.to(device=wf.device, dtype=torch.float32)
+
+    def _eval(wq: torch.Tensor) -> float:
+        d = wq.to(device=wf.device, dtype=torch.float32) - wf
+        quad = float((d * (d @ Hf)).sum())
+        cross = float((d * wd).sum())
+        return quad - 2.0 * cross
+
+    return _eval(plain), _eval(fixed)
 
 
 def objective(w, wq, H, dXXT) -> float:

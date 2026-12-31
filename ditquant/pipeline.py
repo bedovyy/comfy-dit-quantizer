@@ -417,6 +417,7 @@ def _prepare_global_calibration(
 
     try:
         base = None
+        overlay = None
         proj_note = ""
         if base_path is not None and identity is not None:
             proj_hit = (
@@ -484,6 +485,10 @@ def _prepare_global_calibration(
                 overlay = load_bundle(extra_path)
                 verify_bundle(overlay.meta, extra, quiet=quiet)
         if calibrate_only:
+            if base is not None:
+                base.close()
+            if overlay is not None:
+                overlay.close()
             return None, nonlinear, unseen, True
         if base is not None:
             hess: Any = Overlay(base, overlay)
@@ -507,6 +512,12 @@ def _prepare_global_calibration(
         ]
         log(f"hessians: {len(hess)} layers from {' + '.join(loaded)}{proj_note}", quiet)
         return hess, nonlinear, unseen, False
+    except BaseException:
+        if base is not None:
+            base.close()
+        if overlay is not None:
+            overlay.close()
+        raise
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -741,6 +752,10 @@ def run(
                 f"calibration.mode=sequential takes one SRC checkpoint, got {len(srcs)}: "
                 "merging multiple sources is only supported in mode: global"
             )
+        if not requantize:
+            with Source(srcs[0]) as _s:
+                if _s.conf:
+                    raise ConfigError(f"{srcs[0]}: already quantized; pass --requantize")
         return _run_sequential(
             cfg,
             srcs[0],

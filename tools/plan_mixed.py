@@ -1021,31 +1021,79 @@ def allocate_profile(
         avail_quant_bytes = max(0.0, float(max_vram_gb) * (1024 ** 3) - float(non_quant_bytes))
         budget_bits = min(budget_bits, avail_quant_bytes * 8.0)
 
+    # Feasibility pass: if Step 1's free-speed promotions already exceed an
+    # explicit `--target-bpw` / `--max-vram-gb` cap, demote layers with the
+    # smallest Fisher loss increase per bit saved until the bit budget holds.
+    if used_bits > budget_bits + 1e-6:
+        dem_heap: list[tuple[float, str, int]] = []
+
+        def _push_demote(name: str, cur_i: int) -> None:
+            r = by_name[name]
+            cur_f = ladder[cur_i]
+            cur_bits = float(r["bits"][cur_f])
+            cur_score = float(r["score"][cur_f])
+            best_cand: tuple[float, int] | None = None
+            for prev_i in range(cur_i - 1, -1, -1):
+                if not _supported(r, ladder[prev_i]):
+                    continue
+                pf = ladder[prev_i]
+                saved_bits = int(r["numel"]) * (cur_bits - float(r["bits"][pf]))
+                if saved_bits <= 0.0:
+                    continue
+                dloss = max(0.0, float(r["score"][pf]) - cur_score)
+                cost = dloss / saved_bits
+                if best_cand is None or cost < best_cand[0]:
+                    best_cand = (cost, prev_i)
+            if best_cand is not None:
+                heapq.heappush(dem_heap, (best_cand[0], name, best_cand[1]))
+
+        for r in rows:
+            _push_demote(r["layer"], idx_map[r["layer"]])
+
+        while used_bits > budget_bits + 1e-6 and dem_heap:
+            _, name, prev_i = heapq.heappop(dem_heap)
+            cur_i = idx_map[name]
+            if prev_i >= cur_i:
+                continue
+            r = by_name[name]
+            f0, f1 = ladder[cur_i], ladder[prev_i]
+            used_ms += float(r["ms"][f1]) - float(r["ms"][f0])
+            used_bits += int(r["numel"]) * (float(r["bits"][f1]) - float(r["bits"][f0]))
+            idx_map[name] = prev_i
+            _push_demote(name, prev_i)
+
+        # Recompute free_promoted counts against the feasible baseline and ensure
+        # Step 2's latency budget reflects any slowdown incurred by demoting
+        # non-monotonic layers (e.g., bf16 faster than 4-bit).
+        free_promoted = defaultdict(int)
+        for r in rows:
+            avail = [i for i, f in enumerate(ladder) if _supported(r, f)]
+            if avail and idx_map[r["layer"]] > avail[0]:
+                free_promoted[f"{ladder[avail[0]]}->{ladder[idx_map[r['layer']]]}"] += 1
+        budget_ms = max(budget_ms, used_ms * (1.0 + float(max_slowdown)))
+
     # Step 2: Sensitivity-guided promotion within latency (+ optional bit/VRAM) budget.
     # Prioritized by marginal Fisher-error reduction per added millisecond (ΔS / Δms).
     heap: list[tuple[float, str, int]] = []
 
-    def _next_supported(r: dict[str, Any], cur_i: int) -> int | None:
-        for j in range(cur_i + 1, len(ladder)):
-            if _supported(r, ladder[j]):
-                return j
-        return None
-
     def _push_next(name: str, cur_i: int) -> None:
         r = by_name[name]
-        nxt_i = _next_supported(r, cur_i)
-        if nxt_i is None:
+        f0 = ladder[cur_i]
+        s0 = float(r["score"][f0])
+        m0 = float(r["ms"][f0])
+        for nxt_i in range(cur_i + 1, len(ladder)):
+            f1 = ladder[nxt_i]
+            if not _supported(r, f1):
+                continue
+            dgain = s0 - float(r["score"][f1])
+            if dgain <= 0.0:
+                continue
+            dms = max(float(r["ms"][f1]) - m0, 1e-4)
+            heapq.heappush(heap, (-(dgain / dms), name, nxt_i))
             return
-        f0, f1 = ladder[cur_i], ladder[nxt_i]
-        dgain = max(0.0, float(r["score"][f0]) - float(r["score"][f1]))
-        if dgain <= 0.0:
-            return
-        dms = max(float(r["ms"][f1]) - float(r["ms"][f0]), 1e-4)
-        heapq.heappush(heap, (-(dgain / dms), name, nxt_i))
 
-    if max_slowdown > 0.0:
-        for r in rows:
-            _push_next(r["layer"], idx_map[r["layer"]])
+    for r in rows:
+        _push_next(r["layer"], idx_map[r["layer"]])
 
     sens_promoted: dict[str, int] = defaultdict(int)
     while heap:
@@ -2029,6 +2077,8 @@ def _run_plan(args: argparse.Namespace) -> int:
                 om_acc: dict[str, torch.Tensor] = {}
                 ia_acc: dict[str, torch.Tensor] = {}
                 ae_acc: dict[str, torch.Tensor] = {}
+                fwd_calls: dict[str, int] = defaultdict(int)
+                ae_calls: dict[str, int] = defaultdict(int)
                 handles = []
                 state = {"in_backward": False}
 
@@ -2049,10 +2099,12 @@ def _run_plan(args: argparse.Namespace) -> int:
                             / max(1, x2.shape[0])
                         )
                         ia_acc[name] = ia_acc[name].add_(e) if name in ia_acc else e
+                        fwd_calls[name] += 1
                         if convrot_w4a4_int4_act:
                             ae = _convrot_w4_act_err(x2, 256)
                             if ae is not None:
                                 ae_acc[name] = ae_acc[name].add_(ae) if name in ae_acc else ae
+                                ae_calls[name] += 1
 
                     return _fn
 
@@ -2134,8 +2186,8 @@ def _run_plan(args: argparse.Namespace) -> int:
                     for h in handles:
                         h.remove()
                 om_norm = {k: (val / max(1, n_done)).float() for k, val in om_acc.items()}
-                ia_norm = {k: (val / max(1, n_done)).float() for k, val in ia_acc.items()}
-                ae_norm = {k: (val / max(1, n_done)).float() for k, val in ae_acc.items()}
+                ia_norm = {k: (val / max(1, fwd_calls[k])).float() for k, val in ia_acc.items()}
+                ae_norm = {k: (val / max(1, ae_calls[k])).float() for k, val in ae_acc.items()}
                 return om_norm, ia_norm, ae_norm, elapsed, peak
 
             oom = False

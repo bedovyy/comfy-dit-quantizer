@@ -138,8 +138,8 @@ def merge(base: dict, new: dict) -> dict:
             if psig in merged_pairs:
                 base[layer] = merged_pairs[psig]
                 continue
-            dst = cur if can_inplace else cur.clone()
-            dst.add_(h.to(dst.dtype))
+            dst = cur if (can_inplace and cur.dtype == torch.float32) else cur.float()
+            dst.add_(h.float())
             base[layer] = dst
             merged_pairs[psig] = dst
     return base

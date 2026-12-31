@@ -260,7 +260,8 @@ class ColdSafetensorsReader:
                     )
                 return dst
             except (AttributeError, TypeError, RuntimeError):
-                _AIMDO_READER_DISABLED = True
+                with self._lock:
+                    _AIMDO_READER_DISABLED = True
 
         # Fast path 2: reusable pinned staging buffer -> async H2D DMA + page eviction.
         if nbytes <= _MAX_PINNED_STAGE:
@@ -399,6 +400,8 @@ class StreamingSafetensorsWriter:
         self._check_error()
         if self._closed:
             raise RuntimeError("StreamingSafetensorsWriter is already closed")
+        if key in self._entries:
+            raise ValueError(f"duplicate tensor key {key!r}")
         cpu_t = tensor.detach().to("cpu").contiguous()
         dt = cpu_t.dtype
         if dt not in DTYPE_TO_TAG:

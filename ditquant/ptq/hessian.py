@@ -267,7 +267,12 @@ def write_tril_fp32(
         elif dtype == "fp16":
             vf = v.cpu() if v.is_cuda else v
             scale = vf.abs().max()
-            if float(scale) > 0:
+            s_val = float(scale)
+            if not math.isfinite(s_val):
+                raise ValueError(
+                    f"{layer_name}: non-finite Hessian value (max_abs={s_val}) cannot be stored as fp16"
+                )
+            if s_val > 0:
                 vf = vf / scale
             writer.write_tensor(f"{layer_name}.H_scale", scale.float().reshape(1))
             writer.write_tensor(f"{layer_name}.H", vf.to(torch.float16))
@@ -292,7 +297,12 @@ def write_tril_fp32(
     elif dtype == "fp16":
         vf = v.cpu() if v.is_cuda else v
         scale = vf.abs().max()
-        if float(scale) > 0:
+        s_val = float(scale)
+        if not math.isfinite(s_val):
+            raise ValueError(
+                f"{layer_name}: non-finite Hessian value (max_abs={s_val}) cannot be stored as fp16"
+            )
+        if s_val > 0:
             vf = vf / scale
         writer.write_tensor(f"{layer_name}.H_scale", scale.float().reshape(1))
         writer.write_tensor(f"{layer_name}.H", vf.to(torch.float16))

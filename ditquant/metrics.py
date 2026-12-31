@@ -103,9 +103,14 @@ def measure_async(
     max_abs_t: torch.Tensor | None = None
     dot_t: torch.Tensor | None = None
     norm_b_t: torch.Tensor | None = None
-    single_chunk = nrows <= CHUNK
-    a_single: torch.Tensor | None = None
-    d_single: torch.Tensor | None = None
+    w_num_t: torch.Tensor | None = None
+    w_den_t: torch.Tensor | None = None
+    hf = (
+        None
+        if H is None
+        else (H if (H.device == dev and H.dtype == torch.float32) else H.to(dev, torch.float32))
+    )
+    use_matmul_right = hf is not None and hasattr(hf, "matmul_right")
 
     for i in range(0, nrows, CHUNK):
         a = orig[i : i + CHUNK].float()
@@ -128,30 +133,26 @@ def measure_async(
             max_abs_t = torch.maximum(max_abs_t, c_max_abs)
             dot_t = dot_t + c_dot
             norm_b_t = norm_b_t + c_norm_b
-        if single_chunk and H is not None:
-            a_single = a
-            d_single = d
+        if hf is not None:
+            with _tf32(dev):
+                if use_matmul_right:
+                    c_wnum = torch.sum(hf.matmul_right(d) * d)
+                    c_wden = torch.sum(hf.matmul_right(a) * a)
+                else:
+                    c_wnum = torch.sum((d @ hf) * d)
+                    c_wden = torch.sum((a @ hf) * a)
+            w_num_t = c_wnum if w_num_t is None else (w_num_t + c_wnum)
+            w_den_t = c_wden if w_den_t is None else (w_den_t + c_wden)
 
     assert err_t is not None and sig_t is not None and max_err_t is not None
     assert max_abs_t is not None and dot_t is not None and norm_b_t is not None
 
-    if H is not None:
-        w = a_single if a_single is not None else orig.float()
-        d = d_single if d_single is not None else (w - deq.float())
-        hf = H if (H.device == w.device and H.dtype == torch.float32) else H.to(w.device, torch.float32)
-        with _tf32(w.device):
-            if hasattr(hf, "matmul_right"):
-                w_num = torch.sum(hf.matmul_right(d) * d)
-                w_den = torch.sum(hf.matmul_right(w) * w)
-            else:
-                w_num = torch.sum((d @ hf) * d)
-                w_den = torch.sum((w @ hf) * w)
-        has_h = True
+    if hf is not None:
+        assert w_num_t is not None and w_den_t is not None
+        w_num, w_den, has_h = w_num_t, w_den_t, True
     else:
         zero = torch.zeros((), device=dev, dtype=torch.float32)
-        w_num = zero
-        w_den = zero
-        has_h = False
+        w_num, w_den, has_h = zero, zero, False
 
     stats = torch.stack((err_t, sig_t, max_err_t, max_abs_t, dot_t, norm_b_t, w_num, w_den))
     return PendingMetrics(stats=stats, numel=numel, bits=bits, has_h=has_h)
@@ -190,20 +191,28 @@ def weighted(orig: torch.Tensor, deq: torch.Tensor, H: torch.Tensor) -> float:
     One (out x in) @ (in x in) matmul per layer, a few milliseconds at these
     shapes, so it rides along with the build instead of needing its own pass.
     """
-    w = orig.float()
-    d = w - deq.float()
-    hf = H if (H.device == w.device and H.dtype == torch.float32) else H.to(w.device, torch.float32)
-    with _tf32(w.device):
-        if hasattr(hf, "matmul_right"):
-            num, den = torch.stack((
-                torch.sum(hf.matmul_right(d) * d),
-                torch.sum(hf.matmul_right(w) * w),
-            )).tolist()
-        else:
-            num, den = torch.stack((
-                torch.sum((d @ hf) * d),
-                torch.sum((w @ hf) * w),
-            )).tolist()
+    dev = orig.device
+    nrows = orig.shape[0]
+    if nrows == 0:
+        return 0.0
+    hf = H if (H.device == dev and H.dtype == torch.float32) else H.to(dev, torch.float32)
+    use_matmul_right = hasattr(hf, "matmul_right")
+    num_t: torch.Tensor | None = None
+    den_t: torch.Tensor | None = None
+    with _tf32(dev):
+        for i in range(0, nrows, CHUNK):
+            w_c = orig[i : i + CHUNK].float()
+            d_c = w_c - deq[i : i + CHUNK].float()
+            if use_matmul_right:
+                c_num = torch.sum(hf.matmul_right(d_c) * d_c)
+                c_den = torch.sum(hf.matmul_right(w_c) * w_c)
+            else:
+                c_num = torch.sum((d_c @ hf) * d_c)
+                c_den = torch.sum((w_c @ hf) * w_c)
+            num_t = c_num if num_t is None else (num_t + c_num)
+            den_t = c_den if den_t is None else (den_t + c_den)
+    assert num_t is not None and den_t is not None
+    num, den = torch.stack((num_t, den_t)).tolist()
     return math.sqrt(max(0.0, num) / den) if den > 0 else 0.0
 
 

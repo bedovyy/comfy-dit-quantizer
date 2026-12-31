@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 # Pre-Turing / Maxwell / Pascal GPUs where cudaMallocAsync is unsupported or
@@ -354,8 +355,8 @@ def spawn_worker_popen_kwargs(cwd: str | os.PathLike[str], env: dict[str, str]) 
     return kw
 
 
-def terminate_workers(procs: list[subprocess.Popen[Any]]) -> None:
-    """Terminate any still-running worker processes cleanly (process group on POSIX)."""
+def terminate_workers(procs: list[subprocess.Popen[Any]], *, grace_sec: float = 1.5) -> None:
+    """Terminate any still-running worker processes cleanly within a shared deadline."""
     alive = [p for p in procs if p is not None and p.poll() is None]
     if not alive:
         return
@@ -367,39 +368,58 @@ def terminate_workers(procs: list[subprocess.Popen[Any]]) -> None:
                 p.terminate()
         except OSError:
             pass
+    deadline = time.monotonic() + max(0.0, float(grace_sec))
+    still_alive: list[subprocess.Popen[Any]] = []
     for p in alive:
+        rem = max(0.0, deadline - time.monotonic())
         try:
-            p.wait(timeout=3.0)
+            p.wait(timeout=rem)
         except subprocess.TimeoutExpired:
-            try:
-                if os.name == "posix":
-                    os.killpg(p.pid, signal.SIGKILL)
-                else:
-                    p.kill()
-            except OSError:
-                pass
-            try:
-                p.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                pass
+            still_alive.append(p)
+    for p in still_alive:
+        try:
+            if os.name == "posix":
+                os.killpg(p.pid, signal.SIGKILL)
+            else:
+                p.kill()
+        except OSError:
+            pass
+    reap_deadline = time.monotonic() + 0.5
+    for p in still_alive:
+        rem = max(0.0, reap_deadline - time.monotonic())
+        try:
+            p.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 @contextlib.contextmanager
 def sigterm_as_interrupt():
-    """Raise `SystemExit(143)` on SIGTERM in the main thread so worker cleanup runs on cancel."""
-    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGTERM"):
+    """Raise `SystemExit(143)` on SIGTERM/SIGBREAK in the main thread so worker cleanup runs."""
+    if threading.current_thread() is not threading.main_thread():
         yield
         return
-    prev = signal.getsignal(signal.SIGTERM)
+    sigs = [
+        sig
+        for name in ("SIGTERM", "SIGBREAK")
+        if (sig := getattr(signal, name, None)) is not None
+    ]
+    if not sigs:
+        yield
+        return
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         raise SystemExit(143)
 
-    signal.signal(signal.SIGTERM, _on_sigterm)
+    saved: list[tuple[int, Any]] = []
     try:
+        for sig in sigs:
+            saved.append((sig, signal.getsignal(sig)))
+            signal.signal(sig, _on_sigterm)
         yield
     finally:
-        signal.signal(signal.SIGTERM, prev)
+        for sig, prev in reversed(saved):
+            signal.signal(sig, prev)
 
 
 def partition_contiguous[T](items: list[T], n_parts: int) -> list[list[T]]:

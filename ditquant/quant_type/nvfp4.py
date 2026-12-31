@@ -17,6 +17,8 @@ automatically falls back to standard `448` scaling when `scale_sweep` is off).
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from comfy_kitchen.float_utils import (
@@ -181,6 +183,8 @@ class NVFP4(QuantType):
         H_diag = H if is_1d else None
         H_blocks = extract_diag_blocks(H, BLOCK) if (H is not None and sweep and not is_1d) else None
         s = self.make_scale(w, ctx).float()
+        if not math.isfinite(float(s)):
+            raise ValueError(f"nvfp4: non-finite weight tensor (global scale={float(s)})")
         bs = _block_scales(w, s, scale_sweep=sweep, H_blocks=H_blocks, H_diag=H_diag)
         total = (s * bs[: w.shape[0]].float()).contiguous()
         inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal()).contiguous()

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import queue
 import subprocess
@@ -25,7 +26,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 _WEBUI_DIR = Path(__file__).resolve().parent
 if not __package__:
@@ -210,7 +211,31 @@ class Handler(BaseHTTPRequestHandler):
         return bridge.preview_quantize_argv(_bridge_cfg(), payload)
 
     # ---- GET ---------------------------------------------------------------
+    def _check_host(self) -> tuple[dict, int] | None:
+        """Block DNS rebinding attacks by validating the Host header against bind address."""
+        srv = getattr(self, "server", None)
+        addr = getattr(srv, "server_address", None)
+        bind_host = str(addr[0]).strip().lower() if (isinstance(addr, tuple) and addr) else ""
+        if bind_host in ("", "0.0.0.0", "::", "*"):
+            return None
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if not host_hdr:
+            return {"error": "missing Host header"}, 400
+        try:
+            req_host = (urlsplit(f"//{host_hdr}").hostname or "").strip().lower()
+        except ValueError:
+            return {"error": f"invalid Host header: {host_hdr!r}"}, 400
+        loopbacks = {"127.0.0.1", "localhost", "::1"}
+        allowed = loopbacks if bind_host in loopbacks else (loopbacks | {bind_host})
+        if req_host not in allowed:
+            return {"error": f"untrusted Host header {host_hdr!r}"}, 421
+        return None
+
     def do_GET(self) -> None:
+        host_err = self._check_host()
+        if host_err is not None:
+            self.close_connection = True
+            return self._json(host_err[0], host_err[1])
         url = urlparse(self.path)
         q = parse_qs(url.query)
         b = _bridge_cfg()
@@ -386,6 +411,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self._body_consumed = False
+        host_err = self._check_host()
+        if host_err is not None:
+            self.close_connection = True
+            return self._json(host_err[0], host_err[1])
         origin_err = self._check_post_origin()
         if origin_err is not None:
             self.close_connection = True
@@ -695,6 +724,12 @@ class Handler(BaseHTTPRequestHandler):
             names = [names]
         if not delete_all and (not isinstance(names, list) or not names):
             return self._json({"error": "provide non-empty 'names' list or all=true"}, 400)
+        cur_job = JOBS.current
+        if cur_job is not None and cur_job.status == "running" and cur_job.kind in ("quantize", "plan"):
+            return self._json(
+                {"error": f"cannot delete Hessian bundles while a {cur_job.kind} job is running"},
+                409,
+            )
         res = bridge.delete_hessian_bundles(
             _bridge_cfg(),
             [str(n) for n in (names or [])],
@@ -713,10 +748,29 @@ class Handler(BaseHTTPRequestHandler):
             shas = [shas]
         if not prune_unused and (not isinstance(shas, list) or not shas):
             return self._json({"error": "provide non-empty 'shas' list or prune_unused=true"}, 400)
+        cur_job = JOBS.current
+        if cur_job is not None and cur_job.status == "running" and cur_job.kind == "compare":
+            return self._json(
+                {"error": "cannot delete compare cache while a compare job is running"},
+                409,
+            )
+        min_age_raw = payload.get("min_age_sec")
+        min_age_sec = 0.0
+        if min_age_raw is not None:
+            if isinstance(min_age_raw, bool):
+                return self._json({"error": "min_age_sec must be a non-negative finite number"}, 400)
+            try:
+                val = float(min_age_raw)
+            except (TypeError, ValueError):
+                return self._json({"error": "min_age_sec must be a non-negative finite number"}, 400)
+            if not math.isfinite(val) or val < 0.0:
+                return self._json({"error": "min_age_sec must be a non-negative finite number"}, 400)
+            min_age_sec = val
         res = bridge.delete_compare_cache(
             _bridge_cfg(),
             shas=[str(s) for s in (shas or [])] if shas else None,
             prune_unused=prune_unused,
+            min_age_sec=min_age_sec,
         )
         status = 200 if (res["ok"] or prune_unused or res["deleted_models"]) else 404
         return self._json(res, status)

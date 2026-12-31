@@ -874,14 +874,15 @@ def override_linear_weights(
     ComfyUI's own bypass adapter, avoiding DynamicVRAM `_v_signature` / `_pins`
     invalidation during streaming dual-forward GPTAQ stage replay.
     """
-    saved: list[tuple[object, object, bool]] = []
+    saved: list[tuple[object, object, bool, bool]] = []
     try:
         for name, w_ref in orig_weights.items():
             mod = modules.get(name)
             if mod is None:
                 continue
             forced = enable_force_forward(mod)
-            prev_fwd = mod.forward
+            had_inst_fwd = "forward" in getattr(mod, "__dict__", {})
+            prev_fwd = mod.__dict__.get("forward") if had_inst_fwd else None
 
             def _make_fwd(m, w_src):
                 def _ref_forward(x, *_args, **_kwargs):
@@ -896,11 +897,14 @@ def override_linear_weights(
                 return _ref_forward
 
             mod.forward = _make_fwd(mod, w_ref)
-            saved.append((mod, prev_fwd, forced))
+            saved.append((mod, prev_fwd, had_inst_fwd, forced))
         yield
     finally:
-        for mod, prev_fwd, forced in reversed(saved):
-            mod.forward = prev_fwd
+        for mod, prev_fwd, had_inst_fwd, forced in reversed(saved):
+            if had_inst_fwd:
+                mod.forward = prev_fwd
+            else:
+                getattr(mod, "__dict__", {}).pop("forward", None)
             if forced:
                 disable_force_forward(mod)
 

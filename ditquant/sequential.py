@@ -435,10 +435,27 @@ def _quantize_stage(
                     reordered.append(item)
             ordered_stage = reordered
 
+    free_vram = _free_vram() if (capture_orig_out is not None and device.type == "cuda") else None
+    stage_weight_bytes = 0
+    if free_vram is not None:
+        from .quant_type.base import load_orig_dtype
+
+        for _layer, _key, _qt, _ctx, _shape in ordered_stage:
+            if _layer in s.conf:
+                shp = _shape
+                itemsize = load_orig_dtype(s.conf[_layer]).itemsize
+            else:
+                shp = s.shape(_key)
+                itemsize = s.dtype(_key).itemsize
+            numel = 1
+            for d in shp:
+                numel *= int(d)
+            stage_weight_bytes += numel * itemsize
     keep_orig_on_gpu = (
         capture_orig_out is not None
         and device.type == "cuda"
-        and _free_vram() > (2 << 30)
+        and free_vram is not None
+        and free_vram > (2 << 30) + stage_weight_bytes
     )
     canon_seen: dict = {}
     state_cache: dict = {}

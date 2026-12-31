@@ -246,6 +246,7 @@ def delete_compare_cache(
     *,
     shas: list[str] | None = None,
     prune_unused: bool = False,
+    min_age_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Delete selected models or prune all unreferenced compare cache files."""
     cc = _compare_cache_mod(cfg)
@@ -254,6 +255,7 @@ def delete_compare_cache(
         effective_compare_cache_dir(cfg),
         shas=shas,
         prune_unused=prune_unused,
+        min_age_sec=min_age_sec,
     )
 
 

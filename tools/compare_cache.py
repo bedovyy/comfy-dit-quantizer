@@ -30,11 +30,18 @@ import re
 import shutil
 import statistics
 import struct
+import threading
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows
+    _fcntl = None
 
 from ditquant.safetensors_meta import (
     file_stat_sig as _file_stat_sig,
@@ -48,6 +55,34 @@ from ditquant.safetensors_meta import (
 from ditquant.safetensors_meta import (
     write_sha_index as _write_sha_index,
 )
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+
+
+@contextmanager
+def _advisory_file_lock(lock_path: Path):
+    """Serialize read-modify-write cache mutations across threads and (POSIX) processes."""
+    key = str(lock_path.resolve())
+    with _PATH_LOCKS_GUARD:
+        tlock = _PATH_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _PATH_LOCKS[key] = tlock
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with tlock:
+        if _fcntl is None:
+            yield
+            return
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 _STEP_KEY_RE = re.compile(r"^s(\d+)$")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
@@ -345,27 +380,35 @@ def update_model_meta(
 ) -> dict[str, Any]:
     """Atomically merge and write `<cache_dir>/<model_id>/meta.json`."""
     p = meta_file_path(cache_dir, model_id)
-    meta = read_model_meta(cache_dir, model_id)
-    meta["sha16"] = model_id
-    if name:
-        meta["name"] = str(name)
-    if size_bytes is not None:
-        meta["size_bytes"] = int(size_bytes)
-    if loader:
-        meta["loader"] = str(loader)
-    meta["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    samples = meta.get("samples")
-    if not isinstance(samples, dict):
-        samples = {}
-    if sample_timings:
-        for skey, info in sample_timings.items():
-            if isinstance(info, dict):
-                samples[str(skey)] = dict(info)
-    meta["samples"] = samples
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".meta.json.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    with _advisory_file_lock(p.with_name(".meta.json.lock")):
+        meta = read_model_meta(cache_dir, model_id)
+        meta["sha16"] = model_id
+        if name:
+            meta["name"] = str(name)
+        if size_bytes is not None:
+            meta["size_bytes"] = int(size_bytes)
+        if loader:
+            meta["loader"] = str(loader)
+        meta["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        samples = meta.get("samples")
+        if not isinstance(samples, dict):
+            samples = {}
+        if sample_timings:
+            for skey, info in sample_timings.items():
+                if isinstance(info, dict):
+                    samples[str(skey)] = dict(info)
+        meta["samples"] = samples
+        tmp = p.with_name(f".meta.json.tmp.{os.getpid()}.{threading.get_ident()}")
+        try:
+            tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, p)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return meta
 
 
@@ -494,27 +537,35 @@ def save_cached_latents(
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     last_step = max(steps_dict)
-    tensors: dict[str, Any] = {}
-    if keep_all_steps:
-        for st in sorted(steps_dict):
-            t = steps_dict[st].detach().to("cpu")
-            tensors[f"s{st:03d}"] = t.to(torch.float32).contiguous() if st == last_step else t.to(torch.float16).contiguous()
-    else:
-        # Preserve any previously cached intermediate steps instead of downgrading.
-        if dest.is_file():
-            try:
-                existing = load_file(str(dest), device="cpu")
-                for k, v in existing.items():
-                    m = _STEP_KEY_RE.match(k)
-                    if m and int(m.group(1)) != last_step:
-                        tensors[k] = v.contiguous()
-            except Exception:
-                tensors.clear()
-        tensors[f"s{last_step:03d}"] = steps_dict[last_step].detach().to("cpu", dtype=torch.float32).contiguous()
+    with _advisory_file_lock(dest.with_name(f".{dest.name}.lock")):
+        tensors: dict[str, Any] = {}
+        if keep_all_steps:
+            for st in sorted(steps_dict):
+                t = steps_dict[st].detach().to("cpu")
+                tensors[f"s{st:03d}"] = t.to(torch.float32).contiguous() if st == last_step else t.to(torch.float16).contiguous()
+        else:
+            # Preserve any previously cached intermediate steps instead of downgrading.
+            if dest.is_file():
+                try:
+                    existing = load_file(str(dest), device="cpu")
+                    for k, v in existing.items():
+                        m = _STEP_KEY_RE.match(k)
+                        if m and int(m.group(1)) != last_step:
+                            tensors[k] = v.contiguous()
+                except Exception:
+                    tensors.clear()
+            tensors[f"s{last_step:03d}"] = steps_dict[last_step].detach().to("cpu", dtype=torch.float32).contiguous()
 
-    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
-    save_file(tensors, str(tmp))
-    os.replace(tmp, dest)
+        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        try:
+            save_file(tensors, str(tmp))
+            os.replace(tmp, dest)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return rel, dest
 
 
@@ -811,6 +862,13 @@ def _cleanup_empty_model_dir(model_dir: Path) -> bool:
     for sub_name in ("latents", "images"):
         sub = model_dir / sub_name
         if sub.is_dir():
+            non_lock = [p for p in sub.iterdir() if not p.name.endswith(".lock")]
+            if not non_lock:
+                for leftover in list(sub.glob(".*.lock")):
+                    try:
+                        leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             try:
                 if not any(sub.iterdir()):
                     sub.rmdir()
@@ -834,6 +892,7 @@ def delete_compare_cache(
     shas: Iterable[str] | None = None,
     rel_paths: Iterable[str] | None = None,
     prune_unused: bool = False,
+    min_age_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Delete selected models, specific orphan files, or all unreferenced cache files."""
     base = Path(cache_dir)
@@ -864,7 +923,9 @@ def delete_compare_cache(
 
     if prune_unused and base.is_dir():
         _, file_to_runs, _ = collect_results_refs(results_dir)
-        stale_cutoff = time.time() - 3600.0
+        now = time.time()
+        stale_cutoff = now - 3600.0
+        min_mtime = (now - float(min_age_sec)) if min_age_sec > 0.0 else None
         for entry in sorted(base.iterdir(), key=lambda p: p.name):
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
@@ -880,7 +941,10 @@ def delete_compare_cache(
                     if rel in file_to_runs:
                         continue
                     try:
-                        sz = int(f.stat().st_size)
+                        st = f.stat()
+                        if min_mtime is not None and st.st_mtime > min_mtime:
+                            continue
+                        sz = int(st.st_size)
                         f.unlink()
                         deleted_files += 1
                         freed_bytes += sz

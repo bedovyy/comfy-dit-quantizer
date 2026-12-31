@@ -115,11 +115,32 @@ def mse(
             e = (dW.pow(2) * d_vec).sum(dim=dim)
         elif Hf is not None:
             e = _hessian_row_errors(dW, Hf)
-            e = torch.where(torch.isfinite(e), e, dW.pow(2).mean(dim=dim))
         else:
             e = dW.pow(2).mean(dim=dim)
         errs.append(torch.where(torch.isfinite(e), e, torch.full_like(e, float("inf"))))
-    idx = torch.stack(errs).argmin(0)
+    stacked = torch.stack(errs)
+    idx = stacked.argmin(0)
+    # If every candidate ratio produced a non-finite weighted error for some rows,
+    # fall back to unweighted MSE strictly for those rows instead of mixing units.
+    if Hf is not None or d_vec is not None:
+        all_bad = torch.isinf(stacked).all(dim=0)
+        if bool(all_bad.any()):
+            fb_errs = []
+            w_bad = w[all_bad]
+            wf_bad = wf[all_bad]
+            base_bad = base[all_bad]
+            for r in RATIOS:
+                s = (base_bad * r).unsqueeze(-1)
+                dW = wf_bad - quant_dequant(w_bad, s).float()
+                e_fb = dW.pow(2).mean(dim=dim)
+                fb_errs.append(torch.where(torch.isfinite(e_fb), e_fb, torch.full_like(e_fb, float("inf"))))
+            fb_stacked = torch.stack(fb_errs)
+            fb_idx = fb_stacked.argmin(0)
+            # If still all non-finite, keep base scale (ratio 1.0 = last entry).
+            fb_all_bad = torch.isinf(fb_stacked).all(dim=0)
+            fb_idx = torch.where(fb_all_bad, torch.full_like(fb_idx, len(RATIOS) - 1), fb_idx)
+            idx = idx.clone()
+            idx[all_bad] = fb_idx
     ratios = torch.tensor(RATIOS, device=w.device, dtype=torch.float32)[idx]
     return (base * ratios).float()
 

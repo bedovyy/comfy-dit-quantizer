@@ -313,6 +313,29 @@ class JobManager:
                 return
             except OSError:
                 pass
+        elif os.name == "nt":
+            if not force and hasattr(signal, "CTRL_BREAK_EVENT"):
+                # Send CTRL_BREAK_EVENT to the CREATE_NEW_PROCESS_GROUP tree and return
+                # without falling back to `proc.terminate()` (which only kills the parent
+                # and orphans child GPU workers before the 3s force-kill timer fires).
+                try:
+                    proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    return
+                except OSError:
+                    pass
+            # Force-kill the full child process tree on Windows so multi-GPU workers don't orphan VRAM.
+            try:
+                res = subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                )
+                if res.returncode == 0 or proc.poll() is not None:
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
         try:
             if force:
                 proc.kill()
@@ -338,7 +361,9 @@ class JobManager:
             except Exception:
                 pass
 
-        timer = threading.Timer(3.0, _kill)
+        # Give parent processes enough headroom to finish multi-GPU `terminate_workers()`
+        # (1.5s shared grace + 0.5s reap) and clean up temp shard dirs before force-killing.
+        timer = threading.Timer(5.0, _kill)
         timer.daemon = True
         with self._lock:
             if job.status == "running" and proc.poll() is None:

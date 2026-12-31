@@ -30,10 +30,14 @@ def _tensor_version(x: torch.Tensor) -> int | None:
 
 
 def _tensor_probe(x: torch.Tensor) -> torch.Tensor:
-    """Tiny 16-element content snapshot to guard inference tensors against in-place edits."""
-    k = x.shape[1]
-    w = min(8, k)
-    return torch.cat((x[0, :w], x[-1, k - w :])).clone()
+    """Tiny 16-element strided snapshot spanning the whole tensor to guard against in-place edits."""
+    flat = x.reshape(-1)
+    n = flat.numel()
+    if n <= 16:
+        return flat.clone()
+    step = max(1, (n - 1) // 15)
+    head = flat[::step][:15]
+    return torch.cat((head, flat[-1:])).clone()
 
 
 def _input_sig(x: torch.Tensor) -> tuple:
