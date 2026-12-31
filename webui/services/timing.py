@@ -327,9 +327,30 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
     def_sampler = str(payload.get("sampler") or spec_obj.get("sampler") or "euler")
     def_sched = str(payload.get("scheduler") or spec_obj.get("scheduler") or "simple")
     def_neg = str(spec_obj.get("negative") or "")
+    clip_path = str(payload.get("clip") or (spec_obj.get("clip") or {}).get("path") or "").strip()
+    clip_type = str(payload.get("clip_type") or (spec_obj.get("clip") or {}).get("type") or "").strip()
+    if not clip_path:
+        from ditquant.safetensors_meta import read_safetensors_header_safe
+
+        for mp in resolved_models:
+            hdr = read_safetensors_header_safe(mp)
+            raw_meta = (hdr.get("__metadata__") or {}).get("ditquant") if isinstance(hdr, dict) else None
+            if not raw_meta:
+                continue
+            try:
+                dq = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+            except Exception:
+                continue
+            cal = (dq.get("calibration") or {}) if isinstance(dq, dict) else {}
+            c_info = cal.get("clip") or {}
+            if isinstance(c_info, dict) and c_info.get("name"):
+                clip_path = str(c_info["name"])
+                if not clip_type:
+                    clip_type = str(cal.get("clip_type") or "stable_diffusion")
+                break
     clip_spec = {
-        "path": str(payload.get("clip") or (spec_obj.get("clip") or {}).get("path") or ""),
-        "type": str(payload.get("clip_type") or (spec_obj.get("clip") or {}).get("type") or "stable_diffusion"),
+        "path": clip_path,
+        "type": clip_type or "stable_diffusion",
     }
 
     from ditquant.safetensors_meta import (
@@ -412,10 +433,11 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
     use_cache = not bool(payload.get("no_cache"))
     sha_index = cc._read_sha_index(cache_dir) if use_cache else {}
 
+    display_names = cc.disambiguate_model_names(resolved_models)
     model_descs: list[dict[str, Any]] = []
     total_hits = 0
     total_pairs = 0
-    for mp in resolved_models:
+    for mp, disp_name in zip(resolved_models, display_names):
         try:
             sz = int(mp.stat().st_size)
         except OSError:
@@ -442,7 +464,7 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
             mean_area = sum(int(ns["width"]) * int(ns["height"]) for ns in norm_samples) / max(1, len(norm_samples))
             est_w = est_h = max(64, int(round(math.sqrt(mean_area))))
         model_descs.append({
-            "name": mp.stem,
+            "name": disp_name,
             "size_bytes": sz,
             "sha16": sha or "",
             "uncached_samples": unc,

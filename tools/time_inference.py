@@ -96,10 +96,10 @@ def main(argv=None) -> int:
             raise SystemExit(f"--sample {args.sample!r} is not in {args.input}")
     s = samples[0]
 
-    names = [Path(p).stem for p in args.models]
-    if len(set(names)) != len(names):
-        raise SystemExit("model names collide; rename the files")
-    models = [(Path(p).stem, p) for p in args.models]
+    from tools import compare_cache as cc
+
+    names = cc.disambiguate_model_names(args.models)
+    models = list(zip(names, args.models))
 
     inherited_clip, _ = inherited_model_facts(models)
     clip_spec = dict(spec.get("clip") or inherited_clip or {})

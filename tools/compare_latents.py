@@ -754,10 +754,9 @@ def _resolve_run_inputs(args):
     samples = apply_overrides(samples, args, spec_indices=spec_indices)
     if args.calib_prompts:
         check_leak(samples, args.calib_prompts)
-    models = [("orig", args.orig)] + [(Path(p).stem, p) for p in args.quant]
+    quant_names = cc.disambiguate_model_names(args.quant, reserved={"orig"})
+    models = [("orig", args.orig)] + list(zip(quant_names, args.quant))
     names = [n for n, _ in models]
-    if len(set(names)) != len(names):
-        raise SystemExit("model names collide; rename the files")
 
     # Precedence: CLI flags > sample spec JSON > quantized checkpoint metadata.
     inherited_clip, inherited_vae = inherited_model_facts(models)

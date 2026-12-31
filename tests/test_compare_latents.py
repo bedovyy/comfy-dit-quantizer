@@ -1068,3 +1068,54 @@ def test_decode_falls_back_to_tiled_on_aimdo_systemerror():
     with pytest.raises(SystemError, match="unrelated"):
         cl._decode(vae_other, lat, torch.device("cpu"))
 
+
+def test_disambiguate_model_names_prefixes_colliding_parents_only(tmp_path):
+    from tools import compare_cache as cc
+
+    d_auto = tmp_path / "autotest"
+    d_final = tmp_path / "final"
+    d_run_a = tmp_path / "runA" / "final"
+    d_run_b = tmp_path / "runB" / "final"
+    for d in (d_auto, d_final, d_run_a, d_run_b):
+        d.mkdir(parents=True)
+
+    p_rtn = d_auto / "m-rtn.safetensors"
+    p_auto_q = d_auto / "m-ldlq.safetensors"
+    p_final_q = d_final / "m-ldlq.safetensors"
+    p_orig_cand = d_auto / "orig.safetensors"
+    for p in (p_rtn, p_auto_q, p_final_q, p_orig_cand):
+        p.write_bytes(b"")
+
+    got = cc.disambiguate_model_names(
+        [p_rtn, p_final_q, p_auto_q, p_orig_cand], reserved={"orig"}
+    )
+    assert got == [
+        "m-rtn",
+        "final/m-ldlq",
+        "autotest/m-ldlq",
+        "autotest/orig",
+    ]
+
+    # Deeper collision (same immediate parent name) steps up to grandparent.
+    p_a = d_run_a / "same.safetensors"
+    p_b = d_run_b / "same.safetensors"
+    p_a.write_bytes(b"")
+    p_b.write_bytes(b"")
+    assert cc.disambiguate_model_names([p_a, p_b]) == ["runA/final/same", "runB/final/same"]
+
+    # Identical path passed twice stays short with `#2` suffix rather than expanding to root.
+    assert cc.disambiguate_model_names([p_rtn, p_rtn]) == ["m-rtn", "m-rtn #2"]
+
+    # End-to-end `_resolve_run_inputs` accepts colliding candidate filenames without error.
+    spec_p = tmp_path / "spec.json"
+    spec_p.write_text(json.dumps({"samples": [{"name": "s0", "prompt": "cat"}]}), encoding="utf-8")
+    p_ref = tmp_path / "ref.safetensors"
+    p_ref.write_bytes(b"")
+    args = cl._build_parser().parse_args([
+        str(p_ref), str(p_final_q), str(p_auto_q), str(p_rtn),
+        "--input", str(spec_p),
+    ])
+    _samples, models, names, *_ = cl._resolve_run_inputs(args)
+    assert names == ["orig", "final/m-ldlq", "autotest/m-ldlq", "m-rtn"]
+    assert [m[0] for m in models] == names
+

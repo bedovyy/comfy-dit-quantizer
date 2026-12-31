@@ -220,6 +220,82 @@ def legacy_model_cache_id(name: str, path: str | None = None) -> str:
     return "legacy-" + hashlib.sha256(payload).hexdigest()[:10]
 
 
+def disambiguate_model_names(
+    paths: Iterable[str | Path],
+    *,
+    reserved: Iterable[str] = (),
+) -> list[str]:
+    """Derive unique display names from checkpoint paths.
+
+    Uses `Path(p).stem` when unique and not in `reserved`. Colliding stems
+    progressively prepend parent directory names (`<parent>/<stem>`,
+    `<grandparent>/<parent>/<stem>`, ...), falling back to `<name> #2` only
+    when entries resolve to identical parent chains (e.g. comparing the same
+    checkpoint under two different loaders).
+    """
+    path_list = [Path(p) for p in paths]
+    if not path_list:
+        return []
+    reserved_set = set(reserved)
+    stems: list[str] = []
+    parents_of: list[tuple[str, ...]] = []
+    for p in path_list:
+        stems.append(p.stem)
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        p_parts = tuple(
+            part
+            for part in reversed(rp.parent.parts)
+            if part and part not in ("/", "\\") and not part.endswith(":\\") and not part.endswith(":")
+        )
+        parents_of.append(p_parts)
+
+    depths = [0] * len(path_list)
+
+    def _label(i: int) -> str:
+        d = depths[i]
+        if d <= 0:
+            return stems[i]
+        prefix = "/".join(reversed(parents_of[i][:d]))
+        return f"{prefix}/{stems[i]}" if prefix else stems[i]
+
+    while True:
+        by_name: dict[str, list[int]] = {}
+        for i in range(len(path_list)):
+            by_name.setdefault(_label(i), []).append(i)
+        changed = False
+        for nm, idxs in by_name.items():
+            in_reserved = nm in reserved_set
+            if len(idxs) <= 1 and not in_reserved:
+                continue
+            # If every entry in a colliding group shares the exact same parent chain
+            # (identical resolved path) and doesn't clash with `reserved`, prepending
+            # parents cannot separate them; keep them short and let the #2 pass finish.
+            if not in_reserved and len({parents_of[i] for i in idxs}) == 1:
+                continue
+            for i in idxs:
+                if depths[i] < len(parents_of[i]):
+                    depths[i] += 1
+                    changed = True
+        if not changed:
+            break
+
+    out: list[str] = []
+    seen: set[str] = set(reserved_set)
+    for i in range(len(path_list)):
+        base = _label(i)
+        cand = base
+        n = 2
+        while cand in seen:
+            cand = f"{base} #{n}"
+            n += 1
+        seen.add(cand)
+        out.append(cand)
+    return out
+
+
 def clip_cache_identity(clip_spec: dict | None) -> tuple[str, str]:
     """Return normalized `(clip_filename, clip_type)` for cache keying."""
     if not isinstance(clip_spec, dict):
