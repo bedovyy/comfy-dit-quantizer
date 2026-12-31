@@ -979,6 +979,52 @@ def test_auto_oas_shrinkage_dual_scope_nvfp4_and_timing(monkeypatch):
     hd = DiagHessian(torch.ones(64))
     assert shrink_hessian(hd, "auto", n_prompts=8) is hd
 
+    # Partial dead columns (e.g. 24 dead channels inside a 64-wide structured block)
+    # must compute OAS on `p_act = 40`, NOT clamp `off2` to 1e-6 and force max_lam=0.5.
+    h_partial_dead = h_strong.clone()
+    h_partial_dead[:24, :] = 0.0
+    h_partial_dead[:, :24] = 0.0
+    from ditquant.ptq.block_diag import _oas_block_lambda
+
+    lam_pdead = float(_oas_block_lambda(h_partial_dead, n_eff=256.0, max_lam=0.5).item())
+    lam_live_sub = float(_oas_block_lambda(h_strong[24:, 24:], n_eff=256.0, max_lam=0.5).item())
+    assert lam_pdead == pytest.approx(lam_live_sub, abs=1e-5)
+    assert lam_pdead < 0.2
+
+    # Sequential mode `auto` shrinkage reads `per_block` when `hess` is a plain dict (no `.meta`)
+    seen_np = []
+    import ditquant.ptq.block_diag as bdmod
+
+    orig_shrink = bdmod.shrink_hessian
+
+    def _spy_shrink(H, lam, *, n_prompts=None):
+        seen_np.append(n_prompts)
+        return orig_shrink(H, lam, n_prompts=n_prompts)
+
+    monkeypatch.setattr(bdmod, "shrink_hessian", _spy_shrink)
+    cfg_seq_auto = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": ["q"], "policy": "float8_e4m3fn"}],
+        "calibration": {
+            "mode": "sequential",
+            "sequential": {"per_block": 3},
+            "ptq": {"hessian_shrinkage": "auto"},
+        },
+    })
+    W_sq = torch.randn((16, B), generator=gen, dtype=torch.bfloat16)
+    _quantize(
+        W_sq,
+        get_type("float8_e4m3fn"),
+        cfg_seq_auto.context(cfg_seq_auto.rules[0]),
+        "q",
+        {"q": h_strong.clone()},
+        cfg_seq_auto,
+        torch.device("cpu"),
+        True,
+    )
+    assert seen_np == [3]
+    monkeypatch.setattr(bdmod, "shrink_hessian", orig_shrink)
+
     # 2. Config, CLI, provenance, WebUI schema checks for "auto" & invalid hessian_block
     cfg_auto = cfgmod.parse({
         "algorithm": "ldlq",

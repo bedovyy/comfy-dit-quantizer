@@ -154,6 +154,8 @@ def _quantize(
         shrink_n_prompts: int | None = None
         if shrink_spec == "auto":
             raw_np = (getattr(hess, "meta", None) or {}).get("n_prompts")
+            if raw_np is None and cal.get("mode") == "sequential":
+                raw_np = cal.get("per_block")
             if raw_np is None:
                 raw_np = cal.get("max_prompts")
             shrink_n_prompts = max(1, int(raw_np)) if raw_np else 8

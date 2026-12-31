@@ -462,16 +462,18 @@ def _oas_block_lambda(blocks: torch.Tensor, n_eff: float, max_lam: float) -> tor
         return torch.zeros(blocks.shape[:-2], dtype=torch.float32, device=blocks.device)
     bf = blocks.float()
     d = bf.diagonal(dim1=-2, dim2=-1).clamp_min(0.0)
-    inv_sd = torch.where(d > 0.0, d.clamp_min(1e-38).rsqrt(), torch.zeros_like(d))
+    active = d > 0.0
+    p_act = active.sum(dim=-1).float()
+    p_eff = p_act.clamp_min(2.0)
+    inv_sd = torch.where(active, d.clamp_min(1e-38).rsqrt(), torch.zeros_like(d))
     C = (bf * inv_sd.unsqueeze(-1) * inv_sd.unsqueeze(-2)).clamp(-1.0, 1.0)
     tr_c2 = (C * C).sum(dim=(-2, -1))
-    off2 = (tr_c2 - p).clamp_min(1e-6)
-    num = (1.0 - 2.0 / p) * tr_c2 + p * p
-    den = (float(n_eff) + 1.0 - 2.0 / p) * off2
+    off2 = (tr_c2 - p_act).clamp_min(1e-6)
+    num = (1.0 - 2.0 / p_eff) * tr_c2 + p_eff * p_eff
+    den = (float(n_eff) + 1.0 - 2.0 / p_eff) * off2
     lam = (num / den).clamp(0.0, float(max_lam))
-    # Leave dead / all-zero blocks untouched.
-    dead = d.amax(dim=-1) <= 0.0
-    return torch.where(dead, torch.zeros_like(lam), lam)
+    # Leave dead / single-active-channel blocks untouched.
+    return torch.where(p_act <= 1.0, torch.zeros_like(lam), lam)
 
 
 def auto_shrink_hessian(
