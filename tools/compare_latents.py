@@ -590,6 +590,16 @@ def _quantile(values: list[float], q: float) -> float:
     return s[lo] + (pos - lo) * (s[hi] - s[lo])
 
 
+def _std_err(values: list[float]) -> float | None:
+    """Sample standard error of the mean (ddof=1), or None when fewer than 2 values."""
+    n = len(values)
+    if n < 2:
+        return None
+    mean = sum(values) / n
+    var = sum((v - mean) ** 2 for v in values) / (n - 1)
+    return math.sqrt(var / n)
+
+
 def aggregate_latents(rows: list[dict], names: list[str]) -> list[dict]:
     out = []
     for name in names[1:]:
@@ -602,6 +612,10 @@ def aggregate_latents(rows: list[dict], names: list[str]) -> list[dict]:
             fin = [v for v in values if math.isfinite(v)]
             row[m] = (sum(fin) / len(fin)) if fin else values[0]
         snrs = [float(r["snr_db"]) for r in mine]
+        fin_snrs = [v for v in snrs if math.isfinite(v)]
+        snr_se = _std_err(fin_snrs)
+        if snr_se is not None:
+            row["snr_se"] = snr_se
         # Exclude only exact-match +inf from tail SNR; keep -inf and NaN so collapsed
         # samples surface in snr_min/snr_p10 instead of being silently hidden.
         nonfinite_bad = sum(
@@ -629,6 +643,10 @@ def aggregate_pixels(rows: list[dict], names: list[str], keys: list[str]) -> lis
             if values:
                 fin = [v for v in values if math.isfinite(v)]
                 row[k] = (sum(fin) / len(fin)) if fin else values[0]
+                if k in ("px_lpips", "px_psnr"):
+                    se = _std_err(fin)
+                    if se is not None:
+                        row[f"{k}_se"] = se
         if "px_lpips" in keys and all("px_lpips" in r for r in mine):
             row["px_lpips_max"] = max(float(r["px_lpips"]) for r in mine)
         if "px_dists" in keys and all("px_dists" in r for r in mine):
@@ -710,12 +728,17 @@ def print_table(summary: list[dict], ref: str) -> None:
 
 
 def compute_pairwise(
-    final_rows: list[dict], pixel_rows: list[dict], names: list[str]
+    final_rows: list[dict],
+    pixel_rows: list[dict],
+    names: list[str],
+    *,
+    baseline: str | None = None,
 ) -> list[dict]:
-    """Paired win-rates and mean deltas of each quantized model vs `names[1]`."""
+    """Paired win-rates, mean deltas, standard errors, and t-stats vs `baseline` (default `names[1]`)."""
     if len(names) < 3:
         return []
-    base_name = names[1]
+    quant_names = names[1:]
+    base_name = baseline if (baseline and baseline in quant_names) else quant_names[0]
     lat_by = {(r["model"], r["sample"]): r for r in final_rows}
     # Use final step per (model, sample) for pixel rows
     px_by: dict[tuple[str, str], dict] = {}
@@ -736,7 +759,7 @@ def compute_pairwise(
         ("px_psnr", True, px_by),
     ]
     out = []
-    for name in names[2:]:
+    for name in [n for n in quant_names if n != base_name]:
         entry: dict[str, object] = {"model": name, "baseline": base_name, "metrics": {}}
         for metric, higher_better, table in specs:
             deltas = []
@@ -757,41 +780,59 @@ def compute_pairwise(
                 if math.isfinite(va) and math.isfinite(vb):
                     deltas.append(vb - va)
             if n_pairs:
-                entry["metrics"][metric] = {
+                mean_delta = (sum(deltas) / len(deltas)) if deltas else 0.0
+                stat: dict[str, float | int] = {
                     "wins": wins,
                     "n": n_pairs,
-                    "mean_delta": (sum(deltas) / len(deltas)) if deltas else 0.0,
+                    "mean_delta": mean_delta,
                 }
+                se_delta = _std_err(deltas)
+                if se_delta is not None:
+                    stat["se_delta"] = se_delta
+                    if se_delta > 1e-15:
+                        t_stat = mean_delta / se_delta
+                        if math.isfinite(t_stat):
+                            stat["t_stat"] = t_stat
+                entry["metrics"][metric] = stat
         out.append(entry)
     return out
+
+
+def _fmt_pairwise_metric(label: str, s: dict, dec: int, unit: str = "") -> str:
+    se = s.get("se_delta")
+    t_stat = s.get("t_stat")
+    sig = "*" if (t_stat is not None and abs(float(t_stat)) >= 2.0) else ""
+    if se is not None:
+        return f"{label} {s['wins']}/{s['n']} ({s['mean_delta']:+.{dec}f}±{se:.{dec}f}{unit}{sig})"
+    return f"{label} {s['wins']}/{s['n']} ({s['mean_delta']:+.{dec}f}{unit})"
 
 
 def print_pairwise(pairwise: list[dict]) -> None:
     if not pairwise:
         return
     base = pairwise[0]["baseline"]
-    print(f"\npaired head-to-head vs {base} (wins/n, mean delta)")
+    has_se = any(
+        "se_delta" in s
+        for item in pairwise
+        for s in (item.get("metrics") or {}).values()
+    )
+    suffix = "wins/n, mean delta ± SE; * |t|>=2" if has_se else "wins/n, mean delta"
+    print(f"\npaired head-to-head vs {base} ({suffix})")
     for item in pairwise:
         parts = []
         m = item["metrics"]
         if "snr_db" in m:
-            s = m["snr_db"]
-            parts.append(f"snr {s['wins']}/{s['n']} ({s['mean_delta']:+.2f} dB)")
+            parts.append(_fmt_pairwise_metric("snr", m["snr_db"], 2, " dB"))
         if "px_lpips" in m:
-            s = m["px_lpips"]
-            parts.append(f"lpips {s['wins']}/{s['n']} ({s['mean_delta']:+.4f})")
+            parts.append(_fmt_pairwise_metric("lpips", m["px_lpips"], 4))
         if "px_lpips_patch" in m:
-            s = m["px_lpips_patch"]
-            parts.append(f"patch {s['wins']}/{s['n']} ({s['mean_delta']:+.4f})")
+            parts.append(_fmt_pairwise_metric("patch", m["px_lpips_patch"], 4))
         if "px_dists" in m:
-            s = m["px_dists"]
-            parts.append(f"dists {s['wins']}/{s['n']} ({s['mean_delta']:+.4f})")
+            parts.append(_fmt_pairwise_metric("dists", m["px_dists"], 4))
         if "px_ms_ssim" in m:
-            s = m["px_ms_ssim"]
-            parts.append(f"ms_ssim {s['wins']}/{s['n']} ({s['mean_delta']:+.4f})")
+            parts.append(_fmt_pairwise_metric("ms_ssim", m["px_ms_ssim"], 4))
         if "px_psnr" in m:
-            s = m["px_psnr"]
-            parts.append(f"psnr {s['wins']}/{s['n']} ({s['mean_delta']:+.2f} dB)")
+            parts.append(_fmt_pairwise_metric("psnr", m["px_psnr"], 2, " dB"))
         if parts:
             print(f"  {item['model']:<22} " + " | ".join(parts))
 

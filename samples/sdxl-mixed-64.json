@@ -8,322 +8,322 @@
   "samples": [
     {
       "name": "portrait-00",
-      "prompt": "close-up portrait of a young silversmith soldering a ring, warm workshop light, sparks, sharp eyes, detailed hands, shallow depth of field",
+      "prompt": "high-key natural-light close-up portrait of a young silversmith inspecting a finished sterling ring, pale linen shirt, sharp hazel eyes, detailed slender fingers, bright whitewashed workshop background, crisp 85mm depth of field",
       "seed": 200
     },
     {
       "name": "crowd-01",
-      "prompt": "busy outdoor antique flea market on a sunny weekend, vintage lamps, stacked paintings, browsers examining trinkets, dappled tree shade",
+      "prompt": "busy outdoor European antique flea market on a bright weekend morning, vintage brass lamps, framed oil paintings, shoppers examining wares beneath dappled sycamore shade, rich layered crowd depth",
       "seed": 201
     },
     {
       "name": "wildlife-02",
-      "prompt": "red squirrel perched on a frosty pine branch holding an acorn, crisp winter morning light, fluffy tail, soft snow bokeh",
+      "prompt": "telephoto winter wildlife photograph of a red squirrel perched on a snow-dusted pine branch gripping an acorn, crisp sunlit white snow gradients, sharp individual fur strands, clean pale blue sky bokeh",
       "seed": 202
     },
     {
       "name": "arch-03",
-      "prompt": "quiet sunlit stone cloister courtyard with Gothic arches, manicured herb garden, terracotta roof tiles, long afternoon shadows",
+      "prompt": "sunlit medieval stone cloister courtyard with repeating Gothic arches, manicured lavender garden, terracotta roof tiles, razor-sharp diagonal midday shadows across pale limestone paving",
       "seed": 203
     },
     {
       "name": "text-04",
-      "prompt": "vintage metal diner sign reading \"OPEN 24 HOURS · COFFEE & PIE\" in red and cream neon, dusk blue sky, slight rust along edges",
+      "prompt": "vintage roadside metal diner sign reading \"OPEN 24 HOURS · COFFEE & PIE\" in glowing red and cream glass neon against deep blue twilight sky, crisp legible lettering, weathered steel edges",
       "seed": 204
     },
     {
       "name": "material-05",
-      "prompt": "macro still life of brushed brass compass, rolled parchment nautical chart, glass inkwell, oak table, dramatic window lighting",
+      "prompt": "low-key studio macro still life of a brushed brass mariner's compass, unrolled parchment sea chart, cut-glass inkwell, and dark oiled oak table, crisp specular metallic highlights and velvety shadows",
       "seed": 205
     },
     {
       "name": "lighting-06",
-      "prompt": "wet cobblestone alley after midnight rain, warm amber streetlamp reflections in puddles, glowing shop windows, atmospheric mist",
+      "prompt": "rain-soaked cobblestone alley at midnight, vivid cyan and amber neon signs mirrored sharply across dark wet puddles, warm glowing timber windows, drifting mist, high dynamic range",
       "seed": 206
     },
     {
       "name": "anime-07",
-      "prompt": "masterpiece, best quality, 1girl, silver hair, amber eyes, dark navy academy blazer, holding open book, sunlit library window, floating dust motes, anime illustration",
+      "prompt": "masterpiece, best quality, 1girl, silver hair, amber eyes, dark navy blazer, holding open hardcover book beside bright sunlit library window, clean cel-shading, smooth sky gradient, crisp ink outlines, anime illustration",
       "seed": 207
     },
     {
       "name": "portrait-08",
-      "prompt": "candid portrait of an elderly florist tying a bouquet of peonies, wrinkled hands, floral apron, bright greenhouse daylight",
+      "prompt": "candid daylight portrait of an elderly florist tying a bouquet of pale pink peonies with twine, weathered expressive hands, striped cotton apron, bright airy greenhouse glass behind",
       "seed": 208
     },
     {
       "name": "crowd-09",
-      "prompt": "two friends playing chess at a wooden park table in autumn, fallen maple leaves scattered around, golden late afternoon sun",
+      "prompt": "two friends absorbed in a wooden chess game at a sunlit park table in autumn, golden maple leaves carpeting stone paving, strolling pedestrians blurred in warm late-afternoon light",
       "seed": 209
     },
     {
       "name": "wildlife-10",
-      "prompt": "humpback whale breaching out of deep cobalt ocean swells at sunset, glowing orange spray, dramatic seascape photography",
+      "prompt": "dramatic seascape photograph of a massive humpback whale breaching out of deep cobalt swells at golden sunset, sparkling backlit spray frozen midair against smooth pastel horizon clouds",
       "seed": 210
     },
     {
       "name": "arch-11",
-      "prompt": "modern Scandinavian timber cabin perched on granite cliffs overlooking a calm fjord, warm glowing windows at twilight",
+      "prompt": "minimalist Scandinavian timber cabin perched atop pale granite cliffs above a mirror-calm Nordic fjord at blue hour, warm glowing interior windows reflecting smoothly across dark slate water",
       "seed": 211
     },
     {
       "name": "text-12",
-      "prompt": "wooden café A-frame chalkboard with neat white chalk lettering reading \"ICED MATCHA LATTE · FRESH CROISSANTS\", brick storefront",
+      "prompt": "clean daytime photograph of an enameled turquoise metal bakery sign mounted on white plaster reading \"SOURDOUGH & RYE · FRESH DAILY\" beside wooden shutters",
       "seed": 212
     },
     {
       "name": "material-13",
-      "prompt": "overhead food photography of handmade dumplings steaming in a bamboo basket, soy dipping bowl, chili oil, wooden chopsticks, dark slate",
+      "prompt": "overhead studio food photograph of delicate handmade dumplings steaming inside a woven bamboo basket beside glossy soy glaze, red chili oil, and dark slate counter, crisp texture",
       "seed": 213
     },
     {
       "name": "lighting-14",
-      "prompt": "golden sunrise light streaming through misty redwood trunks, volumetric sunbeams, lush ferns, crisp shadow contrast",
+      "prompt": "golden sunrise light streaming diagonally through towering misty coastal redwoods, crisp volumetric sunbeams cutting across emerald sword ferns and deep cool woodland shadows",
       "seed": 214
     },
     {
       "name": "anime-15",
-      "prompt": "masterpiece, best quality, 2girls, school uniforms, walking along coastal seawall at sunset, windblown hair, orange sky, sparkling ocean, detailed anime art",
+      "prompt": "masterpiece, best quality, 2girls, summer school uniforms, walking along coastal seawall at golden sunset, windblown hair, glowing orange-and-violet sky gradient, sparkling turquoise ocean, detailed anime key visual",
       "seed": 215
     },
     {
       "name": "portrait-16",
-      "prompt": "editorial portrait of a jazz saxophonist in profile, brass instrument gleaming under warm blue-and-amber stage spotlights, crisp detail",
+      "prompt": "editorial portrait of a jazz saxophonist in sharp profile, gleaming lacquered brass horn reflecting cool blue and warm amber stage spotlights against a dark velvety club background",
       "seed": 216
     },
     {
       "name": "crowd-17",
-      "prompt": "street musicians performing violin and accordion in a cobblestone European plaza, small crowd gathered around, warm evening glow",
+      "prompt": "street musicians playing violin and accordion inside a lively cobblestone European square at dusk, small smiling crowd gathered closely around under warm glowing wrought-iron streetlamps",
       "seed": 217
     },
     {
       "name": "wildlife-18",
-      "prompt": "barn owl perched on an old wooden fence post at dusk, crisp feathered wings, warm golden meadow background, telephoto lens",
+      "prompt": "telephoto wildlife portrait of a white barn owl perched silently atop a weathered cedar fence post at twilight, crisp barred plumage sharp against smooth golden meadow bokeh",
       "seed": 218
     },
     {
       "name": "arch-19",
-      "prompt": "narrow Venetian canal lined with weathered pastel plaster buildings, wooden shutters, moored wooden boats, rippling green water",
+      "prompt": "atmospheric photograph of a narrow Venetian canal lined with weathered pastel stucco facades, green wooden shutters, moored wooden boats, and rippling emerald reflections in crisp morning light",
       "seed": 219
     },
     {
       "name": "text-20",
-      "prompt": "enamel railway plaque reading \"PLATFORM 2 · CENTRAL EXPRESS\" in white serif letters on dark green metal, soft train background",
+      "prompt": "sharp close-up of a painted yellow aluminum trail marker nailed to a redwood trunk reading \"CASCADE LOOKOUT · 3.5 MILES\" with soft sunlit ferns behind",
       "seed": 220
     },
     {
       "name": "material-21",
-      "prompt": "close-up of translucent colored sea glass pebbles in turquoise, amber, and frosted white resting on wet black volcanic sand",
+      "prompt": "macro photograph of frosted translucent sea-glass pebbles in turquoise, amber, and pure white scattered across wet black volcanic beach sand under bright overcast coastal light",
       "seed": 221
     },
     {
       "name": "lighting-22",
-      "prompt": "crystal decanter and cut-glass tumbler on white linen table, sharp rainbow caustics projected by low morning sunlight",
+      "prompt": "high-key tabletop photograph of a cut-crystal decanter and faceted glass tumbler resting on crisp white linen, razor-sharp rainbow refractive caustics fanned out by low morning sun",
       "seed": 222
     },
     {
       "name": "anime-23",
-      "prompt": "masterpiece, best quality, 1boy, messy dark hair, red scarf, standing on snowy train platform at night, warm lamp glow, falling snow, anime style",
+      "prompt": "masterpiece, best quality, 1boy, messy dark hair, crimson knit scarf, standing on quiet snowy rural train platform at night, warm hanging station lamp glow, crisp falling snow, anime style",
       "seed": 223
     },
     {
       "name": "portrait-24",
-      "prompt": "medium shot of a woodcarver shaping a cedar bird with a small chisel, curled wood shavings on lap, crisp window side-light",
+      "prompt": "medium natural-light portrait of an artisan woodcarver shaping a cedar songbird with a steel chisel, delicate curled shavings on his linen lap, crisp window side-light",
       "seed": 224
     },
     {
       "name": "crowd-25",
-      "prompt": "crowded night food alley with glowing red paper lanterns, steaming ramen stalls, rain-slicked pavement reflecting colorful signs",
+      "prompt": "bustling night food alley glowing with crimson paper lanterns, steaming ramen stalls, rain-slick dark pavement mirroring vivid signage and lively umbrella-carrying diners",
       "seed": 225
     },
     {
       "name": "wildlife-26",
-      "prompt": "mountain goat standing on a sheer snowy alpine crag overlooking misty pine valleys, crisp fur texture, pale dawn light",
+      "prompt": "sharp alpine photograph of a white mountain goat perched on a sheer sunlit granite crag overlooking misty emerald pine valleys, crisp winter coat against pale dawn sky",
       "seed": 226
     },
     {
       "name": "arch-27",
-      "prompt": "interior of a sunlit Victorian greenhouse filled with giant palms, hanging ferns, rusted white iron ribs, tiled floor",
+      "prompt": "bright interior architectural view of a restored Victorian glass botanical conservatory packed with towering palms, arching white iron ribs, checkered marble tiles, and airy daylight",
       "seed": 227
     },
     {
       "name": "text-28",
-      "prompt": "amber apothecary bottle on pale marble with minimalist cream label reading \"WILD LAVENDER & OAK\", dried lavender sprigs beside",
+      "prompt": "minimalist high-key product shot of an amber glass apothecary bottle on pale marble bearing a crisp cream paper label reading \"WILD LAVENDER & OAK\" beside dried purple sprigs",
       "seed": 228
     },
     {
       "name": "material-29",
-      "prompt": "macro shot of folded hand-dyed indigo fabric, raw linen, and brass sewing pins on a wooden tailor's bench, crisp weave texture",
+      "prompt": "macro botanical study of dried golden chamomile blossoms, cracked cardamom pods, wooden scoop, and rough unbleached burlap sack arranged in clean morning side light",
       "seed": 229
     },
     {
       "name": "lighting-30",
-      "prompt": "calm mountain lake reflecting snow-dusted granite peaks at blue hour, mirror symmetry, single wooden rowboat by pier",
+      "prompt": "serene blue-hour landscape of a glassy mountain lake mirroring snow-dusted granite peaks with clean symmetry, single wooden rowboat moored beside a weathered cedar pier",
       "seed": 230
     },
     {
       "name": "anime-31",
-      "prompt": "masterpiece, best quality, no humans, floating island castle above cumulus clouds, waterfalls, clocktower, warm golden sunlight, studio gouache anime background",
+      "prompt": "masterpiece, best quality, no humans, floating stone island castle drifting above sunlit cumulus clouds, cascading waterfalls, brass clocktower, warm golden light, studio gouache anime background",
       "seed": 231
     },
     {
       "name": "portrait-32",
-      "prompt": "close-up portrait of a young woman in a knit cream beret smiling softly in light snowfall, snowflakes on eyelashes, natural light",
+      "prompt": "high-key winter close-up portrait of a young woman in a knit cream beret smiling softly during gentle snowfall, tiny crisp snowflakes on dark eyelashes, clean bright daylight",
       "seed": 232
     },
     {
       "name": "crowd-33",
-      "prompt": "children flying brightly colored paper kites on a breezy green hillside overlooking the sea, billowing white clouds, wide shot",
+      "prompt": "joyful wide outdoor photograph of children flying vivid geometric paper kites atop a breezy green coastal headland overlooking sparkling blue sea and smooth billowing white clouds",
       "seed": 233
     },
     {
       "name": "wildlife-34",
-      "prompt": "macro photograph of a monarch butterfly resting on a dew-covered purple coneflower, delicate wing scales, warm sunrise bokeh",
+      "prompt": "tack-sharp macro wildlife photograph of a monarch butterfly resting on a dew-beaded purple coneflower, intricate black-and-orange wing scales glowing against soft golden sunrise bokeh",
       "seed": 234
     },
     {
       "name": "arch-35",
-      "prompt": "historic timber-framed bookshop interior with floor-to-ceiling shelves, rolling wooden ladders, warm brass banker lamps, cozy atmosphere",
+      "prompt": "warm atmospheric interior of a vaulted stone monastery scriptorium lined with tall arched lancet windows, carved walnut reading lecterns, and warm golden dust beams",
       "seed": 235
     },
     {
       "name": "text-36",
-      "prompt": "retro cinema marquee at twilight with backlit black letters reading \"CLASSIC FILM NIGHT\" bordered by warm glowing bulbs",
+      "prompt": "dusk street photograph of a restored art-deco cinema marquee displaying sharp backlit black letters reading \"CLASSIC FILM NIGHT\" bordered by warm glowing incandescent bulbs",
       "seed": 236
     },
     {
       "name": "material-37",
-      "prompt": "rustic stoneware bowl of split crimson pomegranates, figs, and honeycomb on weathered dark oak, chiaroscuro lighting",
+      "prompt": "dark moody macro still life of split ruby pomegranates, glossy dark blackberries, and golden wildflower honeycomb resting inside a fluted glazed ceramic dish on ebony",
       "seed": 237
     },
     {
       "name": "lighting-38",
-      "prompt": "raindrops streaking across a café window at night, blurred neon pink and cyan traffic reflections, warm hanging lamp inside",
+      "prompt": "close-up night photograph of glistening raindrops streaking across a steamed cafe window, vibrant blurred magenta and cyan traffic reflections contrasting with a warm glowing indoor pendant lamp",
       "seed": 238
     },
     {
       "name": "anime-39",
-      "prompt": "masterpiece, best quality, 1girl, witch hat, glowing lantern, autumn forest path at dusk, fireflies, swirling maple leaves, detailed fantasy illustration",
+      "prompt": "masterpiece, best quality, 1girl, pointy witch hat, brass lantern, dark indigo cloak, walking autumn woodland path at twilight, glowing fireflies, swirling maple leaves, fantasy anime illustration",
       "seed": 239
     },
     {
       "name": "portrait-40",
-      "prompt": "tight portrait of a potter's clay-coated hands centering a porcelain vase on a spinning wheel, water droplets frozen in sharp light",
+      "prompt": "tight natural-light portrait of a bookbinder's skilled hands sewing cream signature pages with waxed linen thread over an oak sewing frame, crisp skylight detail",
       "seed": 240
     },
     {
       "name": "crowd-41",
-      "prompt": "cyclists riding across a mist-covered stone bridge at dawn, long shadows, warm sunrise glow reflecting on calm river water",
+      "prompt": "editorial dawn photograph of morning cyclists riding across an arched stone river bridge veiled in pale mist, long crisp golden shadows stretching across wet flagstones",
       "seed": 241
     },
     {
       "name": "wildlife-42",
-      "prompt": "arctic fox curled on pristine wind-swept snow, dense white fur, piercing amber eyes, soft pink polar twilight",
+      "prompt": "high-key wildlife close-up of a pure white Arctic fox curled atop wind-sculpted polar snow, piercing amber eyes sharp against smooth pink-and-lavender twilight snowdrifts",
       "seed": 242
     },
     {
       "name": "arch-43",
-      "prompt": "brutalist concrete art museum facade under sharp noon sunlight, bold diagonal shadow wedges, minimalist gravel plaza",
+      "prompt": "stark architectural photograph of a geometric brutalist raw-concrete museum facade under harsh noon sun, razor-sharp diagonal shadow triangles slicing across minimalist pale gravel",
       "seed": 243
     },
     {
       "name": "text-44",
-      "prompt": "hand-painted dark green wooden shopfront reading \"OLD HARBOR BOOKBINDERY\" in gold leaf serif lettering, striped canvas awning",
+      "prompt": "crisp daylight photograph of a pale blue painted timber harbor boathouse gable reading \"NORTH PIER SAILMAKERS · 1908\" in sharp navy block capitals beneath gulls",
       "seed": 244
     },
     {
       "name": "material-45",
-      "prompt": "macro close-up of an open mechanical pocket watch, polished blued-steel screws, brass gears, ruby jewels, resting on dark velvet",
+      "prompt": "precision macro close-up of an open antique mechanical pocket watch resting on dark crushed velvet, polished blued-steel micro-screws, gleaming brass gears, and crimson ruby bearings",
       "seed": 245
     },
     {
       "name": "lighting-46",
-      "prompt": "sunlight filtering through ornate Moroccan lattice screens casting sharp geometric lace shadows onto cobalt zellige floor tiles",
+      "prompt": "dramatic architectural photograph of crisp afternoon sunlight slicing through vertical white timber roof louvers, throwing sharp zebra-striped shadow bands across pale limestone gallery stairs",
       "seed": 246
     },
     {
       "name": "anime-47",
-      "prompt": "masterpiece, best quality, 1girl, kimono, paper umbrella, narrow Kyoto street in gentle rain, glowing warm paper lanterns, wet flagstones, anime art",
+      "prompt": "masterpiece, best quality, 1girl, floral crimson kimono, red oiled-paper umbrella, narrow Kyoto flagstone street in gentle rain, warm glowing wooden lanterns, wet stone reflections, anime art",
       "seed": 247
     },
     {
       "name": "portrait-48",
-      "prompt": "outdoor portrait of a lighthouse keeper in a yellow oilskin raincoat squinting against sea wind, grey stormy surf behind",
+      "prompt": "dramatic coastal portrait of a grizzled lighthouse keeper in a bright yellow oilskin coat squinting into salty sea wind, crisp rain droplets against stormy slate-grey surf behind",
       "seed": 248
     },
     {
       "name": "crowd-49",
-      "prompt": "lively artisan bakery counter during morning rush, warm sourdough loaves stacked on shelves, flour dust in sunbeams, customers chatting",
+      "prompt": "lively sunlit artisan bakery counter during morning rush, blistered sourdough loaves stacked on timber shelves, fine flour hanging in bright sunbeams as customers chat warmly",
       "seed": 249
     },
     {
       "name": "wildlife-50",
-      "prompt": "sweeping golden desert sand dunes at sunset, wind-carved ridges, deep indigo shadows, distant purple mesas, crisp landscape",
+      "prompt": "sweeping coastal landscape of layered chalk cliffs plunging into foaming turquoise English Channel surf at crisp golden hour, soaring fulmars and dramatic cloud shadows",
       "seed": 250
     },
     {
       "name": "arch-51",
-      "prompt": "grand arched railway terminal hall with shafts of morning sunlight slanting through tall windows onto polished marble floor",
+      "prompt": "monumental interior photograph of a soaring concrete-and-glass civic swimming hall where crisp diagonal morning sunbeams illuminate turquoise lane lines and rippling pool water",
       "seed": 251
     },
     {
       "name": "text-52",
-      "prompt": "weathered stone bridge plaque engraved with sharp capital letters \"CONSTRUCTED 1902 · RIVER CROSSING\", subtle moss in grooves",
+      "prompt": "sharp outdoor close-up of a weathered white cast-iron milestone beside a country hedgerow bearing crisp raised black lettering reading \"OXFORD 12 MILES\" dusted with lichen",
       "seed": 252
     },
     {
       "name": "material-53",
-      "prompt": "cast-iron skillet with wood-fired sourdough pizza, blistered crust, melted buffalo mozzarella, fresh basil leaves, slate counter",
+      "prompt": "overhead food photograph of crispy golden Belgian waffles stacked with glossy dark cherries, toasted sliced almonds, and melting cream on a matte blue stoneware plate",
       "seed": 253
     },
     {
       "name": "lighting-54",
-      "prompt": "glowing bioluminescent blue waves lapping onto a dark sandy beach under a crisp starry Milky Way sky, long exposure",
+      "prompt": "long-exposure coastal night photograph of luminous electric-blue bioluminescent waves breaking softly across dark wet sand beneath a crisp starry Milky Way horizon",
       "seed": 254
     },
     {
       "name": "anime-55",
-      "prompt": "masterpiece, best quality, cozy anime cafe interior, wooden counter, pour-over coffee, cat sleeping on windowsill, rainy city outside, warm palette",
+      "prompt": "masterpiece, best quality, no humans, cozy anime cafe interior, polished cedar counter, glass pour-over coffee carafe, ginger cat asleep on windowsill, rainy twilight city outside, warm palette",
       "seed": 255
     },
     {
       "name": "portrait-56",
-      "prompt": "studio portrait of a cellist tuning her instrument, bent knuckles on strings, warm wood varnish, soft directional key light",
+      "prompt": "intimate warm studio portrait of a classical harpist plucking gleaming golden concert strings, poised graceful fingers, focused serene gaze under soft directional tungsten key light",
       "seed": 256
     },
     {
       "name": "crowd-57",
-      "prompt": "colorful hot-air balloons drifting over rocky Cappadocia valleys at sunrise, tourists watching from a stone terrace below",
+      "prompt": "expansive golden-hour photograph of dozens of colorful hot-air balloons drifting gently over sculpted Cappadocia stone valleys as small crowds watch from a sunlit terrace below",
       "seed": 257
     },
     {
       "name": "wildlife-58",
-      "prompt": "iridescent hummingbird hovering beside a bright crimson hibiscus flower, frozen wingbeats, fine water droplets, lush green bokeh",
+      "prompt": "high-speed macro wildlife photograph of an iridescent emerald hummingbird hovering beside a crimson hibiscus flower, crisp frozen wingbeats and tiny sparkling water droplets against smooth green bokeh",
       "seed": 258
     },
     {
       "name": "arch-59",
-      "prompt": "traditional red wooden torii gate path winding up a misty cedar mountainside, moss-covered stone lanterns, serene dawn atmosphere",
+      "prompt": "serene early-morning photograph of repeating vermilion wooden torii gates curving cleanly up a misty Japanese cedar mountainside flanked by mossy stone lanterns",
       "seed": 259
     },
     {
       "name": "text-60",
-      "prompt": "open craft coffee menu on heavy cream cotton paper with dark serif title \"POUR OVER BAR\" beside ceramic latte cup and brass spoon",
+      "prompt": "bright overhead flat-lay photograph of an open craft coffee menu on thick cream cotton stock with crisp dark serif heading \"POUR OVER BAR\" beside a latte cup and brass spoon",
       "seed": 260
     },
     {
       "name": "material-61",
-      "prompt": "macro photograph of frost-rimmed crimson autumn maple leaves lying on wet dark slate, translucent ice crystals, shallow focus",
+      "prompt": "crisp macro mineral photograph of glistening translucent rose-quartz shards and pale turquoise malachite slices resting across dark matte slate under clean diffused studio light",
       "seed": 261
     },
     {
       "name": "lighting-62",
-      "prompt": "warm orange firelight glowing through paned windows of a snow-buried log cabin against deep cobalt twilight and rising chimney smoke",
+      "prompt": "dramatic blue-hour desert photograph of a warm glowing canvas expedition tent pitched beside jagged red-rock arches beneath a vast deep sapphire twilight sky and bright crescent moon",
       "seed": 262
     },
     {
       "name": "anime-63",
-      "prompt": "masterpiece, best quality, 1girl, steampunk goggles, leather messenger bag, standing on hillside overlooking terraced coastal town and airships, vibrant cel-shaded illustration",
+      "prompt": "masterpiece, best quality, 1girl, brass steampunk goggles on forehead, leather satchel, standing on sunlit hillside overlooking terraced coastal town and floating airships, crisp cel-shaded anime art",
       "seed": 263
     }
   ]

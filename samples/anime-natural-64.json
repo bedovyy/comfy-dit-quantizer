@@ -1,0 +1,330 @@
+{
+  "steps": 8,
+  "width": 1024,
+  "height": 1024,
+  "cfg": 1.0,
+  "sampler": "euler",
+  "negative": "worst quality, low quality, blurry, jpeg artifacts",
+  "samples": [
+    {
+      "name": "solo_female-00",
+      "prompt": "A crisp high-key cel-shaded anime close-up portrait of a young lavender-haired violinist adjusting a silver brooch beside a sunlit whitewashed studio window. Clean dark ink outlines define her luminous emerald eyes, faint rosy blush, loose wavy sidelocks, and slender fingers against pale airy muslin curtains, clear pastel sky gradients, and razor-sharp studio daylight.",
+      "seed": 3000
+    },
+    {
+      "name": "solo_male-01",
+      "prompt": "A moody low-key cinematic anime night scene of a young male detective in a tailored charcoal overcoat standing beneath a flickering amber streetlamp on a rain-slicked cobblestone bridge. Wet dark hair frames his calm amber eyes as saturated cyan harbor lights, warm passing tram windows, and rippling bridge reflections stretch sharply across wet stone and midnight fog.",
+      "seed": 3001
+    },
+    {
+      "name": "multi_person-02",
+      "prompt": "A bright golden-hour medium-wide anime illustration of three cheerful high-school friends sitting side by side along a sunlit stone harbor seawall sharing cold bottled soda as seabirds glide across a smooth peach-and-cerulean sky. Crisp windblown hair, layered summer uniforms, canvas sneakers, and sparkling ocean ripples create lively character interaction and clean layered depth.",
+      "seed": 3002
+    },
+    {
+      "name": "scenery_arch-03",
+      "prompt": "A sweeping high-altitude theatrical anime panorama of a bright whitewashed coastal cliffside town descending toward a luminous turquoise bay beneath towering fair-weather cumulus clouds. A small full-body traveler in a fluttering cobalt jacket stands on the foreground tiled overlook rail gazing down curved staircases, red terracotta rooftops, and smooth clear gradient sky.",
+      "seed": 3003
+    },
+    {
+      "name": "animal_char-04",
+      "prompt": "A serene sunlit anime medium-wide illustration of a young forest cartographer kneeling beside a mossy mountain brook to feed wild berries to a curious red-and-white spirit fox perched on a flat granite rock. Crisp dappled woodland rays illuminate soft fur strands, delicate hands, unfolded parchment maps, and sparkling translucent stream ripples.",
+      "seed": 3004
+    },
+    {
+      "name": "interior_still-05",
+      "prompt": "A cozy sunlit painterly anime interior inside a bright pastel European patisserie where a smiling young pastry chef arranges glossy fruit tarts and tiered macarons inside a gleaming curved glass showcase. Crisp morning sunbeams illuminate polished brass fixtures, floral wallpaper, stacked white porcelain teacups, and delicate flour dust floating in airy daylight.",
+      "seed": 3005
+    },
+    {
+      "name": "action_fantasy-06",
+      "prompt": "A dramatic ultra-low-angle anime action illustration of a sleek silver-armored blade dancer leaping cleanly across shattered marble cathedral arches under a blazing full moon, wielding twin glowing ice-blue sabers that carve luminous crystalline trails through swirling night mist. Sharp foreshortening, fluttering indigo ribbons, and crisp rim lighting drive high dynamic contrast.",
+      "seed": 3006
+    },
+    {
+      "name": "graphic_style-07",
+      "prompt": "A bold mid-century Japanese silkscreen anime exhibition poster on textured off-white cotton paper featuring crisp deep-navy display typography reading \"HARBOR LIGHT · SUMMER\" across the top margin above a vivid flat-shaded illustration of a straw-hatted girl gazing from a bright yellow ferry deck toward stylized cobalt waves and clean geometric clouds.",
+      "seed": 3007
+    },
+    {
+      "name": "solo_female-08",
+      "prompt": "A crisp high-key winter anime portrait of a short-haired blonde traveler smiling warmly in a snowy alpine square, bright snowflakes catching on her knitted cream beanie, crimson wool scarf, and wool mittens against smooth pale blue-white winter buildings and soft twinkling streetlamps.",
+      "seed": 3008
+    },
+    {
+      "name": "solo_male-09",
+      "prompt": "A warm natural-light anime medium portrait of a young acoustic guitarist seated on a sunlit brick loft stool tuning wooden pegs, rolled denim sleeves, expressive weathered fingers, potted monstera plants, and crisp diagonal afternoon window shadows across pale floorboards.",
+      "seed": 3009
+    },
+    {
+      "name": "multi_person-10",
+      "prompt": "A lively dusk anime wide scene of two sisters strolling through a glowing autumn lantern avenue in embroidered wool coats carrying warm roasted chestnuts, fallen golden maple leaves swirling around crisp cobblestones under rows of warm amber paper lanterns.",
+      "seed": 3010
+    },
+    {
+      "name": "scenery_arch-11",
+      "prompt": "A tranquil blue-hour anime architectural landscape of vermilion wooden shrine gates climbing a misty ancient cedar hillside lit by warm flickering stone lanterns, where a lone full-body pilgrim pauses halfway up the mossy steps against a deep velvety indigo sky.",
+      "seed": 3011
+    },
+    {
+      "name": "animal_char-12",
+      "prompt": "A majestic golden-sunrise anime wide-angle painting of a lone young sea-mage standing atop a dark basalt sea stack while a colossal pearlescent eastern sea dragon coils gracefully above breaking turquoise waves and sparkling backlit ocean spray.",
+      "seed": 3012
+    },
+    {
+      "name": "interior_still-13",
+      "prompt": "A richly textured anime artist's studio interior illuminated by a tall north-facing skylight, an unfinished oil seascape resting on a wooden easel beside squeezed pigment tubes, glass jars of brushes, dried eucalyptus bundles, and sunlit timber floorboards.",
+      "seed": 3013
+    },
+    {
+      "name": "action_fantasy-14",
+      "prompt": "A kinetic neon-night cyberpunk anime wide shot of an agile techwear courier vaulting cleanly between gleaming wet skyscrapers above glowing holographic billboards, trailing electric-orange light ribbons across pouring rain streaks and sharp dark reflections.",
+      "seed": 3014
+    },
+    {
+      "name": "graphic_style-15",
+      "prompt": "A delicate watercolor-and-ink anime portrait on luminous bare white cold-press paper depicting a pale-rose-haired young woman in flowing white silk surrounded by drifting translucent blue hydrangea petals, crisp fine pen lines, and clean wet-on-wet pigment blooms.",
+      "seed": 3015
+    },
+    {
+      "name": "solo_female-16",
+      "prompt": "An atmospheric warm-lit anime medium portrait of a bespectacled young librarian cradling a tall stack of gilded leather volumes down a vaulted mahogany gallery aisle illuminated by glowing emerald banker lamps.",
+      "seed": 3016
+    },
+    {
+      "name": "solo_male-17",
+      "prompt": "A crisp dawn coastal anime full-body illustration of a tanned surfer standing barefoot on mirror-wet pale sand with a striped wooden longboard tucked under one arm, smooth pastel rose-and-aqua horizon reflecting cleanly at his feet.",
+      "seed": 3017
+    },
+    {
+      "name": "multi_person-18",
+      "prompt": "A warm nocturnal anime campfire scene inside a pine forest clearing where three bundled hikers toast marshmallows over glowing amber embers beneath towering silhouetted evergreens and a crisp starry indigo sky.",
+      "seed": 3018
+    },
+    {
+      "name": "scenery_arch-19",
+      "prompt": "A bright springtime anime scenic view of a tranquil European stone canal bridge framed by weeping pink cherry boughs, pastel timber-framed gables, colorful window flower boxes, and crisp calm green water reflections.",
+      "seed": 3019
+    },
+    {
+      "name": "animal_char-20",
+      "prompt": "A vibrant sunlit anime nature scene of a young wildlife sketcher sitting quietly on a mossy wooden pier watching two iridescent cobalt-and-orange kingfishers perched on blooming pink lotus stems across a mirror-calm morning pond.",
+      "seed": 3020
+    },
+    {
+      "name": "interior_still-21",
+      "prompt": "A bright appetizing anime breakfast still life beside an open sunlit wooden kitchen window featuring fluffy golden pancakes drizzled with amber syrup, fresh blueberries, steaming coffee, linen tablecloth, and crisp morning shadows.",
+      "seed": 3021
+    },
+    {
+      "name": "action_fantasy-22",
+      "prompt": "A heroic low-angle fantasy anime illustration of a silver-armored female knight raising an ornate gleaming halberd atop storm-lashed stone castle ramparts as golden sunbeams burst through towering dark clouds behind fluttering cobalt banners.",
+      "seed": 3022
+    },
+    {
+      "name": "graphic_style-23",
+      "prompt": "A striking low-key neon anime close-up portrait inside a glowing retro arcade where vivid cyan and hot-magenta cabinet lights reflect sharply across a focused teenage gamer's clear eyeglasses and dark oversized hoodie.",
+      "seed": 3023
+    },
+    {
+      "name": "solo_female-24",
+      "prompt": "A serene bright midday anime illustration of a young sunhat-wearing painter sketching sweeping purple lavender valleys from a grassy hillside, crisp white linen dress catching clean breezes beneath towering summer clouds.",
+      "seed": 3024
+    },
+    {
+      "name": "solo_male-25",
+      "prompt": "A warm shallow-focus anime close-up of a focused young barista pouring velvety steamed milk latte art into a dark ceramic cup behind a gleaming copper espresso machine amid cozy blurred coffeehouse lights.",
+      "seed": 3025
+    },
+    {
+      "name": "multi_person-26",
+      "prompt": "An energetic sunset anime wide-angle illustration of two athletic rivals standing face to face on a painted outdoor concrete basketball court beside a chain-link fence, long crisp orange shadows stretching beneath glowing twilight clouds.",
+      "seed": 3026
+    },
+    {
+      "name": "scenery_arch-27",
+      "prompt": "A sleek utopian daytime sci-fi anime cityscape featuring curved white marble pedestrian decks, lush terraced sky-gardens, a gliding silver monorail, and sparkling turquoise reflecting pools beneath a crystal-clear sky.",
+      "seed": 3027
+    },
+    {
+      "name": "animal_char-28",
+      "prompt": "A cozy late-afternoon anime station-waiting-room illustration of a smiling young traveler reading a paperback on a wooden bench while a plump ginger cat sleeps curled atop her vintage strapped leather suitcases in golden sunbeams.",
+      "seed": 3028
+    },
+    {
+      "name": "interior_still-29",
+      "prompt": "An intricate warm-lit anime workshop scene of a young watchmaker wearing a brass headband loupe peering closely at exposed miniature golden gears laid across an emerald leather mat beneath glass domes and hanging wall clocks.",
+      "seed": 3029
+    },
+    {
+      "name": "action_fantasy-30",
+      "prompt": "A luminous celestial fantasy anime illustration of a white-haired star sorceress hovering gracefully above a ruined marble observatory while summoning concentric golden astrolabe rings and radiant stardust streams against deep cosmos.",
+      "seed": 3030
+    },
+    {
+      "name": "graphic_style-31",
+      "prompt": "A crisp traditional Japanese ukiyo-e anime woodblock portrait of a crimson-kimonoed noblewoman holding an ornate folding crane fan beneath flat mineral pigments, bold sumi-ink contours, visible woodgrain texture, and smooth bokashi dusk gradients.",
+      "seed": 3031
+    },
+    {
+      "name": "solo_female-32",
+      "prompt": "A graceful sunset anime full-body illustration of an auburn-haired cellist performing outdoors on sunlit limestone amphitheater steps in a flowing emerald evening gown framed by tall Mediterranean cypress silhouettes.",
+      "seed": 3032
+    },
+    {
+      "name": "solo_male-33",
+      "prompt": "A crisp high-key alpine anime medium shot of a rugged young expedition scout in a fur-trimmed crimson parka holding a gleaming brass compass atop a bright wind-scoured snow ridge under deep azure skies.",
+      "seed": 3033
+    },
+    {
+      "name": "multi_person-34",
+      "prompt": "A joyful sunlit anime music-club rehearsal scene of four high-school bandmates jamming energetically with electric guitars, keyboards, and drums inside a warm afternoon classroom cluttered with amplifiers and sheet music.",
+      "seed": 3034
+    },
+    {
+      "name": "scenery_arch-35",
+      "prompt": "A sweeping painterly anime countryside panorama of golden wheat fields rippling toward a solitary weathered red wooden windmill along a narrow dirt track beneath glowing tangerine-and-violet sunset clouds.",
+      "seed": 3035
+    },
+    {
+      "name": "animal_char-36",
+      "prompt": "A hushed enchanted-woodland anime illustration of a young white-cloaked healer standing calmly in a misty mossy stream beside an albino hart whose crystalline antlers cast soft turquoise reflections across gentle ripples.",
+      "seed": 3036
+    },
+    {
+      "name": "interior_still-37",
+      "prompt": "A rich cozy anime apothecary interior filled with tiered oak shelves of luminous amber and cobalt glass bottles, hanging bundles of dried purple lavender, a gleaming brass balance scale, and warm afternoon window light.",
+      "seed": 3037
+    },
+    {
+      "name": "action_fantasy-38",
+      "prompt": "A dramatic upward low-angle sci-fi anime scene of a flight-suited pilot standing beside the towering metallic leg of a white-and-navy bipedal hangar mech illuminated by crisp overhead industrial floodlights and drifting steam.",
+      "seed": 3038
+    },
+    {
+      "name": "graphic_style-39",
+      "prompt": "A razor-sharp high-contrast monochrome manga-ink portrait of a short-haired dark-eyed young woman facing sharp wind in a dark turtleneck, crisp hatched shadow gradients, dramatic white rim light, and clean minimalist graphic composition.",
+      "seed": 3039
+    },
+    {
+      "name": "solo_female-40",
+      "prompt": "A candid bright daylight anime upper-body portrait of a smiling apprentice potter centering a tall wet porcelain vase on a spinning wooden wheel inside a whitewashed studio lined with glazed stoneware shelves.",
+      "seed": 3040
+    },
+    {
+      "name": "solo_male-41",
+      "prompt": "A serene twilight anime medium-wide scene of a silver-haired harbor watchman standing at the tip of a quiet wooden jetty holding a glowing brass lantern mirrored across glassy indigo bay waters and distant village lights.",
+      "seed": 3041
+    },
+    {
+      "name": "multi_person-42",
+      "prompt": "A clean high-key modern anime interior scene of two stylish friends admiring an enormous abstract oil canvas inside a sunlit white concrete contemporary art gallery with crisp skylights and polished floor reflections.",
+      "seed": 3042
+    },
+    {
+      "name": "scenery_arch-43",
+      "prompt": "A serene dawn anime landscape of a mirror-calm alpine glacier lake reflecting jagged snow-dusted granite peaks with near-perfect symmetry beside a lone moored cedar rowboat and smooth rose-silver morning clouds.",
+      "seed": 3043
+    },
+    {
+      "name": "animal_char-44",
+      "prompt": "A charming high-key winter anime illustration of a bundled young wildlife photographer kneeling quietly in deep crisp snow photographing two bright rust-orange red foxes curled happily atop a frosted fallen pine log.",
+      "seed": 3044
+    },
+    {
+      "name": "interior_still-45",
+      "prompt": "A cozy indigo-twilight anime interior of a young woman curled up in a chunky knit sweater reading a hardcover novel on a plush bay-window seat as rain streaks down tall glass panes beside a steaming mug of tea.",
+      "seed": 3045
+    },
+    {
+      "name": "action_fantasy-46",
+      "prompt": "A breathtaking wide-angle steampunk anime adventure scene of a red-haired sky-captain standing confidently at the wooden bow of a soaring brass-fitted airship with snapping cream sails high above sunlit sunlit cloud oceans.",
+      "seed": 3046
+    },
+    {
+      "name": "graphic_style-47",
+      "prompt": "A luminous underwater anime close-up portrait of a floating golden-haired girl in billowing white chiffon surrounded by crisp rising air bubbles and shimmering turquoise caustic light ribbons dancing across smooth aqua water.",
+      "seed": 3047
+    },
+    {
+      "name": "solo_female-48",
+      "prompt": "An elegant evening anime close-up portrait of a dark-haired woman glancing calmly over her shoulder wearing an embroidered burgundy silk dress and delicate gold hairpin against warm blurred red festival lanterns.",
+      "seed": 3048
+    },
+    {
+      "name": "solo_male-49",
+      "prompt": "A bright Mediterranean summer anime full-body illustration of a smiling young vineyard worker resting on a sunlit limestone wall in a white linen shirt and suspenders overlooking terraced green hills and crisp clear skies.",
+      "seed": 3049
+    },
+    {
+      "name": "multi_person-50",
+      "prompt": "An opulent festive anime ballroom illustration of an elegantly dressed couple mid-waltz beneath soaring crystal chandeliers, flowing champagne silk gown and dark tailcoat reflected brightly across mirror-polished marble.",
+      "seed": 3050
+    },
+    {
+      "name": "scenery_arch-51",
+      "prompt": "A dramatic stormy coastal anime painting of a solitary white-and-red stone lighthouse projecting a crisp luminous beam through misty grey evening squalls above churning turquoise surf crashing against wet basalt cliffs.",
+      "seed": 3051
+    },
+    {
+      "name": "animal_char-52",
+      "prompt": "An epic golden-hour fantasy anime scene of a young desert scout standing beside an ancient weathered sandstone temple pillar while a proud golden-feathered griffin spreads its broad wings over sweeping crimson canyons.",
+      "seed": 3052
+    },
+    {
+      "name": "interior_still-53",
+      "prompt": "A warm late-night anime culinary still life on a polished cedar ramen counter displaying a steaming glazed bowl of rich tonkotsu noodles, soft-boiled egg, crisp green scallions, bamboo chopsticks, and glowing crimson noren curtain.",
+      "seed": 3053
+    },
+    {
+      "name": "action_fantasy-54",
+      "prompt": "A sharp dynamic low-angle anime action shot of a dark-cloaked swordsman drawing a luminous silver katana mid-sprint across a shallow moonlit mountain lake, explosive sheets of sparkling water spray freezing in crisp backlight.",
+      "seed": 3054
+    },
+    {
+      "name": "graphic_style-55",
+      "prompt": "A rich impasto oil-painted anime portrait rendered with sculpted thick brushwork, warm flickering candlelight illuminating auburn curls, bright green eyes, and an antique lace collar against deep velvety umber chiaroscuro shadows.",
+      "seed": 3055
+    },
+    {
+      "name": "solo_female-56",
+      "prompt": "A crisp bright editorial street-fashion anime full-body illustration of a turquoise-haired teen leaning casually against a clean pastel tiled metro wall wearing an oversized white windbreaker, lime crossbody bag, and chunky sneakers.",
+      "seed": 3056
+    },
+    {
+      "name": "solo_male-57",
+      "prompt": "A serene sunlit anime medium portrait of a young medieval scholar seated inside a pale limestone cloister arcade turning pages of an illuminated parchment codex beside a brass inkwell while stone arches cast sharp geometric shadows.",
+      "seed": 3057
+    },
+    {
+      "name": "multi_person-58",
+      "prompt": "An exhilarating sunrise alpine anime wide shot of three backpack-wearing hikers reaching a misty granite summit ridge in bright windbreakers, pointing joyfully out across an endless glowing pink-and-gold sea of clouds below.",
+      "seed": 3058
+    },
+    {
+      "name": "scenery_arch-59",
+      "prompt": "A peaceful misty morning anime scenic view looking straight down a curving stone footpath flanked by soaring straight emerald bamboo stalks, soft dappled daylight filtering through cool silver forest haze.",
+      "seed": 3059
+    },
+    {
+      "name": "animal_char-60",
+      "prompt": "A bright coastal daytime anime illustration of a smiling young marine biologist kneeling on a weathered wooden kayak dock sketching a playful wet sea otter floating happily on its back in clear turquoise kelp cove water.",
+      "seed": 3060
+    },
+    {
+      "name": "interior_still-61",
+      "prompt": "A clean high-key Scandinavian anime reading-nook interior featuring a pale ash armchair draped with a folded ochre wool throw, a tall potted fiddle-leaf fig, framed botanical art on crisp white walls, and sharp sunny window bars.",
+      "seed": 3061
+    },
+    {
+      "name": "action_fantasy-62",
+      "prompt": "A vibrant high-contrast nocturnal anime performance illustration of an agile fire dancer whirling twin blazing ember poi ribbons across an ancient stone amphitheater, luminous orange light arcs illuminating her joyful focused expression.",
+      "seed": 3062
+    },
+    {
+      "name": "graphic_style-63",
+      "prompt": "A crisp retro 1990s cel-shaded anime key visual with gentle nostalgic film grain depicting a headphone-wearing teenager standing on an elevated coastal commuter platform beneath vivid turquoise summer skies, soaring cumulus clouds, and crisp dark ink lines.",
+      "seed": 3063
+    }
+  ]
+}

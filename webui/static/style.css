@@ -1445,6 +1445,20 @@ pre.cmdpreview {
 .tbl td.num { text-align: right; }
 .tbl td.best { color: var(--ok); font-weight: 600; background: var(--ok-soft); }
 .tbl td.bad { color: var(--warn); background: var(--warn-soft); }
+.tbl .se-dim { font-size: 9.5px; color: var(--muted); font-weight: 400; margin-left: 2px; }
+.section-title-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.pw-base-select {
+  width: auto;
+  max-width: 220px;
+  padding: 1px 6px;
+  font: 10.5px var(--mono);
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-strong);
+  background: var(--input);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
 .tbl tr.click { cursor: pointer; }
 .tbl tr.click:hover td, .tbl tr.active td { background: var(--accent-soft); }
 

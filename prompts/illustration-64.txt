@@ -1,96 +1,97 @@
-# Illustration / artistic / design calibration prompts for DiT text-to-image models (64 prompts, 8 categories x 8).
+# Illustration, anime & artistic design calibration prompts for DiT models (64 prompts, 8 categories x 8).
 # One prompt per line. Blank lines and lines starting with "#" are ignored.
-# Oriented at illustration, art, and design subject matter across distinct artistic idioms
-# (ink, watercolour, oil, ukiyo-e, pixel art, vector, and related styles).
-# Round-robin interleaved so any prefix (max_prompts: 8, 16, 24, 32, 48, 64) and sequential
-# per_block slices cover all 8 categories evenly.
+# Blends modern natural-language anime (cel-shaded key visuals, cinematic anime backgrounds, manga)
+# with traditional and design illustration (watercolor, gouache, impasto oil, ukiyo-e, ink-and-wash,
+# graphic vector posters, pixel art, stylized 3D) so both illustration-focused and natural-language
+# anime checkpoints calibrate across diverse framings (close-up, full-body + scenery, person + animal).
+# Disjoint from all evaluation specs under `samples/`.
 #
 # Categories (line order within each round):
-#   1. Single character: face and hand detail in an illustrated idiom.
-#   2. Character with background crowd: foreground action plus relationship to the crowd.
-#   3. Multiple characters: distinguishing features and separate actions.
-#   4. Creatures, fantasy landscapes, objects: detail-oriented language throughout.
-#   5. Text and lettering: legible type, hand-lettering and poster layouts.
-#   6. Patterns, textures and media: surface and mark-making at close range.
-#   7. Composition and spatial design: where elements sit relative to each other.
-#   8. Style range: the same kind of subject rendered in clearly different idioms.
+#   1. Single character: expressive face, hands, and costume in an illustrated medium
+#   2. Character with background crowd: foreground focus plus layered stylized crowd
+#   3. Multiple characters: distinct silhouettes, interactions, and actions
+#   4. Creatures, fantasy landscapes & imaginative architecture
+#   5. Legible typography, hand-lettering, signage, and poster layouts
+#   6. Patterns, micro-textures, surfaces, and traditional media studies
+#   7. Composition, spatial design, cutaways, and graphic geometry
+#   8. Distinct style range: bold stylistic idioms across high-key and low-key palettes
 
-# Round 1
-Anime-style portrait of a silver-haired alchemist sketching in a leather journal, charcoal pencil held loose, graphite smeared across the heel of her palm, a loupe pushed up on its chain.
-Anime schoolgirl perched on a rooftop fence reading a posted letter, her classmates reduced to tiny startled chibi figures scuttling across the courtyard below, sky a single flat cyan.
-Two anime mechanics arguing over a carburettor: one in grease-printed overalls holding the part overhead, the other brandishing a socket wrench, a drawn spark jumping between them.
-Ink illustration of a fox spirit crossing a moonlit paddy, nine tails fanned behind it, each tipped with a differently coloured cold flame that lights the water below.
-Jazz-night poster with a hand-lettered title whose strokes end as a single brush flourish, a trumpet bell at the base sending sound out as concentric rings that frame the date.
-Seamless Japanese wave pattern, each crest drawn as a repeating claw of foam, shading stepped through five graded blues with a single pale keyline.
-Isometric cutaway illustration of a dollhouse with its fourth wall removed: a cat asleep on a bed directly below the floor where a tiny chef stirs a pot.
-Ukiyo-e woodblock print of a footbridge in rain, flat colour fields, woodgrain texture left showing in the sky, a carved keyline outlining every figure and reed.
+# Round 1 (front-loaded anime + diverse art idioms, varied framings including character+scenery & character+animal)
+A crisp modern cel-shaded anime close-up portrait of a silver-haired young alchemist seated beside a bright sunlit stone window sketching botanical diagrams in a stitched leather journal. Clean dark ink lineart defines her expressive amber eyes, loose charcoal pencil grip, graphite smudges across the heel of her palm, and a brass loupe resting on her cream blouse, while glass vials and a smooth pale cerulean morning sky fill the airy high-key frame with sharp flat cel shadows.
+A dramatic low-key cinematic anime and gouache night scene of a traveling street puppeteer performing beneath a single warm hanging paper lantern on a wet cobblestone square, glowing puppet strings slicing across deep indigo shadows. A dense semicircle of wide-eyed children crowds shoulder to shoulder in the foreground while taller townsfolk lean forward from the shadowy perimeter, warm amber firelight contrasting sharply against cool teal moonlight on timber facades behind them.
+A vibrant hand-inked and watercolor storybook medium-wide scene of two apprentice airship mechanics arguing high atop a timber scaffolding platform over a gleaming brass carburetor while sunlit cumulus clouds drift below. One mechanic in grease-spotted indigo overalls holds the heavy valve overhead while her curly-haired partner waves a polished wrench, crisp pen outlines and lively expressive hand gestures anchoring the bright adventurous palette.
+A luminous cinematic anime wide-angle illustration of a young shrine traveler in a billowing indigo cloak standing ankle-deep in a flooded moonlit rice paddy beside a towering nine-tailed white fox spirit, each fanned tail tipped with a cold turquoise or pale gold flame mirrored vividly across dark still water. Delicate sumi-ink reeds frame the misty foreground while smooth silver-blue gradients sweep across the starry night sky.
+A bold mid-century graphic anime-editorial jazz concert poster printed on warm cream cotton stock, featuring crisp hand-lettered dark charcoal display typography reading "BLUE NOTE QUARTET · AUTUMN SESSION" arched above a sleek stylized saxophonist silhouette and brass trumpet bell emitting concentric vermilion and ochre sound rings. Clean Swiss grid alignment, crisp date details at the lower left, flat matte screenprint inks, and subtle paper grain keep every edge sharp and legible.
+A seamless traditional Japanese decorative wave pattern illustration inspired by Seigaiha and woodblock sea studies, each curling crest stylized as repeating delicate claws of white foam over five stepped mineral-blue tonal bands. Fine pale ivory keylines separate every overlapping swell while subtle warm mulberry-paper fiber texture runs evenly across the entire composition without gradient banding.
+A crisp isometric cutaway anime-storybook architectural illustration of a cozy multi-story wooden townhouse with its front facade cleanly removed, revealing a sleepy girl stretching in a sunlit attic beside a curled ginger cat directly above a warm kitchen where a tiny chef stirs soup in a copper pot. Clean architectural ink lines, clear warm-and-cool room lighting, and charming miniature furniture fill every cross-section with legible spatial clarity.
+A breathtaking wide-shot theatrical anime key visual of a lone girl in a white summer sundress and straw hat standing on a grassy hilltop overpass overlooking endless terraced coastal houses, silver railway tracks, and a shimmering turquoise ocean beneath towering sculpted summer cumulus clouds. Razor-crisp anime lineart, smooth luminous azure sky gradients, delicate rim-lit hair strands, and expansive atmospheric perspective capture full anime dynamic range.
 
-# Round 2
-Ink illustration of a young diver pulling her mask off, water beading on the nose bridge, two red pressure lines pressed around her eyes, one eyebrow raised.
-Linocut of a town crier ringing a hand bell at a market cross, villagers turned toward him in stylized overlapping waves, their faces reduced to wedges and dots.
-Three illustrated witches around a cauldron: the tall one stirring counter-clockwise, the stout one dropping in a boot, the youngest sneezing a puff of green smoke.
-Watercolour of a floating island bearing a single cottage, its bare roots dangling above the cloud layer, laundry lines strung from root tips to a mooring post.
-Swiss-grid graphic poster reading keep left in tight lowercase, the entire text block shoved hard against the left margin, the right column left deliberately blank.
-Textile pattern of interlocking foxes in autumn colours, their tails joining into one continuous braid that runs unbroken across the repeat boundary.
-Flat-design poster arranging a teapot, a cup and a sugar bowl into a strict triangle, all three shadows cut as parallel parallelogram slabs of one grey.
-Bauhaus poster of a city skyline built only from circles, triangles and quarter-arcs, primary red, yellow and blue on cream stock, type set in the lower left.
+# Round 2 (completes 16p coverage across anime, watercolor, linocut, gouache, Swiss poster, vector, and oil)
+A high-key pen-and-watercolor editorial portrait of a young pearl diver lifting her brass-rimmed mask onto her forehead, clear water droplets beading along her nose bridge and collarbones while crisp turquoise coastal daylight glows against bare white cold-press paper. One raised eyebrow and damp dark hair clinging to her cheeks give the clean minimal wash vivid lifelike immediacy.
+A bold monochrome black-and-cream linocut print of a medieval town crier ringing a heavy brass handbell atop a stepped market cross, surrounding villagers carved into rhythmic overlapping waves of cloaks, hats, and upturned faces. Crisp gouge marks and stark high-contrast positive and negative spaces create striking graphic energy across the entire frame.
+A whimsical gouache storybook illustration of three contrasting witches gathered around a steaming cast-iron cauldron inside a mossy stone cottage alongside a perched black barn owl: the tall austere witch stirring counter-clockwise with a gnarled branch, the stout cheerful one tossing in a striped boot, and the youngest sneezing a bright puff of emerald smoke toward hanging bundles of dried herbs.
+A sweeping sunlit anime-watercolor concept illustration of a floating rocky island carrying a tiny timber cottage and blooming apple orchard high above billowing white cumulus clouds, where a small full-body courier girl stands on the wooden pier waving at a passing flock of white cranes. Tangled bare roots dangle beneath the mossy cliff edge against smooth pale lavender and gold atmospheric perspective.
+A stark minimalist Swiss-grid modernist poster printed on matte off-white archival board featuring crisp lowercase Helvetica-inspired typography reading "FORM & SILENCE · ZURICH 1968" locked tightly along the left margin beside two intersecting primary red and cobalt geometric blocks. Generous untouched negative space on the right highlights razor-sharp edges and ultra-clean flat color fields.
+An ornate Arts-and-Crafts woven textile repeat pattern of interlocking rust-orange autumn foxes leaping through stylized oak leaves and golden acorns, their bushy white-tipped tails twining together into one unbroken decorative braid across a deep forest-green ground. Crisp flat mineral hues and fine botanical contour lines give the illustration rich ornamental precision.
+A dynamic low-angle cel-shaded anime action scene of a teenage skateboarder carving sharply down a sunlit hillside street beside blooming hydrangeas, leaning low with one hand nearly grazing warm asphalt as bold diagonal shadows and crisp perspective power lines cut across a bright flat sky.
+A traditional Japanese ukiyo-e woodblock print depicting travelers in woven straw hats crossing an arched wooden footbridge during a sudden summer rainstorm, bold diagonal black rain lines cutting across flat Prussian-blue water and pale ochre mist. Prominent carved keylines outline every figure and bending willow reed while visible cedar woodgrain texture breathes naturally through the smooth bokashi sky gradient.
 
 # Round 3
-Watercolour portrait of a shy clockmaker presenting a pocket watch on an open palm, tweezers pinched between two fingers, a magnifier strap crossing one cheek.
-Poster illustration of a masked avenger crouched on a gargoyle, the city crowd far below rendered as upturned silhouettes, every line of sight drawn thin and red to his perch.
-Comic-panel standoff of a detective and a pickpocket across an interrogation table, each man's index finger extended and meeting above the lamp in the exact center.
-A dragon coiled not on gold but on clocks, perched atop a landslide of pocket watches and mantel clocks, one slit eye fixed on a ticking carriage clock.
-Vintage travel poster with ALPINE MAIL arched across the top, a red railcar bursting from a snow shed, the lettering drawn as crisp cut-paper capitals.
-Digital illustration of cracked desert mud rendered as a mosaic of irregular polygons, each cell filled with a slightly different ochre, the fissures kept hairline-dark.
-Manga spread where rain streaks fall at one identical angle across both pages, two figures drawn at opposite outer corners facing each other across the gutter.
-Sixteen-bit pixel-art street corner in the rain, neon signs buzzing in four dithered colours, a single puddle mirroring the sign in chunky offset pixels.
+A tender watercolor-and-pencil character portrait of a shy elderly clockmaker presenting a gleaming gold pocket watch on an open weathered palm, steel tweezers pinched neatly between two fingers and a magnifier strap crossing one cheek against soft warm sepia washes.
+A dramatic graphic-novel poster illustration of a masked rooftop vigilante crouched atop a weathered stone gargoyle above a misty night metropolis, the tiny upturned crowd far below reduced to layered dark silhouettes linked upward by crisp crimson perspective rain lines.
+A taut noir comic-book panel depicting a trench-coated detective and a sly pickpocket facing off across a metal interrogation table, both extended index fingers meeting directly beneath a harsh swinging overhead lamp that carves bold black ink shadows across their faces.
+A richly detailed fantasy painting of an ancient bronze dragon coiled not over gold coins but atop a gleaming landslide of antique pocket watches, brass pendulums, and ticking mantel clocks inside a vaulted stone cavern illuminated by glowing amber light.
+A vintage European screenprint travel poster with crisp arched cream capitals reading "ALPINE MAIL EXPRESS" across a clear deep-blue sky above a sleek red mountain railcar bursting out of a timber snow shed amid sharp geometric white peaks.
+A clean digital mosaic illustration of sun-baked desert clay rendered as interlocking irregular ochre, sienna, and pale sand polygons separated by hairline dark-brown fissures, raking low sunlight catching tiny raised curled edges along every tile.
+A crisp black-and-white manga double-page spread where razor-sharp white-and-black rain streaks slant at one uniform angle across both pages as two rival swordfighters stand at opposite outer corners facing each other across the misty cobblestone street.
+A vibrant 16-bit pixel-art night street corner during a light rain shower, glowing noodle-shop neon signs and vending machines rendered in a crisp 32-color dithered palette while a dark street puddle mirrors the colorful signage in chunky offset pixels.
 
 # Round 4
-Cel-shaded illustration of a courier girl wrestling a wind-blown map open, the paper buckling between her finger and thumb, glove cuffs hooked on her handlebar bag.
-Manga-panel illustration of a chef plating at a festival stall, spectators packed behind him in converging speed lines, steam spirals drifting over three overlapping heads.
-Watercolour of a grandmother teaching two grandchildren to knit, one strand of yarn running between all three pairs of hands, the boy's scarf a ladder of dropped stitches.
-Fantasy map illustration of an archipelago, sea serpents sketched in the margins, an ornate compass rose bottom-right, depth soundments in tiny hand-drawn numerals.
-Woodcut lettering of the word harvest spelled out with farm objects: a gate for the H, crossed scythes for the A, a ladder for the E, a rake for the last stroke.
-Crosshatched pen drawing of pine bark, hatch density graded from solid black in the fissures down to bare paper on the lit ridges, no outline used anywhere.
-Chinese ink landscape of a pagoda hidden three-quarters by stacked bands of mist, the mountain above hinted in three wet brushstrokes, the river left as bare paper.
-Psychedelic concert poster with the band name melting at its baseline, letters swelling into waves, a trumpet bell blooming outward into concentric roses.
+A dynamic cel-shaded illustration of a bicycle courier girl wrestling a wide wind-blown paper city map open at a breezy harbor crossroads, the creased paper buckling sharply between her gloved fingers while bright flat afternoon sunlight catches her windbreaker and handlebar bag.
+An energetic manga-style festival scene of a ramen chef plating steaming bowls behind a bustling wooden stall, hungry spectators stacked behind him inside converging ink speed lines as crisp white steam spirals drift across glowing paper lanterns.
+A warm nostalgic watercolor illustration of a silver-haired grandmother teaching two young grandchildren to knit on a sunlit porch, one continuous crimson strand of yarn linking all three pairs of hands while the boy's scarf trails a comic ladder of dropped stitches.
+An intricate hand-drawn parchment fantasy cartography map of a volcanic island archipelago complete with coiled sea serpents inked in the ocean margins, an ornate gilded compass rose at bottom-right, dashed trade routes, and delicate hand-lettered depth numerals.
+A playful rustic woodcut poster spelling "HARVEST FESTIVAL" in carved farm-tool display lettering — a wooden gate forming the H, crossed scythes shaping the A, and a tall orchard ladder forming the E — printed in warm burnt umber on textured cream rag paper.
+A masterfully crosshatched technical pen-and-ink botanical study of weathered pine bark, dense layered hatching grading smoothly from solid velvet black inside deep crevices up to crisp untouched white paper along the sunlit ridges without a single outer contour line.
+A serene classical Chinese shan-shui ink landscape showing a delicate timber pagoda three-quarters veiled by horizontal ribbons of pale mist, soaring limestone peaks suggested in three bold wet-ink brushstrokes while the calm river below remains luminous bare rice paper.
+A vivid late-1960s psychedelic concert poster featuring bold undulating hand-lettered typography reading "SUNBURST REVIVAL" melting along its curved baseline into swirling magenta, tangerine, and turquoise waves blooming outward from a stylized brass horn.
 
 # Round 5
-Painted portrait of an ageing duelist peeling off a glove finger by finger, scarred knuckles, a signet ring too large for the hand, expression deliberately blank.
-Gouache scene of a puppeteer under a single lantern, a ring of children crouched shoulder to shoulder in front of him, adults standing at the rim on tiptoe.
-Pixel-art campfire scene of a four-person adventuring party: a knight polishing his helmet, a rogue counting coins, a mage asleep upright on her staff, a bard tuning silently.
-Painted still life of a brass astrolabe on green cloth, engraved graduations catching candlelight, the flame doubled in the polished limb ring.
-Logo illustration for a bakery, the name set in capitals rounded like proving dough, a rolling pin crossing the word, a deliberate flour smudge over the final letter.
-Mosaic illustration of a peacock assembled entirely from broken tile shapes, thick grey grout lines kept visible between every feather-eye and scale.
-Cubist still life of a guitar seen front and side simultaneously, two sound holes on intersecting planes, a newspaper ribbon winding between the facets.
-Flat-vector illustration of an airport apron at noon, every shape hard-edged, aircraft shadows cast as one uniform direction, no gradient used anywhere on the tarmac.
+A sombre painterly portrait of an aging fencer slowly peeling off a scarred white leather dueling glove finger by finger, battered knuckles and an oversized iron signet ring catching cool overcast northern light against a moody muted umber background.
+A bright flat-vector narrative illustration of an exuberant big-band conductor leaping mid-beat beside a chrome microphone while the crowded ballroom audience behind her flattens into overlapping silhouettes of raised hands, brass horns, and tilted glasses.
+A charming 32-bit pixel-art night campfire diorama of a four-person adventuring party resting inside a mossy clearing: a knight polishing a dented helm, a rogue counting gold coins, a sleepy mage propped upright on her glowing staff, and a bard quietly tuning a lute.
+A glowing Dutch-inspired painterly still life of a polished brass maritime astrolabe resting atop draped emerald wool cloth beside a tall flickering beeswax candle, crisp engraved degree markings reflecting the tiny double flame across curved metal rings.
+A crisp artisanal bakery brand illustration featuring friendly rounded cream-and-terracotta display capitals reading "GOLDCRUST BAKEHOUSE" crossed neatly by a carved wooden rolling pin, subtle wheat sprigs, and a playful dusting of pale flour over the dark slate emblem.
+A luminous Byzantine-style ceramic tile mosaic portraying a proud peacock with fanned tail feathers assembled entirely from hand-cut cobalt, turquoise, emerald, and gold-leaf tesserae separated by crisp pale grey grout lines catching soft raking light.
+An analytical Cubist oil-and-collage still life of an acoustic guitar observed simultaneously from front and profile, twin sound holes intersecting across fractured ochre, slate, and warm walnut facets woven together by a printed newsprint ribbon.
+A clean sun-drenched flat-vector architectural illustration of a modern airport tarmac at high noon, crisp hard-edged white fuselages and service trucks casting uniform dark charcoal shadows across pale grey concrete with zero gradients anywhere on the apron.
 
 # Round 6
-Digital illustration of a botanist biting a berry between her teeth, eyes narrowed in judgment, fingertips stained violet as she lifts them to the light.
-Vector illustration of a bandleader mid-jump at the microphone, the audience behind her flattened to layered silhouettes of raised arms and tilted glasses.
-Ukiyo-e style print of two samurai exchanging a sword on a bridge, forms flat and bold-outlined, cherry petals falling as identical stamped dots across both halves.
-Storybook watercolour of a hedgehog hauling a leaf twice its size through leaf litter, its spines skewering the stem, one determined eye above the leaf's edge.
-Typographic poster of the word echo repeated nine times in a receding vertical column, each copy smaller and paler, the last one nearly lost in the paper tone.
-Watercolour study of the same stone wall in seven weather conditions across one sheet: rain bleeding the pigment, bright sun cracking the dried wash into granulation.
-Layered-paper silhouette illustration of a canyon at dusk, foreground rims cut in successively paler card blacks, the far rim reduced to one thin lit notch.
-Childlike crayon drawing of a family picnic, the sun in the corner given a grin, grass a scribbled band across the bottom, the whole family oversized at the blanket.
+A sharp modern digital editorial illustration of a young field botanist biting thoughtfully into a wild blackberry, eyes narrowed in concentration and violet-stained fingertips lifted toward bright dappled woodland light filtered through layered emerald leaves.
+A dramatic Japanese ukiyo-e inspired print of two armored samurai formally exchanging a lacquered sword across an arched crimson bridge, bold flat color shapes and crisp black outlines framed by swirling pink cherry petals stamped rhythmically across both halves.
+A gentle watercolor picture-book scene of a small round hedgehog determinedly hauling a glowing crimson maple leaf twice its size across damp forest litter, tiny spines skewering the leaf stem while one bright inquisitive eye peeks just over the serrated edge.
+A crisp Swiss typographic exhibition poster repeating the bold sans-serif word "ECHO" nine times down a tall vertical column on pale warm grey stock, each descending copy stepping cleanly smaller and paler until the final word nearly merges with the paper tone.
+An instructive botanical watercolor study sheet showing the exact same rough limestone garden wall painted across four weather strips — crisp sunlit granulation, wet-in-wet rain bleed, snowy white gouache highlights, and cool indigo dusk wash — with clean white dividers.
+A refined layered cut-paper shadowbox illustration of a winding desert canyon at twilight, five progressively paler charcoal-and-plum paper silhouettes stepping cleanly toward a glowing peach horizon notched neatly through the distant mesa rim.
+A vibrant expressive pastel-and-crayon storybook drawing of a cheerful family picnic spread across a checkered blanket in a daisy meadow, bright hand-drawn textures, a grinning golden sun tucked in the upper corner, and joyful naive proportions.
+A sleek stylized 3D clay-and-plasticine render of a tiny vintage red tram climbing a pastel coastal hillside dotted with sculpted terracotta houses, clean matte ceramic surfaces, soft ambient occlusion in the crevices, and bright crisp studio sunlight.
 
 # Round 7
-Pencil drawing of a boy blowing a paper trumpet, cheeks puffed, a tongue tip visible at the corner of his mouth, faint construction lines left in the margins.
-Storybook illustration of a witch handing candy from her doorway, a queue of costumed children and tall parents receding down a lamplit lane in graded colour.
-Gouache illustration of three children rope-tugging a stubborn goat: rope fraying at the knot, the goat's hooves planted wide, the tallest child leaning clean off the ground.
-Matte-painting style illustration of a canyon city carved downward, terraces of lit windows spiraling into the rock face, rope bridges spanning the chasm at four heights.
-Hand-lettered album cover, the band name drawn as inflated chrome balloon letters with hot highlights, a plain handwritten tracklist set small beneath it.
-Pixel-art seamless tile of a mossy dungeon floor, sixteen-colour palette, dithered gradients stepping between the moss patches, one loose flagstone as the pattern break.
-Art-nouveau poster in which a woman's hair flows outward to become the border ornament, each coil terminating in a lily that frames a corner of the type block.
-Pointillist painting of a harbour, the hull built entirely of separate dots of blue and grey, the water a pointillist mirror, the dots resolving only from a distance.
+A delicate graphite pencil character study of a rosy-cheeked boy puffing his cheeks to blow a folded paper trumpet, faint geometric construction arcs and clean kneaded-eraser highlights left purposefully visible along the soft tooth of cream drawing paper.
+A cozy autumnal storybook gouache illustration of a friendly cottage witch handing wrapped sweets from her glowing amber doorway to a winding queue of costumed children and tall parents receding down a misty lamplit cobblestone lane.
+A lively storybook gouache scene of three determined children playing tug-of-war with a stubborn shaggy goat in a sunlit orchard, braided hemp rope fraying at the knot as the goat plants all four hooves wide and the tallest child leans cleanly backward.
+A breathtaking epic fantasy matte-painting concept illustration of a bustling canyon metropolis carved deep into towering red sandstone walls, spiraling tiers of warm lantern-lit windows and delicate suspension rope bridges spanning the misty chasm at four altitudes.
+A glossy retro-futuristic chrome airbrush album cover featuring bold inflated metallic lettering reading "NIGHT DRIVE 1986" gleaming with crisp cyan-and-magenta horizon reflections above a sleek grid road stretching toward a glowing striped sunset.
+A crisp seamless 16-bit pixel-art top-down dungeon floor tileset rendered in a harmonious mossy stone palette, clean dithered moss patches creeping across cracked grey flagstones with one tilted loose stone breaking the geometric repeat cleanly.
+An opulent Art Nouveau lithograph poster in which a serene woman's flowing auburn hair swirls outward into gilded botanical border scrollwork terminating in white calla lilies that frame a clean cream typography panel reading "SALON DE PRINTEMPS".
+A luminous neo-impressionist pointillist oil painting of a sunlit Mediterranean harbor where white sailboats, red rooftops, and shimmering turquoise water are constructed entirely from thousands of crisp separate dabs of pure cobalt, ochre, viridian, and rose pigment.
 
 # Round 8
-Oil painting of an old harbour pilot holding a compass flat in his palm, the hand roped with weathered tendons, one finger taped, gaze dropped to the needle.
-Ink-and-wash street scene of a storyteller on an overturned bucket, his audience painted only as backs of heads and shoulders in three values of grey.
-A flat character sheet showing the same robot in three poses — waving, crouched mid-repair, and saluting — with its joint circles drawn in matching positions across all three.
-Pen-and-ink drawing of a whale skeleton suspended inside a library, readers seated in the rib-shadow gaps like a congregation in a vaulted nave.
-Sign-painter's board showing a shop name in shadowed serif capitals, gold-leaf sheen on the downstrokes, the double pinstripe border still wet-looking at one corner.
-Oil study of a knitted sweater seen close, every stitch a thick comma of impasto, the colourwork snowflake pattern distorting where one thread has pulled.
-Layered cut-paper forest in eight bands of green from foreground to distance, a stag visible only through the gap where two bands part at the composition's third.
-Stained-glass design of a lighthouse, lead lines segmenting the beam into one long yellow shard, the sea graded through squares of blue glass with visible ripples.
+A richly textured classical oil portrait of a grizzled harbor pilot holding a battered brass pocket compass flat in his weathered palm, knotted tendons and one taped knuckle glowing under warm cabin lantern light against a shadowy maritime chart room.
+An evocative ink-and-wash urban sketch of a lively street storyteller perched on an overturned wooden crate in an old market square, his rapt audience painted economically as overlapping backs of heads and shoulders in three clean translucent values of cool grey wash.
+A crisp clean animation character turnaround sheet displaying a friendly retro-futuristic brass-and-ceramic repair robot in three matched poses — waving hello, crouched mid-repair with a wrench, and saluting — over a pale gridded drafting background with neat joint guides.
+An intricate architectural pen-and-ink etching of a colossal whale skeleton suspended gracefully beneath the vaulted timber ceiling of a quiet grand library, tiny readers seated below inside striped rib-shadow bays illuminated by tall arched windows.
+A traditional sign-painter's varnished mahogany shop board displaying crisp shadowed gold-leaf serif capitals reading "MERCER & SONS · FINE WATCHES", gleaming beveled highlights along every downstroke and a fresh red double pinstripe border along the perimeter.
+A tactile close-up oil painting study of a hand-knitted Nordic wool sweater where every yarn stitch is sculpted as a thick comma of buttery impasto pigment, the crisp navy-and-cream snowflake motif gently curving across realistic folded fabric ridges.
+A serene layered paper-cut forest diorama stacked in eight distinct shades of sage, pine, and emerald cardstock from dark foreground ferns to pale misty distance, revealing a solitary white stag framed cleanly through a narrow central clearing.
+An ornate luminous stained-glass window design portraying a coastal lighthouse beam slicing diagonally in bright amber glass across faceted squares of deep cobalt and turquoise ocean waves, bold black lead cames outlining every crisp translucent pane.

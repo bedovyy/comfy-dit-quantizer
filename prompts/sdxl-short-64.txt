@@ -1,95 +1,96 @@
-# Short SDXL-style calibration prompts for DiT text-to-image models (64 prompts, 8 categories x 8).
+# Short CLIP-77-safe calibration prompts for SDXL and concise-caption checkpoints (64 prompts, 8 categories x 8).
 # One prompt per line. Blank lines and lines starting with "#" are ignored.
-# Concise natural-language prompts suited for SDXL, Anima, and shorter-caption checkpoints.
-# Round-robin interleaved so any prefix (max_prompts: 8, 16, 24, 32, 48, 64) and sequential
-# per_block slices cover all 8 categories evenly.
+# Concise natural language strictly under ~55 words (~70 CLIP tokens) so CLIP-L/G encoders never
+# truncate key lighting, material, or style cues. Round-robin interleaved across 8 categories with
+# full high-key/low-key tonal range, typography, and style span front-loaded into Rounds 1-2.
+# Disjoint from all evaluation specs under `samples/`.
 #
 # Categories (line order within each round):
-#   1. Single person: hands, fingers and face detail, close or medium shot.
-#   2. Person with background crowd: subject action plus relationship to the people behind.
-#   3. Multiple people: individual distinguishing features and separate actions.
-#   4. Animals, landscape, objects: detail-oriented language throughout.
-#   5. Text and signage: legible lettering, layouts and the surfaces that carry them.
-#   6. Materials and textures: surface response at close range.
-#   7. Spatial relations, reflections and shadows: where things sit relative to each other.
-#   8. Style range: the same kind of subject rendered in clearly different idioms.
+#   1. Single person: close/medium portrait with clear face and hand detail
+#   2. Person with background crowd: foreground action plus layered crowd
+#   3. Multiple people: distinct characters and coordinated actions
+#   4. Animals, landscapes & objects: sharp subject and environmental detail
+#   5. Legible signage & typography: crisp quoted text on real-world surfaces
+#   6. Materials, food & close-up surface textures
+#   7. Spatial relations, reflections, glass, and clear shadows
+#   8. Style range: cel-shaded anime, oil, watercolor, monochrome, woodblock, 3D
 
-# Round 1
-Close-up portrait of an elderly woman counting coins with wrinkled fingers, deep crow's feet around pale green eyes, silver hair loosely braided over one shoulder.
-A conductor raising her baton on a podium, face taut with concentration, while a blurred choir behind her opens their mouths on the same breath.
-Two fishermen mending nets on a dock: one bald and sunburned in a yellow oilskin, the other a red-haired teenager with a cap and bitten nails.
-A red fox shaking rain from its coat mid-air, water droplets scattering, one hind paw lifted, against a backdrop of sodden oak leaves.
-A painted wooden shop sign hanging from a wrought iron bracket, hand-lettered serif capitals, chipped white paint over grey timber, one chain link rusted.
-A hammered copper pot catching a window's reflection, planishing marks in concentric rings, a soot-darkened base and a bright rim.
-A cat on a windowsill, its reflection offset in the glass, a plant on the sill half in shadow, the street visible beyond the double image.
-An oil painting of a harbour at dusk, visible brush ridges, warm glazes over a dark ground, boats reduced to a few loaded strokes.
+# Round 1 (front-loaded high-key, low-key, person+animal, person+scenery, typography, texture, cel-shading)
+High-key natural-light close-up portrait of an elderly woman counting silver coins with wrinkled fingers, deep crow's feet around pale green eyes, neatly braided silver hair, pale linen blouse against bright sunlit white plaster walls, crisp 85mm focus.
+Rain-soaked night street scene of a lively ramen vendor sliding a steaming ceramic bowl across a wooden counter to laughing customers under glowing cyan and red neon signs, translucent umbrellas, wet asphalt puddles reflecting vivid colorful storefronts.
+Two weathered fishermen mending blue nylon nets on a bright overcast timber dock: one broad-shouldered in a yellow oilskin jacket, the other a red-haired youth in a wool cap tying knots, gulls and calm pale harbor behind.
+Bright winter medium-wide photograph of a smiling shepherdess kneeling beside a shaggy border collie in sunlit powdery snow, red wool scarf and thick fur sharp against smooth pale-blue frosty mountain ridges.
+Weathered hanging wooden shop sign mounted on a wrought-iron bracket reading "OLD HARBOR BAKERY · EST. 1912" in crisp hand-painted white serif capitals over chipped navy timber against a bright brick wall.
+Low-key studio macro photograph of a hand-hammered copper pot catching crisp window highlights, concentric planishing marks gleaming above a soot-darkened base beside flaky sea salt and folded dark linen on slate.
+Stark wide sunlit photograph of a lone traveler standing beside a tall glass atrium window with a sleek ginger cat on the sill, crisp offset reflection, and sunlit European rooftops visible beyond.
+Crisp modern cel-shaded anime illustration of a young courier girl standing full-body on a sunlit coastal hillside overlooking terracotta rooftops and calm turquoise sea, fluttering white scarf, clean black lineart, smooth flat sky gradient and towering white clouds.
 
 # Round 2
-Medium shot of a young cellist adjusting the tuning peg of her instrument, knuckles bent, chin resting on the wooden scroll, eyes focused downward.
-A street magician spreading playing cards across a folding table, leaning into the trick, as a semicircle of commuters crouches and leans past one another to watch.
-Three sisters at a breakfast table: a grandmother in reading glasses spreading butter, a teenage girl braiding her own hair, and a toddler in a dinosaur onesie banging a plastic spoon.
-A glacial valley at dawn, blue ice walls fracturing into powder, meltwater braiding across gravel bars under low mist and two distant black peaks.
-A neon sign on a rain-slick brick wall reading an open-late message, tubing half lit, reflection stretched into the puddles below.
-Wet silk bunched on a chair, folds catching light along their crests, deep shadow in the valleys, one edge frayed into loose threads.
-Two chairs facing each other across a small round table, a cup on the near edge, long afternoon shadows converging on the floor between them.
-A pencil study of a seated figure, hatched shadow across the torso, eraser marks and a faint construction line still visible.
+Medium studio portrait of a young cellist adjusting the wooden tuning peg of her varnished cello, bent fingers on dark strings, focused gaze downward, warm key light against clean cool grey backdrop.
+Street magician fanning playing cards cleanly across a folding wooden table under dappled afternoon trees while a dense semicircle of curious commuters leans forward watching intently in layered shallow depth of field.
+Three generations around a bright morning kitchen table: a grandmother in gold reading glasses buttering warm toast, a teenager braiding auburn hair, and a toddler in striped pajamas lifting a blue ceramic mug.
+Wide landscape of a crisp glacial valley at sunrise, fractured pale turquoise ice walls feeding braided silver meltwater streams across dark gravel bars beneath low mist and twin snow-dusted granite peaks.
+Rain-slick brick cafe wall at blue hour featuring a glowing glass neon sign reading "OPEN LATE · COFFEE & PIE" in warm coral and turquoise tubes stretched vividly across dark wet sidewalk puddles below.
+Tactile macro still life of pleated emerald silk draped across an antique oak chair, luminous specular crests catching raking window light, deep velvety shadow valleys, and one finely woven frayed selvedge edge.
+Minimalist architectural composition of two bentwood chairs facing across a round marble cafe table holding one espresso cup, long parallel afternoon shadows converging sharply across pale terrazzo floor tiles.
+Expressive impasto oil painting of wooden fishing boats moored inside a quiet harbor at dusk, thick palette-knife ridges of cobalt, ochre, and warm titanium white glowing cleanly across visible raw linen canvas.
 
 # Round 3
-A barber carefully trimming a beard, his thumb and forefinger pinching a comb blade near the customer's jaw, freckled forearms and a shaved head in three-quarter view.
-A bride tossing her bouquet backward over one shoulder, eyes shut and laughing, while a wall of guests jumps forward with outstretched arms behind her.
-A chess match between a gray-bearded veteran in a wool flat cap and a nervous law student tapping her watch face, spectators crowding between them.
-A vintage brass typewriter on an oak desk, some keys worn to silver, a sheet of paper half rolled in, marginal ink stains and a curled ribbon.
-A stack of old newspapers on a doorstep, mastheads and column rules visible, one sheet lifted by wind, ink bleeding where the rain has reached it.
-Frost crystals on a single pane of glass, fern-like branching from the corners inward, a blurred garden beyond and a warm room reflected at the edges.
-A staircase seen from below, banisters converging, a figure standing three steps up and partly hidden by the newel post.
-A woodblock print of a mountain pass in snow, flat colour areas, a carved keyline, paper texture showing through the sky.
+Editorial close-up of a bearded barber carefully trimming a client's jawline with steel shears and a fine comb, freckled forearms and focused eyes sharp under crisp bright barbershop daylight.
+Joyful outdoor wedding photograph of a smiling bride tossing a white peony bouquet backward over one shoulder while a lively crowd of cheering guests leaps forward with outstretched arms across a sunlit lawn.
+Candid park chess match between a silver-bearded veteran in a tweed flat cap and a focused young student hovering her hand over a wooden knight while onlookers lean over stone benches behind.
+Sharp macro study of an antique brass-and-black mechanical typewriter on a sunlit oak desk, worn silver key rims, crisp typed sheet half rolled into the platen, and coiled cloth ribbon.
+Crisp overhead close-up of a folded morning newspaper bundle on a damp limestone doorstep, sharp black serif masthead reading "THE MORNING CHRONICLE" with light rain misting across the top corner.
+High-key macro photograph of delicate fern-like frost crystals branching inward across a sunlit bedroom windowpane, cool silver winter garden softly blurred outside and warm pale interior woodwork glowing at the edge.
+Dramatic low-angle architectural photograph looking up a sweeping white spiral staircase, curved oak banisters converging toward a bright circular skylight while one dark silhouette stands three steps above the landing.
+Traditional Japanese ukiyo-e woodblock print of travelers crossing a snowy mountain pass beneath gnarled pines, flat mineral Prussian-blue and ochre color fields, bold carved black keylines, and clean woodgrain sky.
 
 # Round 4
-Close view of a potter's hands shaping wet clay on a spinning wheel, slip coating her fingers, stray strands of dark hair falling across a laughing face.
-A riot police officer standing alone with shield lowered, helmet visor fogged, facing a dense marching crowd that fills the avenue from curb to balcony.
-A hiking pair pausing on a ridge: a tall man in a green parka shielding the sun, and a stocky woman with a buzz cut and chest harness consulting a paper map.
-An octopus unfurling a tentacle over volcanic rock, suckers pale against mottled rust-colored skin, two lidless eyes fixed on a cracked crab shell.
-A chalkboard menu propped outside a cafe, dense handwritten lines in three sizes, one item crossed out, chalk dust on the frame.
-A rusted iron gate with peeling green paint, orange blooms spreading from a hinge, lichen in the crevices, a bright chain and padlock.
-A mirror above a washbasin showing the back of a person's head and the door behind them, a towel on a rail, one toothbrush standing in a glass.
-A black and white photograph of a stairwell, hard light through a high window, grain visible in the midtones, deep clean blacks.
+Close-up studio photograph of a ceramicist's slip-coated hands centering wet porcelain clay on a spinning wheel, water droplets gleaming sharply while stray dark hair frames her bright candid smile.
+Wide documentary street scene of a lone brass street musician playing a gleaming tuba at a busy cobblestone plaza as dozens of smiling shoppers and families pause in a sunlit afternoon semicircle.
+Two alpine hikers pausing along a bright rocky mountain ridge: a tall bearded man in a pine-green shell pointing toward snow peaks, and a woman in a coral jacket unfolding a colorful paper trail map.
+Crisp underwater macro photograph of a mottled rust-orange octopus unfurling one coiled tentacle over dark volcanic rock, pale suction cups sharp against clear cyan water and bright sunlit caustic ripples.
+Clean daytime street photograph of a wooden sidewalk chalkboard outside a corner bistro reading "FRESH CROISSANTS · ESPRESSO $3" in neat hand-lettered white chalk framed by potted rosemary.
+Detailed macro photograph of a weathered wrought-iron garden gate coated in peeling sage paint, bright rust blooms around heavy hinges, pale green lichen along crevices, and a gleaming brass padlock.
+Minimalist interior photograph of a round brass mirror above a white porcelain basin reflecting an open sunlit timber doorway, crisp folded oatmeal linen towel on a rail, and clear glass tumbler.
+High-contrast black-and-white 35mm photograph of a sunlit concrete modernist stairwell, razor-sharp diagonal window light cutting across textured walls, subtle silver midtone film grain, and deep clean blacks.
 
 # Round 5
-A mountaineer gripping a rope carabiner at eye level, cracked lips and frost on his eyelashes, sunburned nose, gloved fingers exposing a taped knuckle.
-A barista sliding a latte toward the counter, wiping his hands on his apron, while a queue of customers spills along the tiled wall checking phones.
-Two surgeons in an operating room: the tall one clamps a vessel, while her partner with a tattooed forearm holds a retractor, both masked beneath magnifying loupes.
-A night-flooded rice terrace under moonlight, water mirroring a ladder of stars, stone bunds slick with algae, ferns dripping at the edges.
-A brass plaque bolted to a stone plinth, engraved dates and a long inscription, verdigris gathered in the letter cuts, lichen at the edges.
-Freshly poured concrete with a steel trowel swirl still visible, one boot print at the edge, water sheening in the low spots.
-A row of jars on a shelf, each casting its own shadow in a different direction under two lamps, labels facing outward.
-A watercolour of a market stall, wet-in-wet bleeding at the awning edge, paper left white for highlights, a few dry-brush details on top.
+Tight outdoor portrait of a frosted alpine climber clipping a bright red rope through an anodized aluminum carabiner at eye level, crystalline ice on eyelashes and taped knuckles sharp in pale pink dawn light.
+Bustling modern coffee bar scene showing a focused barista pouring steamed latte art behind a gleaming copper machine while a diverse morning queue chats along bright white tiled walls.
+Candid documentary photograph of two focused botanical illustrators leaning over a sunlit museum specimen table: one measuring dried orchid petals with brass calipers, the other painting fine watercolor notes beside glass jars.
+Serene night-time landscape of flooded terraced rice paddies beneath a bright full moon, glassy water basins mirroring crisp starlight between mossy stone bunds and silhouetted bamboo groves.
+Sharp close-up of an antique bronze memorial plaque bolted to a weathered granite plinth reading "FOUNDED 1889 · BOTANIC GARDEN" in crisp engraved capitals accented with pale green verdigris patina.
+Architectural close-up of freshly troweled wet grey concrete showing clean sweeping steel-trowel arcs, crisp specular skylight sheen pooling in subtle hollows, and sharp geometric timber formwork edges.
+Clean studio tabletop composition of five labeled amber glass apothecary jars lined along a white oak shelf, twin directional lamps casting crisp crossed double shadows across pale matte plaster behind.
+Luminous loose watercolor painting of a lively sunlit Mediterranean fruit market stall, crisp wet-in-wet pigment blooms along the striped canvas awning, untouched white paper highlights, and delicate dry-brush ink details.
 
 # Round 6
-A violinist's left hand stopping a string mid-phrase, callused fingertips and a pale crescent scar on the wrist, rosin dust on the black fingerboard behind.
-A teacher writing on a whiteboard, arm raised, while two rows of students copy into notebooks, one leaning sideways to whisper to a neighbour.
-A tango couple mid-turn on a tiled floor: the man's hand flat on her back, her heel lifted and ankle flexed, both faces turned the same way.
-A heron standing in shallow reeds at first light, neck folded into an S, individual breast feathers lifted by wind, concentric rings spreading from one lifted foot.
-A book spread open on a desk, dense justified text across both pages, a ribbon marker at the gutter, one corner turned down.
-A stack of raw lumber, end grain exposed in rings, saw marks and a split running with the grain, sawdust gathered on the lower boards.
-A child's ball resting against a kerb, its shadow touching a storm drain, a bicycle wheel entering the frame at the top edge.
-A three-dimensional render of a glass bottle on a turntable, caustics pooling on the surface, a soft studio reflection along one side.
+Macro editorial portrait of a violinist's callused left fingertips pressing dark ebony strings mid-phrase, faint rosin dust gleaming along varnished spruce wood under warm concert-hall side lighting.
+Bright documentary classroom scene of a smiling teacher sketching geometric diagrams on a clean white dry-erase board while two rows of attentive students take notes in open notebooks beside sunlit windows.
+Graceful ballroom photograph of a tango couple mid-pivot across polished checkerboard marble tiles, the man's steady hand against her crimson silk dress, crisp warm chandelier reflections stretching across the floor.
+Crisp dawn wildlife photograph of a solitary great blue heron wading through calm golden marsh reeds, slender S-curved neck and delicate raised breast feathers mirrored sharply inside expanding concentric ripples.
+Overhead editorial photograph of a linen-bound hardcover book opened flat on a pale maple desk, crisp black serif heading reading "CHAPTER ONE · THE NORTHERN SEA" beside a braided silk bookmark.
+Tactile macro study of neatly stacked rough-sawn cedar lumber planks exposing crisp concentric end-grain growth rings, fine diagonal bandsaw marks, and pale golden sawdust dusted along clean timber edges.
+Minimalist sunny street composition of a bright red rubber ball resting cleanly against a weathered granite curb, crisp circular shadow touching a cast-iron storm grate beside an entering bicycle tire.
+Clean photorealistic 3D studio render of a translucent cobalt glass perfume bottle resting on a matte white plinth, sharp refractive rainbow caustics fanning across the seamless studio backdrop.
 
 # Round 7
-An elderly tailor threading a needle against a window, lips pressed thin, half-moon glasses pushed up, loose thread curling between thumb and forefinger.
-A chef plating a dish under a pass lamp, tweezers in hand, as line cooks behind him work in a haze of steam beneath a row of hanging pans.
-Two mechanics leaning into an open engine bay, one holding a work lamp, the other wiping grease from a wrench with a rag, their shadows crossing on the fender.
-A weathered wooden rowboat pulled up on shingle, paint flaking in long strips along the gunwale, a coiled rope and one oar half buried in wet stones.
-A shipping crate stencilled with black capitals, address lines and a fragile mark, wood grain showing through the paint, strapping band cutting a shadow.
-Water streaming over dark river stones, surface breaking into white threads, weed streaming sideways, a leaf pinned and trembling.
-A hand reaching into a fish tank from above, fingertips distorted at the water line, fish scattering outward, gravel and a plastic plant below.
-A charcoal drawing of a sleeping dog, smudged midtones, sharp accents at the muzzle, a thumbprint left in the darkest corner.
+Warm window-lit portrait of an elderly master tailor threading fine cream silk through a gleaming steel needle, half-moon reading glasses resting low on his nose as crisp afternoon light highlights wool suiting fabric.
+Dynamic restaurant kitchen scene of a focused head chef plating seared scallops with steel tweezers beneath a warm brass pass lamp while line cooks work in soft rising steam behind gleaming copper pans.
+Candid garage photograph of two skilled mechanics leaning over an open classic roadster engine bay, one aiming a bright LED work light while the other tightens chrome bolts with crossed crisp shadows.
+Peaceful coastal landscape of a weathered blue-and-white wooden rowboat resting on wet dark shingle beach stones, flaking paint strips gleaming in cool morning mist beside coiled hemp rope and one spruce oar.
+Sharp industrial close-up of a clean pinewood shipping crate stenciled in bold black capitals reading "FRAGILE · GLASSWARE · HANDLE WITH CARE", pale wood grain crisp beneath taut steel strapping bands.
+High-speed close-up photograph of clear mountain river water streaming smoothly over dark polished basalt stones, crisp white foaming threads swirling around a single submerged crimson autumn leaf.
+Crisp overhead studio photograph of a slender hand reaching gently into a clear sunlit glass aquarium, fingertips optically refracted at the rippling water surface while bright orange goldfish scatter above white gravel.
+Expressive charcoal portrait drawing of a peacefully sleeping retriever on textured warm cream cotton paper, velvety smudged midtones, crisp black accents along the muzzle and eyelashes, and clean untouched highlights.
 
 # Round 8
-A young swimmer pulling goggles off after a race, water beading on flushed cheeks, hair plastered flat, shoulders wrapped in a thin towel.
-A busker singing into a microphone on a pedestrian street, case open at his feet, shoppers flowing past in both directions, one child stopped and staring.
-Four musicians around a kitchen table playing cards, instruments propped against chairs behind them, one leaning back with a cigarette between two fingers.
-A close view of a honeybee on a thistle head, pollen packed into the hind leg baskets, translucent wing veins catching low sun against a dark blurred meadow.
-A railway departure board seen from below, rows of destinations and times in tight columns, a few cells flickering, reflections on the glass canopy.
-A wool blanket thrown over a wooden bench, weave coarse enough to count the threads, a pulled loop and a moth hole near one corner.
-A plate of food photographed from directly overhead, cutlery parallel on both sides, a glass at the upper right casting a crescent shadow.
-An ink wash landscape of reeds and mist, one dark accent of a bird in flight, the paper's texture doing most of the work.
+Fresh outdoor sports portrait of a young swimmer lifting tinted goggles onto her forehead beside a sunlit outdoor pool, clear water droplets sparkling across flushed cheeks and bright turquoise water behind.
+Lively pedestrian-street photograph of an acoustic guitarist singing passionately into a vintage chrome microphone beside an open velvet-lined case as sunlit afternoon shoppers pause listening along cobblestone arcades.
+Warm candid indoor photograph of four folk musicians playing cards around a scarred wooden kitchen table, fiddles and an accordion propped against painted chairs under a warm glowing pendant lamp.
+Tack-sharp macro wildlife photograph of a fuzzy golden honeybee gathering bright pollen atop a purple meadow thistle bloom, translucent veined wings catching warm low sunrise light against dark velvety bokeh.
+Clean low-angle architectural photograph of a modern split-flap railway departure board reading "09:15 · EXPRESS TO VIENNA · TRACK 3" in crisp white capitals beneath glass canopy skylight reflections.
+Close-up tactile photograph of a thick hand-woven cream-and-indigo Shetland wool blanket folded across a sunlit oak bench, coarse twisted yarn fibers and neat blanket-stitched edges rendered in razor-sharp detail.
+Bright overhead minimalist food photograph of a porcelain plate holding golden saffron risotto and fresh basil centered between gleaming parallel silver cutlery beside a water glass casting a crisp crescent shadow.
+Serene minimalist sumi-e ink-wash painting of slender shoreline reeds emerging through pale silver river mist, one sharp calligraphic silhouette of a flying crane balanced against vast luminous bare white paper.

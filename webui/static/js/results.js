@@ -210,6 +210,179 @@ export async function selectCompareRun(name) {
 }
 
 // ---------------------------------------------------------------------------
+// Statistical Helpers (SE & Paired Head-to-Head)
+// ---------------------------------------------------------------------------
+function stdErr(values) {
+  const fin = values.filter((v) => !isNil(v) && Number.isFinite(Number(v))).map(Number);
+  const n = fin.length;
+  if (n < 2) return null;
+  const mean = fin.reduce((a, b) => a + b, 0) / n;
+  const ss = fin.reduce((a, v) => a + (v - mean) * (v - mean), 0);
+  return Math.sqrt(ss / ((n - 1) * n));
+}
+
+function finalPixelMap(pixelRows) {
+  const by = new Map();
+  for (const r of pixelRows || []) {
+    if (!r || !r.model || !r.sample) continue;
+    const key = `${r.model}\0${r.sample}`;
+    const prev = by.get(key);
+    if (!prev || Number(r.step || 0) >= Number(prev.step || 0)) by.set(key, r);
+  }
+  return by;
+}
+
+function computeClientSeMaps(res) {
+  const latSe = new Map();
+  const pxLpSe = new Map();
+  const pxPsnrSe = new Map();
+  const byLat = new Map();
+  for (const r of res.final_rows || res.rows || []) {
+    if (!r || !r.model) continue;
+    if (!byLat.has(r.model)) byLat.set(r.model, []);
+    byLat.get(r.model).push(r.snr_db);
+  }
+  for (const [m, vals] of byLat) {
+    const se = stdErr(vals);
+    if (se !== null) latSe.set(m, se);
+  }
+  const byPxLp = new Map();
+  const byPxPsnr = new Map();
+  for (const r of finalPixelMap(res.pixel_rows).values()) {
+    if (!byPxLp.has(r.model)) byPxLp.set(r.model, []);
+    if (!byPxPsnr.has(r.model)) byPxPsnr.set(r.model, []);
+    byPxLp.get(r.model).push(r.px_lpips);
+    byPxPsnr.get(r.model).push(r.px_psnr);
+  }
+  for (const [m, vals] of byPxLp) {
+    const se = stdErr(vals);
+    if (se !== null) pxLpSe.set(m, se);
+  }
+  for (const [m, vals] of byPxPsnr) {
+    const se = stdErr(vals);
+    if (se !== null) pxPsnrSe.set(m, se);
+  }
+  return { latSe, pxLpSe, pxPsnrSe };
+}
+
+function quantModelNames(res) {
+  const ref = res.reference || "orig";
+  const out = [];
+  const add = (m) => { if (m && m !== ref && !out.includes(m)) out.push(m); };
+  for (const r of res.pixel_summary || []) add(r.model);
+  for (const r of res.summary || []) add(r.model);
+  for (const m of res.models || []) add(typeof m === "string" ? m : m && m.name);
+  return out;
+}
+
+function computeClientPairwise(res, baseName) {
+  const models = quantModelNames(res);
+  if (models.length < 2 || !models.includes(baseName)) return [];
+  const finalRows = res.final_rows || res.rows || [];
+  const pxRows = res.pixel_rows || [];
+  if (!finalRows.length && !pxRows.length) {
+    const raw = res.pairwise || [];
+    return raw.length && raw[0].baseline === baseName ? raw : [];
+  }
+  const latBy = new Map();
+  for (const r of finalRows) {
+    if (r && r.model && r.sample) latBy.set(`${r.model}\0${r.sample}`, r);
+  }
+  const pxBy = finalPixelMap(pxRows);
+  const sampleSet = new Set();
+  for (const r of finalRows) if (r && r.model === baseName && r.sample) sampleSet.add(r.sample);
+  for (const r of pxBy.values()) if (r.model === baseName && r.sample) sampleSet.add(r.sample);
+  const samples = [...sampleSet].sort();
+  const specs = [
+    ["snr_db", true, latBy],
+    ["px_lpips", false, pxBy],
+    ["px_lpips_patch", false, pxBy],
+    ["px_dists", false, pxBy],
+    ["px_ms_ssim", true, pxBy],
+  ];
+  return models.filter((m) => m !== baseName).map((name) => {
+    const metrics = {};
+    for (const [metric, higherBetter, table] of specs) {
+      const deltas = [];
+      let nPairs = 0;
+      let wins = 0;
+      for (const s of samples) {
+        const a = table.get(`${baseName}\0${s}`);
+        const b = table.get(`${name}\0${s}`);
+        if (!a || !b || isNil(a[metric]) || isNil(b[metric])) continue;
+        const va = Number(a[metric]);
+        const vb = Number(b[metric]);
+        if (Number.isNaN(va) || Number.isNaN(vb)) continue;
+        nPairs += 1;
+        if (higherBetter ? vb > va : vb < va) wins += 1;
+        if (Number.isFinite(va) && Number.isFinite(vb)) deltas.push(vb - va);
+      }
+      if (nPairs) {
+        const meanDelta = deltas.length ? deltas.reduce((x, y) => x + y, 0) / deltas.length : 0;
+        const seDelta = stdErr(deltas);
+        const stat = { wins, n: nPairs, mean_delta: meanDelta };
+        if (seDelta !== null) {
+          stat.se_delta = seDelta;
+          if (seDelta > 1e-15) {
+            const t = meanDelta / seDelta;
+            if (Number.isFinite(t)) stat.t_stat = t;
+          }
+        }
+        metrics[metric] = stat;
+      }
+    }
+    return { model: name, baseline: baseName, metrics };
+  });
+}
+
+function renderPairwiseTableHtml(pw) {
+  const fmtPair = (m, key, d, higherBetter, unit = "") => {
+    const s = m && m[key];
+    if (!s) return `<td class="num muted">–</td>`;
+    const winRatio = s.n ? s.wins / s.n : 0;
+    const hasSe = !isNil(s.se_delta) && Number.isFinite(Number(s.se_delta));
+    const hasT = !isNil(s.t_stat) && Number.isFinite(Number(s.t_stat));
+    const isBetter = higherBetter ? s.mean_delta > 0 : s.mean_delta < 0;
+    let sig = false;
+    let cls = "";
+    if (hasT) {
+      sig = Math.abs(Number(s.t_stat)) >= 2.0;
+      if (sig) cls = isBetter ? "best" : "bad";
+    } else if (hasSe && Number(s.se_delta) === 0 && s.n >= 2 && s.mean_delta !== 0) {
+      sig = true;
+      cls = isBetter ? "best" : "bad";
+    } else if (!hasSe) {
+      cls = winRatio >= 0.65 ? "best" : (winRatio <= 0.35 ? "bad" : "");
+    }
+    const sign = s.mean_delta >= 0 ? "+" : "";
+    const seHtml = hasSe ? `<span class="se-dim">±${fix(s.se_delta, d)}</span>` : "";
+    const tipParts = [`paired n=${s.n}`, `Δ=${sign}${fix(s.mean_delta, d)}${unit}`];
+    if (hasSe) tipParts.push(`SE=${fix(s.se_delta, d)}${unit}`);
+    if (hasT) tipParts.push(`t=${Number(s.t_stat) >= 0 ? "+" : ""}${fix(s.t_stat, 2)}${sig ? " (|t|≥2)" : " (noise)"}`);
+    return `<td class="num ${cls}" data-sort="${winRatio}" title="${esc(tipParts.join(" · "))}">${s.wins}/${s.n} (${sign}${fix(s.mean_delta, d)}${seHtml}${unit}${sig ? "*" : ""})</td>`;
+  };
+  let html = `<table class="tbl"><thead><tr>` +
+    `<th class="sortable" data-sort-type="str" data-sort-def="asc">model</th>` +
+    `<th class="sortable" data-sort-type="num" data-sort-def="desc">snr</th>` +
+    `<th class="sortable" data-sort-type="num" data-sort-def="desc">lpips</th>` +
+    `<th class="sortable" data-sort-type="num" data-sort-def="desc">patch_lp</th>` +
+    `<th class="sortable" data-sort-type="num" data-sort-def="desc">dists</th>` +
+    `<th class="sortable" data-sort-type="num" data-sort-def="desc">ms_ssim</th>` +
+    `</tr></thead><tbody>`;
+  for (const item of pw) {
+    const m = item.metrics || {};
+    html += `<tr><td class="model-col" data-sort="${esc(item.model)}" title="${esc(item.model)}"><strong>${esc(item.model)}</strong></td>` +
+      fmtPair(m, "snr_db", 2, true, " dB") +
+      fmtPair(m, "px_lpips", 4, false) +
+      fmtPair(m, "px_lpips_patch", 4, false) +
+      fmtPair(m, "px_dists", 4, false) +
+      fmtPair(m, "px_ms_ssim", 4, true) + `</tr>`;
+  }
+  html += `</tbody></table>`;
+  return html;
+}
+
+// ---------------------------------------------------------------------------
 // Markdown Summary Export
 // ---------------------------------------------------------------------------
 function resolveDomainSummaries(res) {
@@ -313,6 +486,7 @@ function buildRunMarkdown(name, res) {
   if (res.created) meta.push(res.created);
   lines.push(meta.join(" · "), "");
 
+  const seMaps = computeClientSeMaps(res);
   const pxSum = res.pixel_summary || [];
   if (pxSum.length) {
     const cols = [
@@ -330,7 +504,14 @@ function buildRunMarkdown(name, res) {
     for (const r of pxSum) {
       const cells = [
         `\`${r.model}\``,
-        ...cols.map(([k, , d]) => fix(r[k], d)),
+        ...cols.map(([k, , d]) => {
+          const baseVal = fix(r[k], d);
+          if (k === "px_lpips") {
+            const se = !isNil(r.px_lpips_se) ? r.px_lpips_se : seMaps.pxLpSe.get(r.model);
+            if (!isNil(se)) return `${baseVal} ±${fix(se, d)}`;
+          }
+          return baseVal;
+        }),
         ...(hasSpeed ? [fmtSpeed(r.model)] : []),
         ...(hasSize ? [fmtSize(r.model)] : []),
       ];
@@ -356,7 +537,14 @@ function buildRunMarkdown(name, res) {
     for (const r of sum) {
       const cells = [
         `\`${r.model}\``,
-        ...cols.map(([k, , f]) => f(r[k])),
+        ...cols.map(([k, , f]) => {
+          const baseVal = f(r[k]);
+          if (k === "snr_db") {
+            const se = !isNil(r.snr_se) ? r.snr_se : seMaps.latSe.get(r.model);
+            if (!isNil(se)) return `${baseVal} ±${fix(se, 2)}`;
+          }
+          return baseVal;
+        }),
         ...(hasSpeed ? [fmtSpeed(r.model)] : []),
         ...(hasSize ? [fmtSize(r.model)] : []),
       ];
@@ -505,6 +693,7 @@ function renderResultsDashboard(name, res) {
     return `<td class="num" data-sort="${Number(b)}">${fmtGiB(b)}${pct}</td>`;
   };
 
+  const seMaps = computeClientSeMaps(res);
   let h = "";
 
   const pxSum = res.pixel_summary || [];
@@ -540,7 +729,19 @@ function renderResultsDashboard(name, res) {
         if (!isNil(v) && best[c.k] !== undefined && Math.abs(v - best[c.k]) < 1e-9) cls += " best";
         else if (c.k === "px_lpips_patch" && !isNil(v) && v >= 0.45) cls += " bad";
         const ds = isNil(v) ? "" : ` data-sort="${Number(v)}"`;
-        h += `<td class="${cls}"${ds}>${fix(v, c.d)}</td>`;
+        let cellHtml = fix(v, c.d);
+        let tipAttr = "";
+        if (c.k === "px_lpips" && !isNil(v)) {
+          const se = !isNil(row.px_lpips_se) ? row.px_lpips_se : seMaps.pxLpSe.get(row.model);
+          if (!isNil(se)) {
+            cellHtml += `<span class="se-dim">±${fix(se, c.d)}</span>`;
+            tipAttr = ` title="mean ${fix(v, c.d)} ± ${fix(se, c.d)} (SE)"`;
+          }
+        } else if (c.k === "px_psnr" && !isNil(v)) {
+          const se = !isNil(row.px_psnr_se) ? row.px_psnr_se : seMaps.pxPsnrSe.get(row.model);
+          if (!isNil(se)) tipAttr = ` title="mean ${fix(v, c.d)} ± ${fix(se, c.d)} dB (SE)"`;
+        }
+        h += `<td class="${cls}"${ds}${tipAttr}>${cellHtml}</td>`;
       }
       if (hasSpeed) h += speedCell(row.model);
       if (hasSize) h += sizeCell(row.model);
@@ -549,36 +750,16 @@ function renderResultsDashboard(name, res) {
     h += `</tbody></table></div>`;
   }
 
-  const pw = res.pairwise || [];
+  const qModels = quantModelNames(res);
+  const defaultPwBase = (res.pairwise && res.pairwise.length && res.pairwise[0].baseline) || qModels[0] || "";
+  const pw = qModels.length >= 2 ? computeClientPairwise(res, defaultPwBase) : (res.pairwise || []);
   if (pw.length) {
-    const base = pw[0].baseline || "baseline";
-    h += `<div class="section-title"><span>2 · Paired Head-to-Head vs ${esc(base)}</span><span class="hint">wins/n (mean delta)</span></div>`;
-    h += `<div class="tbl-wrap"><table class="tbl"><thead><tr>` +
-      `<th class="sortable" data-sort-type="str" data-sort-def="asc">model</th>` +
-      `<th class="sortable" data-sort-type="num" data-sort-def="desc">snr</th>` +
-      `<th class="sortable" data-sort-type="num" data-sort-def="desc">lpips</th>` +
-      `<th class="sortable" data-sort-type="num" data-sort-def="desc">patch_lp</th>` +
-      `<th class="sortable" data-sort-type="num" data-sort-def="desc">dists</th>` +
-      `<th class="sortable" data-sort-type="num" data-sort-def="desc">ms_ssim</th>` +
-      `</tr></thead><tbody>`;
-    const fmtPair = (m, key, d, unit = "") => {
-      const s = m && m[key];
-      if (!s) return `<td class="num muted">–</td>`;
-      const winRatio = s.n ? s.wins / s.n : 0;
-      const cls = winRatio >= 0.65 ? "best" : (winRatio <= 0.35 ? "bad" : "");
-      const sign = s.mean_delta >= 0 ? "+" : "";
-      return `<td class="num ${cls}" data-sort="${winRatio}">${s.wins}/${s.n} (${sign}${fix(s.mean_delta, d)}${unit})</td>`;
-    };
-    for (const item of pw) {
-      const m = item.metrics || {};
-      h += `<tr><td class="model-col" data-sort="${esc(item.model)}" title="${esc(item.model)}"><strong>${esc(item.model)}</strong></td>` +
-        fmtPair(m, "snr_db", 2, " dB") +
-        fmtPair(m, "px_lpips", 4) +
-        fmtPair(m, "px_lpips_patch", 4) +
-        fmtPair(m, "px_dists", 4) +
-        fmtPair(m, "px_ms_ssim", 4) + `</tr>`;
-    }
-    h += `</tbody></table></div>`;
+    const baseOpts = qModels.map((m) => `<option value="${esc(m)}"${m === defaultPwBase ? " selected" : ""}>${esc(m)}</option>`).join("");
+    const baseCtrl = qModels.length >= 2
+      ? `<select id="pwBaseSelect" class="pw-base-select" title="Baseline model for paired head-to-head comparison">${baseOpts}</select>`
+      : esc(defaultPwBase || "baseline");
+    h += `<div class="section-title"><span class="section-title-left"><span>2 · Paired Head-to-Head vs</span>${baseCtrl}</span><span class="hint">wins/n (Δ±SE · * |t|≥2)</span></div>`;
+    h += `<div id="pwTableWrap" class="tbl-wrap">${renderPairwiseTableHtml(pw)}</div>`;
   }
 
   const sum = res.summary || [];
@@ -605,7 +786,16 @@ function renderResultsDashboard(name, res) {
         if (c.k === "var_ratio" && !isNil(v) && Math.abs(v - 1.0) > 0.03) cls += " bad";
         const sortVal = isNil(v) ? "" : (c.k === "var_ratio" ? Math.abs(Number(v) - 1.0) : Number(v));
         const ds = sortVal === "" ? "" : ` data-sort="${sortVal}"`;
-        h += `<td class="${cls}"${ds}>${c.fmt(v)}</td>`;
+        let cellHtml = c.fmt(v);
+        let tipAttr = "";
+        if (c.k === "snr_db" && !isNil(v)) {
+          const se = !isNil(row.snr_se) ? row.snr_se : seMaps.latSe.get(row.model);
+          if (!isNil(se)) {
+            cellHtml += `<span class="se-dim">±${fix(se, 2)}</span>`;
+            tipAttr = ` title="mean ${fix(v, 2)} ± ${fix(se, 2)} dB (SE)"`;
+          }
+        }
+        h += `<td class="${cls}"${ds}${tipAttr}>${cellHtml}</td>`;
       }
       if (hasSpeed) h += speedCell(row.model);
       if (hasSize) h += sizeCell(row.model);
@@ -721,6 +911,16 @@ function renderResultsDashboard(name, res) {
 
   $("resTablesCard").innerHTML = h || `<div class="muted">No metric tables found in result JSON.</div>`;
   bindSortableTables($("resTablesCard"));
+
+  const pwSel = $("pwBaseSelect");
+  if (pwSel) {
+    pwSel.addEventListener("change", () => {
+      const wrap = $("pwTableWrap");
+      if (!wrap) return;
+      wrap.innerHTML = renderPairwiseTableHtml(computeClientPairwise(res, pwSel.value));
+      bindSortableTables(wrap);
+    });
+  }
 
   $("resTablesCard").querySelectorAll("tr[data-pick-b]").forEach((tr) => {
     tr.addEventListener("click", () => {

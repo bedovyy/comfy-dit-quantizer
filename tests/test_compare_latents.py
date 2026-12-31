@@ -264,12 +264,16 @@ def test_aggregate_and_pairwise_tail_metrics():
     lat_sum = {r["model"]: r for r in cl.aggregate_latents(final_rows, names)}
     assert lat_sum["rtn"]["snr_min"] == 5.0
     assert lat_sum["rtn"]["snr_p10"] == pytest.approx(6.0)
+    assert lat_sum["rtn"]["snr_se"] == pytest.approx(5.0)
     assert lat_sum["rtn"]["var_ratio"] == pytest.approx(0.97)
     assert lat_sum["ldlq"]["snr_min"] == 12.0
+    assert lat_sum["ldlq"]["snr_se"] == pytest.approx(1.0)
 
     px_keys = ["px_psnr", "px_ssim", "px_ms_ssim", "px_lpips", "px_dists"]
     px_sum = {r["model"]: r for r in cl.aggregate_pixels(pixel_rows, names, px_keys)}
     assert px_sum["rtn"]["px_lpips_max"] == 0.15
+    assert px_sum["rtn"]["px_lpips_se"] == pytest.approx(0.05)
+    assert px_sum["rtn"]["px_psnr_se"] == pytest.approx(3.0)
     assert px_sum["rtn"]["px_dists_max"] == 0.06
     assert px_sum["rtn"]["px_ms_ssim_min"] == 0.80
     assert px_sum["ldlq"]["px_lpips_max"] == 0.06
@@ -282,9 +286,36 @@ def test_aggregate_and_pairwise_tail_metrics():
     m = pw[0]["metrics"]
     assert m["snr_db"]["wins"] == 1 and m["snr_db"]["n"] == 2
     assert m["snr_db"]["mean_delta"] == pytest.approx(3.0)
+    assert m["snr_db"]["se_delta"] == pytest.approx(4.0)
+    assert m["snr_db"]["t_stat"] == pytest.approx(0.75)
     assert m["px_lpips"]["wins"] == 2 and m["px_lpips"]["mean_delta"] == pytest.approx(-0.05)
+    assert m["px_lpips"]["se_delta"] == pytest.approx(0.04)
+    assert m["px_lpips"]["t_stat"] == pytest.approx(-1.25)
     assert m["px_dists"]["wins"] == 1 and m["px_dists"]["mean_delta"] == pytest.approx(-0.015)
     assert m["px_ms_ssim"]["wins"] == 1 and m["px_ms_ssim"]["mean_delta"] == pytest.approx(0.065)
+
+    # Custom baseline flips the comparison cleanly
+    pw_rev = cl.compute_pairwise(final_rows, pixel_rows, names, baseline="ldlq")
+    assert len(pw_rev) == 1 and pw_rev[0]["baseline"] == "ldlq" and pw_rev[0]["model"] == "rtn"
+    assert pw_rev[0]["metrics"]["snr_db"]["mean_delta"] == pytest.approx(-3.0)
+    assert pw_rev[0]["metrics"]["snr_db"]["t_stat"] == pytest.approx(-0.75)
+
+
+def test_pairwise_zero_variance_does_not_emit_nonfinite_t_stat(capsys):
+    final_rows = [
+        {"model": "a", "sample": "s0", "mse": 0.1, "mae": 0.1, "max": 0.1, "rel_rmse": 0.1, "snr_db": 10.0, "cos": 0.9, "var_ratio": 1.0, "outlier_pct": 0.0},
+        {"model": "a", "sample": "s1", "mse": 0.1, "mae": 0.1, "max": 0.1, "rel_rmse": 0.1, "snr_db": 12.0, "cos": 0.9, "var_ratio": 1.0, "outlier_pct": 0.0},
+        {"model": "b", "sample": "s0", "mse": 0.1, "mae": 0.1, "max": 0.1, "rel_rmse": 0.1, "snr_db": 11.0, "cos": 0.9, "var_ratio": 1.0, "outlier_pct": 0.0},
+        {"model": "b", "sample": "s1", "mse": 0.1, "mae": 0.1, "max": 0.1, "rel_rmse": 0.1, "snr_db": 13.0, "cos": 0.9, "var_ratio": 1.0, "outlier_pct": 0.0},
+    ]
+    pw = cl.compute_pairwise(final_rows, [], ["orig", "a", "b"])
+    snr = pw[0]["metrics"]["snr_db"]
+    assert snr["mean_delta"] == pytest.approx(1.0)
+    assert snr["se_delta"] == pytest.approx(0.0)
+    assert "t_stat" not in snr
+    cl.print_pairwise(pw)
+    out = capsys.readouterr().out
+    assert "±0.00 dB" in out
 
 
 def test_run_sample_reports_one_based_steps(monkeypatch):
