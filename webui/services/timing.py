@@ -225,39 +225,173 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
     return est.as_dict()
 
 
+def _payload_compare_inputs(payload: dict) -> list[str]:
+    raw_list = payload.get("inputs")
+    if isinstance(raw_list, list):
+        out = [str(x).strip() for x in raw_list if str(x).strip()]
+        if out:
+            return out
+    single = str(payload.get("input") or "").strip()
+    return [single] if single else []
+
+
+def _source_labels_for_inputs(raw_inputs: list[str]) -> list[str]:
+    stems = [Path(s.replace("\\", "/")).stem for s in raw_inputs]
+    if len(set(stems)) == len(stems):
+        return stems
+    counts: dict[str, int] = {}
+    for st in stems:
+        counts[st] = counts.get(st, 0) + 1
+    out: list[str] = []
+    used: set[str] = set()
+    for p, st in zip(raw_inputs, stems):
+        if counts[st] == 1:
+            lbl = st
+        else:
+            parts = [seg for seg in p.replace("\\", "/").split("/") if seg]
+            if len(parts) >= 3 and parts[-2] == "samples" and parts[-3] == "user":
+                cand = f"user-{st}"
+            elif len(parts) >= 2:
+                cand = f"{parts[-2]}-{st}"
+            else:
+                cand = st
+            lbl = cand
+            idx = 2
+            while lbl in used:
+                lbl = f"{cand}-{idx}"
+                idx += 1
+        used.add(lbl)
+        out.append(lbl)
+    return out
+
+
+def _balanced_quotas(counts: list[int], total: int) -> list[int]:
+    if total <= 0:
+        return [0] * len(counts)
+    caps = [max(0, int(c)) for c in counts]
+    if total >= sum(caps):
+        return list(caps)
+    alloc = [0] * len(caps)
+    rem = int(total)
+    active = [i for i, c in enumerate(caps) if c > 0]
+    while rem > 0 and active:
+        q, extra = divmod(rem, len(active))
+        progressed = False
+        next_active: list[int] = []
+        for i in active:
+            spare = caps[i] - alloc[i]
+            if spare <= q:
+                alloc[i] += spare
+                rem -= spare
+                progressed = True
+            else:
+                next_active.append(i)
+        if not progressed:
+            for idx_pos, i in enumerate(active):
+                want = q + (1 if idx_pos < extra else 0)
+                take = min(want, caps[i] - alloc[i])
+                alloc[i] += take
+                rem -= take
+            break
+        active = next_active
+    return alloc
+
+
 def resolve_compare_selected_samples(
     cfg: BridgeConfig, payload: dict
 ) -> tuple[dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
     """Resolve the exact ordered `(name, sample)` list `compare_latents.select_samples` will run."""
-    spec_obj: dict[str, Any] | None = None
-    sample_text = payload.get("sample_text") if isinstance(payload.get("sample_text"), str) else None
-    if sample_text:
-        try:
-            parsed = json.loads(sample_text)
-            if isinstance(parsed, dict):
-                spec_obj = parsed
-        except ValueError:
-            spec_obj = None
-    if spec_obj is None:
-        sp = resolve_sample_spec(cfg, str(payload.get("input") or ""))
-        if sp is None or not sp.is_file():
-            return None, []
-        try:
-            parsed = json.loads(sp.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                spec_obj = parsed
-        except (OSError, ValueError):
-            return None, []
-    if not spec_obj or not isinstance(spec_obj.get("samples"), list) or not spec_obj["samples"]:
-        return spec_obj, []
+    raw_inputs = _payload_compare_inputs(payload)
+    sample_texts_map: dict[str, str] = {}
+    if isinstance(payload.get("sample_texts"), dict):
+        for k, v in payload["sample_texts"].items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                sample_texts_map[k.strip()] = v
+    single_text = payload.get("sample_text") if isinstance(payload.get("sample_text"), str) else None
+    if single_text and single_text.strip():
+        target_k = str(payload.get("sample_text_for") or "").strip()
+        if target_k:
+            sample_texts_map[target_k] = single_text
+        elif raw_inputs:
+            sample_texts_map[raw_inputs[0]] = single_text
+        else:
+            raw_inputs = ["unsaved.json"]
+            sample_texts_map["unsaved.json"] = single_text
 
-    indexed: list[tuple[str, dict[str, Any]]] = [
-        (str(s.get("name") or f"s{i}"), s)
-        for i, s in enumerate(spec_obj["samples"])
-        if isinstance(s, dict)
-    ]
-    if not indexed:
-        return spec_obj, []
+    if not raw_inputs:
+        return None, []
+
+    multi = len(raw_inputs) >= 2
+    labels = _source_labels_for_inputs(raw_inputs)
+    merged_spec: dict[str, Any] | None = None
+    spec_indices: dict[str, int] = {}
+    groups: list[list[tuple[str, dict[str, Any]]]] = []
+    seen_names: set[str] = set()
+
+    for raw_in, lbl in zip(raw_inputs, labels):
+        parsed: dict[str, Any] | None = None
+        if raw_in in sample_texts_map:
+            try:
+                obj = json.loads(sample_texts_map[raw_in])
+                if isinstance(obj, dict):
+                    parsed = obj
+            except ValueError:
+                parsed = None
+        if parsed is None:
+            sp = resolve_sample_spec(cfg, raw_in)
+            if sp is None or not sp.is_file():
+                continue
+            try:
+                obj = json.loads(sp.read_text(encoding="utf-8"))
+                if isinstance(obj, dict):
+                    parsed = obj
+            except (OSError, ValueError):
+                parsed = None
+        if not parsed or not isinstance(parsed.get("samples"), list) or not parsed["samples"]:
+            continue
+        if merged_spec is None:
+            merged_spec = dict(parsed)
+        else:
+            for k in ("clip", "vae"):
+                if not merged_spec.get(k) and parsed.get(k):
+                    merged_spec[k] = parsed[k]
+
+        grp: list[tuple[str, dict[str, Any]]] = []
+        for orig_i, s in enumerate(parsed["samples"]):
+            if not isinstance(s, dict):
+                continue
+            orig_name = str(s.get("name") or f"s{orig_i}")
+            if multi:
+                full_name = f"{lbl}/{orig_name}"
+                if full_name in seen_names:
+                    n = 2
+                    while f"{full_name}_{n}" in seen_names:
+                        n += 1
+                    full_name = f"{full_name}_{n}"
+            else:
+                full_name = orig_name
+            seen_names.add(full_name)
+            # Materialize per-file defaults onto each sample so multi-file specs match compare_latents.load_spec.
+            norm_s = dict(s)
+            norm_s.setdefault("negative", parsed.get("negative", ""))
+            norm_s.setdefault("seed", orig_i)
+            norm_s.setdefault("steps", parsed.get("steps", 8))
+            norm_s.setdefault("cfg", parsed.get("cfg", 1.0))
+            norm_s.setdefault("sampler", parsed.get("sampler", "euler"))
+            norm_s.setdefault("scheduler", parsed.get("scheduler", "simple"))
+            norm_s.setdefault("width", parsed.get("width", 512))
+            norm_s.setdefault("height", parsed.get("height", 512))
+            norm_s["name"] = full_name
+            norm_s["source"] = lbl
+            spec_indices[full_name] = orig_i
+            grp.append((full_name, norm_s))
+        if grp:
+            groups.append(grp)
+
+    if merged_spec is None or not groups:
+        return merged_spec, []
+    merged_spec["_spec_indices"] = spec_indices
+    indexed = [pair for g in groups for pair in g]
 
     selected_names = payload.get("samples_selected")
     if isinstance(selected_names, list) and selected_names:
@@ -269,7 +403,7 @@ def resolve_compare_selected_samples(
             if name and name in by_name and name not in seen:
                 seen.add(name)
                 chosen.append((name, by_name[name]))
-        return spec_obj, chosen
+        return merged_spec, chosen
 
     max_s = payload.get("max_samples")
     try:
@@ -277,21 +411,37 @@ def resolve_compare_selected_samples(
     except (ValueError, TypeError):
         limit = None
     if limit is None or limit <= 0 or limit >= len(indexed):
-        return spec_obj, list(indexed)
+        return merged_spec, list(indexed)
 
     order = str(payload.get("sample_order") or "sequential").strip().lower()
-    if order == "random":
-        seed_raw = payload.get("seed")
-        try:
-            seed_i = (
-                int(seed_raw)
-                if (seed_raw is not None and seed_raw != "" and not isinstance(seed_raw, bool))
-                else 0
-            )
-        except (ValueError, TypeError):
-            seed_i = 0
-        return spec_obj, random.Random(seed_i).sample(indexed, limit)
-    return spec_obj, indexed[:limit]
+    seed_raw = payload.get("seed")
+    try:
+        seed_i = (
+            int(seed_raw)
+            if (seed_raw is not None and seed_raw != "" and not isinstance(seed_raw, bool))
+            else 0
+        )
+    except (ValueError, TypeError):
+        seed_i = 0
+
+    if len(groups) <= 1:
+        if order == "random":
+            return merged_spec, random.Random(seed_i).sample(indexed, limit)
+        return merged_spec, indexed[:limit]
+
+    quotas = _balanced_quotas([len(g) for g in groups], limit)
+    rng = random.Random(seed_i) if order == "random" else None
+    out: list[tuple[str, dict[str, Any]]] = []
+    for g, q in zip(groups, quotas):
+        if q <= 0:
+            continue
+        if q >= len(g):
+            out.extend(g)
+        elif rng is not None:
+            out.extend(rng.sample(g, q))
+        else:
+            out.extend(g[:q])
+    return merged_spec, out
 
 
 def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any] | None:
@@ -360,11 +510,15 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
         resolution_buckets,
     )
 
-    spec_indices: dict[str, int] = {
-        str(s.get("name") or f"s{i}"): i
-        for i, s in enumerate(spec_obj.get("samples") or [])
-        if isinstance(s, dict)
-    }
+    spec_indices: dict[str, int] = (
+        dict(spec_obj["_spec_indices"])
+        if isinstance(spec_obj.get("_spec_indices"), dict)
+        else {
+            str(s.get("name") or f"s{i}"): i
+            for i, s in enumerate(spec_obj.get("samples") or [])
+            if isinstance(s, dict)
+        }
+    )
     raw_res = payload.get("resolution")
     if isinstance(raw_res, (list, tuple)):
         res_str = ",".join(str(x).strip() for x in raw_res if str(x).strip())

@@ -115,6 +115,70 @@ def inherited_model_facts(models: list[tuple[str, str]]) -> tuple[dict, dict]:
     return {}, {}
 
 
+def _source_labels(paths: list[str | Path]) -> list[str]:
+    """Short unique source labels (no `/`) for sample specs, disambiguating colliding stems."""
+    stems = [Path(str(p)).stem for p in paths]
+    if len(set(stems)) == len(stems):
+        return stems
+    counts: dict[str, int] = {}
+    for st in stems:
+        counts[st] = counts.get(st, 0) + 1
+    out: list[str] = []
+    used: set[str] = set()
+    for p, st in zip(paths, stems):
+        if counts[st] == 1:
+            lbl = st
+        else:
+            parts = [seg for seg in str(p).replace("\\", "/").split("/") if seg]
+            if len(parts) >= 3 and parts[-2] == "samples" and parts[-3] == "user":
+                cand = f"user-{st}"
+            elif len(parts) >= 2:
+                cand = f"{parts[-2]}-{st}"
+            else:
+                cand = st
+            lbl = cand
+            idx = 2
+            while lbl in used:
+                lbl = f"{cand}-{idx}"
+                idx += 1
+        used.add(lbl)
+        out.append(lbl)
+    return out
+
+
+def balanced_quotas(counts: list[int], total: int) -> list[int]:
+    """Distribute *total* samples as evenly as possible across files (water-filling)."""
+    if total <= 0:
+        return [0] * len(counts)
+    caps = [max(0, int(c)) for c in counts]
+    if total >= sum(caps):
+        return list(caps)
+    alloc = [0] * len(caps)
+    rem = int(total)
+    active = [i for i, c in enumerate(caps) if c > 0]
+    while rem > 0 and active:
+        q, extra = divmod(rem, len(active))
+        progressed = False
+        next_active: list[int] = []
+        for i in active:
+            spare = caps[i] - alloc[i]
+            if spare <= q:
+                alloc[i] += spare
+                rem -= spare
+                progressed = True
+            else:
+                next_active.append(i)
+        if not progressed:
+            for idx_pos, i in enumerate(active):
+                want = q + (1 if idx_pos < extra else 0)
+                take = min(want, caps[i] - alloc[i])
+                alloc[i] += take
+                rem -= take
+            break
+        active = next_active
+    return alloc
+
+
 def load_spec(path: str) -> tuple[dict, list[dict]]:
     from ditquant.sample_input import resolve_sample_path
 
@@ -123,12 +187,14 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
     raw_samples = spec.get("samples")
     if not isinstance(raw_samples, list) or not raw_samples:
         raise SystemExit("input: 'samples' must be a non-empty list")
+    src_label = spec_path.stem
     samples = []
     for i, raw in enumerate(raw_samples):
         if not isinstance(raw, dict) or not raw.get("prompt"):
             raise SystemExit(f"input: samples[{i}] needs a prompt")
         samples.append({
             "name": str(raw.get("name") or f"s{i}"),
+            "source": src_label,
             "prompt": str(raw["prompt"]),
             "negative": str(raw.get("negative", spec.get("negative", ""))),
             "seed": int(raw.get("seed", i)),
@@ -142,6 +208,56 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
     return spec, samples
 
 
+def load_specs(paths: list[str] | str) -> tuple[dict, list[dict], dict[str, int]]:
+    """Load one or more sample spec JSONs, preserving per-file indices for bucket cache hits.
+
+    Single-file inputs keep sample names untouched for 100% backwards compatibility.
+    Multi-file inputs namespace each sample as ``<source>/<name>`` and attach ``source``
+    while recording each sample's original per-file index in *spec_indices* so
+    ``--resolution`` / ``--aspect-ratios`` buckets match single-file runs identically.
+    """
+    from ditquant.sample_input import resolve_sample_path
+
+    plist = [paths] if isinstance(paths, str) else [str(p) for p in paths if str(p).strip()]
+    if not plist:
+        raise SystemExit("input: at least one --input spec file is required")
+    if len(plist) == 1:
+        spec, samples = load_spec(plist[0])
+        spec_indices = {s["name"]: i for i, s in enumerate(samples)}
+        return spec, samples, spec_indices
+
+    resolved = [resolve_sample_path(p) for p in plist]
+    labels = _source_labels(resolved)
+    first_spec: dict = {}
+    merged: list[dict] = []
+    spec_indices: dict[str, int] = {}
+    seen_names: set[str] = set()
+    for idx_f, (raw_p, lbl) in enumerate(zip(plist, labels)):
+        spec_i, samps_i = load_spec(raw_p)
+        if idx_f == 0:
+            first_spec = dict(spec_i)
+        else:
+            # Fill missing top-level clip/vae fallbacks from later specs if first omitted them.
+            for k in ("clip", "vae"):
+                if not first_spec.get(k) and spec_i.get(k):
+                    first_spec[k] = spec_i[k]
+        for orig_idx, s in enumerate(samps_i):
+            orig_name = s["name"]
+            full_name = f"{lbl}/{orig_name}"
+            if full_name in seen_names:
+                n = 2
+                while f"{full_name}_{n}" in seen_names:
+                    n += 1
+                full_name = f"{full_name}_{n}"
+            seen_names.add(full_name)
+            s = dict(s)
+            s["name"] = full_name
+            s["source"] = lbl
+            merged.append(s)
+            spec_indices[full_name] = orig_idx
+    return first_spec, merged, spec_indices
+
+
 def select_samples(
     samples: list[dict],
     max_samples: int | None = None,
@@ -149,30 +265,70 @@ def select_samples(
     seed: int = 0,
     only_names: list[str] | None = None,
 ) -> list[dict]:
-    """Select samples by explicit names, or slice to at most *max_samples*."""
+    """Select samples by explicit names, or evenly slice across sources up to *max_samples*."""
     if only_names:
         wanted = [n.strip() for n in only_names if n.strip()]
         by_name = {s["name"]: s for s in samples}
-        missing = [n for n in wanted if n not in by_name]
+        # Also allow unambiguous bare suffix lookup when multi-source names are `<source>/<name>`.
+        bare_hits: dict[str, list[dict]] = {}
+        for s in samples:
+            nm = s["name"]
+            if "/" in nm:
+                bare_hits.setdefault(nm.split("/", 1)[1], []).append(s)
+        missing: list[str] = []
+        seen: set[str] = set()
+        picked: list[dict] = []
+        for n in wanted:
+            hit = by_name.get(n)
+            if hit is None and n in bare_hits and len(bare_hits[n]) == 1:
+                hit = bare_hits[n][0]
+            if hit is None:
+                missing.append(n)
+                continue
+            if hit["name"] not in seen:
+                seen.add(hit["name"])
+                picked.append(hit)
         if missing:
             raise SystemExit(
                 f"--samples: unknown sample name(s): {', '.join(missing[:5])}"
                 + (" ..." if len(missing) > 5 else "")
             )
-        seen: set[str] = set()
-        picked: list[dict] = []
-        for n in wanted:
-            if n not in seen:
-                seen.add(n)
-                picked.append(by_name[n])
         if not picked:
             raise SystemExit("--samples: no samples selected")
         return picked
     if max_samples is None or max_samples <= 0 or max_samples >= len(samples):
         return list(samples)
-    if order == "random":
-        return random.Random(seed).sample(list(samples), max_samples)
-    return list(samples[:max_samples])
+
+    # Group by source preserving file order; balanced water-filling when >= 2 sources.
+    groups: list[list[dict]] = []
+    group_idx: dict[str, int] = {}
+    for s in samples:
+        src = str(s.get("source") or "")
+        gi = group_idx.get(src)
+        if gi is None:
+            group_idx[src] = len(groups)
+            groups.append([s])
+        else:
+            groups[gi].append(s)
+
+    if len(groups) <= 1:
+        if order == "random":
+            return random.Random(seed).sample(list(samples), max_samples)
+        return list(samples[:max_samples])
+
+    quotas = balanced_quotas([len(g) for g in groups], max_samples)
+    rng = random.Random(seed) if order == "random" else None
+    out: list[dict] = []
+    for g, q in zip(groups, quotas):
+        if q <= 0:
+            continue
+        if q >= len(g):
+            out.extend(g)
+        elif rng is not None:
+            out.extend(rng.sample(g, q))
+        else:
+            out.extend(g[:q])
+    return out
 
 
 def check_leak(samples: list[dict], calib_path: str) -> None:
@@ -647,7 +803,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("orig", help="reference model")
     ap.add_argument("quant", nargs="+", help="models to compare against the reference")
-    ap.add_argument("--input", required=True, metavar="FILE", help="sample spec JSON")
+    ap.add_argument(
+        "--input",
+        action="append",
+        required=True,
+        metavar="FILE",
+        help="sample spec JSON (repeat --input to combine multiple sample sets evenly)",
+    )
     ap.add_argument("--comfyui", default=None, help="ComfyUI checkout to import (default: COMFYUI_PATH)")
     ap.add_argument("--clip", metavar="FILE", help="override CLIP / text encoder filename or path")
     ap.add_argument("--clip-type", metavar="TYPE", help="override ComfyUI CLIP type (e.g. qwen_image, flux2)")
@@ -740,8 +902,7 @@ def _file_size(p: str) -> int | None:
 
 def _resolve_run_inputs(args):
     """Resolve sample list, models, CLIP/VAE specs, and cache flags from CLI args."""
-    spec, all_samples = load_spec(args.input)
-    spec_indices = {s["name"]: i for i, s in enumerate(all_samples)}
+    spec, all_samples, spec_indices = load_specs(args.input)
     seed_val = getattr(args, "seed", None)
     only_names = [s.strip() for s in args.samples.split(",") if s.strip()] if args.samples else None
     samples = select_samples(
@@ -856,6 +1017,35 @@ def _write_and_print_results(
         result["pixel_metrics"] = pixel_keys
         result["pixel_rows"] = pixel_rows
         result["pixel_summary"] = pixel_summary
+    raw_inputs = args.input if isinstance(args.input, list) else ([args.input] if args.input else [])
+    if raw_inputs:
+        result["inputs"] = [Path(str(p)).name for p in raw_inputs]
+    # Per-domain breakdown when >= 2 sample sources are combined
+    source_order: list[str] = []
+    source_samples: dict[str, set[str]] = {}
+    for s in samples:
+        src_lbl = str(s.get("source") or "")
+        if not src_lbl:
+            continue
+        if src_lbl not in source_samples:
+            source_order.append(src_lbl)
+            source_samples[src_lbl] = set()
+        source_samples[src_lbl].add(s["name"])
+    if len(source_order) >= 2:
+        domain_summary = []
+        for src_lbl in source_order:
+            snames = source_samples[src_lbl]
+            d_fin = [r for r in final_rows if r.get("sample") in snames]
+            d_px = [r for r in pixel_rows if r.get("sample") in snames]
+            entry: dict[str, object] = {
+                "source": src_lbl,
+                "n_samples": len(snames),
+                "summary": aggregate_latents(d_fin, names),
+            }
+            if pixel_keys and d_px:
+                entry["pixel_summary"] = aggregate_pixels(d_px, names, pixel_keys)
+            domain_summary.append(entry)
+        result["domain_summary"] = domain_summary
     pairwise = compute_pairwise(final_rows, pixel_rows, names)
     if pairwise:
         result["pairwise"] = pairwise

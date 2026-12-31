@@ -499,10 +499,11 @@
             <button class="xs" id="openSpecEditorBtn" type="button">Edit prompts</button>
           </div>
           <label class="field-lbl">
-            <span>Sample spec (samples/) <span class="req-star">*</span></span>
+            <span>Sample spec(s) (samples/) <span class="req-star">*</span></span>
             <span class="hint" id="sampleInfoHint"></span>
           </label>
-          <select id="cmpSamples"></select>
+          <div class="chip-bar" id="cmpSampleChips"></div>
+          <select id="cmpSamples" title="Add a sample spec to combine evenly with selected specs"></select>
           <div class="grid2 grid-end mt-sm">
             <div>
               <label class="field-lbl">
@@ -676,6 +677,7 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
           <div class="pane-tabs-left">
             <button class="pane-tab active" id="cmpTabEditor" data-ctab="editor">
               <span>Sample Spec Editor</span>
+              <span class="pill hidden" id="sampleActiveFilePill"></span>
               <span class="pill cyan" id="sampleCountPill">0 samples</span>
               <span class="hint" id="sampleDirtyHint"></span>
             </button>
@@ -715,6 +717,15 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
               <label class="field-lbl"><span>Default negative prompt (fallback)</span></label>
               <input id="spDefNeg" placeholder="(empty)" spellcheck="false">
             </section>
+
+            <div class="sample-filter-bar" id="spFilterBar">
+              <input id="spSampleFilter" class="filter-input" placeholder="Filter by name or prompt (e.g. portrait-00, night)…" spellcheck="false">
+              <span class="hint mono" id="spFilterCount"></span>
+              <button class="xs" id="spSelectOnlyShown" type="button" title="Select ONLY the currently visible samples (custom selection)">Only shown</button>
+              <button class="xs" id="spCheckShown" type="button" title="Add all currently visible samples to custom selection">+ Check</button>
+              <button class="xs" id="spUncheckShown" type="button" title="Remove all currently visible samples from custom selection">− Uncheck</button>
+              <button class="xs hidden" id="spClearFilter" type="button" title="Clear sample filter">Clear</button>
+            </div>
 
             <div id="cmpSampleCards"></div>
           </div>

@@ -3849,6 +3849,61 @@ def test_apply_settings_strips_prompt_slice_suffix():
     assert apply_cfg["label"] == "B=256 8p×8s"
 
 
+def test_compare_multi_input_argv_and_balanced_selection(tmp_path):
+    """WebUI compare backend accepts multiple `inputs`, emits repeated --input flags, and balances max_samples."""
+    br = _bridge()
+    models_dir = tmp_path / "diffusion_models"
+    user_dir = tmp_path / "user"
+    comfy_dir = tmp_path / "comfy"
+    for d in (models_dir, user_dir / "samples", comfy_dir):
+        d.mkdir(parents=True)
+    ref_p = models_dir / "ref.safetensors"
+    cand_p = models_dir / "cand.safetensors"
+    ref_p.write_bytes(b"ref")
+    cand_p.write_bytes(b"cand")
+
+    spec_a = user_dir / "samples" / "set_a.json"
+    spec_b = user_dir / "samples" / "set_b.json"
+    spec_a.write_text(
+        json.dumps({"samples": [{"name": f"portrait-{i}", "prompt": f"a {i}", "seed": i} for i in range(64)]}),
+        encoding="utf-8",
+    )
+    spec_b.write_text(
+        json.dumps({"samples": [{"name": f"portrait-{i}", "prompt": f"b {i}", "seed": i} for i in range(32)]}),
+        encoding="utf-8",
+    )
+
+    cfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=tmp_path / "results",
+        user_dir=user_dir,
+        hessians_dir=tmp_path / "hessians",
+        compare_cache_dir=tmp_path / "compare_cache",
+        comfyui=comfy_dir,
+    )
+    payload = {
+        "models": [str(ref_p), str(cand_p)],
+        "inputs": ["user/samples/set_a.json", "user/samples/set_b.json"],
+        "max_samples": 50,
+        "sample_order": "sequential",
+    }
+    argv, _run, err = br.build_compare_argv(cfg, payload)
+    assert err is None and argv is not None
+    input_vals = [argv[i + 1] for i, a in enumerate(argv) if a == "--input"]
+    assert input_vals == [str(spec_a), str(spec_b)]
+
+    merged_spec, chosen = br.resolve_compare_selected_samples(cfg, payload)
+    assert merged_spec is not None and len(chosen) == 50
+    cnt_a = sum(1 for nm, _ in chosen if nm.startswith("set_a/"))
+    cnt_b = sum(1 for nm, _ in chosen if nm.startswith("set_b/"))
+    assert (cnt_a, cnt_b) == (25, 25)
+    # Original per-file indices preserved in _spec_indices
+    assert merged_spec["_spec_indices"]["set_b/portrait-0"] == 0
+    assert merged_spec["_spec_indices"]["set_b/portrait-24"] == 24
+
+
+
 
 
 

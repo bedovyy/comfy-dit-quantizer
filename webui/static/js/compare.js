@@ -131,13 +131,7 @@ function renderCompareRatioChips() {
     return;
   }
   const buckets = eff.buckets;
-  const samples = (state.sampleSpec && Array.isArray(state.sampleSpec.samples)) ? state.sampleSpec.samples : [];
-  const activeSet = activeSampleNameSet();
-  const activeIdxs = [];
-  for (let i = 0; i < samples.length; i++) {
-    const sname = samples[i].name ?? `s${i}`;
-    if (activeSet === null || activeSet.has(sname)) activeIdxs.push(i);
-  }
+  const activeIdxs = collectAllActiveOrigIndices();
   if (activeIdxs.length > 0 && buckets.length > 1) {
     const b = buckets.length;
     const counts = new Map(buckets.map(([w, h]) => [`${w}x${h}`, 0]));
@@ -336,59 +330,330 @@ export function showSpecEditorMode(mode) {
   $("spAddSample").classList.toggle("hidden", state.cmpSpecMode !== "gui");
 }
 
+function _specInputPath(name) {
+  if (!name) return "";
+  return isUserAsset(name) ? "user/samples/" + stripUserPrefix(name) : "samples/" + name;
+}
+
+function _sourceLabelsClient(specNames) {
+  const paths = specNames.map(_specInputPath);
+  const stems = paths.map((p) => {
+    const base = String(p).replace(/\\/g, "/").split("/").pop() || "spec";
+    return base.replace(/\.json$/i, "");
+  });
+  if (new Set(stems).size === stems.length) return stems;
+  const counts = {};
+  for (const st of stems) counts[st] = (counts[st] || 0) + 1;
+  const used = new Set();
+  return paths.map((p, idx) => {
+    const st = stems[idx];
+    let lbl;
+    if (counts[st] === 1) {
+      lbl = st;
+    } else {
+      const parts = String(p).replace(/\\/g, "/").split("/").filter(Boolean);
+      let cand;
+      if (parts.length >= 3 && parts[parts.length - 2] === "samples" && parts[parts.length - 3] === "user") {
+        cand = `user-${st}`;
+      } else if (parts.length >= 2) {
+        cand = `${parts[parts.length - 2]}-${st}`;
+      } else {
+        cand = st;
+      }
+      lbl = cand;
+      let n = 2;
+      while (used.has(lbl)) lbl = `${cand}-${n++}`;
+    }
+    used.add(lbl);
+    return lbl;
+  });
+}
+
+function _balancedQuotasClient(counts, total) {
+  if (total <= 0) return counts.map(() => 0);
+  const caps = counts.map((c) => Math.max(0, Number(c) || 0));
+  const sumCaps = caps.reduce((a, b) => a + b, 0);
+  if (total >= sumCaps) return [...caps];
+  const alloc = caps.map(() => 0);
+  let rem = Math.floor(total);
+  let active = caps.map((c, i) => (c > 0 ? i : -1)).filter((i) => i >= 0);
+  while (rem > 0 && active.length) {
+    const q = Math.floor(rem / active.length);
+    const extra = rem % active.length;
+    let progressed = false;
+    const nextActive = [];
+    for (const i of active) {
+      const spare = caps[i] - alloc[i];
+      if (spare <= q) {
+        alloc[i] += spare;
+        rem -= spare;
+        progressed = true;
+      } else {
+        nextActive.push(i);
+      }
+    }
+    if (!progressed) {
+      active.forEach((i, pos) => {
+        const want = q + (pos < extra ? 1 : 0);
+        const take = Math.min(want, caps[i] - alloc[i]);
+        alloc[i] += take;
+        rem -= take;
+      });
+      break;
+    }
+    active = nextActive;
+  }
+  return alloc;
+}
+
+function _specKey(specName, sampleName) {
+  return `${specName}\0${sampleName}`;
+}
+
+function _samplesForSpec(specName) {
+  const ent = state.cmpSpecCache.get(specName);
+  return ent && ent.obj && Array.isArray(ent.obj.samples) ? ent.obj.samples : [];
+}
+
+function _saveActiveToCache() {
+  if (!state.cmpActiveSpec) return;
+  state.cmpSpecCache.set(state.cmpActiveSpec, {
+    obj: state.sampleSpec,
+    text: $("cmpSampleText") ? $("cmpSampleText").value : "",
+    dirty: Boolean(state.sampleDirty),
+    parseErr: state.sampleParseErr,
+  });
+}
+
+function _loadActiveFromCache(name) {
+  state.cmpActiveSpec = name || "";
+  const ent = name ? state.cmpSpecCache.get(name) : null;
+  if (!ent) {
+    state.sampleSpec = defaultSpecObj();
+    state.sampleParseErr = null;
+    state.sampleDirty = false;
+    if ($("cmpSampleText")) $("cmpSampleText").value = JSON.stringify(state.sampleSpec, null, 2) + "\n";
+  } else {
+    state.sampleSpec = ent.obj;
+    state.sampleParseErr = ent.parseErr || null;
+    state.sampleDirty = Boolean(ent.dirty);
+    if ($("cmpSampleText")) $("cmpSampleText").value = ent.text || "";
+  }
+  $("sampleDirtyHint").textContent = state.sampleDirty ? "• unsaved" : "";
+  const warnEl = $("sampleJsonWarn");
+  if (warnEl) {
+    if (state.sampleParseErr) {
+      warnEl.classList.remove("hidden");
+      warnEl.innerHTML = `<strong>Sample spec error:</strong> ${esc(state.sampleParseErr)}`;
+    } else {
+      warnEl.classList.add("hidden");
+    }
+  }
+  const activePill = $("sampleActiveFilePill");
+  if (activePill) {
+    const show = state.cmpInputs.length >= 2 && Boolean(state.cmpActiveSpec);
+    activePill.textContent = state.cmpActiveSpec || "";
+    activePill.classList.toggle("hidden", !show);
+  }
+}
+
+async function fetchSpecIntoCache(name, { force = false } = {}) {
+  if (!name) return null;
+  if (!force && state.cmpSpecCache.has(name)) return state.cmpSpecCache.get(name);
+  try {
+    const txt = await api.getSample(name);
+    let obj = null;
+    let parseErr = null;
+    try {
+      const parsed = JSON.parse(txt);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.samples)) {
+        parseErr = "Sample spec must be a JSON object with a 'samples' array.";
+      } else {
+        obj = parsed;
+      }
+    } catch (err) {
+      parseErr = `JSON syntax error: ${err.message}`;
+    }
+    const ent = { obj, text: txt, dirty: false, parseErr };
+    state.cmpSpecCache.set(name, ent);
+    return ent;
+  } catch (err) {
+    const ent = { obj: null, text: "", dirty: false, parseErr: err.message };
+    state.cmpSpecCache.set(name, ent);
+    return ent;
+  }
+}
+
 function updateSampleActionButtons() {
-  const cur = $("cmpSamples").value || "";
+  const cur = state.cmpActiveSpec || "";
   const isUser = isUserAsset(cur);
   const saveBtn = $("saveSample");
   if (saveBtn) {
+    saveBtn.disabled = !cur;
     saveBtn.textContent = isUser ? "Save" : "Save to user/";
     saveBtn.title = isUser
-      ? "Save changes to this user sample spec"
+      ? `Save changes to ${cur}`
       : "Copy-on-write: saves a copy under user/samples/ without modifying the built-in preset";
   }
   if ($("renameSample")) {
     $("renameSample").disabled = !isUser;
-    $("renameSample").title = isUser ? "Rename this user sample spec" : "Built-in presets are read-only";
+    $("renameSample").title = isUser ? `Rename ${cur}` : "Built-in presets are read-only";
   }
   if ($("deleteSample")) {
     $("deleteSample").disabled = !isUser;
-    $("deleteSample").title = isUser ? "Delete this user sample spec" : "Built-in presets are read-only";
+    $("deleteSample").title = isUser ? `Delete ${cur}` : "Built-in presets are read-only";
+  }
+  if ($("reloadSample")) {
+    $("reloadSample").disabled = !cur;
   }
 }
 
-export async function loadSampleSpec(name) {
+function renderSampleSpecControls() {
+  const chipsBox = $("cmpSampleChips");
+  const sel = $("cmpSamples");
+  const countInfo = effectiveCompareSampleCount();
+  const perFile = countInfo.perFile || new Map();
+
+  if (chipsBox) {
+    if (!state.cmpInputs.length) {
+      chipsBox.innerHTML = `<span class="muted-sm">No sample spec selected — pick one below</span>`;
+    } else {
+      chipsBox.innerHTML = state.cmpInputs.map((name) => {
+        const isActive = name === state.cmpActiveSpec;
+        const ent = state.cmpSpecCache.get(name);
+        const fTot = _samplesForSpec(name).length;
+        const fUsed = perFile.has(name) ? perFile.get(name) : fTot;
+        const dirtyDot = ent && ent.dirty ? " •" : "";
+        const shortName = stripUserPrefix(name).replace(/\.json$/i, "");
+        const countTag = fTot > 0 ? `${fUsed}/${fTot}` : (ent && ent.parseErr ? "err" : "0");
+        const tip = `${name}${dirtyDot ? " (unsaved edits)" : ""}\n${fUsed} of ${fTot} samples selected\nClick to edit in Sample Spec Editor`;
+        return `<span class="chip${isActive ? " active-spec" : " promotable"}" data-activate-spec="${esc(name)}" title="${esc(tip)}">` +
+          `${isActive ? "● " : ""}` +
+          `<span class="chip-name">${esc(shortName)}${dirtyDot}</span>` +
+          `<span class="chip-sub">(${esc(countTag)})</span>` +
+          `<span class="chip-x" data-remove-spec="${esc(name)}" title="Remove ${esc(name)}">×</span></span>`;
+      }).join("");
+      chipsBox.querySelectorAll("[data-activate-spec]").forEach((chip) => {
+        chip.addEventListener("click", () => activateSampleSpec(chip.dataset.activateSpec));
+      });
+      chipsBox.querySelectorAll("[data-remove-spec]").forEach((x) => {
+        x.addEventListener("click", (e) => {
+          e.stopPropagation();
+          removeSampleSpec(x.dataset.removeSpec);
+        });
+      });
+    }
+  }
+
+  if (sel) {
+    const items = state.samplesList || [];
+    const chosen = new Set(state.cmpInputs);
+    const placeholder = state.cmpInputs.length ? "+ Add sample spec…" : "Select a sample spec…";
+    const userItems = items.filter((n) => isUserAsset(n));
+    const presetItems = items.filter((n) => !isUserAsset(n));
+    const optHtml = (n) => {
+      const added = chosen.has(n);
+      const base = stripUserPrefix(n);
+      return `<option value="${esc(n)}"${added ? " disabled" : ""}>${added ? "✓ " : ""}${esc(base)}</option>`;
+    };
+    let html = `<option value="">${esc(placeholder)}</option>`;
+    if (userItems.length) html += `<optgroup label="User">${userItems.map(optHtml).join("")}</optgroup>`;
+    if (presetItems.length) html += `<optgroup label="Presets">${presetItems.map(optHtml).join("")}</optgroup>`;
+    sel.innerHTML = html;
+    sel.value = "";
+  }
+
+  const activePill = $("sampleActiveFilePill");
+  if (activePill) {
+    const show = state.cmpInputs.length >= 2 && Boolean(state.cmpActiveSpec);
+    activePill.textContent = state.cmpActiveSpec || "";
+    activePill.classList.toggle("hidden", !show);
+  }
+}
+
+export async function activateSampleSpec(name) {
+  if (!name || name === state.cmpActiveSpec) return;
+  _saveActiveToCache();
+  await fetchSpecIntoCache(name);
+  _loadActiveFromCache(name);
+  renderSampleSpecControls();
+  renderSpecGui();
+  updateCompareUI();
+}
+
+export async function addSampleSpec(name) {
+  if (!name) return;
+  if (state.cmpInputs.includes(name)) {
+    await activateSampleSpec(name);
+    return;
+  }
+  _saveActiveToCache();
+  await fetchSpecIntoCache(name);
+  state.cmpInputs = [...state.cmpInputs, name];
+  state.cmpRandomSelected = null;
+  _loadActiveFromCache(name);
+  renderSampleSpecControls();
+  renderMaxSamplesMenu();
+  renderSpecGui();
+  updateCompareUI();
+}
+
+export function removeSampleSpec(name) {
+  if (!name || !state.cmpInputs.includes(name)) return;
+  _saveActiveToCache();
+  const ent = state.cmpSpecCache.get(name);
+  if (ent && ent.dirty && !window.confirm(`Remove '${name}' and discard its unsaved edits?`)) {
+    return;
+  }
+  state.cmpInputs = state.cmpInputs.filter((x) => x !== name);
+  state.cmpRandomSelected = null;
+  if (ent && ent.dirty) state.cmpSpecCache.delete(name);
+  if (state.cmpCustomSelected instanceof Set) {
+    const prefix = `${name}\0`;
+    for (const k of [...state.cmpCustomSelected]) {
+      if (k.startsWith(prefix)) state.cmpCustomSelected.delete(k);
+    }
+    if ($("cmpSampleOrder").value === "custom") {
+      $("cmpMaxSamples").value = String(state.cmpCustomSelected.size);
+    }
+  }
+  if (state.cmpActiveSpec === name) {
+    _loadActiveFromCache(state.cmpInputs[0] || "");
+  }
+  renderSampleSpecControls();
+  renderMaxSamplesMenu();
+  renderSpecGui();
+  updateCompareUI();
+}
+
+export async function loadSampleSpec(name, { force = false } = {}) {
   if (!name) {
-    state.sampleSpec = defaultSpecObj();
-    state.sampleParseErr = null;
-    state.sampleDirty = false;
-    $("sampleDirtyHint").textContent = "";
-    syncRawFromSpecObj();
+    state.cmpInputs = [];
+    state.cmpActiveSpec = "";
+    state.cmpCustomSelected = null;
+    state.cmpRandomSelected = null;
+    _loadActiveFromCache("");
+    renderSampleSpecControls();
+    renderMaxSamplesMenu();
     renderSpecGui();
     updateCompareUI();
     return;
   }
-  try {
-    const txt = await api.getSample(name);
-    $("cmpSampleText").value = txt;
-    state.sampleDirty = false;
-    $("sampleDirtyHint").textContent = "";
-    parseRawIntoSpecObj(txt);
-    const totalN = state.sampleSpec && Array.isArray(state.sampleSpec.samples) ? state.sampleSpec.samples.length : 0;
+  await fetchSpecIntoCache(name, { force });
+  if (!state.cmpInputs.includes(name)) {
+    state.cmpInputs = [name];
+  }
+  _loadActiveFromCache(name);
+  if (!force) {
+    const totalN = state.cmpInputs.reduce((acc, sn) => acc + _samplesForSpec(sn).length, 0);
     state.cmpCustomSelected = null;
     state.cmpRandomSelected = null;
     if ($("cmpSampleOrder").value === "custom") $("cmpSampleOrder").value = "sequential";
     $("cmpMaxSamples").value = totalN > 16 ? "16" : "";
-    renderMaxSamplesMenu();
-    renderSpecGui();
-  } catch (err) {
-    $("cmpSampleText").value = "";
-    state.sampleSpec = null;
-    state.cmpCustomSelected = null;
-    state.cmpRandomSelected = null;
-    state.sampleParseErr = err.message;
-    renderMaxSamplesMenu();
-    renderSpecGui();
   }
+  renderSampleSpecControls();
+  renderMaxSamplesMenu();
+  renderSpecGui();
   updateCompareUI();
 }
 
@@ -406,6 +671,7 @@ function parseRawIntoSpecObj(txt) {
     state.sampleParseErr = `JSON syntax error: ${err.message}`;
     state.sampleSpec = null;
   }
+  _saveActiveToCache();
   const warnEl = $("sampleJsonWarn");
   if (state.sampleParseErr) {
     warnEl.classList.remove("hidden");
@@ -424,6 +690,7 @@ function syncRawFromSpecObj(markDirty = false) {
     state.sampleDirty = true;
     $("sampleDirtyHint").textContent = "• unsaved";
   }
+  _saveActiveToCache();
   updateSampleCounters();
 }
 
@@ -440,9 +707,7 @@ function buildMaxSamplesPresets(total) {
 function renderMaxSamplesMenu() {
   const menu = $("cmpMaxMenu");
   if (!menu) return;
-  const total = state.sampleSpec && Array.isArray(state.sampleSpec.samples)
-    ? state.sampleSpec.samples.length
-    : 0;
+  const total = state.cmpInputs.reduce((acc, sn) => acc + _samplesForSpec(sn).length, 0);
   const cur = ($("cmpMaxSamples").value || "").trim();
   const presets = buildMaxSamplesPresets(total);
   const items = [
@@ -458,6 +723,7 @@ function renderMaxSamplesMenu() {
     btn.addEventListener("click", () => {
       $("cmpMaxSamples").value = btn.dataset.maxPick;
       state.cmpCustomSelected = null;
+      state.cmpRandomSelected = null;
       if ($("cmpSampleOrder").value === "custom") $("cmpSampleOrder").value = "sequential";
       menu.classList.add("hidden");
       syncSampleCardHighlights();
@@ -467,64 +733,161 @@ function renderMaxSamplesMenu() {
 }
 
 function effectiveCompareSampleCount() {
-  const sp = state.sampleSpec;
-  const samples = sp && Array.isArray(sp.samples) ? sp.samples : [];
-  const total = samples.length;
+  const fileCounts = state.cmpInputs.map((sn) => _samplesForSpec(sn).length);
+  const total = fileCounts.reduce((a, b) => a + b, 0);
   const order = $("cmpSampleOrder").value || "sequential";
+  const perFile = new Map();
 
   if (order === "custom" && state.cmpCustomSelected instanceof Set) {
-    const valid = new Set(samples.map((s) => s.name));
-    const kept = [...state.cmpCustomSelected].filter((n) => valid.has(n));
-    const used = kept.length;
-    if (used === 0 && total > 0) {
-      return { total, used: 0, sliced: true, limit: 0, isCustom: true, error: "Select at least one sample checkbox to run." };
+    let used = 0;
+    for (const sn of state.cmpInputs) {
+      const samps = _samplesForSpec(sn);
+      let cnt = 0;
+      for (let i = 0; i < samps.length; i++) {
+        const sname = samps[i].name ?? `s${i}`;
+        if (state.cmpCustomSelected.has(_specKey(sn, sname))) cnt++;
+      }
+      perFile.set(sn, cnt);
+      used += cnt;
     }
-    return { total, used, sliced: used < total, limit: used, isCustom: true, error: null };
+    if (used === 0 && total > 0) {
+      return { total, used: 0, sliced: true, limit: 0, isCustom: true, perFile, error: "Select at least one sample checkbox to run." };
+    }
+    return { total, used, sliced: used < total, limit: used, isCustom: true, perFile, error: null };
   }
 
   const rawLimit = ($("cmpMaxSamples").value || "").trim();
   if (!rawLimit) {
-    return { total, used: total, sliced: false, limit: 0, isCustom: false, error: null };
+    state.cmpInputs.forEach((sn, idx) => perFile.set(sn, fileCounts[idx]));
+    return { total, used: total, sliced: false, limit: 0, isCustom: false, perFile, error: null };
   }
   if (!/^\d+$/.test(rawLimit)) {
-    return { total, used: total, sliced: false, limit: 0, isCustom: false, error: "Max samples must be a positive integer." };
+    state.cmpInputs.forEach((sn, idx) => perFile.set(sn, fileCounts[idx]));
+    return { total, used: total, sliced: false, limit: 0, isCustom: false, perFile, error: "Max samples must be a positive integer." };
   }
   const limit = parseInt(rawLimit, 10);
   if (limit < 1) {
-    return { total, used: total, sliced: false, limit: 0, isCustom: false, error: "Max samples must be at least 1." };
+    state.cmpInputs.forEach((sn, idx) => perFile.set(sn, fileCounts[idx]));
+    return { total, used: total, sliced: false, limit: 0, isCustom: false, perFile, error: "Max samples must be at least 1." };
   }
   if (total > 0 && limit > total) {
+    state.cmpInputs.forEach((sn, idx) => perFile.set(sn, fileCounts[idx]));
     return {
       total,
       used: total,
       sliced: false,
       limit,
       isCustom: false,
-      error: `Max samples (${limit}) exceeds available samples in spec (${total}).`,
+      perFile,
+      error: `Max samples (${limit}) exceeds available samples (${total}).`,
     };
   }
-  const used = Math.min(limit, total);
-  return { total, used, sliced: limit < total, limit, isCustom: false, error: null };
+  const quotas = _balancedQuotasClient(fileCounts, limit);
+  state.cmpInputs.forEach((sn, idx) => perFile.set(sn, quotas[idx]));
+  const used = quotas.reduce((a, b) => a + b, 0);
+  return { total, used, sliced: used < total, limit, isCustom: false, perFile, error: null };
 }
 
-function activeSampleNameSet() {
-  const sp = state.sampleSpec;
-  const samples = sp && Array.isArray(sp.samples) ? sp.samples : [];
+function activeSampleKeySetAll() {
   const order = $("cmpSampleOrder").value || "sequential";
-  const { used, isCustom } = effectiveCompareSampleCount();
+  const { isCustom, perFile } = effectiveCompareSampleCount();
   if (isCustom && state.cmpCustomSelected instanceof Set) {
     return state.cmpCustomSelected;
   }
   if (order === "random") {
     return state.cmpRandomSelected instanceof Set ? state.cmpRandomSelected : null;
   }
-  return new Set(samples.slice(0, used).map((s, idx) => s.name ?? `s${idx}`));
+  const out = new Set();
+  for (const sn of state.cmpInputs) {
+    const samps = _samplesForSpec(sn);
+    const q = perFile.has(sn) ? perFile.get(sn) : samps.length;
+    for (let i = 0; i < Math.min(q, samps.length); i++) {
+      out.add(_specKey(sn, samps[i].name ?? `s${i}`));
+    }
+  }
+  return out;
+}
+
+function activeSampleNameSetForSpec(specName) {
+  const all = activeSampleKeySetAll();
+  if (all === null) return null;
+  const prefix = `${specName}\0`;
+  const out = new Set();
+  for (const k of all) {
+    if (k.startsWith(prefix)) out.add(k.slice(prefix.length));
+  }
+  return out;
+}
+
+function collectAllActiveOrigIndices() {
+  const all = activeSampleKeySetAll();
+  const idxs = [];
+  for (const sn of state.cmpInputs) {
+    const samps = _samplesForSpec(sn);
+    for (let i = 0; i < samps.length; i++) {
+      const sname = samps[i].name ?? `s${i}`;
+      if (all === null || all.has(_specKey(sn, sname))) idxs.push(i);
+    }
+  }
+  return idxs;
+}
+
+function applySampleCardFilter() {
+  const q = String(state.cmpSampleFilter || "").trim().toLowerCase();
+  const cardsBox = $("cmpSampleCards");
+  if (!cardsBox) return;
+  const sp = state.sampleSpec;
+  const samples = sp && Array.isArray(sp.samples) ? sp.samples : [];
+  let shown = 0;
+  cardsBox.querySelectorAll(".sample-card[data-sidx]").forEach((card) => {
+    const idx = Number(card.dataset.sidx);
+    const s = samples[idx];
+    if (!s) return;
+    const sname = String(s.name ?? `s${idx}`).toLowerCase();
+    const prompt = String(s.prompt ?? "").toLowerCase();
+    const hit = !q || sname.includes(q) || prompt.includes(q);
+    card.classList.toggle("hidden", !hit);
+    if (hit) shown++;
+  });
+  let emptyEl = cardsBox.querySelector(".sample-filter-empty");
+  if (q && samples.length > 0 && shown === 0) {
+    if (!emptyEl) {
+      emptyEl = document.createElement("div");
+      emptyEl.className = "card muted sample-filter-empty";
+      cardsBox.appendChild(emptyEl);
+    }
+    emptyEl.textContent = `No samples match "${state.cmpSampleFilter.trim()}" in name or prompt.`;
+  } else if (emptyEl) {
+    emptyEl.remove();
+  }
+  const cntEl = $("spFilterCount");
+  if (cntEl) {
+    cntEl.textContent = q ? `${shown}/${samples.length} shown` : `${samples.length} samples`;
+  }
+  $("spClearFilter")?.classList.toggle("hidden", !q);
+}
+
+function getVisibleSampleKeysInActiveSpec() {
+  const specName = state.cmpActiveSpec;
+  const sp = state.sampleSpec;
+  const samples = sp && Array.isArray(sp.samples) ? sp.samples : [];
+  const q = String(state.cmpSampleFilter || "").trim().toLowerCase();
+  const out = [];
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const sname = String(s.name ?? `s${i}`);
+    const prompt = String(s.prompt ?? "");
+    if (!q || sname.toLowerCase().includes(q) || prompt.toLowerCase().includes(q)) {
+      out.push(_specKey(specName, sname));
+    }
+  }
+  return out;
 }
 
 function syncSampleCardHighlights() {
   const sp = state.sampleSpec;
   const samples = sp && Array.isArray(sp.samples) ? sp.samples : [];
-  const activeSet = activeSampleNameSet();
+  const activeSet = activeSampleNameSetForSpec(state.cmpActiveSpec);
   const effBuckets = effectiveCompareBuckets();
   const buckets = effBuckets.active && effBuckets.valid ? effBuckets.buckets : null;
   $("cmpSampleCards").querySelectorAll(".sample-card[data-sidx]").forEach((card) => {
@@ -562,7 +925,11 @@ function syncSampleCardHighlights() {
 function effectiveCompareVae() {
   const rt = $("cmpVaePath").value.trim();
   if (rt) return rt;
-  return (state.sampleSpec && state.sampleSpec.vae && state.sampleSpec.vae.path) || "";
+  for (const sn of state.cmpInputs) {
+    const ent = state.cmpSpecCache.get(sn);
+    if (ent && ent.obj && ent.obj.vae && ent.obj.vae.path) return ent.obj.vae.path;
+  }
+  return "";
 }
 
 function updateSampleCounters() {
@@ -570,21 +937,28 @@ function updateSampleCounters() {
   const vaePath = effectiveCompareVae();
   const nModels = ($("cmpRef").value ? 1 : 0) + state.cmpCandidates.length;
   const totalRuns = used * nModels;
+  const nFiles = state.cmpInputs.length;
+  const anyErr = state.cmpInputs.some((sn) => state.cmpSpecCache.get(sn)?.parseErr);
   $("cmpSampleOrder").disabled = !sliced && !isCustom;
   $("cmpMaxSamples").max = total > 0 ? String(total) : "";
-  $("cmpMaxSamplesHint").textContent = total > 0 ? `1–${total}` : "all";
-  $("cmpMaxSamplesHint").title = total > 0 ? `Enter 1–${total}, or leave blank for all ${total} samples` : "Leave blank for all samples";
+  $("cmpMaxSamplesHint").textContent = total > 0 ? (nFiles >= 2 ? `1–${total} (even)` : `1–${total}`) : "all";
+  $("cmpMaxSamplesHint").title = total > 0
+    ? (nFiles >= 2
+      ? `Enter 1–${total} (distributed evenly across ${nFiles} files), or leave blank for all ${total}`
+      : `Enter 1–${total}, or leave blank for all ${total} samples`)
+    : "Leave blank for all samples";
   $("sampleCountPill").textContent = `${used}/${total} active`;
-  $("sampleInfoHint").textContent = state.sampleParseErr
+  $("sampleInfoHint").textContent = anyErr
     ? "invalid JSON"
-    : `${isCustom ? `${used}/${total} custom` : (sliced ? `${used}/${total}` : total)} sample(s) · ${vaePath ? "VAE ok" : "no VAE"}`;
+    : `${nFiles >= 2 ? `${nFiles} files · ` : ""}${isCustom ? `${used}/${total} custom` : (sliced ? `${used}/${total}` : total)} sample(s)`;
   const pills = [];
-  pills.push(`<span class="pill ${error ? "err" : (isCustom ? "ok" : "cyan")}">${error ? "invalid selection" : (sliced || isCustom ? `${used} of ${total}` : total) + ` prompt${total === 1 ? "" : "s"}${isCustom ? " (custom)" : ""}`}</span>`);
+  pills.push(`<span class="pill ${error ? "err" : (isCustom ? "ok" : "cyan")}">${error ? "invalid selection" : (sliced || isCustom ? `${used} of ${total}` : total) + ` prompt${total === 1 ? "" : "s"}${isCustom ? " (custom)" : (nFiles >= 2 ? ` (${nFiles} sets)` : "")}`}</span>`);
   if (nModels >= 2 && !error) pills.push(`<span class="pill accent">${nModels} models → ${totalRuns} generations</span>`);
   if (vaePath) pills.push(`<span class="pill ok">VAE: ${esc(vaePath)}</span>`);
   else if (state.cmpModelHints && state.cmpModelHints.vae) pills.push(`<span class="pill ok">VAE (meta): ${esc(state.cmpModelHints.vae.path)}</span>`);
   else pills.push(`<span class="pill warn">no VAE selected</span>`);
   $("cmpWorkloadPills").innerHTML = pills.join("");
+  renderSampleSpecControls();
   renderMaxSamplesMenu();
   syncSampleCardHighlights();
 }
@@ -773,7 +1147,7 @@ function renderSpecGui() {
     return;
   }
 
-  const activeSet = activeSampleNameSet();
+  const activeSet = activeSampleNameSetForSpec(state.cmpActiveSpec);
   cardsBox.innerHTML = samples.map((s, idx) => {
     const sname = s.name ?? `s${idx}`;
     const isActive = activeSet !== null && activeSet.has(sname);
@@ -814,12 +1188,13 @@ function renderSpecGui() {
         const item = list[idx];
         if (!item) return;
         const sname = item.name ?? `s${idx}`;
+        const skey = _specKey(state.cmpActiveSpec, sname);
         if (!(state.cmpCustomSelected instanceof Set)) {
-          const curActive = activeSampleNameSet();
+          const curActive = activeSampleKeySetAll();
           state.cmpCustomSelected = new Set(curActive ? [...curActive] : []);
         }
-        if (chk.checked) state.cmpCustomSelected.add(sname);
-        else state.cmpCustomSelected.delete(sname);
+        if (chk.checked) state.cmpCustomSelected.add(skey);
+        else state.cmpCustomSelected.delete(skey);
         $("cmpSampleOrder").value = "custom";
         $("cmpMaxSamples").value = String(state.cmpCustomSelected.size);
         updateCompareUI();
@@ -830,7 +1205,7 @@ function renderSpecGui() {
         const field = inp.dataset.sf;
         const item = state.sampleSpec.samples[idx];
         if (!item) return;
-        const oldName = item.name;
+        const oldName = item.name ?? `s${idx}`;
         const raw = inp.value;
         if (["seed", "steps", "width", "height"].includes(field)) {
           if (raw.trim() === "") delete item[field];
@@ -843,9 +1218,12 @@ function renderSpecGui() {
           else item.negative = raw;
         } else {
           item[field] = raw;
-          if (field === "name" && state.cmpCustomSelected instanceof Set && state.cmpCustomSelected.has(oldName)) {
-            state.cmpCustomSelected.delete(oldName);
-            state.cmpCustomSelected.add(raw);
+          if (field === "name" && state.cmpCustomSelected instanceof Set) {
+            const oldKey = _specKey(state.cmpActiveSpec, oldName);
+            if (state.cmpCustomSelected.has(oldKey)) {
+              state.cmpCustomSelected.delete(oldKey);
+              state.cmpCustomSelected.add(_specKey(state.cmpActiveSpec, raw));
+            }
           }
         }
         syncRawFromSpecObj(true);
@@ -871,6 +1249,10 @@ function renderSpecGui() {
   cardsBox.querySelectorAll("[data-del]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const idx = Number(btn.dataset.del);
+      const removed = state.sampleSpec.samples[idx];
+      if (removed && state.cmpCustomSelected instanceof Set) {
+        state.cmpCustomSelected.delete(_specKey(state.cmpActiveSpec, removed.name ?? `s${idx}`));
+      }
       state.sampleSpec.samples.splice(idx, 1);
       syncRawFromSpecObj(true);
       renderSpecGui();
@@ -878,6 +1260,7 @@ function renderSpecGui() {
     });
   });
 
+  applySampleCardFilter();
   updateSampleCounters();
 }
 
@@ -907,16 +1290,15 @@ function applySpecDefaultsFromGui() {
 }
 
 function comparePayload() {
+  _saveActiveToCache();
   const ref = $("cmpRef").value;
   const cands = [...state.cmpCandidates];
   const { sliced, limit, isCustom } = effectiveCompareSampleCount();
-  const sampVal = $("cmpSamples").value;
-  const inputPath = sampVal
-    ? (isUserAsset(sampVal) ? "user/samples/" + stripUserPrefix(sampVal) : "samples/" + sampVal)
-    : "";
+  const inputPaths = state.cmpInputs.map(_specInputPath).filter(Boolean);
   const p = {
     models: ref ? [ref, ...cands] : cands,
-    input: inputPath,
+    input: inputPaths[0] || "",
+    inputs: inputPaths,
     pixels: $("cmpPixels").value || "final",
     images: $("cmpImages").checked,
     images_steps: $("cmpImagesSteps").value || "auto",
@@ -930,9 +1312,19 @@ function comparePayload() {
   if (clipT) p.clip_type = clipT;
   if (vaeP) p.vae = vaeP;
   if (isCustom && state.cmpCustomSelected instanceof Set) {
-    const ordered = (state.sampleSpec?.samples || [])
-      .map((s, idx) => s.name ?? `s${idx}`)
-      .filter((n) => state.cmpCustomSelected.has(n));
+    const multi = state.cmpInputs.length >= 2;
+    const labels = _sourceLabelsClient(state.cmpInputs);
+    const ordered = [];
+    state.cmpInputs.forEach((sn, fi) => {
+      const lbl = labels[fi];
+      const samps = _samplesForSpec(sn);
+      samps.forEach((s, idx) => {
+        const sname = s.name ?? `s${idx}`;
+        if (state.cmpCustomSelected.has(_specKey(sn, sname))) {
+          ordered.push(multi ? `${lbl}/${sname}` : sname);
+        }
+      });
+    });
     if (ordered.length) p.samples_selected = ordered;
   } else if (sliced) {
     p.max_samples = limit;
@@ -973,6 +1365,42 @@ function comparePayload() {
   return p;
 }
 
+function _collectDirtySampleTexts() {
+  _saveActiveToCache();
+  const map = {};
+  for (const sn of state.cmpInputs) {
+    const ent = state.cmpSpecCache.get(sn);
+    if (ent && ent.dirty && ent.text) {
+      map[_specInputPath(sn)] = ent.text;
+    }
+  }
+  return map;
+}
+
+function _mapCliSelectedToSpecKeys(selectedNames) {
+  const out = new Set();
+  if (!Array.isArray(selectedNames)) return out;
+  const multi = state.cmpInputs.length >= 2;
+  if (!multi) {
+    const sn = state.cmpInputs[0] || "";
+    for (const nm of selectedNames) out.add(_specKey(sn, nm));
+    return out;
+  }
+  const labels = _sourceLabelsClient(state.cmpInputs);
+  const labelToSpec = new Map();
+  state.cmpInputs.forEach((sn, i) => labelToSpec.set(labels[i], sn));
+  for (const full of selectedNames) {
+    const slash = String(full).indexOf("/");
+    if (slash > 0) {
+      const lbl = full.slice(0, slash);
+      const rest = full.slice(slash + 1);
+      const sn = labelToSpec.get(lbl);
+      if (sn) out.add(_specKey(sn, rest));
+    }
+  }
+  return out;
+}
+
 let cmpPreviewSeq = 0;
 let cmpPreviewTimer = null;
 function scheduleComparePreview() {
@@ -981,14 +1409,13 @@ function scheduleComparePreview() {
     const seq = ++cmpPreviewSeq;
     try {
       const payload = comparePayload();
-      if (state.sampleDirty && $("cmpSampleText").value) {
-        payload.sample_text = $("cmpSampleText").value;
-      }
+      const dirtyMap = _collectDirtySampleTexts();
+      if (Object.keys(dirtyMap).length) payload.sample_texts = dirtyMap;
       const res = await api.previewCompare(payload);
       if (seq === cmpPreviewSeq) {
         $("cmpCmdPreview").textContent = (res.argv || []).join(" ");
         if ($("cmpSampleOrder").value === "random" && Array.isArray(res.selected_samples)) {
-          state.cmpRandomSelected = new Set(res.selected_samples);
+          state.cmpRandomSelected = _mapCliSelectedToSpecKeys(res.selected_samples);
         } else {
           state.cmpRandomSelected = null;
         }
@@ -1008,6 +1435,7 @@ function scheduleComparePreview() {
 }
 
 export function updateCompareUI() {
+  _saveActiveToCache();
   const ref = $("cmpRef").value;
   const cands = state.cmpCandidates;
   $("cmpCandCount").textContent = `${cands.length} selected`;
@@ -1039,15 +1467,24 @@ export function updateCompareUI() {
     errs.push("Reference model is also selected as a candidate — remove it from candidates.");
     $("cmpCandList").classList.add("invalid");
   }
-  if (!$("cmpSamples").value) { errs.push("Select a sample spec."); $("cmpSamples").classList.add("invalid"); }
+  if (!state.cmpInputs.length) { errs.push("Select at least one sample spec."); $("cmpSamples").classList.add("invalid"); }
   if (limitErr) { errs.push(limitErr); $("cmpMaxSamples").classList.add("invalid"); }
-  if (state.sampleParseErr) errs.push(state.sampleParseErr);
-  if (state.sampleSpec) {
-    const samps = state.sampleSpec.samples || [];
-    if (!samps.length) errs.push("Sample spec must contain at least one sample.");
-    else if (samps.some((s) => !String(s.prompt || "").trim())) errs.push("Every sample needs a non-empty prompt.");
+
+  const dirtySpecs = [];
+  for (const sn of state.cmpInputs) {
+    const ent = state.cmpSpecCache.get(sn);
+    if (!ent) continue;
+    if (ent.parseErr) errs.push(`${sn}: ${ent.parseErr}`);
+    else if (ent.obj) {
+      const samps = ent.obj.samples || [];
+      if (!samps.length) errs.push(`${sn}: sample spec must contain at least one sample.`);
+      else if (samps.some((s) => !String(s.prompt || "").trim())) errs.push(`${sn}: every sample needs a non-empty prompt.`);
+    }
+    if (ent.dirty) dirtySpecs.push(sn);
   }
-  if (state.sampleDirty) warns.push("Sample spec has unsaved edits (Run will ask to Save or Run Temporary).");
+  if (dirtySpecs.length) {
+    warns.push(`Unsaved edits in ${dirtySpecs.join(", ")} (Run will ask to Save or Run Temporary).`);
+  }
   const hasVae = Boolean(effectiveCompareVae() || (state.cmpModelHints && state.cmpModelHints.vae));
   if (($("cmpPixels").value !== "none" || $("cmpImages").checked) && !hasVae) {
     warns.push("No VAE selected (and none found in candidate metadata) — select a VAE for pixel metrics & image saving.");
@@ -1071,11 +1508,12 @@ export function updateCompareUI() {
     }
   }
 
+  const setTag = state.cmpInputs.length >= 2 ? ` across ${state.cmpInputs.length} sets` : "";
   renderPreflight(
     $("cmpPreflight"),
     errs,
     warns,
-    `Ready — 1 ref vs ${cands.length} candidate(s) × ${sliced ? `${used}/${total}` : used} sample(s)`
+    `Ready — 1 ref vs ${cands.length} candidate(s) × ${sliced ? `${used}/${total}` : used} sample(s)${setTag}`
   );
   $("cmpRun").disabled = Boolean(state.running || state.refreshingModels) || errs.length > 0;
   scheduleComparePreview();
@@ -1085,30 +1523,52 @@ export function updateCompareUI() {
 async function handleRunCompare() {
   if (state.running) return;
   if (updateCompareUI().length) return;
-  let tempSampleText = null;
-  if (state.sampleDirty) {
-    const choice = await confirmUnsavedAction("Sample Spec", $("cmpSamples").value);
+  const dirtySpecs = state.cmpInputs.filter((sn) => state.cmpSpecCache.get(sn)?.dirty);
+  let tempSampleTexts = null;
+  if (dirtySpecs.length) {
+    const choice = await confirmUnsavedAction("Sample Spec", dirtySpecs.join(", "));
     if (choice === "cancel") return;
     if (choice === "save") {
       try {
-        const res = await api.saveSample($("cmpSamples").value, $("cmpSampleText").value);
+        for (const sn of dirtySpecs) {
+          const ent = state.cmpSpecCache.get(sn);
+          const res = await api.saveSample(sn, ent.text);
+          ent.dirty = false;
+          if (res.name !== sn) {
+            state.cmpSpecCache.delete(sn);
+            state.cmpSpecCache.set(res.name, ent);
+            state.cmpInputs = state.cmpInputs.map((x) => (x === sn ? res.name : x));
+            if (state.cmpActiveSpec === sn) state.cmpActiveSpec = res.name;
+            if (state.cmpCustomSelected instanceof Set) {
+              const oldP = `${sn}\0`;
+              const newP = `${res.name}\0`;
+              for (const k of [...state.cmpCustomSelected]) {
+                if (k.startsWith(oldP)) {
+                  state.cmpCustomSelected.delete(k);
+                  state.cmpCustomSelected.add(newP + k.slice(oldP.length));
+                }
+              }
+            }
+          }
+          appendLog("compare", `saved sample spec ${res.name}`, "ok");
+        }
         state.sampleDirty = false;
         $("sampleDirtyHint").textContent = "saved";
-        const specs = await api.listFiles("samples");
-        fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
-        $("cmpSamples").value = res.name;
-        appendLog("compare", `saved sample spec ${res.name}`, "ok");
+        state.samplesList = await api.listFiles("samples");
+        renderSampleSpecControls();
         updateCompareUI();
       } catch (err) {
         showErrorModal({ title: "Save sample spec failed", errors: [err.message] });
         return;
       }
     } else {
-      tempSampleText = $("cmpSampleText").value;
+      tempSampleTexts = _collectDirtySampleTexts();
     }
   }
   const payload = comparePayload();
-  if (tempSampleText !== null) payload.sample_text = tempSampleText;
+  if (tempSampleTexts && Object.keys(tempSampleTexts).length) {
+    payload.sample_texts = tempSampleTexts;
+  }
   await runCompareJob(payload);
 }
 
@@ -1150,8 +1610,52 @@ export function initCompare() {
     refreshCompareModelHints();
     updateCompareUI();
   });
-  $("cmpSamples").addEventListener("change", () => loadSampleSpec($("cmpSamples").value));
-  $("reloadSample").addEventListener("click", () => loadSampleSpec($("cmpSamples").value));
+  $("cmpSamples").addEventListener("change", () => {
+    const chosen = $("cmpSamples").value;
+    if (chosen) addSampleSpec(chosen);
+  });
+  $("reloadSample").addEventListener("click", () => {
+    if (state.cmpActiveSpec) loadSampleSpec(state.cmpActiveSpec, { force: true });
+  });
+  $("spSampleFilter")?.addEventListener("input", () => {
+    state.cmpSampleFilter = $("spSampleFilter").value;
+    applySampleCardFilter();
+  });
+  $("spClearFilter")?.addEventListener("click", () => {
+    state.cmpSampleFilter = "";
+    if ($("spSampleFilter")) $("spSampleFilter").value = "";
+    applySampleCardFilter();
+    $("spSampleFilter")?.focus();
+  });
+  $("spSelectOnlyShown")?.addEventListener("click", () => {
+    const vis = getVisibleSampleKeysInActiveSpec();
+    state.cmpCustomSelected = new Set(vis);
+    $("cmpSampleOrder").value = "custom";
+    $("cmpMaxSamples").value = String(state.cmpCustomSelected.size);
+    updateCompareUI();
+  });
+  $("spCheckShown")?.addEventListener("click", () => {
+    const vis = getVisibleSampleKeysInActiveSpec();
+    if (!(state.cmpCustomSelected instanceof Set)) {
+      const curActive = activeSampleKeySetAll();
+      state.cmpCustomSelected = new Set(curActive ? [...curActive] : []);
+    }
+    for (const k of vis) state.cmpCustomSelected.add(k);
+    $("cmpSampleOrder").value = "custom";
+    $("cmpMaxSamples").value = String(state.cmpCustomSelected.size);
+    updateCompareUI();
+  });
+  $("spUncheckShown")?.addEventListener("click", () => {
+    const vis = getVisibleSampleKeysInActiveSpec();
+    if (!(state.cmpCustomSelected instanceof Set)) {
+      const curActive = activeSampleKeySetAll();
+      state.cmpCustomSelected = new Set(curActive ? [...curActive] : []);
+    }
+    for (const k of vis) state.cmpCustomSelected.delete(k);
+    $("cmpSampleOrder").value = "custom";
+    $("cmpMaxSamples").value = String(state.cmpCustomSelected.size);
+    updateCompareUI();
+  });
   $("spAddSample").addEventListener("click", () => {
     if (!state.sampleSpec) state.sampleSpec = defaultSpecObj();
     if (!Array.isArray(state.sampleSpec.samples)) state.sampleSpec.samples = [];
@@ -1171,17 +1675,40 @@ export function initCompare() {
     renderSpecGui();
     updateCompareUI();
   });
+  const _replaceSpecName = (oldName, newName) => {
+    if (oldName === newName) return;
+    const ent = state.cmpSpecCache.get(oldName);
+    if (ent) {
+      state.cmpSpecCache.delete(oldName);
+      state.cmpSpecCache.set(newName, ent);
+    }
+    state.cmpInputs = state.cmpInputs.map((x) => (x === oldName ? newName : x));
+    if (state.cmpActiveSpec === oldName) state.cmpActiveSpec = newName;
+    if (state.cmpCustomSelected instanceof Set) {
+      const oldP = `${oldName}\0`;
+      const newP = `${newName}\0`;
+      for (const k of [...state.cmpCustomSelected]) {
+        if (k.startsWith(oldP)) {
+          state.cmpCustomSelected.delete(k);
+          state.cmpCustomSelected.add(newP + k.slice(oldP.length));
+        }
+      }
+    }
+  };
   $("saveSample").addEventListener("click", async () => {
+    const cur = state.cmpActiveSpec;
+    if (!cur) return;
     const btn = $("saveSample");
     btn.disabled = true;
     btn.textContent = "Saving…";
     try {
-      const res = await api.saveSample($("cmpSamples").value, $("cmpSampleText").value);
+      const res = await api.saveSample(cur, $("cmpSampleText").value);
       state.sampleDirty = false;
       $("sampleDirtyHint").textContent = "saved";
-      const specs = await api.listFiles("samples");
-      fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
-      $("cmpSamples").value = res.name;
+      _saveActiveToCache();
+      _replaceSpecName(cur, res.name);
+      state.samplesList = await api.listFiles("samples");
+      renderSampleSpecControls();
       appendLog("compare", `saved sample spec ${res.name}`, "ok");
       updateCompareUI();
     } catch (err) {
@@ -1192,7 +1719,8 @@ export function initCompare() {
     }
   });
   $("saveAsSample").addEventListener("click", async () => {
-    const suggested = stripUserPrefix($("cmpSamples").value || "eval-64.json");
+    const cur = state.cmpActiveSpec;
+    const suggested = stripUserPrefix(cur || "eval-64.json");
     const name = window.prompt("Save sample spec under user/samples/ as (.json):", suggested);
     if (!name) return;
     const btn = $("saveAsSample");
@@ -1202,9 +1730,15 @@ export function initCompare() {
       const res = await api.saveSample(name.trim(), $("cmpSampleText").value);
       state.sampleDirty = false;
       $("sampleDirtyHint").textContent = "saved";
-      const specs = await api.listFiles("samples");
-      fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
-      $("cmpSamples").value = res.name;
+      _saveActiveToCache();
+      if (cur) _replaceSpecName(cur, res.name);
+      else {
+        state.cmpInputs = [res.name];
+        state.cmpActiveSpec = res.name;
+        _saveActiveToCache();
+      }
+      state.samplesList = await api.listFiles("samples");
+      renderSampleSpecControls();
       appendLog("compare", `saved sample spec ${res.name}`, "ok");
       updateCompareUI();
     } catch (err) {
@@ -1216,7 +1750,7 @@ export function initCompare() {
     }
   });
   $("renameSample").addEventListener("click", async () => {
-    const cur = $("cmpSamples").value;
+    const cur = state.cmpActiveSpec;
     if (!isUserAsset(cur)) return;
     const next = window.prompt("Rename user sample spec to (.json):", stripUserPrefix(cur));
     if (!next || next.trim() === stripUserPrefix(cur)) return;
@@ -1224,11 +1758,11 @@ export function initCompare() {
     btn.disabled = true;
     try {
       const res = await api.renameUserFile("samples", cur, next.trim());
-      const specs = await api.listFiles("samples");
-      fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
-      $("cmpSamples").value = res.name;
+      _replaceSpecName(cur, res.name);
+      state.samplesList = await api.listFiles("samples");
+      renderSampleSpecControls();
       appendLog("compare", `renamed ${res.old_name} -> ${res.name}`, "ok");
-      await loadSampleSpec(res.name);
+      await loadSampleSpec(res.name, { force: true });
     } catch (err) {
       showErrorModal({ title: "Rename sample spec failed", errors: [err.message] });
     } finally {
@@ -1236,21 +1770,35 @@ export function initCompare() {
     }
   });
   $("deleteSample").addEventListener("click", async () => {
-    const cur = $("cmpSamples").value;
+    const cur = state.cmpActiveSpec;
     if (!isUserAsset(cur)) return;
     if (!window.confirm(`Delete user sample spec '${cur}'?`)) return;
     const btn = $("deleteSample");
     btn.disabled = true;
     try {
       await api.deleteUserFile("samples", cur);
-      const specs = await api.listFiles("samples");
-      fillGroupedAssetSelect($("cmpSamples"), specs, { preserveValue: false });
-      const fallback = stripUserPrefix(cur);
-      $("cmpSamples").value = specs.includes(fallback)
-        ? fallback
-        : (specs.includes("dit-natural-64.json") ? "dit-natural-64.json" : (specs[0] || ""));
+      state.cmpSpecCache.delete(cur);
+      state.samplesList = await api.listFiles("samples");
+      state.cmpInputs = state.cmpInputs.filter((x) => x !== cur);
+      if (state.cmpCustomSelected instanceof Set) {
+        const oldP = `${cur}\0`;
+        for (const k of [...state.cmpCustomSelected]) {
+          if (k.startsWith(oldP)) state.cmpCustomSelected.delete(k);
+        }
+      }
       appendLog("compare", `deleted ${cur}`, "ok");
-      await loadSampleSpec($("cmpSamples").value);
+      if (state.cmpInputs.length) {
+        _loadActiveFromCache(state.cmpInputs[0]);
+        renderSampleSpecControls();
+        renderSpecGui();
+        updateCompareUI();
+      } else {
+        const fallback = stripUserPrefix(cur);
+        const nextSpec = state.samplesList.includes(fallback)
+          ? fallback
+          : (state.samplesList.includes("dit-natural-64.json") ? "dit-natural-64.json" : (state.samplesList[0] || ""));
+        await loadSampleSpec(nextSpec);
+      }
     } catch (err) {
       showErrorModal({ title: "Delete sample spec failed", errors: [err.message] });
     } finally {

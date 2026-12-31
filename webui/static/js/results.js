@@ -212,6 +212,73 @@ export async function selectCompareRun(name) {
 // ---------------------------------------------------------------------------
 // Markdown Summary Export
 // ---------------------------------------------------------------------------
+function resolveDomainSummaries(res) {
+  if (Array.isArray(res.domain_summary) && res.domain_summary.length >= 2) {
+    return res.domain_summary;
+  }
+  const samples = Array.isArray(res.samples) ? res.samples : [];
+  if (!samples.length) return [];
+  const srcOrder = [];
+  const srcSamples = new Map();
+  for (const s of samples) {
+    if (!s || !s.name) continue;
+    let src = String(s.source || "").trim();
+    if (!src && String(s.name).includes("/")) {
+      src = String(s.name).split("/", 1)[0];
+    }
+    if (!src) continue;
+    if (!srcSamples.has(src)) {
+      srcOrder.push(src);
+      srcSamples.set(src, new Set());
+    }
+    srcSamples.get(src).add(s.name);
+  }
+  if (srcOrder.length < 2) return [];
+
+  const finalRows = res.final_rows || res.rows || [];
+  const pxRows = res.pixel_rows || [];
+  const models = [];
+  for (const r of (res.summary || res.pixel_summary || [])) {
+    if (r && r.model && !models.includes(r.model)) models.push(r.model);
+  }
+  if (!models.length) {
+    for (const r of finalRows) {
+      if (r && r.model && !models.includes(r.model)) models.push(r.model);
+    }
+  }
+  const meanOf = (arr, k) => {
+    const vals = arr.map((r) => r[k]).filter((v) => !isNil(v) && Number.isFinite(Number(v)));
+    return vals.length ? vals.reduce((a, b) => a + Number(b), 0) / vals.length : null;
+  };
+  return srcOrder.map((src) => {
+    const snames = srcSamples.get(src);
+    const dFin = finalRows.filter((r) => snames.has(r.sample));
+    const dPx = pxRows.filter((r) => snames.has(r.sample));
+    const summary = models.map((m) => {
+      const mine = dFin.filter((r) => r.model === m);
+      return mine.length ? {
+        model: m,
+        snr_db: meanOf(mine, "snr_db"),
+        cos: meanOf(mine, "cos"),
+        var_ratio: meanOf(mine, "var_ratio"),
+        rel_rmse: meanOf(mine, "rel_rmse"),
+      } : null;
+    }).filter(Boolean);
+    const pixel_summary = dPx.length ? models.map((m) => {
+      const mine = dPx.filter((r) => r.model === m);
+      return mine.length ? {
+        model: m,
+        px_psnr: meanOf(mine, "px_psnr"),
+        px_ms_ssim: meanOf(mine, "px_ms_ssim"),
+        px_lpips: meanOf(mine, "px_lpips"),
+        px_dists: meanOf(mine, "px_dists"),
+        px_lpips_patch: meanOf(mine, "px_lpips_patch"),
+      } : null;
+    }).filter(Boolean) : [];
+    return { source: src, n_samples: snames.size, summary, pixel_summary };
+  });
+}
+
 function buildRunMarkdown(name, res) {
   const secMap = res.sampling_sec_per_img || {};
   const timingMap = res.timing || {};
@@ -297,6 +364,44 @@ function buildRunMarkdown(name, res) {
     }
     lines.push("");
   }
+
+  const domains = resolveDomainSummaries(res);
+  if (domains.length >= 2) {
+    const hasPx = domains.some((d) => Array.isArray(d.pixel_summary) && d.pixel_summary.length);
+    const dCols = hasPx
+      ? [
+          ["px_psnr", "PSNR ↑", 2],
+          ["px_ms_ssim", "MS-SSIM ↑", 4],
+          ["px_lpips", "LPIPS ↓", 4],
+          ["px_dists", "DISTS ↓", 4],
+          ["px_lpips_patch", "Patch LP ↓", 4],
+          ["snr_db", "SNR dB ↑", 2],
+        ]
+      : [
+          ["snr_db", "SNR dB ↑", 2],
+          ["snr_p10", "SNR p10 ↑", 2],
+          ["cos", "Cos ↑", 5],
+        ];
+    lines.push("#### Per-Domain Breakdown", "");
+    const hdr = ["Domain", "Model", ...dCols.map(([, l]) => l)];
+    lines.push("| " + hdr.join(" | ") + " |");
+    lines.push("| " + hdr.map((_, i) => (i <= 1 ? "---" : "---:")).join(" | ") + " |");
+    for (const d of domains) {
+      const latByM = new Map((d.summary || []).map((r) => [r.model, r]));
+      const pxByM = new Map((d.pixel_summary || []).map((r) => [r.model, r]));
+      const mList = [...new Set([...pxByM.keys(), ...latByM.keys()])];
+      for (const m of mList) {
+        const merged = { ...(latByM.get(m) || {}), ...(pxByM.get(m) || {}) };
+        const cells = [
+          `${d.source} (${d.n_samples})`,
+          `\`${m}\``,
+          ...dCols.map(([k, , dec]) => fix(merged[k], dec)),
+        ];
+        lines.push("| " + cells.join(" | ") + " |");
+      }
+    }
+    lines.push("");
+  }
   return lines.join("\n").trim() + "\n";
 }
 
@@ -360,10 +465,14 @@ function renderResultsDashboard(name, res) {
   const refIts = timingMap[refName] && timingMap[refName].steady_it_per_sec;
   const refBytes = sizeMap[refName];
 
+  const domains = resolveDomainSummaries(res);
   const pills = [
     `<span class="pill accent">ref: ${esc(refName || "?")}</span>`,
     `<span class="pill">${(res.samples || []).length} samples</span>`,
   ];
+  if (domains.length >= 2) {
+    pills.push(`<span class="pill cyan" title="${esc(domains.map((d) => `${d.source} (${d.n_samples})`).join(", "))}">${domains.length} domains</span>`);
+  }
   if (res.attention && !["default", "sdpa", "pytorch"].includes(res.attention)) {
     pills.push(`<span class="pill cyan" title="ComfyUI attention backend used during sampling">attn: ${esc(res.attention)}</span>`);
   }
@@ -503,6 +612,60 @@ function renderResultsDashboard(name, res) {
       h += `</tr>`;
     }
     h += `</tbody></table></div>`;
+  }
+
+  if (domains.length >= 2) {
+    const allMerged = [];
+    for (const d of domains) {
+      const latByM = new Map((d.summary || []).map((r) => [r.model, r]));
+      const pxByM = new Map((d.pixel_summary || []).map((r) => [r.model, r]));
+      const mList = [...new Set([...pxByM.keys(), ...latByM.keys()])];
+      for (const m of mList) {
+        allMerged.push({ _domain: d.source, model: m, ...(latByM.get(m) || {}), ...(pxByM.get(m) || {}) });
+      }
+    }
+    const domCols = [
+      { k: "px_psnr", lbl: "psnr ↑", d: 2, hi: true },
+      { k: "px_ms_ssim", lbl: "ms_ssim ↑", d: 4, hi: true },
+      { k: "px_lpips", lbl: "lpips ↓", d: 4, hi: false },
+      { k: "px_dists", lbl: "dists ↓", d: 4, hi: false },
+      { k: "px_lpips_patch", lbl: "patch_lp ↓", d: 4, hi: false },
+      { k: "snr_db", lbl: "snr_db ↑", d: 2, hi: true },
+      { k: "snr_p10", lbl: "snr_p10 ↑", d: 2, hi: true },
+      { k: "cos", lbl: "cos ↑", d: 5, hi: true },
+    ].filter((c) => allMerged.some((r) => !isNil(r[c.k])));
+
+    if (domCols.length) {
+      const nCols = 1 + domCols.length;
+      h += `<div class="section-title"><span>4 · Per-Domain Breakdown (${domains.length} sets)</span><span class="hint">green = best within each domain</span></div>`;
+      h += `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>model</th>` +
+        domCols.map((c) => `<th>${c.lbl}</th>`).join("") +
+        `</tr></thead><tbody>`;
+      for (const d of domains) {
+        const latByM = new Map((d.summary || []).map((r) => [r.model, r]));
+        const pxByM = new Map((d.pixel_summary || []).map((r) => [r.model, r]));
+        const mList = [...new Set([...pxByM.keys(), ...latByM.keys()])];
+        const rowsForDom = mList.map((m) => ({ model: m, ...(latByM.get(m) || {}), ...(pxByM.get(m) || {}) }));
+        const bestD = {};
+        for (const c of domCols) {
+          const vals = rowsForDom.map((r) => r[c.k]).filter((v) => !isNil(v));
+          if (vals.length > 1) bestD[c.k] = c.hi ? Math.max(...vals) : Math.min(...vals);
+        }
+        h += `<tr class="domain-group-row"><td colspan="${nCols}">${esc(d.source)} <span class="hint">(${d.n_samples} sample${d.n_samples === 1 ? "" : "s"})</span></td></tr>`;
+        for (const r of rowsForDom) {
+          h += `<tr class="click" data-pick-b="${esc(r.model)}"><td class="model-col" title="${esc(r.model)}"><strong>${esc(r.model)}</strong></td>`;
+          for (const c of domCols) {
+            const v = r[c.k];
+            let cls = "num";
+            if (!isNil(v) && bestD[c.k] !== undefined && Math.abs(v - bestD[c.k]) < 1e-9) cls += " best";
+            else if (c.k === "px_lpips_patch" && !isNil(v) && v >= 0.45) cls += " bad";
+            h += `<td class="${cls}">${fix(v, c.d)}</td>`;
+          }
+          h += `</tr>`;
+        }
+      }
+      h += `</tbody></table></div>`;
+    }
   }
 
   const finalRows = res.final_rows || res.rows || [];

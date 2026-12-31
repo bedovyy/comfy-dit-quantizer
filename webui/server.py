@@ -835,7 +835,12 @@ class Handler(BaseHTTPRequestHandler):
         cfg_text = payload.get("config_text") if isinstance(payload.get("config_text"), str) else None
         prompt_text = payload.get("prompt_text") if isinstance(payload.get("prompt_text"), str) else None
         samp_text = payload.get("sample_text") if isinstance(payload.get("sample_text"), str) else None
-        if cfg_text is None and prompt_text is None and samp_text is None:
+        samp_map_raw = payload.get("sample_texts") if isinstance(payload.get("sample_texts"), dict) else None
+        has_samp_map = bool(
+            samp_map_raw
+            and any(isinstance(k, str) and isinstance(v, str) for k, v in samp_map_raw.items())
+        )
+        if cfg_text is None and prompt_text is None and samp_text is None and not has_samp_map:
             return None, None, None, None
         td = tempfile.TemporaryDirectory(prefix="ditquant-webui-")
         root = Path(td.name)
@@ -850,9 +855,34 @@ class Handler(BaseHTTPRequestHandler):
             prompt_p = root / "unsaved_prompts.txt"
             prompt_p.write_text(prompt_text, encoding="utf-8")
         if samp_text is not None:
-            samp_p = root / "unsaved_samples.json"
+            orig_for = str(payload.get("sample_text_for") or payload.get("input") or "unsaved_samples.json")
+            base_name = Path(orig_for.replace("\\", "/")).name or "unsaved_samples.json"
+            if not base_name.lower().endswith(".json"):
+                base_name += ".json"
+            sub = root / ("user/samples" if orig_for.replace("\\", "/").startswith("user/") else "samples")
+            sub.mkdir(parents=True, exist_ok=True)
+            samp_p = sub / base_name
             samp_p.write_text(samp_text, encoding="utf-8")
         return td, cfg_p, prompt_p, samp_p
+
+    def _write_temp_sample_map(self, root: Path, payload: dict) -> dict[str, Path]:
+        out: dict[str, Path] = {}
+        raw_map = payload.get("sample_texts")
+        if not isinstance(raw_map, dict):
+            return out
+        for idx, (k, v) in enumerate(raw_map.items()):
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            norm_k = k.strip()
+            base_name = Path(norm_k.replace("\\", "/")).name or f"unsaved_{idx}.json"
+            if not base_name.lower().endswith(".json"):
+                base_name += ".json"
+            sub = root / f"s{idx}" / ("user/samples" if norm_k.replace("\\", "/").startswith("user/") else "samples")
+            sub.mkdir(parents=True, exist_ok=True)
+            p = sub / base_name
+            p.write_text(v, encoding="utf-8")
+            out[norm_k] = p
+        return out
 
     def _api_validate(self) -> None:
         payload, err = self._read_json_body()
@@ -996,7 +1026,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(*err)
         b = _bridge_cfg()
         td, _, _, samp_p = self._prepare_temp_overrides(payload)
-        argv, run_name, verr = bridge.build_compare_argv(b, payload, spec_override_path=samp_p)
+        samp_map = self._write_temp_sample_map(Path(td.name), payload) if td is not None else {}
+        argv, run_name, verr = bridge.build_compare_argv(
+            b, payload, spec_override_path=samp_p, spec_override_map=samp_map or None
+        )
         if argv is None:
             if td is not None:
                 td.cleanup()

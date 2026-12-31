@@ -436,14 +436,14 @@ async function loadEnv() {
     renderEnvStrip(env);
     renderConfigSelect({ preserveValue: true });
     const samplesList = env.samples || [];
-    fillGroupedAssetSelect($("cmpSamples"), samplesList, { preserveValue: true });
-    if (!$("cmpSamples").value && samplesList.includes("dit-natural-64.json")) {
-      $("cmpSamples").value = "dit-natural-64.json";
-    }
+    state.samplesList = samplesList;
+    const defaultSpec = samplesList.includes("dit-natural-64.json")
+      ? "dit-natural-64.json"
+      : (samplesList[0] || "");
     renderPromptPresetSelect();
     await Promise.all([
       loadConfig($("config").value),
-      loadSampleSpec($("cmpSamples").value),
+      loadSampleSpec(defaultSpec),
       loadModels(),
     ]);
     await loadPromptPreset(resolveSelectedPromptName());

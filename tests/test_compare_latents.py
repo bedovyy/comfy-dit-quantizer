@@ -1119,3 +1119,118 @@ def test_disambiguate_model_names_prefixes_colliding_parents_only(tmp_path):
     assert names == ["orig", "final/m-ldlq", "autotest/m-ldlq", "m-rtn"]
     assert [m[0] for m in models] == names
 
+
+def test_multi_input_balanced_selection_cache_invariance_and_domain_summary(tmp_path, monkeypatch):
+    """Repeated --input merges specs evenly via water-filling, preserves per-file bucket cache keys, and emits domain_summary."""
+    from tools import compare_cache as cc
+
+    # 1. Water-filling balanced quotas across uneven spec lengths
+    assert cl.balanced_quotas([64, 32], 50) == [25, 25]
+    assert cl.balanced_quotas([64, 10], 50) == [40, 10]
+    assert cl.balanced_quotas([64, 64, 64], 50) == [17, 17, 16]
+    assert cl.balanced_quotas([64, 32], 120) == [64, 32]
+    assert cl.balanced_quotas([64], 16) == [16]
+
+    # 2. Multi-input load_specs preserves per-file orig_idx -> identical bucket cache keys!
+    spec_a = tmp_path / "danbooru.json"
+    spec_b = tmp_path / "natural.json"
+    spec_a.write_text(
+        json.dumps({
+            "steps": 4, "width": 1024, "height": 1024,
+            "samples": [{"name": f"portrait-{i:02d}", "prompt": f"anime {i}", "seed": i} for i in range(6)],
+        }),
+        encoding="utf-8",
+    )
+    spec_b.write_text(
+        json.dumps({
+            "steps": 4, "width": 1024, "height": 1024,
+            "samples": [{"name": f"portrait-{i:02d}", "prompt": f"photo {i}", "seed": i} for i in range(4)],
+        }),
+        encoding="utf-8",
+    )
+    p_ref = tmp_path / "ref.safetensors"
+    p_cand = tmp_path / "cand.safetensors"
+    p_ref.write_bytes(b"ref-multi")
+    p_cand.write_bytes(b"cand-multi")
+
+    # Single-file cache key for natural portrait-01 under multi-AR buckets
+    args_single = cl._build_parser().parse_args([
+        str(p_ref), str(p_cand), "--input", str(spec_b),
+        "--resolution", "1024,1536", "--aspect-ratios", "1:1,2:3,3:2",
+    ])
+    samps_single = cl._resolve_run_inputs(args_single)[0]
+    key_single_b1 = cc.sample_cache_key(samps_single[1], {})
+
+    # Multi-file run with --max-samples 5 -> balanced [3, 2]
+    args_multi = cl._build_parser().parse_args([
+        str(p_ref), str(p_cand),
+        "--input", str(spec_a), "--input", str(spec_b),
+        "--max-samples", "5",
+        "--resolution", "1024,1536", "--aspect-ratios", "1:1,2:3,3:2",
+    ])
+    samps_multi = cl._resolve_run_inputs(args_multi)[0]
+    assert [s["name"] for s in samps_multi] == [
+        "danbooru/portrait-00", "danbooru/portrait-01", "danbooru/portrait-02",
+        "natural/portrait-00", "natural/portrait-01",
+    ]
+    assert [s["source"] for s in samps_multi] == ["danbooru", "danbooru", "danbooru", "natural", "natural"]
+    # Exact cache-key invariance vs single-file run!
+    assert cc.sample_cache_key(samps_multi[4], {}) == key_single_b1
+
+    # Random order also balances evenly (3 + 2)
+    args_rand = cl._build_parser().parse_args([
+        str(p_ref), str(p_cand),
+        "--input", str(spec_a), "--input", str(spec_b),
+        "--max-samples", "5", "--sample-order", "random", "--seed", "7",
+    ])
+    samps_rand = cl._resolve_run_inputs(args_rand)[0]
+    assert sum(1 for s in samps_rand if s["source"] == "danbooru") == 3
+    assert sum(1 for s in samps_rand if s["source"] == "natural") == 2
+
+    # End-to-end compare writes `inputs` and `domain_summary` for >=2 sources
+    class _FakeEnv:
+        attention_backend = "pytorch"
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def unload(self):
+            pass
+
+        def load_diffusion_model(self, path, loader=None):
+            return {"path": str(path)}
+
+    def _fake_run(model, pos, neg, s, bars):
+        # Give danbooru smaller delta than natural so per-domain SNR differs cleanly
+        is_ref = "ref" in model["path"]
+        delta = 0.0 if is_ref else (0.05 if s.get("source") == "danbooru" else 0.25)
+        t = torch.full((1, 4, 8, 8), 1.0 + delta)
+        return {4: t}
+
+    comfy_dir = tmp_path / "comfy"
+    comfy_dir.mkdir()
+    out_json = tmp_path / "multi_res.json"
+    monkeypatch.setattr(cl, "ComfyEnv", _FakeEnv)
+    monkeypatch.setattr(cl, "run_sample", _fake_run)
+    rc = cl.main([
+        str(p_ref), str(p_cand),
+        "--input", str(spec_a), "--input", str(spec_b),
+        "--max-samples", "4",
+        "--comfyui", str(comfy_dir),
+        "--json", str(out_json),
+        "-q",
+    ])
+    assert rc == 0
+    res = json.loads(out_json.read_text(encoding="utf-8"))
+    assert res["inputs"] == ["danbooru.json", "natural.json"]
+    ds = res["domain_summary"]
+    assert [(d["source"], d["n_samples"]) for d in ds] == [("danbooru", 2), ("natural", 2)]
+    assert ds[0]["summary"][0]["snr_db"] > ds[1]["summary"][0]["snr_db"]
+
+

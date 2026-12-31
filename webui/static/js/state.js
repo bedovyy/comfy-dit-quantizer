@@ -19,6 +19,7 @@ export const state = {
   clips: [],
   vaes: [],
   prompts: [],
+  samplesList: [],
   modelAssets: { exact: {}, families: {} },
   qRuntimeAssets: null,
   qRuntimeAssetsDismissed: false,
@@ -34,9 +35,13 @@ export const state = {
   qRightTab: "editor", // "editor" | "prompts" | "output"
   qCfgMode: "gui",     // "gui" | "raw"
   cmpCandidates: [],
+  cmpInputs: [],         // ordered list of selected sample spec names (1..N)
+  cmpActiveSpec: "",     // sample spec name currently open in the right-pane editor
+  cmpSpecCache: new Map(), // specName -> { obj, text, dirty, parseErr }
+  cmpSampleFilter: "",
   cmpTimeEst: null,
-  cmpCustomSelected: null, // Set<string> when selection order === "custom", else null
-  cmpRandomSelected: null, // Set<string> resolved from /api/compare/preview when order === "random"
+  cmpCustomSelected: null, // Set<string> of `${specName}\0${sampleName}` when order === "custom", else null
+  cmpRandomSelected: null, // Set<string> of `${specName}\0${sampleName}` resolved from preview when order === "random"
   cmpModelHints: null,
   cmpDetectedLoaders: null,
   cmpRightTab: "editor",

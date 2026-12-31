@@ -772,21 +772,35 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
     return argv
 
 
+def _payload_compare_inputs(payload: dict) -> list[str]:
+    """Extract ordered sample spec path(s) from `inputs` (list) or legacy `input` (str)."""
+    raw_list = payload.get("inputs")
+    if isinstance(raw_list, list):
+        out = [str(x).strip() for x in raw_list if str(x).strip()]
+        if out:
+            return out
+    single = str(payload.get("input") or "").strip()
+    return [single] if single else []
+
+
 def _assemble_compare_argv(
     cfg: BridgeConfig,
     model_args: list[str],
-    spec_arg: str,
+    spec_args: list[str] | str,
     dest: Path,
     payload: dict,
 ) -> list[str]:
     """Single shared CLI assembler for compare preview and execution."""
+    specs = [spec_args] if isinstance(spec_args, str) else [str(s) for s in spec_args if str(s)]
+    input_flags: list[str] = []
+    for sp in specs:
+        input_flags += ["--input", sp]
     argv = [
         sys.executable,
         str(cfg.repo_root / "main.py"),
         "compare",
         *model_args,
-        "--input",
-        spec_arg,
+        *input_flags,
         "--comfyui",
         str(cfg.comfyui or "<COMFYUI_PATH>"),
         "--json",
@@ -804,10 +818,10 @@ def preview_compare_argv(cfg: BridgeConfig, payload: dict) -> list[str]:
         pos = ["<ref.safetensors>", "<cand.safetensors>"]
     elif len(pos) == 1:
         pos.append("<cand.safetensors>")
-    spec = str(payload.get("input") or "<sample_spec.json>")
+    specs = _payload_compare_inputs(payload) or ["<sample_spec.json>"]
     run_name = str(payload.get("run") or "<auto-run>")
     dest = cfg.results_dir / f"{run_name}.json"
-    return _assemble_compare_argv(cfg, pos, spec, dest, payload)
+    return _assemble_compare_argv(cfg, pos, specs, dest, payload)
 
 
 def build_compare_argv(
@@ -815,6 +829,7 @@ def build_compare_argv(
     payload: dict,
     *,
     spec_override_path: Path | None = None,
+    spec_override_map: dict[str, Path] | None = None,
 ) -> tuple[list[str] | None, str | None, dict | None]:
     if not cfg.comfyui:
         return None, None, {"error": "start the server with --comfyui to run model comparison"}
@@ -827,9 +842,31 @@ def build_compare_argv(
         if p is None or not p.is_file():
             return None, None, {"error": f"invalid model path: {m}"}
         paths.append(str(p))
-    spec = spec_override_path if spec_override_path is not None else resolve_sample_spec(cfg, str(payload.get("input") or ""))
-    if spec is None:
+
+    raw_inputs = _payload_compare_inputs(payload)
+    ovr_map = dict(spec_override_map or {})
+    if spec_override_path is not None:
+        ovr_key = str(payload.get("sample_text_for") or "").strip()
+        if ovr_key:
+            ovr_map[ovr_key] = spec_override_path
+        elif raw_inputs:
+            ovr_map[raw_inputs[0]] = spec_override_path
+        else:
+            raw_inputs = [str(spec_override_path)]
+            ovr_map[raw_inputs[0]] = spec_override_path
+
+    if not raw_inputs:
         return None, None, {"error": "invalid sample spec path"}
+    spec_paths: list[str] = []
+    for raw_in in raw_inputs:
+        if raw_in in ovr_map:
+            spec_paths.append(str(ovr_map[raw_in]))
+            continue
+        sp = resolve_sample_spec(cfg, raw_in)
+        if sp is None:
+            return None, None, {"error": f"invalid sample spec path: {raw_in}"}
+        spec_paths.append(str(sp))
+
     if payload.get("run"):
         run = str(payload["run"]).strip()
         if len(run) > 180:
@@ -842,7 +879,7 @@ def build_compare_argv(
     dest = resolve_under(cfg.results_dir, f"{run}.json")
     if dest is None:
         return None, None, {"error": "invalid run name"}
-    return _assemble_compare_argv(cfg, paths, str(spec), dest, payload), run, None
+    return _assemble_compare_argv(cfg, paths, spec_paths, dest, payload), run, None
 
 
 def build_weight_compare_argv(

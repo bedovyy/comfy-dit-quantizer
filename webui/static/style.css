@@ -601,6 +601,39 @@ nav.sidebar.collapsed .sidebar-status { justify-content: center; padding: 2px 0;
   font-size: 11px;
 }
 
+.sample-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.sample-filter-bar .filter-input {
+  flex: 1 1 180px;
+  min-width: 140px;
+  margin-bottom: 0;
+}
+.chip.active-spec {
+  border-color: var(--cyan);
+  background: var(--cyan-soft);
+  color: var(--text);
+}
+.chip-sub {
+  font-size: 10px;
+  color: var(--muted);
+  margin-left: 2px;
+}
+.domain-group-row td {
+  background: var(--panel-alt);
+  font-weight: 600;
+  color: var(--cyan);
+  padding: 5px 8px;
+  border-top: 1px solid var(--border-strong);
+}
+
 input, select, textarea {
   width: 100%;
   font: 12px var(--mono);
