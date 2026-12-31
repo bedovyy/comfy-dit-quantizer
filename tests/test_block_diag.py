@@ -36,6 +36,7 @@ from ditquant.ptq.block_diag import (
     from_dense,
     pack_block_tril_1d,
     pack_corr16_block_tril_1d,
+    shrink_hessian,
     unpack_corr16_block_tril_1d,
 )
 from ditquant.ptq.dedup import estimate_hessian_gpu_bytes
@@ -453,3 +454,136 @@ def test_config_cli_cache_key_and_vram_estimate():
     assert b256_vram < full_vram / 12
     assert b256_vram < 400 * (1 << 20)
     assert block_diag_tile_bytes(8192, 256) < block_diag_dense_bytes(8192, 256)
+
+
+def test_hessian_shrinkage_math_and_non_destructive():
+    for k, B in ((128, 64), (100, 64)):
+        H_full = _rand_spd_dense(k, seed=k + 7)
+        H_bd = from_dense(H_full, B)
+        H_bd_dense_orig = H_bd.to_dense().clone()
+        H_full_orig = H_full.clone()
+
+        assert shrink_hessian(H_bd, 0.0) is H_bd
+        assert shrink_hessian(H_full, 0.0) is H_full
+
+        gen = torch.Generator().manual_seed(9)
+        pqs = torch.rand((k,), generator=gen) + 0.5
+
+        for lam in (0.05, 0.15, 0.5, 1.0):
+            s_bd = shrink_hessian(H_bd, lam)
+            s_bd_dn = shrink_hessian(H_bd_dense_orig, lam)
+            s_full = shrink_hessian(H_full, lam)
+
+            assert isinstance(s_bd, BlockDiagHessian)
+            # Non-destructive
+            assert torch.equal(H_bd.to_dense(), H_bd_dense_orig)
+            assert torch.equal(H_full, H_full_orig)
+            # Exact diagonal invariance
+            assert torch.equal(s_bd.diagonal(), H_bd.diagonal())
+            assert torch.equal(s_full.diagonal(), H_full.diagonal())
+            # Exact dense parity
+            assert torch.allclose(s_bd.to_dense(), s_bd_dn, atol=1e-6, rtol=1e-6)
+            # PSD preservation
+            assert torch.linalg.eigvalsh(s_full).min().item() >= -1e-6
+            assert torch.linalg.eigvalsh(s_bd.to_dense()).min().item() >= -1e-6
+            # Commutes with diagonal AWQ scaling
+            assert torch.allclose(
+                s_bd.scale_channels(pqs).to_dense(),
+                shrink_hessian(H_bd.scale_channels(pqs), lam).to_dense(),
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            if lam == 1.0:
+                assert torch.allclose(s_full, torch.diag(H_full.diagonal()), atol=0.0)
+                assert torch.allclose(s_bd.to_dense(), torch.diag(H_bd.diagonal()), atol=0.0)
+
+
+def test_hessian_shrinkage_config_cli_layer_runner_and_webui():
+    from pathlib import Path
+
+    from ditquant import provenance
+    from ditquant.layer_runner import _quantize
+    from webui.services.config_cli import build_flag_args, inspect_config_text
+
+    # Valid config + provenance
+    cfg0 = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": ["q"], "policy": "int8_tensorwise", "options": {"convrot": True, "convrot_groupsize": 64}}],
+        "calibration": {"ptq": {"hessian_shrinkage": 0.0}},
+    })
+    cfg15 = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": ["q"], "policy": "int8_tensorwise", "options": {"convrot": True, "convrot_groupsize": 64}}],
+        "calibration": {"ptq": {"hessian_shrinkage": 0.15}},
+    })
+    assert cfgmod.calibration_settings(cfg0)["hessian_shrinkage"] == 0.0
+    assert cfgmod.calibration_settings(cfg15)["hessian_shrinkage"] == pytest.approx(0.15)
+
+    import json as _json
+
+    p0 = _json.loads(provenance.build(cfg0)["ditquant"])
+    p15 = _json.loads(provenance.build(cfg15)["ditquant"])
+    assert "hessian_shrinkage" not in p0["calibration"]
+    assert p15["calibration"]["hessian_shrinkage"] == pytest.approx(0.15)
+    assert "hessian_shrinkage: 0.15" in provenance.build(cfg15)["ditquant_config"]
+
+    for bad in (-0.01, 1.01, float("nan"), float("inf"), True, "0.15"):
+        with pytest.raises(cfgmod.ConfigError):
+            cfgmod.parse({
+                "algorithm": "ldlq",
+                "rules": [{"match": ["q"], "policy": "int8_tensorwise"}],
+                "calibration": {"ptq": {"hessian_shrinkage": bad}},
+            })
+
+    # CLI override
+    args = build_parser().parse_args(
+        ["--policy", "int8_tensorwise", "-a", "ldlq", "--hessian-shrinkage", "0.15", "a", "b"]
+    )
+    c_cli = _overrides(cfgmod.single_policy("int8_tensorwise", "amax", "ldlq"), args)
+    assert cfgmod.calibration_settings(c_cli)["hessian_shrinkage"] == pytest.approx(0.15)
+
+    # Layer runner applies shrinkage BEFORE ConvRot rotation, respects state_cache, and leaves H_preloaded intact
+    gen = torch.Generator().manual_seed(55)
+    W = torch.randn((32, 128), generator=gen, dtype=torch.bfloat16)
+    H_bd = from_dense(_rand_spd_dense(128, seed=77), 64)
+    H_orig_dense = H_bd.to_dense().clone()
+    qtype = get_type("int8_tensorwise")
+    ctx = cfg15.context(cfg15.rules[0])
+
+    state_cache: dict = {}
+    q_via_cfg = _quantize(
+        W, qtype, ctx, "q", None, cfg15, torch.device("cpu"), True,
+        H_preloaded=H_bd, state_cache=state_cache, canon_key="q", cache_state=True,
+    )
+    assert torch.equal(H_bd.to_dense(), H_orig_dense)
+    q_manual = _quantize(
+        W, qtype, ctx, "q", None, cfg0, torch.device("cpu"), True,
+        H_preloaded=shrink_hessian(H_bd, 0.15), state_cache={}, canon_key="q", cache_state=False,
+    )
+    assert torch.equal(q_via_cfg.dequantize(), q_manual.dequantize())
+
+    # Switching shrink_lam on same state_cache must NOT reuse stale cached state
+    q_zero_same_cache = _quantize(
+        W, qtype, ctx, "q", None, cfg0, torch.device("cpu"), True,
+        H_preloaded=H_bd, state_cache=state_cache, canon_key="q", cache_state=True,
+    )
+    q_zero_fresh = _quantize(
+        W, qtype, ctx, "q", None, cfg0, torch.device("cpu"), True,
+        H_preloaded=H_bd, state_cache={}, canon_key="q", cache_state=False,
+    )
+    assert torch.equal(q_zero_same_cache.dequantize(), q_zero_fresh.dequantize())
+
+    # WebUI schema & CLI argv builder
+    repo_root = Path(__file__).resolve().parents[1]
+    res_ok = inspect_config_text(
+        repo_root,
+        "algorithm: ldlq\nrules: [{match: ['q'], policy: int8_tensorwise}]\ncalibration:\n  ptq:\n    hessian_shrinkage: 0.15\n",
+    )
+    assert res_ok["ok"] and not res_ok["schema_errors"]
+    assert res_ok["calibration_effective"]["hessian_shrinkage"] == pytest.approx(0.15)
+    res_bad = inspect_config_text(
+        repo_root,
+        "algorithm: ldlq\nrules: [{match: ['q'], policy: int8_tensorwise}]\ncalibration:\n  ptq:\n    hessian_shrinkage: 1.5\n",
+    )
+    assert any("hessian_shrinkage" in e for e in res_bad["schema_errors"])
+    assert "--hessian-shrinkage" in build_flag_args({"hessian_shrinkage": 0.15})

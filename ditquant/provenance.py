@@ -283,6 +283,7 @@ def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
             },
             "ptq": {
                 "damp": cal.get("damp"),
+                "hessian_shrinkage": cal.get("hessian_shrinkage"),
                 "actorder": normalize_actorder(cal.get("actorder", False)),
                 "block": cal.get("block"),
                 "carry": cal.get("carry"),
@@ -366,6 +367,11 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                         else None
                     ),
                     "damp": cal.get("damp"),
+                    **(
+                        {"hessian_shrinkage": float(cal.get("hessian_shrinkage"))}
+                        if float(cal.get("hessian_shrinkage") or 0.0) > 0.0
+                        else {}
+                    ),
                     "block": cal.get("block"),
                     "carry": cal.get("carry"),
                     "refit_channel": cal.get("refit_channel"),

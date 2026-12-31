@@ -74,6 +74,26 @@ Fast, low-VRAM alternative to full `K×K` LDLQ/GPTQ for 8–12 GiB GPUs (`RTX 30
   - `nvfp4` (+AWQ): RTN(0-cal) `6.77 dB` (`MS 0.6258`) → **`B=256 8p` `6.96 dB` (`PSNR 14.31`, beats Full `8p` `6.79 dB`)** → **`B=256 16p` `7.28 dB` (`min 3.20`, `PSNR 14.51`)** vs Full `32p` `7.42 dB` (`PSNR 14.62`)
   - `asym_w4a8_int8`: RTN `6.65 dB` (`MS 0.6319`) → **`B=256 8p` `7.89 dB` (`MS 0.6921`, 23/32 wins)** → `B=256 32p` `8.06 dB` (`0.6932`) vs Full `32p` `8.85 dB` (`0.7298`)
 
+**RTX 3090 (SM 8.6, 24 GiB, `anima-turbo-v1.0`, `int8`, `corr16`, 1 GPU) Cold Speed**:
+- `Full 32p×8s`: `130.52 s` (`2,355.8 MiB`) → `B=256 32p×8s`: `91.97 s` (`1.42×`, `129.1 MiB`) → **`B=256 8p×8s`: `37.27 s` (`3.50×`)** → **`B=256 4p×4s`: `23.99 s` (`5.44×`)**.
+
+### 2.4 Hessian Correlation Shrinkage (`calibration.ptq.hessian_shrinkage`, 2026-12-31)
+
+Phase 1 regularization `H^(λ) = (1 - λ) H + λ diag(H)` (`λ ∈ [0, 1]`, default `0.0`) applied non-destructively before rotation/Cholesky on both full `K×K` and `BlockDiagHessian` bundles (0 re-calibration, exact PSD & diagonal preservation, commutes with AWQ `pqs`).
+
+**32-Sample Multi-AR Quality Impact on `B=256` (`8p×8s`, `Anima Turbo v1.2b`, RTX 5090 + 4× R9700)**:
+
+| Format / Domain | `λ = 0.0` (Base `B=256 8p`) | Shrunk `λ` | Delta & Notes |
+|---|---|---|---|
+| `nvfp4` + AWQ (`sta`, RTX 5090 W4A4) | `6.96 dB` (`min 2.20`, `PSNR 14.32`, `ms_min 0.368`) | **`λ=0.15`: `7.44 dB`** (`min 3.43`, `PSNR 14.73`, `ms_min 0.444`) | **`+0.48 dB`**, beats Full 32p LDLQ (`7.42 / 14.62`) using only 8 prompts! |
+| `nvfp4` + AWQ (`dyn`, RTX 5090 W4A4) | `6.67 dB` (`ms_min 0.350`) | **`λ=0.15`: `7.23 dB`** (`ms_min 0.445`) | **`+0.56 dB`** |
+| `nvfp4` + AWQ **OOD (`photo-64`)** | `min 1.34`, `ms_min 0.276` | **`λ=0.15`: `min 2.57`, `ms_min 0.432`** | Rescues OOD tail collapse |
+| `mxfp8` (RTX 5090 W8A8) | `10.50 dB` (`20/32` wins) | **`λ=0.15`: `10.62 dB`** (`24/32` wins) | **`+0.12 dB`** in-domain |
+| `mxfp8` **OOD (`photo-64`)** | `10.36 dB` (`p10 5.19`) | **`λ=0.15`: `10.86 dB`** (`p10 7.35`, `24/32` wins) | **`+0.50 dB`**, `p10 +2.16 dB` |
+| `asym_w4a8_int8` (R9700) | `8.38 dB` (`PSNR 15.38`, `LPIPS 0.276`, `lp_max 0.550`) | **`λ=0.15`: `8.50 dB`** (`PSNR 15.59`, `LPIPS 0.270`, `lp_max 0.512`) | **`+0.12 dB`**, tighter tails |
+| `int8_tensorwise` (ConvRot-256, 5090) | `15.18 dB` (`p10 9.75`, `PSNR 21.35`) | **`λ=0.05`: `15.33 dB`** (`p10 12.02`, `MS 0.9053`) | **`+0.15 dB`**, highest `p10` (`λ ≥ 0.10` trades in-domain mean for OOD tails) |
+| `convrot_w4a4` (W4A4, 5090) | `6.72 dB` (`MS 0.6349`) | **`λ=0.05`: `6.89 dB`** (`PSNR 14.08`, `MS 0.6399`) | **`+0.17 dB`** |
+
 ---
 
 ## 3. Format & Solver Quality Ablations

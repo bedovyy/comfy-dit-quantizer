@@ -31,6 +31,7 @@ _FALLBACK_CAL_DEFAULTS: dict[str, Any] = {
     "max_prompts": None,
     "max_ram_gb": 8,
     "damp": 0.01,
+    "hessian_shrinkage": 0.0,
     "actorder": False,
     "block": 128,
     "carry": True,
@@ -425,6 +426,7 @@ def _read_config_literals(repo_root: Path) -> dict[str, Any]:
         "CALIBRATION_MODES",
         "COMPUTE_DTYPES",
         "HESSIAN_DTYPES",
+        "HESSIAN_BLOCKS",
         "SUBBLOCK_KEYS",
         "AWQ_KEYS",
         "AWQ_DEFAULTS",
@@ -655,7 +657,7 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
             k: list(v) for k, v in (lits.get("SUBBLOCK_KEYS") or {
                 "global": ["hessian_dir", "hessian_dtype", "hessian_block", "groups"],
                 "sequential": ["per_block"],
-                "ptq": ["damp", "actorder", "block", "carry", "refit_channel", "rtn_frozen"],
+                "ptq": ["damp", "hessian_shrinkage", "actorder", "block", "carry", "refit_channel", "rtn_frozen"],
                 "gptaq": ["alpha", "trust"],
             }).items()
         },

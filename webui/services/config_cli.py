@@ -206,6 +206,17 @@ def inspect_config_text(
             schema_errors.append(
                 f"calibration.ptq.actorder: expected false, true, or 'group', got {ao_val!r}"
             )
+    if "hessian_shrinkage" in ptq:
+        sh_val = ptq["hessian_shrinkage"]
+        if (
+            isinstance(sh_val, bool)
+            or not isinstance(sh_val, (int, float))
+            or not math.isfinite(float(sh_val))
+            or not (0.0 <= float(sh_val) <= 1.0)
+        ):
+            schema_errors.append(
+                f"calibration.ptq.hessian_shrinkage: expected a number in [0, 1], got {sh_val!r}"
+            )
     gptaq = cal_raw.get("gptaq") if isinstance(cal_raw.get("gptaq"), dict) else {}
     awq = cal_raw.get("awq") if isinstance(cal_raw.get("awq"), dict) else {}
 
@@ -284,6 +295,7 @@ def build_flag_args(flags: dict | None) -> list[str]:
         ("algorithm", "--algorithm"),
         ("mode", "--mode"),
         ("compute_dtype", "--compute-dtype"),
+        ("hessian_shrinkage", "--hessian-shrinkage"),
         ("prompts", "--prompts"),
         ("calib_steps", "--calib-steps"),
         ("calib_resolution", "--calib-resolution"),

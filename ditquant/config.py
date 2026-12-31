@@ -112,7 +112,7 @@ def normalize_refit_channel(value) -> str | None:
 SUBBLOCK_KEYS = {
     "global": ("hessian_dir", "hessian_dtype", "hessian_block", "groups"),
     "sequential": ("per_block",),
-    "ptq": ("damp", "actorder", "block", "carry", "refit_channel", "rtn_frozen"),
+    "ptq": ("damp", "hessian_shrinkage", "actorder", "block", "carry", "refit_channel", "rtn_frozen"),
     "gptaq": ("alpha", "trust"),
 }
 AWQ_KEYS = ("alpha_step", "tokens_per_step", "max_calls")
@@ -145,6 +145,7 @@ CALIBRATION_DEFAULTS = {
     "max_prompts": None,
     "max_ram_gb": 8,
     "damp": 0.01,
+    "hessian_shrinkage": 0.0,
     "actorder": False,
     "block": 128,
     "carry": True,
@@ -418,6 +419,16 @@ def _check_calibration(cal) -> None:
         or float(damp) < 0.0
     ):
         raise ConfigError(f"calibration.ptq.damp: expected a number >= 0, got {damp!r}")
+    shrink = ptq.get("hessian_shrinkage", CALIBRATION_DEFAULTS["hessian_shrinkage"])
+    if (
+        isinstance(shrink, bool)
+        or not isinstance(shrink, (int, float))
+        or not math.isfinite(float(shrink))
+        or not (0.0 <= float(shrink) <= 1.0)
+    ):
+        raise ConfigError(
+            f"calibration.ptq.hessian_shrinkage: expected a number in [0, 1], got {shrink!r}"
+        )
     block_sz = ptq.get("block", CALIBRATION_DEFAULTS["block"])
     if not isinstance(block_sz, int) or isinstance(block_sz, bool) or block_sz < 1:
         raise ConfigError(

@@ -147,6 +147,7 @@ def _quantize(
 
         refit_mode = normalize_refit_channel(cal.get("refit_channel", False))
         refit = refit_mode is not None
+        shrink_lam = float(cal.get("hessian_shrinkage", 0.0))
         needs_h_freeze = qtype.freeze_needs_hessian(ctx)
         # Compact Hessian summaries for `freeze(..., H=...)` keep peak VRAM flat:
         # - NVFP4 needs `[K/16, 16, 16]` (~0.5 MiB) for Local-Hessian sweep (+ its diagonal for mse).
@@ -187,6 +188,7 @@ def _quantize(
                 dxxt_key,
                 ctx.algorithm,
                 float(getattr(algorithm, "damp", 0.01)),
+                shrink_lam,
                 (getattr(algorithm, "actorder", False), getattr(algorithm, "actorder_group", None)),
                 use_fp64_factor(orig_dtype, compute_dtype),
                 rot_sig,
@@ -236,6 +238,10 @@ def _quantize(
                 raise ConfigError(f"{layer}: no Hessian in bundle (re-run --calibrate-only)")
             if H.device != device:
                 H = H.to(device, non_blocking=True)
+            if shrink_lam > 0.0:
+                from .ptq.block_diag import shrink_hessian
+
+                H = shrink_hessian(H, shrink_lam)
             if extra and extra.get("dXXT") is not None:
                 # The cross product follows the weight to the device, and later through
                 # the rotation; a format without a rotation still needs the first step.

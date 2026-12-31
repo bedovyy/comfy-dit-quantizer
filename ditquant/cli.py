@@ -117,6 +117,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="block-diagonal Hessian width (multiple of 32 >= 32, e.g. 256 for 8x-32x lower VRAM/disk and fast single-pass calibration; 'full' for exact KxK)",
     )
     p.add_argument(
+        "--hessian-shrinkage",
+        type=float,
+        metavar="F",
+        help="off-diagonal Hessian correlation shrinkage in [0, 1] (default: 0.0; e.g. 0.15 boosts low-prompt/OOD NVFP4 & MXFP8, 0.05 gently regularizes ConvRot; overrides calibration.ptq.hessian_shrinkage)",
+    )
+    p.add_argument(
         "--compute-dtype",
         choices=["auto", "fp32", "bf16"],
         help="compute precision for FP32 layers and Hessian math (auto | fp32 | bf16; "
@@ -261,6 +267,10 @@ def _calibration_overrides(cfg, args):
     if args.actorder is not None:
         ptq = dict(cal.get("ptq") or {})
         ptq["actorder"] = args.actorder
+        cal["ptq"] = ptq
+    if args.hessian_shrinkage is not None:
+        ptq = dict(cal.get("ptq") or {})
+        ptq["hessian_shrinkage"] = args.hessian_shrinkage
         cal["ptq"] = ptq
     if args.hessian_dir is not None:
         glob = dict(cal.get("global") or {})

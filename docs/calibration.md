@@ -90,6 +90,7 @@ calibration:
   # (3) PTQ algorithms (gptq / ldlq / gptaq; rtn_frozen is for RTN comparison)
   ptq:
     damp: 0.01                  # float >= 0 — Hessian diagonal damping
+    hessian_shrinkage: 0.0      # float in [0, 1] — off-diagonal correlation shrinkage (0 = off; 0.15 for low-prompt/OOD NVFP4 & MXFP8)
     actorder: false             # false (default) | true (global) | "group" (group-preserving + fit)
     block: 128                  # int >= 1 — column block width
     carry: true                 # true (exact GPTQ) | false (block-local)
@@ -153,6 +154,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 | Key | Default | Meaning |
 |---|---|---|
 | `ptq.damp` | `0.01` | Relative diagonal damping added to `H` (raised 10× on Cholesky failure). |
+| `ptq.hessian_shrinkage` | `0.0` | Off-diagonal Hessian correlation shrinkage `λ ∈ [0, 1]`: replaces `H` with `(1 − λ) H + λ diag(H)` before rotation/Cholesky (`--hessian-shrinkage`, zero re-calibration needed, works on both full and `hessian_block` bundles). Preserves exact channel energies while damping noisy sample correlations on low-prompt (`8p`) or out-of-domain calibrations: `0.15` strongly boosts `nvfp4`, `mxfp8`, and `asym_w4a8_int8` (rescuing worst-case tails); `0.0` (or `0.05`) is best for in-domain ConvRot (`int8_tensorwise`, `convrot_w4a4`). |
 | `ptq.actorder` | `false` | Column order: `false` (sequential), `true` (global Hessian-ordered), or `"group"` (sorts scale groups while keeping on-the-fly `fit_group` active for NVFP4/W4A8; falls back to global on formats without `fit_group` such as MXFP8, INT8, or FP8). CLI: `--actorder`, `--no-actorder`, `--actorder-group`. |
 | `ptq.block` | `128` | Column block size for GPTQ/GPTAQ feedback. |
 | `ptq.carry` | `true` | Carry error across blocks (exact GPTQ). `false` runs block-local feedback capped at group size. |

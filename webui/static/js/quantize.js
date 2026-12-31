@@ -1104,6 +1104,10 @@ export function renderConfigGui() {
   $("cfgPerBlock").value = s.effCal.per_block ?? "";
   $("cfgActorder").value = s.effCal.actorder === "group" ? "group" : String(Boolean(s.effCal.actorder));
   $("cfgDamp").value = s.effCal.damp ?? "";
+  if ($("cfgShrinkage")) {
+    const shVal = Number(s.effCal.hessian_shrinkage || 0);
+    $("cfgShrinkage").value = shVal > 0 ? String(shVal) : "";
+  }
   $("cfgRefit").value = s.effCal.refit_channel === true ? "ls" : String(s.effCal.refit_channel || "false");
   $("cfgBlock").value = s.effCal.block ?? "";
   $("cfgCarry").checked = Boolean(s.effCal.carry ?? true);
@@ -1243,6 +1247,12 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       setSub("ptq", "actorder", aoVal, aoDef);
       const damp = $("cfgDamp").value.trim();
       setSub("ptq", "damp", damp ? parseFloat(damp) : defs.damp, defs.damp ?? 0.01);
+      if ($("cfgShrinkage")) {
+        const sh = $("cfgShrinkage").value.trim();
+        const shDef = defs.hessian_shrinkage ?? 0.0;
+        const shParsed = sh ? parseFloat(sh) : shDef;
+        setSub("ptq", "hessian_shrinkage", Number.isFinite(shParsed) ? shParsed : shDef, shDef);
+      }
       const refit = $("cfgRefit").value;
       setSub("ptq", "refit_channel", refit === "false" ? false : refit, false);
       const rulesArr = Array.isArray(raw.rules) ? raw.rules : [];
@@ -1944,7 +1954,7 @@ export function initQuantize({ onHandoffToCompare }) {
     "cfgDowncast", "cfgContainer", "cfgScope", "cfgRegex",
     "cfgClipType", "cfgVaePath", "cfgComputeDtype",
     "cfgHessianDir", "cfgHessianDtype", "cfgHessianBlock", "cfgGroups", "cfgPerBlock",
-    "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",
+    "cfgActorder", "cfgDamp", "cfgShrinkage", "cfgRefit", "cfgBlock", "cfgCarry",
     "cfgAlpha", "cfgTrust", "cfgAwqStep", "cfgAwqTokens", "cfgAwqCalls",
     "cfgSteps", "cfgRes", "cfgCfg", "cfgSampler", "cfgScheduler", "cfgSeed",
     "cfgMaxPrompts", "cfgMaxRamGb", "cfgNegative",

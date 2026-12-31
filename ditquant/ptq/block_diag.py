@@ -194,6 +194,38 @@ class BlockDiagHessian:
             t = None
         return BlockDiagHessian(b, t, self.block_size, self.k)
 
+    def shrink(self, lam: float) -> BlockDiagHessian:
+        """Correlation shrinkage `H^(lam) = (1 - lam) * H + lam * diag(diag(H))`.
+
+        Preserves exact diagonal entries and PSD structure while damping noisy
+        off-diagonal sample correlations. Returns a fresh tensor when `lam > 0`.
+        """
+        lam_f = float(lam)
+        if lam_f <= 0.0:
+            return self
+        keep = max(0.0, 1.0 - lam_f)
+        if self.n_full > 0:
+            bf = self.blocks.float()
+            diag_b = bf.diagonal(dim1=-2, dim2=-1)
+            if keep == 0.0:
+                b = torch.zeros_like(bf)
+            else:
+                b = bf * keep
+            b.diagonal(dim1=-2, dim2=-1).copy_(diag_b)
+        else:
+            b = self.blocks.float()
+        if self.tail is not None:
+            tf = self.tail.float()
+            diag_t = tf.diagonal()
+            if keep == 0.0:
+                t = torch.zeros_like(tf)
+            else:
+                t = tf * keep
+            t.diagonal().copy_(diag_t)
+        else:
+            t = None
+        return BlockDiagHessian(b, t, self.block_size, self.k)
+
     def promote_block_size(self, new_block_size: int) -> BlockDiagHessian:
         """Re-group blocks into a larger multiple `new_block_size` (exact zero off-subblocks)."""
         b_old = self.block_size
@@ -309,6 +341,28 @@ class BlockDiagHessian:
             s = self.n_full * B
             out[s:, s:] = self.tail
         return out
+
+
+def shrink_hessian(H: BlockDiagHessian | torch.Tensor, lam: float):
+    """Apply correlation shrinkage `(1 - lam) * H + lam * diag(diag(H))` non-destructively.
+
+    Works uniformly on `BlockDiagHessian` and dense `[K, K]` tensors. A value of
+    `0.0` is a zero-copy no-op.
+    """
+    lam_f = float(lam)
+    if lam_f <= 0.0:
+        return H
+    if hasattr(H, "shrink"):
+        return H.shrink(lam_f)
+    hf = H.float()
+    diag = hf.diagonal()
+    keep = max(0.0, 1.0 - lam_f)
+    if keep == 0.0:
+        out = torch.zeros_like(hf)
+    else:
+        out = hf * keep
+    out.diagonal().copy_(diag)
+    return out
 
 
 def from_dense(H: torch.Tensor, block_size: int) -> BlockDiagHessian:
