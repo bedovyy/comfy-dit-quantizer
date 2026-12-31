@@ -23,6 +23,7 @@ import sys
 import threading
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -50,6 +51,43 @@ class RefFeatures:
     a_norm: float = 0.0
     lpips_feats: list[torch.Tensor] | None = None
     dists_feats: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
+
+
+@contextmanager
+def _allow_torchmetrics_legacy_load():
+    """Allow `torchmetrics` to load its bundled pre-PyTorch-1.6 LPIPS/DISTS `.pth` weights.
+
+    PyTorch >= 2.6 changed `torch.load` default `weights_only=True`, which rejects the
+    legacy non-zipfile `.pth` checkpoints bundled inside `torchmetrics` itself. This
+    helper scopes `weights_only=False` strictly to files inside the `torchmetrics`
+    package directory and restores `torch.load` immediately on exit.
+    """
+    orig_load = torch.load
+    tm_root: str | None = None
+    try:
+        import torchmetrics as _tm
+
+        tm_file = getattr(_tm, "__file__", None)
+        if tm_file:
+            tm_root = str(Path(tm_file).resolve().parent)
+    except Exception:
+        tm_root = None
+
+    def _wrapped(f, *args, **kwargs):
+        if "weights_only" not in kwargs and tm_root is not None and isinstance(f, (str, os.PathLike)):
+            try:
+                p = str(Path(f).resolve())
+                if p.startswith(tm_root + os.sep) or p == tm_root:
+                    kwargs["weights_only"] = False
+            except Exception:
+                pass
+        return orig_load(f, *args, **kwargs)
+
+    torch.load = _wrapped  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        torch.load = orig_load  # type: ignore[assignment]
 
 
 class PixelMetricEngine:
@@ -82,14 +120,16 @@ class PixelMetricEngine:
         if "px_lpips" in want or "px_lpips_patch" in want:
             from torchmetrics.image import LearnedPerceptualImagePatchSimilarity as Lpips
 
-            lp = Lpips(net_type="alex", normalize=True).to(self.device).eval()
+            with _allow_torchmetrics_legacy_load():
+                lp = Lpips(net_type="alex", normalize=True).to(self.device).eval()
             lp.net.to(self.device).eval()
             self._lpips_net = lp.net
 
         if "px_dists" in want:
             from torchmetrics.functional.image.dists import DISTSNetwork
 
-            net = DISTSNetwork().to(self.device).eval()
+            with _allow_torchmetrics_legacy_load():
+                net = DISTSNetwork().to(self.device).eval()
             w_sum = net.alpha.sum() + net.beta.sum()
             self._dists_alpha = tuple(torch.split(net.alpha / w_sum, net.chns, dim=1))
             self._dists_beta = tuple(torch.split(net.beta / w_sum, net.chns, dim=1))

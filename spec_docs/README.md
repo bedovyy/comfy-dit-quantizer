@@ -31,7 +31,8 @@ Actual measurement tables are organized by category here so new GPUs, models, an
 | [model-benchmarks.md](model-benchmarks.md) | **Model Quality** | Commit-tagged 64-sample RTN vs. Global / Sequential / GPTAQ trade-off tables per model (`anima`, `flux2`, `moss`, etc.) and third-party baseline summary |
 | [mixed-precision-benchmarks.md](mixed-precision-benchmarks.md) | **Mixed-Precision & Auto-Plan** | Keep-list (`adaln_modulation`) data, early speed gate, Phase-1 local H-MSE vs. LOO & upcast E2E, and Phase-2 `main.py plan` (1-Backward Fisher) validation across GPUs |
 | [ptq-optimization-benchmarks.md](ptq-optimization-benchmarks.md) | **PTQ Pipeline & Solver Opts** | Global Hessian (Phase 0) & solver (Phase 1) speedups, `corr16` / Cholesky cache / host RAM reductions (`a8b5673`), format quality ablations (NVFP4/MXFP8/CDQuant), and calibration diagnostics |
-| `benchmarks/` | **Raw Artifacts** | Archived configs (`configs/`), data manifests (`data/`), raw JSON outputs (`results/`), and benchmark runner scripts (`tools/`) |
+| [ptq-efficiency-guide.md](ptq-efficiency-guide.md) | **GPU PTQ Efficiency & Pareto** | 3-GPU speed-vs-quality Pareto sweeps (`RTX 5090`, `RTX 3090`, `R9700`), Capture % per format (`int8`, `asym_w4a8`, `convrot_w4a4`, `nvfp4`), 2B–12B × 8–32 GB VRAM pass matrix, and GPU quick-pick recipes |
+| `benchmarks/` | **Raw Artifacts** | Archived configs (`configs/`), data manifests (`data/`), raw JSON outputs (`results/`), SVG charts, and benchmark runner scripts (`tools/`) |
 
 ## 4. History & Archived Task Studies (provenance)
 

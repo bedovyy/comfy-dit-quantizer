@@ -15,3 +15,5 @@ and the benchmark directory at `/ai/ditquant/bench`.
 - `collect_eval.py`, `collect_eval1024.py` — summary tables from the eval JSONs
 - `flux2_pixels.py` — pixel metrics from cached latents with tiled VAE decode
 - `global_sweep.sh` — global GPTQ arms on the prompts the sequential arms drew (calib-default-30/25)
+- `bench_ptq_pareto.py` — multi-format Pareto speed-vs-quality sweep runner (`RTN`, `diag`, `B=256 + auto`, `Full 32p/64p`) backing [../../ptq-efficiency-guide.md](../../ptq-efficiency-guide.md)
+- `plot_pareto_svg.py` — regenerates `spec_docs/benchmarks/pareto-frontier.svg` from `spec_docs/benchmarks/results/pareto-3gpu-2026-12-31.json`

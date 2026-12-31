@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 import pytest
 import torch
+from PIL import Image
 
 from ditquant.checkpoint import Writer
 from ditquant.ptq.hessian import save_bundle
-from ditquant.quant_type import QuantContext, get as get_type
+from ditquant.quant_type import QuantContext
+from ditquant.quant_type import get as get_type
 from tools import _pixel_metrics as pm
 from tools import compare_images as ci
 from tools import compare_latents as cl
@@ -46,6 +47,8 @@ def test_pixel_engine_perceptual_matches_torchmetrics_and_catches_local_patch():
     pytest.importorskip("torchmetrics")
     from torchmetrics.image import (
         DeepImageStructureAndTextureSimilarity as Dists,
+    )
+    from torchmetrics.image import (
         LearnedPerceptualImagePatchSimilarity as Lpips,
     )
 
@@ -66,10 +69,10 @@ def test_pixel_engine_perceptual_matches_torchmetrics_and_catches_local_patch():
     got_local = eng.score(a, b_local, ref=ref)
 
     # Exact parity against vanilla torchmetrics LPIPS & DISTS
-    tm_lp = Lpips(net_type="alex", normalize=True).to(dev).eval()
-    tm_lp.net.to(dev)
-    tm_di = Dists().to(dev).eval()
-    with torch.inference_mode():
+    with pm._allow_torchmetrics_legacy_load(), torch.inference_mode():
+        tm_lp = Lpips(net_type="alex", normalize=True).to(dev).eval()
+        tm_lp.net.to(dev)
+        tm_di = Dists().to(dev).eval()
         ref_lp = float(tm_lp(b_mild, a))
         ref_di = float(tm_di(b_mild, a))
     assert got_mild["px_lpips"] == pytest.approx(ref_lp, abs=1e-5)

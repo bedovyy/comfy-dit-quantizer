@@ -1,0 +1,2171 @@
+{
+  "created": "2026-12-31",
+  "commit": "ac49477",
+  "eval_spec": "samples/anime-danbooru-64.json (32 samples, 1024px, 1:1/2:3/3:2, cfg=1.0, steps=8, seed=39, pixels=final)",
+  "rtx5090_nvfp4": {
+    "created": "2026-12-31T15:42:27",
+    "model": "/ai/data/sd/models/diffusion_models/anima-turbo-v1.2b.safetensors",
+    "model_size_bytes": 4182230656,
+    "gpu": {
+      "gpu_name": "NVIDIA GeForce RTX 5090",
+      "vram_total_gib": 31.4,
+      "gpu_count": 1
+    },
+    "resolution": [
+      1024
+    ],
+    "aspect_ratios": [
+      "1:1",
+      "2:3",
+      "3:2"
+    ],
+    "cfg": 1.0,
+    "eval_steps": 8,
+    "max_samples": 32,
+    "recipes": [
+      "rtn",
+      "diag_4p4s",
+      "diag_4p4s_mse",
+      "b256_4p4s",
+      "b256_8p4s",
+      "b256_8p8s",
+      "b256_16p8s",
+      "full_32p8s",
+      "full_64p8s"
+    ],
+    "calibrations": {
+      "diag_fp32_4p_4s": {
+        "cal_s": null,
+        "vram_alloc_gib": 0.565,
+        "hessian_bytes": 2281480,
+        "awq_bytes": 0
+      },
+      "256_corr16_4p_4s": {
+        "cal_s": null,
+        "vram_alloc_gib": 0.589,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 2122522632
+      },
+      "256_corr16_8p_4s": {
+        "cal_s": null,
+        "vram_alloc_gib": 0.589,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 2122522632
+      },
+      "256_corr16_8p_8s": {
+        "cal_s": null,
+        "vram_alloc_gib": 0.589,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 2122522632
+      },
+      "256_corr16_16p_8s": {
+        "cal_s": null,
+        "vram_alloc_gib": 0.589,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 2122522632
+      },
+      "full_corr16_32p_8s": {
+        "cal_s": null,
+        "vram_alloc_gib": 4.928,
+        "hessian_bytes": 2470241288,
+        "awq_bytes": 2122522632
+      },
+      "full_corr16_64p_8s": {
+        "cal_s": null,
+        "vram_alloc_gib": 4.928,
+        "hessian_bytes": 2470241288,
+        "awq_bytes": 2122522632
+      }
+    },
+    "formats": {
+      "nvfp4": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 5.19,
+            "cold_total_s": 5.19,
+            "phase1_vram_alloc_gib": 0.432,
+            "phase1_vram_reserved_gib": 0.5,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 1651209240
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 0.0,
+            "quant_s": 13.51,
+            "cold_total_s": 13.51,
+            "phase0_plus_1_vram_alloc_gib": 0.565,
+            "phase0_plus_1_vram_reserved_gib": 1.594,
+            "bundle_bytes": 2281480,
+            "awq_bytes": 0,
+            "ckpt_bytes": 1651219040
+          },
+          "diag_4p4s_mse": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 0.0,
+            "quant_s": 17.12,
+            "cold_total_s": 17.12,
+            "phase0_plus_1_vram_alloc_gib": 0.565,
+            "phase0_plus_1_vram_reserved_gib": 2.344,
+            "bundle_bytes": 2281480,
+            "awq_bytes": 2122522632,
+            "ckpt_bytes": 1652462176
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 0.0,
+            "quant_s": 21.79,
+            "cold_total_s": 21.79,
+            "phase0_plus_1_vram_alloc_gib": 0.589,
+            "phase0_plus_1_vram_reserved_gib": 1.812,
+            "bundle_bytes": 135324680,
+            "awq_bytes": 2122522632,
+            "ckpt_bytes": 1652462176
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 0.0,
+            "quant_s": 25.33,
+            "cold_total_s": 25.33,
+            "phase0_plus_1_vram_alloc_gib": 0.589,
+            "phase0_plus_1_vram_reserved_gib": 1.969,
+            "bundle_bytes": 135324680,
+            "awq_bytes": 2122522632,
+            "ckpt_bytes": 1652406880
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 0.0,
+            "quant_s": 28.75,
+            "cold_total_s": 28.75,
+            "phase0_plus_1_vram_alloc_gib": 0.589,
+            "phase0_plus_1_vram_reserved_gib": 2.188,
+            "bundle_bytes": 135324680,
+            "awq_bytes": 2122522632,
+            "ckpt_bytes": 1652472416
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 0.0,
+            "quant_s": 37.66,
+            "cold_total_s": 37.66,
+            "phase0_plus_1_vram_alloc_gib": 0.589,
+            "phase0_plus_1_vram_reserved_gib": 1.938,
+            "bundle_bytes": 135324680,
+            "awq_bytes": 2122522632,
+            "ckpt_bytes": 1652472416
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 0.0,
+            "quant_s": 74.11,
+            "cold_total_s": 74.11,
+            "phase0_plus_1_vram_alloc_gib": 4.928,
+            "phase0_plus_1_vram_reserved_gib": 6.812,
+            "bundle_bytes": 2470241288,
+            "awq_bytes": 2122522632,
+            "ckpt_bytes": 1652435552
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 0.0,
+            "quant_s": 124.8,
+            "cold_total_s": 124.8,
+            "phase0_plus_1_vram_alloc_gib": 4.928,
+            "phase0_plus_1_vram_reserved_gib": 6.625,
+            "bundle_bytes": 2470241288,
+            "awq_bytes": 2122522632,
+            "ckpt_bytes": 1652453984
+          }
+        },
+        "metrics": {
+          "rtn": {
+            "snr_db": 5.958,
+            "snr_p10": 4.191,
+            "snr_min": 2.755,
+            "psnr": 14.251,
+            "ms_ssim": 0.6221,
+            "ms_ssim_min": 0.4443,
+            "lpips": 0.3739,
+            "lpips_p90": 0.4771,
+            "lpips_max": 0.5122,
+            "dists": 0.1594,
+            "snr_capture_pct": 0.0,
+            "lpips_capture_pct": 0.0
+          },
+          "diag_4p4s": {
+            "snr_db": 6.374,
+            "snr_p10": 4.487,
+            "snr_min": 3.166,
+            "psnr": 14.634,
+            "ms_ssim": 0.6394,
+            "ms_ssim_min": 0.4669,
+            "lpips": 0.358,
+            "lpips_p90": 0.446,
+            "lpips_max": 0.5411,
+            "dists": 0.1564,
+            "snr_capture_pct": 31.4,
+            "lpips_capture_pct": 25.7
+          },
+          "diag_4p4s_mse": {
+            "snr_db": 6.217,
+            "snr_p10": 3.607,
+            "snr_min": 2.11,
+            "psnr": 14.488,
+            "ms_ssim": 0.6315,
+            "ms_ssim_min": 0.4365,
+            "lpips": 0.3582,
+            "lpips_p90": 0.4811,
+            "lpips_max": 0.509,
+            "dists": 0.1361,
+            "snr_capture_pct": 19.5,
+            "lpips_capture_pct": 25.4
+          },
+          "b256_4p4s": {
+            "snr_db": 6.901,
+            "snr_p10": 4.134,
+            "snr_min": 1.706,
+            "psnr": 15.189,
+            "ms_ssim": 0.6629,
+            "ms_ssim_min": 0.4219,
+            "lpips": 0.3347,
+            "lpips_p90": 0.4597,
+            "lpips_max": 0.5167,
+            "dists": 0.1339,
+            "snr_capture_pct": 71.2,
+            "lpips_capture_pct": 63.4
+          },
+          "b256_8p4s": {
+            "snr_db": 6.946,
+            "snr_p10": 3.55,
+            "snr_min": 2.288,
+            "psnr": 15.234,
+            "ms_ssim": 0.664,
+            "ms_ssim_min": 0.4383,
+            "lpips": 0.3344,
+            "lpips_p90": 0.4782,
+            "lpips_max": 0.5417,
+            "dists": 0.1346,
+            "snr_capture_pct": 74.6,
+            "lpips_capture_pct": 63.9
+          },
+          "b256_8p8s": {
+            "snr_db": 6.928,
+            "snr_p10": 4.284,
+            "snr_min": 2.968,
+            "psnr": 15.061,
+            "ms_ssim": 0.6655,
+            "ms_ssim_min": 0.4849,
+            "lpips": 0.3291,
+            "lpips_p90": 0.445,
+            "lpips_max": 0.4804,
+            "dists": 0.1304,
+            "snr_capture_pct": 73.2,
+            "lpips_capture_pct": 72.5
+          },
+          "b256_16p8s": {
+            "snr_db": 6.937,
+            "snr_p10": 4.847,
+            "snr_min": 1.172,
+            "psnr": 15.114,
+            "ms_ssim": 0.6639,
+            "ms_ssim_min": 0.3925,
+            "lpips": 0.3368,
+            "lpips_p90": 0.415,
+            "lpips_max": 0.5545,
+            "dists": 0.1395,
+            "snr_capture_pct": 73.9,
+            "lpips_capture_pct": 60.0
+          },
+          "full_32p8s": {
+            "snr_db": 7.146,
+            "snr_p10": 4.541,
+            "snr_min": 2.849,
+            "psnr": 15.342,
+            "ms_ssim": 0.6743,
+            "ms_ssim_min": 0.4475,
+            "lpips": 0.3224,
+            "lpips_p90": 0.4128,
+            "lpips_max": 0.5336,
+            "dists": 0.1216,
+            "snr_capture_pct": 89.7,
+            "lpips_capture_pct": 83.3
+          },
+          "full_64p8s": {
+            "snr_db": 7.283,
+            "snr_p10": 3.614,
+            "snr_min": 3.116,
+            "psnr": 15.392,
+            "ms_ssim": 0.6815,
+            "ms_ssim_min": 0.4527,
+            "lpips": 0.3121,
+            "lpips_p90": 0.4301,
+            "lpips_max": 0.4999,
+            "dists": 0.1212,
+            "snr_capture_pct": 100.0,
+            "lpips_capture_pct": 100.0
+          }
+        }
+      }
+    }
+  },
+  "rtx5090_timings": {
+    "created": "2026-12-31T15:54:22",
+    "model": "/ai/data/sd/models/diffusion_models/anima-turbo-v1.2b.safetensors",
+    "model_size_bytes": 4182230656,
+    "gpu": {
+      "gpu_name": "NVIDIA GeForce RTX 5090",
+      "vram_total_gib": 31.4,
+      "gpu_count": 1
+    },
+    "resolution": [
+      1024
+    ],
+    "aspect_ratios": [
+      "1:1",
+      "2:3",
+      "3:2"
+    ],
+    "cfg": 1.0,
+    "eval_steps": 8,
+    "max_samples": 32,
+    "recipes": [
+      "rtn",
+      "diag_4p4s",
+      "b256_4p4s",
+      "b256_8p4s",
+      "b256_8p8s",
+      "b256_16p8s",
+      "full_32p8s",
+      "full_64p8s"
+    ],
+    "calibrations": {
+      "diag_fp32_4p_4s": {
+        "cal_s": 10.65,
+        "vram_alloc_gib": 0.3,
+        "vram_reserved_gib": 1.5,
+        "hessian_bytes": 2281480,
+        "awq_bytes": 0
+      },
+      "256_corr16_4p_4s": {
+        "cal_s": 11.23,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 1.8,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "256_corr16_8p_4s": {
+        "cal_s": 13.43,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 1.8,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "256_corr16_8p_8s": {
+        "cal_s": 17.6,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 1.7,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "256_corr16_16p_8s": {
+        "cal_s": 26.13,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 1.8,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "full_corr16_32p_8s": {
+        "cal_s": 62.72,
+        "vram_alloc_gib": 4.9,
+        "vram_reserved_gib": 6.3,
+        "hessian_bytes": 2470241288,
+        "awq_bytes": 0
+      },
+      "full_corr16_64p_8s": {
+        "cal_s": 111.7,
+        "vram_alloc_gib": 4.9,
+        "vram_reserved_gib": 6.3,
+        "hessian_bytes": 2470241288,
+        "awq_bytes": 0
+      }
+    },
+    "formats": {
+      "int8_tensorwise": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 4.77,
+            "cold_total_s": 4.77,
+            "phase1_vram_alloc_gib": 0.328,
+            "phase1_vram_reserved_gib": 0.344,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 2424907088
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 10.65,
+            "quant_s": 6.41,
+            "cold_total_s": 17.06,
+            "phase0_vram_alloc_gib": 0.3,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.719,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 11.23,
+            "quant_s": 8.9,
+            "cold_total_s": 20.13,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.399,
+            "phase1_vram_reserved_gib": 0.875,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 13.43,
+            "quant_s": 8.65,
+            "cold_total_s": 22.08,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.399,
+            "phase1_vram_reserved_gib": 1.0,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 17.6,
+            "quant_s": 8.27,
+            "cold_total_s": 25.87,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.399,
+            "phase1_vram_reserved_gib": 0.875,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 26.13,
+            "quant_s": 8.41,
+            "cold_total_s": 34.54,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.399,
+            "phase1_vram_reserved_gib": 0.812,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 62.72,
+            "quant_s": 13.98,
+            "cold_total_s": 76.7,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.125,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 2424907088
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 111.7,
+            "quant_s": 15.35,
+            "cold_total_s": 127.05,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.188,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 2424907088
+          }
+        },
+        "metrics": {}
+      },
+      "asym_w4a8_int8": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 4.57,
+            "cold_total_s": 4.57,
+            "phase1_vram_alloc_gib": 0.321,
+            "phase1_vram_reserved_gib": 0.438,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 1654221648
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 10.65,
+            "quant_s": 9.13,
+            "cold_total_s": 19.78,
+            "phase0_vram_alloc_gib": 0.3,
+            "phase1_vram_alloc_gib": 1.333,
+            "phase1_vram_reserved_gib": 1.656,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 11.23,
+            "quant_s": 10.09,
+            "cold_total_s": 21.32,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 2.156,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 13.43,
+            "quant_s": 10.22,
+            "cold_total_s": 23.65,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.812,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 17.6,
+            "quant_s": 9.73,
+            "cold_total_s": 27.33,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.625,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 26.13,
+            "quant_s": 10.42,
+            "cold_total_s": 36.55,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.906,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 62.72,
+            "quant_s": 14.7,
+            "cold_total_s": 77.42,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 1.825,
+            "phase1_vram_reserved_gib": 2.156,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1654221648
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 111.7,
+            "quant_s": 14.97,
+            "cold_total_s": 126.67,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 1.825,
+            "phase1_vram_reserved_gib": 2.188,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1654221648
+          }
+        },
+        "metrics": {}
+      },
+      "convrot_w4a4_i8": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 4.48,
+            "cold_total_s": 4.48,
+            "phase1_vram_alloc_gib": 0.32,
+            "phase1_vram_reserved_gib": 0.344,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 1544104368
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 10.65,
+            "quant_s": 5.56,
+            "cold_total_s": 16.21,
+            "phase0_vram_alloc_gib": 0.3,
+            "phase1_vram_alloc_gib": 0.383,
+            "phase1_vram_reserved_gib": 0.562,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 1544104368
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 11.23,
+            "quant_s": 7.96,
+            "cold_total_s": 19.19,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.812,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544104368
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 13.43,
+            "quant_s": 8.01,
+            "cold_total_s": 21.44,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.75,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544104368
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 17.6,
+            "quant_s": 7.98,
+            "cold_total_s": 25.58,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.625,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544104368
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 26.13,
+            "quant_s": 7.84,
+            "cold_total_s": 33.97,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.781,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544104368
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 62.72,
+            "quant_s": 13.43,
+            "cold_total_s": 76.15,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.094,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1544104368
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 111.7,
+            "quant_s": 13.72,
+            "cold_total_s": 125.42,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.188,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1544104368
+          }
+        },
+        "metrics": {}
+      }
+    }
+  },
+  "rtx5090_mossyume_9p5g": {
+    "created": "2026-12-31T16:05:16",
+    "model": "/ai/data/sd/models/diffusion_models/MossYume_v02.safetensors",
+    "model_size_bytes": 10164655808,
+    "gpu": {
+      "gpu_name": "NVIDIA GeForce RTX 5090",
+      "vram_total_gib": 31.4,
+      "gpu_count": 1
+    },
+    "resolution": [
+      1024
+    ],
+    "aspect_ratios": [
+      "1:1"
+    ],
+    "cfg": 1.0,
+    "eval_steps": 8,
+    "max_samples": 32,
+    "recipes": [
+      "rtn",
+      "diag_4p4s",
+      "b256_8p4s"
+    ],
+    "calibrations": {
+      "diag_fp32_4p_4s": {
+        "cal_s": 21.47,
+        "vram_alloc_gib": 0.2,
+        "vram_reserved_gib": 0.3,
+        "hessian_bytes": 3080200,
+        "awq_bytes": 0
+      },
+      "256_corr16_8p_4s": {
+        "cal_s": 24.94,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.6,
+        "hessian_bytes": 191068168,
+        "awq_bytes": 0
+      }
+    },
+    "formats": {
+      "int8_tensorwise": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 8.84,
+            "cold_total_s": 8.84,
+            "phase1_vram_alloc_gib": 0.492,
+            "phase1_vram_reserved_gib": 0.594,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 5414362176
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 21.47,
+            "quant_s": 12.4,
+            "cold_total_s": 33.87,
+            "phase0_vram_alloc_gib": 0.2,
+            "phase1_vram_alloc_gib": 1.078,
+            "phase1_vram_reserved_gib": 1.344,
+            "bundle_bytes": 3080200,
+            "ckpt_bytes": 5414362176
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 24.94,
+            "quant_s": 22.22,
+            "cold_total_s": 47.16,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.082,
+            "phase1_vram_reserved_gib": 1.594,
+            "bundle_bytes": 191068168,
+            "ckpt_bytes": 5414362176
+          }
+        },
+        "metrics": {}
+      }
+    }
+  },
+  "r9700_4formats": {
+    "created": "2026-12-31T15:42:28",
+    "model": "/ai/data/sd/models/diffusion_models/anima-turbo-v1.2b.safetensors",
+    "model_size_bytes": 4182230656,
+    "gpu": {
+      "gpu_name": "AMD Radeon AI PRO R9700",
+      "vram_total_gib": 31.86,
+      "gpu_count": 4
+    },
+    "resolution": [
+      1024
+    ],
+    "aspect_ratios": [
+      "1:1",
+      "2:3",
+      "3:2"
+    ],
+    "cfg": 1.0,
+    "eval_steps": 8,
+    "max_samples": 32,
+    "recipes": [
+      "rtn",
+      "diag_4p4s",
+      "diag_4p4s_mse",
+      "b256_4p4s",
+      "b256_8p4s",
+      "b256_8p8s",
+      "b256_16p8s",
+      "full_32p8s",
+      "full_64p8s"
+    ],
+    "calibrations": {
+      "diag_fp32_4p_4s": {
+        "cal_s": 14.28,
+        "vram_alloc_gib": 0.4,
+        "vram_reserved_gib": 0.6,
+        "hessian_bytes": 2281480,
+        "awq_bytes": 0
+      },
+      "256_corr16_4p_4s": {
+        "cal_s": 14.68,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.7,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "256_corr16_8p_4s": {
+        "cal_s": 19.56,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.7,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "256_corr16_8p_8s": {
+        "cal_s": 28.31,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.7,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "256_corr16_16p_8s": {
+        "cal_s": 47.22,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.7,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "full_corr16_32p_8s": {
+        "cal_s": 117.46,
+        "vram_alloc_gib": 5.0,
+        "vram_reserved_gib": 5.7,
+        "hessian_bytes": 2470241288,
+        "awq_bytes": 0
+      },
+      "full_corr16_64p_8s": {
+        "cal_s": 224.71,
+        "vram_alloc_gib": 5.0,
+        "vram_reserved_gib": 5.7,
+        "hessian_bytes": 2470241288,
+        "awq_bytes": 0
+      }
+    },
+    "formats": {
+      "int8_tensorwise": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 6.61,
+            "cold_total_s": 6.61,
+            "phase1_vram_alloc_gib": 0.328,
+            "phase1_vram_reserved_gib": 0.545,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 2424907088
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.28,
+            "quant_s": 8.42,
+            "cold_total_s": 22.7,
+            "phase0_vram_alloc_gib": 0.4,
+            "phase1_vram_alloc_gib": 0.395,
+            "phase1_vram_reserved_gib": 0.559,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 2424907088
+          },
+          "diag_4p4s_mse": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.28,
+            "quant_s": 12.9,
+            "cold_total_s": 27.18,
+            "phase0_vram_alloc_gib": 0.4,
+            "phase1_vram_alloc_gib": 0.395,
+            "phase1_vram_reserved_gib": 0.543,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 14.68,
+            "quant_s": 13.21,
+            "cold_total_s": 27.89,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.415,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 19.56,
+            "quant_s": 13.14,
+            "cold_total_s": 32.7,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.415,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 28.31,
+            "quant_s": 13.17,
+            "cold_total_s": 41.48,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.415,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 47.22,
+            "quant_s": 13.17,
+            "cold_total_s": 60.39,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.415,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 117.46,
+            "quant_s": 18.27,
+            "cold_total_s": 135.73,
+            "phase0_vram_alloc_gib": 5.0,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.072,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 2424907088
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 224.71,
+            "quant_s": 18.2,
+            "cold_total_s": 242.91,
+            "phase0_vram_alloc_gib": 5.0,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.072,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 2424907088
+          }
+        },
+        "metrics": {
+          "rtn": {
+            "snr_db": 14.661,
+            "snr_p10": 9.024,
+            "snr_min": 7.046,
+            "psnr": 22.058,
+            "ms_ssim": 0.8949,
+            "ms_ssim_min": 0.7377,
+            "lpips": 0.1037,
+            "lpips_p90": 0.1949,
+            "lpips_max": 0.2365,
+            "dists": 0.0421,
+            "snr_capture_pct": 0.0,
+            "lpips_capture_pct": 0.0
+          },
+          "diag_4p4s": {
+            "snr_db": 15.624,
+            "snr_p10": 10.963,
+            "snr_min": 7.644,
+            "psnr": 23.059,
+            "ms_ssim": 0.9166,
+            "ms_ssim_min": 0.7564,
+            "lpips": 0.0856,
+            "lpips_p90": 0.1324,
+            "lpips_max": 0.2185,
+            "dists": 0.0375,
+            "snr_capture_pct": 38.9,
+            "lpips_capture_pct": 58.0
+          },
+          "diag_4p4s_mse": {
+            "snr_db": 15.794,
+            "snr_p10": 10.518,
+            "snr_min": 4.539,
+            "psnr": 23.192,
+            "ms_ssim": 0.913,
+            "ms_ssim_min": 0.5831,
+            "lpips": 0.0875,
+            "lpips_p90": 0.1674,
+            "lpips_max": 0.3638,
+            "dists": 0.0371,
+            "snr_capture_pct": 45.8,
+            "lpips_capture_pct": 51.9
+          },
+          "b256_4p4s": {
+            "snr_db": 16.693,
+            "snr_p10": 12.724,
+            "snr_min": 7.581,
+            "psnr": 23.769,
+            "ms_ssim": 0.931,
+            "ms_ssim_min": 0.7772,
+            "lpips": 0.0714,
+            "lpips_p90": 0.1307,
+            "lpips_max": 0.2059,
+            "dists": 0.0332,
+            "snr_capture_pct": 82.2,
+            "lpips_capture_pct": 103.5
+          },
+          "b256_8p4s": {
+            "snr_db": 15.949,
+            "snr_p10": 10.702,
+            "snr_min": 5.333,
+            "psnr": 23.103,
+            "ms_ssim": 0.9142,
+            "ms_ssim_min": 0.6896,
+            "lpips": 0.0842,
+            "lpips_p90": 0.178,
+            "lpips_max": 0.278,
+            "dists": 0.0367,
+            "snr_capture_pct": 52.1,
+            "lpips_capture_pct": 62.5
+          },
+          "b256_8p8s": {
+            "snr_db": 16.269,
+            "snr_p10": 11.536,
+            "snr_min": 7.613,
+            "psnr": 23.429,
+            "ms_ssim": 0.9222,
+            "ms_ssim_min": 0.7556,
+            "lpips": 0.0794,
+            "lpips_p90": 0.1296,
+            "lpips_max": 0.2238,
+            "dists": 0.0341,
+            "snr_capture_pct": 65.0,
+            "lpips_capture_pct": 77.9
+          },
+          "b256_16p8s": {
+            "snr_db": 16.175,
+            "snr_p10": 10.702,
+            "snr_min": 9.295,
+            "psnr": 23.359,
+            "ms_ssim": 0.9226,
+            "ms_ssim_min": 0.7974,
+            "lpips": 0.0772,
+            "lpips_p90": 0.1582,
+            "lpips_max": 0.1743,
+            "dists": 0.0336,
+            "snr_capture_pct": 61.2,
+            "lpips_capture_pct": 84.9
+          },
+          "full_32p8s": {
+            "snr_db": 17.09,
+            "snr_p10": 12.563,
+            "snr_min": 8.947,
+            "psnr": 24.085,
+            "ms_ssim": 0.9339,
+            "ms_ssim_min": 0.8085,
+            "lpips": 0.067,
+            "lpips_p90": 0.1105,
+            "lpips_max": 0.1836,
+            "dists": 0.0305,
+            "snr_capture_pct": 98.2,
+            "lpips_capture_pct": 117.6
+          },
+          "full_64p8s": {
+            "snr_db": 17.134,
+            "snr_p10": 11.128,
+            "snr_min": 8.954,
+            "psnr": 24.167,
+            "ms_ssim": 0.9274,
+            "ms_ssim_min": 0.7721,
+            "lpips": 0.0725,
+            "lpips_p90": 0.1377,
+            "lpips_max": 0.2147,
+            "dists": 0.0329,
+            "snr_capture_pct": 100.0,
+            "lpips_capture_pct": 100.0
+          }
+        }
+      },
+      "asym_w4a8_int8": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 7.32,
+            "cold_total_s": 7.32,
+            "phase1_vram_alloc_gib": 0.322,
+            "phase1_vram_reserved_gib": 0.43,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 1654221648
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.28,
+            "quant_s": 19.64,
+            "cold_total_s": 33.92,
+            "phase0_vram_alloc_gib": 0.4,
+            "phase1_vram_alloc_gib": 1.334,
+            "phase1_vram_reserved_gib": 1.627,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 14.68,
+            "quant_s": 19.95,
+            "cold_total_s": 34.63,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.639,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 19.56,
+            "quant_s": 20.01,
+            "cold_total_s": 39.57,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.639,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 28.31,
+            "quant_s": 19.99,
+            "cold_total_s": 48.3,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.639,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 47.22,
+            "quant_s": 20.0,
+            "cold_total_s": 67.22,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.639,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 117.46,
+            "quant_s": 23.27,
+            "cold_total_s": 140.73,
+            "phase0_vram_alloc_gib": 5.0,
+            "phase1_vram_alloc_gib": 1.826,
+            "phase1_vram_reserved_gib": 3.154,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1654221648
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 224.71,
+            "quant_s": 23.35,
+            "cold_total_s": 248.06,
+            "phase0_vram_alloc_gib": 5.0,
+            "phase1_vram_alloc_gib": 1.826,
+            "phase1_vram_reserved_gib": 3.154,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1654221648
+          }
+        },
+        "metrics": {
+          "rtn": {
+            "snr_db": 6.873,
+            "snr_p10": 3.85,
+            "snr_min": 3.34,
+            "psnr": 15.072,
+            "ms_ssim": 0.6589,
+            "ms_ssim_min": 0.4706,
+            "lpips": 0.3328,
+            "lpips_p90": 0.4418,
+            "lpips_max": 0.494,
+            "dists": 0.1203,
+            "snr_capture_pct": 0.0,
+            "lpips_capture_pct": 0.0
+          },
+          "diag_4p4s": {
+            "snr_db": 7.61,
+            "snr_p10": 5.324,
+            "snr_min": 3.147,
+            "psnr": 15.838,
+            "ms_ssim": 0.6976,
+            "ms_ssim_min": 0.4449,
+            "lpips": 0.2962,
+            "lpips_p90": 0.3875,
+            "lpips_max": 0.519,
+            "dists": 0.1034,
+            "snr_capture_pct": 37.5,
+            "lpips_capture_pct": 38.6
+          },
+          "b256_4p4s": {
+            "snr_db": 7.749,
+            "snr_p10": 4.874,
+            "snr_min": 2.347,
+            "psnr": 15.752,
+            "ms_ssim": 0.7024,
+            "ms_ssim_min": 0.4402,
+            "lpips": 0.2886,
+            "lpips_p90": 0.4,
+            "lpips_max": 0.5214,
+            "dists": 0.0999,
+            "snr_capture_pct": 44.6,
+            "lpips_capture_pct": 46.6
+          },
+          "b256_8p4s": {
+            "snr_db": 8.166,
+            "snr_p10": 5.537,
+            "snr_min": 4.375,
+            "psnr": 16.123,
+            "ms_ssim": 0.7245,
+            "ms_ssim_min": 0.5321,
+            "lpips": 0.2686,
+            "lpips_p90": 0.3673,
+            "lpips_max": 0.4172,
+            "dists": 0.0949,
+            "snr_capture_pct": 65.9,
+            "lpips_capture_pct": 67.7
+          },
+          "b256_8p8s": {
+            "snr_db": 7.84,
+            "snr_p10": 5.556,
+            "snr_min": 3.984,
+            "psnr": 15.856,
+            "ms_ssim": 0.716,
+            "ms_ssim_min": 0.4805,
+            "lpips": 0.2708,
+            "lpips_p90": 0.3804,
+            "lpips_max": 0.4612,
+            "dists": 0.0949,
+            "snr_capture_pct": 49.3,
+            "lpips_capture_pct": 65.4
+          },
+          "b256_16p8s": {
+            "snr_db": 8.735,
+            "snr_p10": 6.345,
+            "snr_min": 3.042,
+            "psnr": 16.788,
+            "ms_ssim": 0.747,
+            "ms_ssim_min": 0.4895,
+            "lpips": 0.2474,
+            "lpips_p90": 0.3199,
+            "lpips_max": 0.4354,
+            "dists": 0.0875,
+            "snr_capture_pct": 94.9,
+            "lpips_capture_pct": 90.1
+          },
+          "full_32p8s": {
+            "snr_db": 8.438,
+            "snr_p10": 5.098,
+            "snr_min": 4.468,
+            "psnr": 16.314,
+            "ms_ssim": 0.7341,
+            "ms_ssim_min": 0.569,
+            "lpips": 0.2523,
+            "lpips_p90": 0.3372,
+            "lpips_max": 0.4096,
+            "dists": 0.0887,
+            "snr_capture_pct": 79.7,
+            "lpips_capture_pct": 84.9
+          },
+          "full_64p8s": {
+            "snr_db": 8.836,
+            "snr_p10": 5.467,
+            "snr_min": 4.221,
+            "psnr": 16.758,
+            "ms_ssim": 0.7512,
+            "ms_ssim_min": 0.5841,
+            "lpips": 0.238,
+            "lpips_p90": 0.348,
+            "lpips_max": 0.3717,
+            "dists": 0.0851,
+            "snr_capture_pct": 100.0,
+            "lpips_capture_pct": 100.0
+          }
+        }
+      },
+      "convrot_w4a4_i8": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 6.26,
+            "cold_total_s": 6.26,
+            "phase1_vram_alloc_gib": 0.321,
+            "phase1_vram_reserved_gib": 0.4,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 1544104368
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.28,
+            "quant_s": 8.47,
+            "cold_total_s": 22.75,
+            "phase0_vram_alloc_gib": 0.4,
+            "phase1_vram_alloc_gib": 0.395,
+            "phase1_vram_reserved_gib": 0.559,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 1544104368
+          },
+          "diag_4p4s_mse": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.28,
+            "quant_s": 12.89,
+            "cold_total_s": 27.17,
+            "phase0_vram_alloc_gib": 0.4,
+            "phase1_vram_alloc_gib": 0.395,
+            "phase1_vram_reserved_gib": 0.543,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 1544104368
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 14.68,
+            "quant_s": 13.17,
+            "cold_total_s": 27.85,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.407,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544104368
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 19.56,
+            "quant_s": 13.11,
+            "cold_total_s": 32.67,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.407,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544104368
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 28.31,
+            "quant_s": 13.14,
+            "cold_total_s": 41.45,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.407,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544104368
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 47.22,
+            "quant_s": 13.14,
+            "cold_total_s": 60.36,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.407,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544104368
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 117.46,
+            "quant_s": 18.17,
+            "cold_total_s": 135.63,
+            "phase0_vram_alloc_gib": 5.0,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.072,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1544104368
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 224.71,
+            "quant_s": 18.22,
+            "cold_total_s": 242.93,
+            "phase0_vram_alloc_gib": 5.0,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.072,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1544104368
+          }
+        },
+        "metrics": {
+          "rtn": {
+            "snr_db": 4.815,
+            "snr_p10": 2.908,
+            "snr_min": 2.06,
+            "psnr": 13.319,
+            "ms_ssim": 0.5494,
+            "ms_ssim_min": 0.3856,
+            "lpips": 0.5127,
+            "lpips_p90": 0.5916,
+            "lpips_max": 0.6365,
+            "dists": 0.3363,
+            "snr_capture_pct": 0.0,
+            "lpips_capture_pct": 0.0
+          },
+          "diag_4p4s": {
+            "snr_db": 5.314,
+            "snr_p10": 2.595,
+            "snr_min": 2.178,
+            "psnr": 13.698,
+            "ms_ssim": 0.579,
+            "ms_ssim_min": 0.4045,
+            "lpips": 0.4426,
+            "lpips_p90": 0.5137,
+            "lpips_max": 0.6286,
+            "dists": 0.2191,
+            "snr_capture_pct": 21.1,
+            "lpips_capture_pct": 34.7
+          },
+          "diag_4p4s_mse": {
+            "snr_db": 5.662,
+            "snr_p10": 3.245,
+            "snr_min": 1.46,
+            "psnr": 13.86,
+            "ms_ssim": 0.6025,
+            "ms_ssim_min": 0.3632,
+            "lpips": 0.3985,
+            "lpips_p90": 0.5433,
+            "lpips_max": 0.5917,
+            "dists": 0.156,
+            "snr_capture_pct": 35.8,
+            "lpips_capture_pct": 56.5
+          },
+          "b256_4p4s": {
+            "snr_db": 6.904,
+            "snr_p10": 4.363,
+            "snr_min": 2.716,
+            "psnr": 14.976,
+            "ms_ssim": 0.6649,
+            "ms_ssim_min": 0.497,
+            "lpips": 0.329,
+            "lpips_p90": 0.4393,
+            "lpips_max": 0.5624,
+            "dists": 0.1275,
+            "snr_capture_pct": 88.4,
+            "lpips_capture_pct": 90.8
+          },
+          "b256_8p4s": {
+            "snr_db": 6.48,
+            "snr_p10": 2.96,
+            "snr_min": 1.681,
+            "psnr": 14.608,
+            "ms_ssim": 0.6419,
+            "ms_ssim_min": 0.4188,
+            "lpips": 0.3571,
+            "lpips_p90": 0.5065,
+            "lpips_max": 0.5918,
+            "dists": 0.1288,
+            "snr_capture_pct": 70.5,
+            "lpips_capture_pct": 76.9
+          },
+          "b256_8p8s": {
+            "snr_db": 6.586,
+            "snr_p10": 3.711,
+            "snr_min": 2.517,
+            "psnr": 14.783,
+            "ms_ssim": 0.6558,
+            "ms_ssim_min": 0.4505,
+            "lpips": 0.3416,
+            "lpips_p90": 0.415,
+            "lpips_max": 0.5614,
+            "dists": 0.1235,
+            "snr_capture_pct": 74.9,
+            "lpips_capture_pct": 84.6
+          },
+          "b256_16p8s": {
+            "snr_db": 7.001,
+            "snr_p10": 4.312,
+            "snr_min": 3.443,
+            "psnr": 15.121,
+            "ms_ssim": 0.6722,
+            "ms_ssim_min": 0.4963,
+            "lpips": 0.3233,
+            "lpips_p90": 0.422,
+            "lpips_max": 0.5293,
+            "dists": 0.1215,
+            "snr_capture_pct": 92.5,
+            "lpips_capture_pct": 93.6
+          },
+          "full_32p8s": {
+            "snr_db": 6.773,
+            "snr_p10": 4.01,
+            "snr_min": 3.339,
+            "psnr": 14.926,
+            "ms_ssim": 0.657,
+            "ms_ssim_min": 0.4881,
+            "lpips": 0.3345,
+            "lpips_p90": 0.4516,
+            "lpips_max": 0.5356,
+            "dists": 0.1158,
+            "snr_capture_pct": 82.9,
+            "lpips_capture_pct": 88.1
+          },
+          "full_64p8s": {
+            "snr_db": 7.178,
+            "snr_p10": 3.93,
+            "snr_min": 3.279,
+            "psnr": 15.175,
+            "ms_ssim": 0.6797,
+            "ms_ssim_min": 0.4244,
+            "lpips": 0.3104,
+            "lpips_p90": 0.4209,
+            "lpips_max": 0.5774,
+            "dists": 0.1094,
+            "snr_capture_pct": 100.0,
+            "lpips_capture_pct": 100.0
+          }
+        }
+      },
+      "convrot_w4a4_i4": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 6.29,
+            "cold_total_s": 6.29,
+            "phase1_vram_alloc_gib": 0.321,
+            "phase1_vram_reserved_gib": 0.4,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 1544098208
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.28,
+            "quant_s": 8.47,
+            "cold_total_s": 22.75,
+            "phase0_vram_alloc_gib": 0.4,
+            "phase1_vram_alloc_gib": 0.395,
+            "phase1_vram_reserved_gib": 0.559,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 1544098208
+          },
+          "diag_4p4s_mse": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.28,
+            "quant_s": 12.88,
+            "cold_total_s": 27.16,
+            "phase0_vram_alloc_gib": 0.4,
+            "phase1_vram_alloc_gib": 0.395,
+            "phase1_vram_reserved_gib": 0.543,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 1544098208
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 14.68,
+            "quant_s": 13.19,
+            "cold_total_s": 27.87,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.407,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544098208
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 19.56,
+            "quant_s": 13.13,
+            "cold_total_s": 32.69,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.407,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544098208
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 28.31,
+            "quant_s": 13.26,
+            "cold_total_s": 41.57,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.407,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544098208
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 47.22,
+            "quant_s": 13.14,
+            "cold_total_s": 60.36,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.407,
+            "phase1_vram_reserved_gib": 0.57,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544098208
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 117.46,
+            "quant_s": 18.25,
+            "cold_total_s": 135.71,
+            "phase0_vram_alloc_gib": 5.0,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.072,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1544098208
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 224.71,
+            "quant_s": 18.29,
+            "cold_total_s": 243.0,
+            "phase0_vram_alloc_gib": 5.0,
+            "phase1_vram_alloc_gib": 1.782,
+            "phase1_vram_reserved_gib": 2.072,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1544098208
+          }
+        },
+        "metrics": {
+          "rtn": {
+            "snr_db": 4.118,
+            "snr_p10": 2.384,
+            "snr_min": 1.883,
+            "psnr": 12.987,
+            "ms_ssim": 0.4975,
+            "ms_ssim_min": 0.3289,
+            "lpips": 0.5958,
+            "lpips_p90": 0.6861,
+            "lpips_max": 0.7147,
+            "dists": 0.4399,
+            "snr_capture_pct": 0.0,
+            "lpips_capture_pct": 0.0
+          },
+          "diag_4p4s": {
+            "snr_db": 4.57,
+            "snr_p10": 2.894,
+            "snr_min": 2.367,
+            "psnr": 13.366,
+            "ms_ssim": 0.494,
+            "ms_ssim_min": 0.3095,
+            "lpips": 0.5525,
+            "lpips_p90": 0.6193,
+            "lpips_max": 0.6885,
+            "dists": 0.3672,
+            "snr_capture_pct": 30.2,
+            "lpips_capture_pct": 28.0
+          },
+          "diag_4p4s_mse": {
+            "snr_db": 4.666,
+            "snr_p10": 2.714,
+            "snr_min": 1.872,
+            "psnr": 13.323,
+            "ms_ssim": 0.535,
+            "ms_ssim_min": 0.3858,
+            "lpips": 0.5017,
+            "lpips_p90": 0.5856,
+            "lpips_max": 0.6107,
+            "dists": 0.2987,
+            "snr_capture_pct": 36.6,
+            "lpips_capture_pct": 60.8
+          },
+          "b256_4p4s": {
+            "snr_db": 5.978,
+            "snr_p10": 4.208,
+            "snr_min": 3.625,
+            "psnr": 14.521,
+            "ms_ssim": 0.6015,
+            "ms_ssim_min": 0.4544,
+            "lpips": 0.4262,
+            "lpips_p90": 0.5012,
+            "lpips_max": 0.6248,
+            "dists": 0.2651,
+            "snr_capture_pct": 124.2,
+            "lpips_capture_pct": 109.6
+          },
+          "b256_8p4s": {
+            "snr_db": 5.798,
+            "snr_p10": 3.736,
+            "snr_min": 2.533,
+            "psnr": 14.265,
+            "ms_ssim": 0.5926,
+            "ms_ssim_min": 0.4304,
+            "lpips": 0.4331,
+            "lpips_p90": 0.5185,
+            "lpips_max": 0.6193,
+            "dists": 0.2698,
+            "snr_capture_pct": 112.2,
+            "lpips_capture_pct": 105.2
+          },
+          "b256_8p8s": {
+            "snr_db": 5.629,
+            "snr_p10": 3.493,
+            "snr_min": 2.413,
+            "psnr": 14.027,
+            "ms_ssim": 0.5808,
+            "ms_ssim_min": 0.4304,
+            "lpips": 0.4408,
+            "lpips_p90": 0.5339,
+            "lpips_max": 0.6352,
+            "dists": 0.2705,
+            "snr_capture_pct": 100.9,
+            "lpips_capture_pct": 100.2
+          },
+          "b256_16p8s": {
+            "snr_db": 5.278,
+            "snr_p10": 3.877,
+            "snr_min": 3.345,
+            "psnr": 13.82,
+            "ms_ssim": 0.5706,
+            "ms_ssim_min": 0.4438,
+            "lpips": 0.451,
+            "lpips_p90": 0.511,
+            "lpips_max": 0.5986,
+            "dists": 0.2659,
+            "snr_capture_pct": 77.5,
+            "lpips_capture_pct": 93.6
+          },
+          "full_32p8s": {
+            "snr_db": 6.017,
+            "snr_p10": 3.831,
+            "snr_min": 2.603,
+            "psnr": 14.448,
+            "ms_ssim": 0.5918,
+            "ms_ssim_min": 0.4373,
+            "lpips": 0.4289,
+            "lpips_p90": 0.5327,
+            "lpips_max": 0.6267,
+            "dists": 0.2545,
+            "snr_capture_pct": 126.9,
+            "lpips_capture_pct": 107.9
+          },
+          "full_64p8s": {
+            "snr_db": 5.615,
+            "snr_p10": 3.73,
+            "snr_min": 2.703,
+            "psnr": 14.089,
+            "ms_ssim": 0.5769,
+            "ms_ssim_min": 0.3104,
+            "lpips": 0.4411,
+            "lpips_p90": 0.5335,
+            "lpips_max": 0.6637,
+            "dists": 0.2522,
+            "snr_capture_pct": 100.0,
+            "lpips_capture_pct": 100.0
+          }
+        }
+      }
+    }
+  },
+  "rtx3090_timings": {
+    "created": "2026-12-31T15:42:29",
+    "model": "/ai/data/sd/models/diffusion_models/anima-turbo-v1.0.safetensors",
+    "model_size_bytes": 4182230656,
+    "gpu": {
+      "gpu_name": "NVIDIA GeForce RTX 3090",
+      "vram_total_gib": 23.58,
+      "gpu_count": 4
+    },
+    "resolution": [
+      1024
+    ],
+    "aspect_ratios": [
+      "1:1",
+      "2:3",
+      "3:2"
+    ],
+    "cfg": 1.0,
+    "eval_steps": 8,
+    "max_samples": 32,
+    "recipes": [
+      "rtn",
+      "diag_4p4s",
+      "b256_4p4s",
+      "b256_8p4s",
+      "b256_8p8s",
+      "b256_16p8s",
+      "full_32p8s",
+      "full_64p8s"
+    ],
+    "calibrations": {
+      "diag_fp32_4p_4s": {
+        "cal_s": 14.07,
+        "vram_alloc_gib": 0.2,
+        "vram_reserved_gib": 0.4,
+        "hessian_bytes": 2281480,
+        "awq_bytes": 0
+      },
+      "256_corr16_4p_4s": {
+        "cal_s": 15.16,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.8,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "256_corr16_8p_4s": {
+        "cal_s": 19.95,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.8,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "256_corr16_8p_8s": {
+        "cal_s": 28.34,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.8,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "256_corr16_16p_8s": {
+        "cal_s": 46.41,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.8,
+        "hessian_bytes": 135324680,
+        "awq_bytes": 0
+      },
+      "full_corr16_32p_8s": {
+        "cal_s": 122.16,
+        "vram_alloc_gib": 4.9,
+        "vram_reserved_gib": 6.0,
+        "hessian_bytes": 2470241288,
+        "awq_bytes": 0
+      },
+      "full_corr16_64p_8s": {
+        "cal_s": 225.54,
+        "vram_alloc_gib": 4.9,
+        "vram_reserved_gib": 6.1,
+        "hessian_bytes": 2470241288,
+        "awq_bytes": 0
+      }
+    },
+    "formats": {
+      "int8_tensorwise": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 8.47,
+            "cold_total_s": 8.47,
+            "phase1_vram_alloc_gib": 0.328,
+            "phase1_vram_reserved_gib": 0.344,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 2424907088
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.07,
+            "quant_s": 9.23,
+            "cold_total_s": 23.3,
+            "phase0_vram_alloc_gib": 0.2,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.594,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 15.16,
+            "quant_s": 12.72,
+            "cold_total_s": 27.88,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.399,
+            "phase1_vram_reserved_gib": 0.531,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 19.95,
+            "quant_s": 14.26,
+            "cold_total_s": 34.21,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.399,
+            "phase1_vram_reserved_gib": 0.594,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 28.34,
+            "quant_s": 13.52,
+            "cold_total_s": 41.86,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.399,
+            "phase1_vram_reserved_gib": 0.719,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 46.41,
+            "quant_s": 13.46,
+            "cold_total_s": 59.87,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.399,
+            "phase1_vram_reserved_gib": 0.719,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 2424907088
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 122.16,
+            "quant_s": 22.04,
+            "cold_total_s": 144.2,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 2.532,
+            "phase1_vram_reserved_gib": 2.719,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 2424907088
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 225.54,
+            "quant_s": 24.53,
+            "cold_total_s": 250.07,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 2.532,
+            "phase1_vram_reserved_gib": 2.656,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 2424907088
+          }
+        },
+        "metrics": {}
+      },
+      "asym_w4a8_int8": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 7.86,
+            "cold_total_s": 7.86,
+            "phase1_vram_alloc_gib": 0.321,
+            "phase1_vram_reserved_gib": 0.75,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 1654221648
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.07,
+            "quant_s": 15.79,
+            "cold_total_s": 29.86,
+            "phase0_vram_alloc_gib": 0.2,
+            "phase1_vram_alloc_gib": 1.333,
+            "phase1_vram_reserved_gib": 1.688,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 15.16,
+            "quant_s": 16.51,
+            "cold_total_s": 31.67,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.719,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 19.95,
+            "quant_s": 16.86,
+            "cold_total_s": 36.81,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.688,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 28.34,
+            "quant_s": 16.11,
+            "cold_total_s": 44.45,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.688,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 46.41,
+            "quant_s": 16.32,
+            "cold_total_s": 62.73,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 1.342,
+            "phase1_vram_reserved_gib": 1.688,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1654221648
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 122.16,
+            "quant_s": 23.06,
+            "cold_total_s": 145.22,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 2.537,
+            "phase1_vram_reserved_gib": 2.75,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1654221648
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 225.54,
+            "quant_s": 23.14,
+            "cold_total_s": 248.68,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 2.537,
+            "phase1_vram_reserved_gib": 2.75,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1654221648
+          }
+        },
+        "metrics": {}
+      },
+      "convrot_w4a4_i4": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 7.75,
+            "cold_total_s": 7.75,
+            "phase1_vram_alloc_gib": 0.32,
+            "phase1_vram_reserved_gib": 0.344,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 1544098208
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 14.07,
+            "quant_s": 9.01,
+            "cold_total_s": 23.08,
+            "phase0_vram_alloc_gib": 0.2,
+            "phase1_vram_alloc_gib": 0.383,
+            "phase1_vram_reserved_gib": 0.531,
+            "bundle_bytes": 2281480,
+            "ckpt_bytes": 1544098208
+          },
+          "b256_4p4s": {
+            "bundle_key": "256_corr16_4p_4s",
+            "cal_s": 15.16,
+            "quant_s": 12.45,
+            "cold_total_s": 27.61,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.625,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544098208
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 19.95,
+            "quant_s": 13.3,
+            "cold_total_s": 33.25,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.656,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544098208
+          },
+          "b256_8p8s": {
+            "bundle_key": "256_corr16_8p_8s",
+            "cal_s": 28.34,
+            "quant_s": 13.29,
+            "cold_total_s": 41.63,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.656,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544098208
+          },
+          "b256_16p8s": {
+            "bundle_key": "256_corr16_16p_8s",
+            "cal_s": 46.41,
+            "quant_s": 12.81,
+            "cold_total_s": 59.22,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 0.391,
+            "phase1_vram_reserved_gib": 0.656,
+            "bundle_bytes": 135324680,
+            "ckpt_bytes": 1544098208
+          },
+          "full_32p8s": {
+            "bundle_key": "full_corr16_32p_8s",
+            "cal_s": 122.16,
+            "quant_s": 20.5,
+            "cold_total_s": 142.66,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 2.532,
+            "phase1_vram_reserved_gib": 2.656,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1544098208
+          },
+          "full_64p8s": {
+            "bundle_key": "full_corr16_64p_8s",
+            "cal_s": 225.54,
+            "quant_s": 22.04,
+            "cold_total_s": 247.58,
+            "phase0_vram_alloc_gib": 4.9,
+            "phase1_vram_alloc_gib": 2.532,
+            "phase1_vram_reserved_gib": 2.688,
+            "bundle_bytes": 2470241288,
+            "ckpt_bytes": 1544098208
+          }
+        },
+        "metrics": {}
+      }
+    }
+  },
+  "rtx3090_flux9b_17g": {
+    "created": "2026-12-31T15:57:07",
+    "model": "/ai/data/sd/models/diffusion_models/flux-2-klein-9b.safetensors",
+    "model_size_bytes": 18157185168,
+    "gpu": {
+      "gpu_name": "NVIDIA GeForce RTX 3090",
+      "vram_total_gib": 23.58,
+      "gpu_count": 4
+    },
+    "resolution": [
+      1024
+    ],
+    "aspect_ratios": [
+      "1:1"
+    ],
+    "cfg": 1.0,
+    "eval_steps": 4,
+    "max_samples": 32,
+    "recipes": [
+      "rtn",
+      "diag_4p4s",
+      "b256_8p4s"
+    ],
+    "calibrations": {
+      "diag_fp32_4p_4s": {
+        "cal_s": 164.24,
+        "vram_alloc_gib": 0.5,
+        "vram_reserved_gib": 0.8,
+        "hessian_bytes": 3674120,
+        "awq_bytes": 0
+      },
+      "256_corr16_8p_4s": {
+        "cal_s": 75.21,
+        "vram_alloc_gib": 1.1,
+        "vram_reserved_gib": 1.5,
+        "hessian_bytes": 231100424,
+        "awq_bytes": 0
+      }
+    },
+    "formats": {
+      "int8_tensorwise": {
+        "builds": {
+          "rtn": {
+            "bundle_key": "rtn",
+            "cal_s": 0.0,
+            "quant_s": 66.14,
+            "cold_total_s": 66.14,
+            "phase1_vram_alloc_gib": 1.313,
+            "phase1_vram_reserved_gib": 1.406,
+            "bundle_bytes": 0,
+            "ckpt_bytes": 9440083288
+          },
+          "diag_4p4s": {
+            "bundle_key": "diag_fp32_4p_4s",
+            "cal_s": 164.24,
+            "quant_s": 61.89,
+            "cold_total_s": 226.13,
+            "phase0_vram_alloc_gib": 0.5,
+            "phase1_vram_alloc_gib": 3.102,
+            "phase1_vram_reserved_gib": 3.375,
+            "bundle_bytes": 3674120,
+            "ckpt_bytes": 9440083288
+          },
+          "b256_8p4s": {
+            "bundle_key": "256_corr16_8p_4s",
+            "cal_s": 75.21,
+            "quant_s": 70.41,
+            "cold_total_s": 145.62,
+            "phase0_vram_alloc_gib": 1.1,
+            "phase1_vram_alloc_gib": 3.11,
+            "phase1_vram_reserved_gib": 5.125,
+            "bundle_bytes": 231100424,
+            "ckpt_bytes": 9440083288
+          }
+        },
+        "metrics": {}
+      }
+    }
+  }
+}

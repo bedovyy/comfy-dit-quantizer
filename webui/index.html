@@ -322,9 +322,16 @@
                   </div>
                   <div><label class="field-lbl"><span>Damp</span></label><input id="cfgDamp" type="number" min="0" step="0.005" placeholder="0.01"></div>
                   <div>
-                    <label class="field-lbl" title="Off-diagonal Hessian correlation shrinkage in [0, 1] or 'auto' (analytic per-block OAS; 0 = off)"><span>Shrinkage</span></label>
-                    <input id="cfgShrinkage" type="text" list="cfgShrinkagePresets" placeholder="0.0 / auto" spellcheck="false">
-                    <datalist id="cfgShrinkagePresets"><option value="auto"></option><option value="0.05"></option><option value="0.1"></option><option value="0.15"></option><option value="0.2"></option></datalist>
+                    <label class="field-lbl" title="Off-diagonal Hessian correlation shrinkage in [0, 1] or 'auto' (analytic per-block OAS). Blank = 0.0 (off, Full LDLQ default).">
+                      <span>Shrinkage</span>
+                      <span class="hint">blank = 0.0</span>
+                    </label>
+                    <div class="combo-wrap" id="cfgShrinkageCombo">
+                      <input id="cfgShrinkage" type="text" placeholder="0.0" spellcheck="false">
+                      <button class="xs combo-btn" id="cfgShrinkageDropBtn" type="button" title="Choose preset (0.0, 0.05, 0.1, 0.15, 0.2, auto)">▾</button>
+                      <div class="combo-menu hidden" id="cfgShrinkageMenu" role="listbox"></div>
+                    </div>
+                    <div class="field-fb hidden" id="cfgShrinkageFb"></div>
                   </div>
                   <div>
                     <label class="field-lbl"><span>Refit channel</span></label>
@@ -1381,13 +1388,21 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
 
         <div class="grid3">
           <div>
-            <label class="field-lbl"><span>Target algorithm</span></label>
+            <div class="field-lbl">
+              <label for="planAlgo">Target algorithm</label>
+              <label class="inline-chk plan-auto-chk" title="Auto-select PTQ algorithm, Hessian block (diag / 256), corr16, OAS shrinkage, and prompt/step budget from GPU VRAM and model size">
+                <input type="checkbox" id="planAlgoAuto" checked> Auto
+              </label>
+            </div>
             <select id="planAlgo">
               <option value="ldlq" selected>ldlq (PTQ)</option>
               <option value="gptq">gptq (PTQ)</option>
               <option value="gptaq">gptaq (PTQ)</option>
               <option value="rtn">rtn (data-free)</option>
             </select>
+            <div class="hint plan-auto-hint hidden" id="planAlgoAutoHint">
+              Auto-selects <code>ldlq</code>, <code>hessian_block</code>, <code>corr16</code>, OAS shrinkage &amp; prompt/step budget from GPU VRAM &amp; model size.
+            </div>
           </div>
           <div>
             <div class="field-lbl">

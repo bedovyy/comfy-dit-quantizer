@@ -852,7 +852,7 @@ def build_weight_compare_argv(
 
 
 _PLAN_PROFILES = ("quality", "speed", "both")
-_PLAN_ALGORITHMS = ("ldlq", "gptq", "gptaq", "rtn")
+_PLAN_ALGORITHMS = ("auto", "ldlq", "gptq", "gptaq", "rtn")
 _PLAN_ATTENTIONS = ("default", "sdpa", "flash", "ck", "sage")
 
 

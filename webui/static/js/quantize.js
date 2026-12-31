@@ -751,10 +751,46 @@ export function computeConfigFallbacks(s) {
   };
 }
 
+const SHRINKAGE_PRESETS = [
+  { value: "", label: "0.0", tag: "off (default)" },
+  { value: "0.05", label: "0.05", tag: "light" },
+  { value: "0.1", label: "0.1", tag: "moderate" },
+  { value: "0.15", label: "0.15", tag: "4-bit / OOD" },
+  { value: "0.2", label: "0.2", tag: "heavy" },
+  { value: "auto", label: "auto", tag: "OAS per-block" },
+];
+
+function renderShrinkageMenu() {
+  const menu = $("cfgShrinkageMenu");
+  const inp = $("cfgShrinkage");
+  if (!menu || !inp) return;
+  const cur = (inp.value || "").trim().toLowerCase();
+  const isZero = cur === "" || cur === "0" || cur === "0.0";
+  const curNum = !isZero && cur !== "auto" ? parseFloat(cur) : NaN;
+  menu.innerHTML = SHRINKAGE_PRESETS.map((it) => {
+    let active = false;
+    if (it.value === "") active = isZero;
+    else if (it.value === "auto") active = cur === "auto";
+    else if (Number.isFinite(curNum)) active = Math.abs(curNum - parseFloat(it.value)) < 1e-9;
+    return `<button type="button" class="combo-opt${active ? " active" : ""}" data-sh-pick="${esc(it.value)}">` +
+      `<span>${esc(it.label)}</span><span class="hint">${esc(it.tag)}</span></button>`;
+  }).join("");
+  menu.querySelectorAll("[data-sh-pick]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      inp.value = btn.dataset.shPick;
+      menu.classList.add("hidden");
+      applyCfgGuiToObj({ rerenderGui: false });
+      renderConfigFallbacks(getEditorCfgSummary());
+    });
+  });
+}
+
 function renderConfigFallbacks(s) {
   const fb = computeConfigFallbacks(s);
   const aoSel = $("cfgActorder");
   const aoFb = $("cfgActorderFb");
+  const shEl = $("cfgShrinkage");
+  const shFb = $("cfgShrinkageFb");
   const refSel = $("cfgRefit");
   const refFb = $("cfgRefitFb");
   const blkEl = $("cfgBlock");
@@ -763,6 +799,7 @@ function renderConfigFallbacks(s) {
   const banner = $("qCfgFallbackBox");
 
   if (aoSel) aoSel.classList.remove("field-has-fb");
+  if (shEl) shEl.classList.remove("field-has-fb");
   if (refSel) refSel.classList.remove("field-has-fb");
   if (blkEl) blkEl.classList.remove("field-has-fb");
 
@@ -795,6 +832,27 @@ function renderConfigFallbacks(s) {
     }
   } else if (aoFb) {
     aoFb.className = "field-fb hidden";
+  }
+
+  const shBtn = $("cfgShrinkageDropBtn");
+  if (s.needsCal && s.isPtq && shEl && shFb) {
+    const isDiagGlobal = s.effMode === "global"
+      && String(s.effCal.hessian_block ?? "").trim().toLowerCase() === "diag";
+    shEl.disabled = isDiagGlobal;
+    if (shBtn) shBtn.disabled = isDiagGlobal;
+    if (isDiagGlobal) {
+      $("cfgShrinkageMenu")?.classList.add("hidden");
+      shFb.textContent = "disabled on diag (0 off-diagonal)";
+      shFb.title = "DiagHessian has zero off-diagonal entries, so hessian_shrinkage is ignored.";
+      shFb.className = "field-fb muted";
+    } else {
+      shFb.className = "field-fb hidden";
+      shFb.textContent = "";
+    }
+  } else {
+    if (shEl) shEl.disabled = false;
+    if (shBtn) shBtn.disabled = false;
+    if (shFb) shFb.className = "field-fb hidden";
   }
 
   if (s.needsCal && s.isPtq && refSel && refFb) {
@@ -1964,14 +2022,33 @@ export function initQuantize({ onHandoffToCompare }) {
   for (const id of [
     "cfgDowncast", "cfgContainer", "cfgScope", "cfgRegex",
     "cfgClipType", "cfgVaePath", "cfgComputeDtype",
-    "cfgHessianDir", "cfgHessianDtype", "cfgHessianBlock", "cfgGroups", "cfgPerBlock",
-    "cfgActorder", "cfgDamp", "cfgShrinkage", "cfgRefit", "cfgBlock", "cfgCarry",
+    "cfgHessianDir", "cfgHessianDtype", "cfgGroups", "cfgPerBlock",
+    "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",
     "cfgAlpha", "cfgTrust", "cfgAwqStep", "cfgAwqTokens", "cfgAwqCalls",
     "cfgSteps", "cfgRes", "cfgCfg", "cfgSampler", "cfgScheduler", "cfgSeed",
     "cfgMaxPrompts", "cfgMaxRamGb", "cfgNegative",
   ]) {
     $(id).addEventListener("change", () => applyCfgGuiToObj({ rerenderGui: false }));
   }
+  $("cfgHessianBlock")?.addEventListener("change", () => {
+    applyCfgGuiToObj({ rerenderGui: false });
+    renderConfigFallbacks(getEditorCfgSummary());
+  });
+  $("cfgShrinkage")?.addEventListener("change", () => {
+    applyCfgGuiToObj({ rerenderGui: false });
+    renderConfigFallbacks(getEditorCfgSummary());
+  });
+  $("cfgShrinkageDropBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    renderShrinkageMenu();
+    $("cfgShrinkageMenu")?.classList.toggle("hidden");
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#cfgShrinkageCombo")) $("cfgShrinkageMenu")?.classList.add("hidden");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") $("cfgShrinkageMenu")?.classList.add("hidden");
+  });
 
   // Calibration Set preset picker + Calibration Prompts Editor
   $("qPromptPreset").addEventListener("change", async () => {

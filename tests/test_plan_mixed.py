@@ -584,5 +584,214 @@ def test_to_plain_cpu_and_release_host_memory(tmp_path) -> None:
     _release_host_memory()
 
 
+def test_recommend_calibration_recipe_vram_tiers_and_formats() -> None:
+    """Auto-Plan `--algorithm auto` selects Pareto-optimal recipes across VRAM tiers, formats, and bundles."""
+    from tools.plan_mixed import recommend_calibration_recipe
+
+    gib = 1 << 30
+    shapes_small = {f"blocks.{i}.self_attn.q_proj": (2048, 2048) for i in range(16)}
+    shapes_small.update({f"blocks.{i}.mlp.layer2": (2048, 8192) for i in range(16)})
+    alloc_int8 = {k: "int8_tensorwise" for k in shapes_small}
+    alloc_nvfp4 = {k: "nvfp4" for k in shapes_small}
+    alloc_w4a4 = {k: "convrot_w4a4" for k in shapes_small}
+
+    # 1. 8 GB GPU + 7.2 GiB model -> 0-SYRK diag knee (4p x 4s, no AWQ on nvfp4, amax on pure int8)
+    r_8g_int8 = recommend_calibration_recipe(
+        profile="quality",
+        alloc=alloc_int8,
+        model_bytes=int(7.2 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=8 * gib,
+        steps=8,
+    )
+    assert r_8g_int8["algorithm"] == "ldlq"
+    assert r_8g_int8["hessian_block"] == "diag"
+    assert r_8g_int8["hessian_dtype"] == "fp32"
+    assert r_8g_int8["max_prompts"] == 4
+    assert r_8g_int8["calib_steps"] == 4
+    assert r_8g_int8["scale_override"] == "amax"
+
+    # Under diag + 4-bit convrot_w4a4, keep scale: mse (do NOT override to amax) and nvfp4_awq=False
+    r_8g_w4 = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc_w4a4,
+        model_bytes=int(7.2 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=8 * gib,
+        steps=8,
+        convrot_w4a4_int4_act=True,
+    )
+    assert r_8g_w4["hessian_block"] == "diag"
+    assert r_8g_w4["scale_override"] is None
+    assert r_8g_w4["nvfp4_awq"] is False
+
+    # 2. 12 GB GPU + 3.9 GiB model -> B=256 + corr16 + OAS auto fast knee (8p x 4s)
+    r_12g = recommend_calibration_recipe(
+        profile="quality",
+        alloc=alloc_int8,
+        model_bytes=int(3.9 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=12 * gib,
+        steps=8,
+    )
+    assert r_12g["hessian_block"] == 256
+    assert r_12g["hessian_dtype"] == "corr16"
+    assert r_12g["hessian_shrinkage"] == "auto"
+    assert (r_12g["max_prompts"], r_12g["calib_steps"]) == (8, 4)
+
+    # 3. 32 GB Blackwell + NVFP4 speed -> B=256 + corr16 + OAS auto 8p x 8s with AWQ enabled
+    r_5090_nv = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc_nvfp4,
+        model_bytes=int(3.9 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=32 * gib,
+        steps=8,
+    )
+    assert r_5090_nv["hessian_block"] == 256
+    assert r_5090_nv["hessian_shrinkage"] == "auto"
+    assert r_5090_nv["actorder"] == "group"
+    assert r_5090_nv["nvfp4_awq"] is True
+    assert (r_5090_nv["max_prompts"], r_5090_nv["calib_steps"]) == (8, 8)
+
+    # 4. 24 GB Ampere + native INT4 W4A4 -> saturates at B=256 8p x 4s
+    r_3090_i4 = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc_w4a4,
+        model_bytes=int(3.9 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=24 * gib,
+        steps=8,
+        convrot_w4a4_int4_act=True,
+    )
+    assert r_3090_i4["hessian_block"] == 256
+    assert (r_3090_i4["max_prompts"], r_3090_i4["calib_steps"]) == (8, 4)
+
+    # 5. 32 GB RDNA4 + W4A8 convrot_w4a4 -> 16p x 8s high-quality knee (beats Full 32p)
+    r_r9700_i8 = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc_w4a4,
+        model_bytes=int(3.9 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=32 * gib,
+        steps=8,
+        convrot_w4a4_int4_act=False,
+    )
+    assert r_r9700_i8["hessian_block"] == 256
+    assert (r_r9700_i8["max_prompts"], r_r9700_i8["calib_steps"]) == (16, 8)
+
+    # 6. High-step CFG=5 model (30 steps) on 32 GB -> caps calib_steps at 8
+    r_cfg = recommend_calibration_recipe(
+        profile="quality",
+        alloc=alloc_int8,
+        model_bytes=int(9.5 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=32 * gib,
+        steps=30,
+        cfg_scale=5.0,
+    )
+    assert r_cfg["hessian_block"] == 256
+    assert r_cfg["calib_steps"] == 8
+
+    # 7. Cached bundle reuse inherits exact layout/dtype/prompts
+    r_bun = recommend_calibration_recipe(
+        profile="quality",
+        alloc=alloc_int8,
+        model_bytes=int(3.9 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=32 * gib,
+        steps=8,
+        bundle_meta={"layout": "block_triangle", "hessian_block": 256, "dtype": "corr16", "n_prompts": 16, "steps": 8},
+    )
+    assert r_bun["tier"] == "bundle_reuse"
+    assert r_bun["hessian_block"] == 256
+    assert r_bun["max_prompts"] == 16
+    assert r_bun["hessian_shrinkage"] == "auto"
+
+
+def test_build_yaml_config_with_auto_calibration_recipe() -> None:
+    """build_yaml_config writes concrete calibration_recipe fields that round-trip through parse_config."""
+    from tools.plan_mixed import recommend_calibration_recipe
+
+    gib = 1 << 30
+    rows = []
+    shapes = {}
+    for b in range(2):
+        for role, ms_nv in (("qkv", 0.5), ("ffn_down", 0.8), ("tiny", 0.25)):
+            ln = f"layers.{b}.proj.{role}"
+            shapes[ln] = (1024, 1024)
+            rows.append(
+                _mk_row(
+                    ln,
+                    ms={"bf16": 0.05 if role == "tiny" else 2.0, "int8_tensorwise": 0.15 if role == "tiny" else 1.0, "nvfp4": ms_nv, "convrot_w4a4": 1.1},
+                    score={"bf16": 0.0, "int8_tensorwise": 1.0, "nvfp4": 5.0, "convrot_w4a4": 8.0},
+                )
+            )
+    alloc, summary = allocate_profile(rows, profile="speed", max_slowdown=0.05, nvfp4_fast_matmul=True)
+    rec = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc,
+        model_bytes=int(3.9 * gib),
+        layer_shapes=shapes,
+        vram_total_bytes=32 * gib,
+        steps=8,
+    )
+    raw, text = build_yaml_config(
+        alloc,
+        summary,
+        algorithm="auto",
+        clip_path="clip.safetensors",
+        clip_type="qwen_image",
+        gpu_name="Test RTX 5090",
+        model_name="anima.safetensors",
+        calibration_recipe=rec,
+    )
+    assert raw["algorithm"] == "ldlq"
+    assert raw["calibration"]["max_prompts"] == 8
+    assert raw["calibration"]["steps"] == 8
+    assert raw["calibration"]["global"]["hessian_block"] == 256
+    assert raw["calibration"]["global"]["hessian_dtype"] == "corr16"
+    assert raw["calibration"]["ptq"]["hessian_shrinkage"] == "auto"
+    assert raw["calibration"]["ptq"]["actorder"] == "group"
+    assert any(r.get("policy") == "nvfp4" and (r.get("options") or {}).get("awq") is True for r in raw["rules"])
+    assert "# Auto-calibration:" in text
+    parsed = parse_config(raw)
+    assert parsed.algorithm == "ldlq"
+
+
+def test_allow_torchmetrics_legacy_load_scopes_only_to_torchmetrics(tmp_path, monkeypatch) -> None:
+    """_allow_torchmetrics_legacy_load sets weights_only=False ONLY for files inside torchmetrics."""
+    import sys
+    import types
+
+    import torch
+
+    from tools._pixel_metrics import _allow_torchmetrics_legacy_load
+
+    fake_tm_dir = tmp_path / "fake_torchmetrics"
+    fake_tm_dir.mkdir()
+    fake_tm = types.ModuleType("torchmetrics")
+    fake_tm.__file__ = str(fake_tm_dir / "__init__.py")
+    monkeypatch.setitem(sys.modules, "torchmetrics", fake_tm)
+
+    seen: list[tuple[str, object]] = []
+
+    def _fake_load(f, *args, **kwargs):
+        seen.append((str(f), kwargs.get("weights_only", "<unset>")))
+        return {}
+
+    monkeypatch.setattr(torch, "load", _fake_load)
+    with _allow_torchmetrics_legacy_load():
+        torch.load(str(fake_tm_dir / "models" / "alex.pth"), map_location="cpu")
+        torch.load(str(tmp_path / "external_user_file.pt"), map_location="cpu")
+        torch.load(str(fake_tm_dir / "models" / "alex.pth"), map_location="cpu", weights_only=True)
+    # Restored after exit
+    assert torch.load is _fake_load
+    assert seen[0][1] is False
+    assert seen[1][1] == "<unset>"
+    assert seen[2][1] is True
+
+
+
 
 

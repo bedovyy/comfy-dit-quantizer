@@ -19,6 +19,22 @@ let _viewMode = "config"; // "config" | "running" | "result"
 let _bundles = [];
 let _lastConfiguredModel = null;
 let _planRatios = ["1:1"];
+const _PLAN_AUTO_STORAGE_KEY = "dq_plan_algo_auto";
+
+function _readPlanAlgoAutoPref() {
+  try {
+    const v = localStorage.getItem(_PLAN_AUTO_STORAGE_KEY);
+    if (v === "0") return false;
+    if (v === "1") return true;
+  } catch (_) {}
+  return true;
+}
+
+function _savePlanAlgoAutoPref(val) {
+  try {
+    localStorage.setItem(_PLAN_AUTO_STORAGE_KEY, val ? "1" : "0");
+  } catch (_) {}
+}
 
 const _FMT_ORDER = ["bf16", "int8_tensorwise", "nvfp4", "convrot_w4a4"];
 const _FMT_COLORS = {
@@ -131,6 +147,7 @@ function _syncDropdowns({ resetFields = false } = {}) {
   if (resetFields) {
     if ($("planProfile")) $("planProfile").value = "both";
     if ($("planAlgo")) $("planAlgo").value = "ldlq";
+    if ($("planAlgoAuto")) $("planAlgoAuto").checked = _readPlanAlgoAutoPref();
     if ($("planMaxSlowdown")) $("planMaxSlowdown").value = "0.05";
     if ($("planRes")) $("planRes").value = "1024";
     _planRatios = ["1:1"];
@@ -193,11 +210,16 @@ export function updatePlanUI() {
   const resText = ($("planRes")?.value || "1024").trim();
   if (!parseResolutionInput(resText)) errs.push("Target resolution must be integer(s) >= 16 (e.g. 1024 or 1024, 1536).");
 
-  if ($("planAlgo")?.value === "rtn") {
+  const isAlgoAuto = Boolean($("planAlgoAuto")?.checked);
+  if ($("planAlgo")) $("planAlgo").disabled = isAlgoAuto;
+  $("planAlgoAutoHint")?.classList.toggle("hidden", !isAlgoAuto);
+
+  if (!isAlgoAuto && $("planAlgo")?.value === "rtn") {
     warns.push("RTN target: emits calibration-free YAML and benchmarks NVFP4 without calibrated input_scale.");
   }
   const ratiosTag = _planRatios.length === 1 && _planRatios[0] === "1:1" ? "" : ` (${_planRatios.join(",")})`;
-  const okTxt = `Ready (~10–35s single-GPU probe @ ${resText}px${ratiosTag}, max slowdown +${Math.round(Math.max(0, msVal) * 100)}%)`;
+  const autoTag = isAlgoAuto ? ", auto PTQ recipe" : "";
+  const okTxt = `Ready (~10–35s single-GPU probe @ ${resText}px${ratiosTag}, max slowdown +${Math.round(Math.max(0, msVal) * 100)}%${autoTag})`;
   renderPreflight(pre, errs, warns, okTxt);
 
   const busy = Boolean(state.running);
@@ -213,10 +235,11 @@ export function updatePlanUI() {
 
 function _collectPayload() {
   const model = $("planModel").value;
+  const isAlgoAuto = Boolean($("planAlgoAuto")?.checked);
   const payload = {
     model,
     profile: $("planProfile").value || "both",
-    algorithm: $("planAlgo").value || "ldlq",
+    algorithm: isAlgoAuto ? "auto" : ($("planAlgo").value || "ldlq"),
     max_slowdown: Number($("planMaxSlowdown").value === "" ? 0.05 : $("planMaxSlowdown").value),
     clip: $("planClip").value || "",
     clip_type: $("planClipType").value || "",
@@ -307,6 +330,7 @@ function _renderProfileCard(profKey, profObj, modelFile) {
       <div class="plan-promo-lines">
         <div><span class="hint">Free-speed:</span> <span class="mono">${esc(_fmtMap(s.free_promoted))}</span></div>
         <div><span class="hint">Fisher upcast:</span> <span class="mono">${esc(_fmtMap(s.sensitivity_promoted))}</span></div>
+        ${s.calibration_recipe && s.calibration_recipe.summary ? `<div title="${esc(s.calibration_recipe.reason || "")}"><span class="hint">Auto PTQ:</span> <span class="mono">${esc(s.calibration_recipe.summary)}</span></div>` : ""}
         ${s.low4_note ? `<div class="plan-note">${esc(s.low4_note)}</div>` : ""}
       </div>
       <details class="drawer plain plan-yaml-drawer">
@@ -528,6 +552,10 @@ export function initPlanModal() {
   });
   $("planRes")?.addEventListener("input", () => {
     _renderPlanRatioChips();
+    updatePlanUI();
+  });
+  $("planAlgoAuto")?.addEventListener("change", () => {
+    _savePlanAlgoAutoPref(Boolean($("planAlgoAuto").checked));
     updatePlanUI();
   });
   for (const id of [

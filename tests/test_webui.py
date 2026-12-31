@@ -3014,6 +3014,15 @@ def test_bridge_build_plan_argv_validation_and_full_args(tmp_path):
     assert "--hessian" in argv and str(hess_p) in argv
     assert "--json" in argv and str(json_out) in argv
 
+    # Auto algorithm mode passes `--algorithm auto` cleanly
+    argv_auto, err_auto = br.build_plan_argv(
+        cfg,
+        {"model": str(model_p), "clip": "c.safetensors", "algorithm": "auto"},
+        json_out=json_out,
+    )
+    assert err_auto is None and argv_auto is not None
+    assert argv_auto[argv_auto.index("--algorithm") + 1] == "auto"
+
 
 def test_http_api_plan_and_result_endpoints(tmp_path):
     """HTTP `/api/plan` rejects invalid payloads and `/api/plan/result` serves saved JSON safely."""

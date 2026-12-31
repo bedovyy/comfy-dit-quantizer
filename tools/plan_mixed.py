@@ -1220,6 +1220,213 @@ def _compact_match_list(
     return patterns
 
 
+def recommend_calibration_recipe(
+    *,
+    profile: str,
+    alloc: dict[str, str],
+    model_bytes: int,
+    layer_shapes: dict[str, tuple[int, int]],
+    vram_total_bytes: int | None,
+    dynamic_vram: bool = True,
+    triton_gpu: bool = True,
+    steps: int = 8,
+    cfg_scale: float = 1.0,
+    convrot_w4a4_int4_act: bool = False,
+    step_sec: float | None = None,
+    bundle_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Select a concrete Pareto-optimal PTQ calibration recipe from hardware and model facts.
+
+    Grounded in the 3-GPU empirical Pareto frontiers (`spec_docs/ptq-efficiency-guide.md`):
+      - Reuses an explicit `--hessian` bundle layout/dtype when supplied.
+      - Uses 0-SYRK 1-D `diag` (`4p×4s`, `<5 MiB`) when tight VRAM + large model would
+        otherwise heavily thrash offload or multi-pass budgets.
+      - Uses `B=256 + corr16 + OAS auto` across 8–32+ GiB GPUs (single pass even up to 12B),
+        sizing `(max_prompts, calib_steps)` to the empirical Pareto knee for the allocated
+        formats, VRAM headroom, and workload cost.
+    """
+    from ditquant.ptq.block_diag import block_tril_len, diag_bytes
+    from ditquant.ptq.dedup import estimate_hessian_gpu_bytes, sibling_units
+
+    gib = float(1 << 30)
+    mib = float(1 << 20)
+    fmts = set(alloc.values())
+    uses_nvfp4 = "nvfp4" in fmts
+    uses_w4a4 = "convrot_w4a4" in fmts
+    uses_w4a4_i4 = uses_w4a4 and bool(convrot_w4a4_int4_act)
+    uses_w4a4_i8 = uses_w4a4 and not bool(convrot_w4a4_int4_act)
+    uses_4bit = uses_nvfp4 or uses_w4a4 or ("asym_w4a8_int8" in fmts)
+    actorder: str | bool = "group" if (uses_nvfp4 or "asym_w4a8_int8" in fmts) else True
+    workload_steps = max(1, int(steps))
+
+    def _footprint(hb: int | str | None, hdtype: str) -> tuple[float, float]:
+        if not layer_shapes:
+            return 0.0, 0.0
+        acc_b = estimate_hessian_gpu_bytes(
+            layer_shapes, packed=bool(triton_gpu), dedup=True, hessian_block=hb
+        )
+        units = sibling_units(layer_shapes)
+        if hb == "diag":
+            disk_b = sum(diag_bytes(layer_shapes[u[0]][-1]) for u in units)
+        elif isinstance(hb, int):
+            if hdtype == "corr16":
+                disk_b = sum(
+                    block_tril_len(layer_shapes[u[0]][-1], hb) * 2 + layer_shapes[u[0]][-1] * 4
+                    for u in units
+                )
+            else:
+                disk_b = sum(block_tril_len(layer_shapes[u[0]][-1], hb) * 4 for u in units)
+        else:
+            if hdtype == "corr16":
+                disk_b = sum(
+                    (layer_shapes[u[0]][-1] * (layer_shapes[u[0]][-1] + 1) // 2) * 2
+                    + layer_shapes[u[0]][-1] * 4
+                    for u in units
+                )
+            else:
+                disk_b = sum(
+                    (layer_shapes[u[0]][-1] * (layer_shapes[u[0]][-1] + 1) // 2) * 4
+                    for u in units
+                )
+        return round(acc_b / gib, 3), round(disk_b / mib, 1)
+
+    def _format_summary(
+        hb: int | str | None,
+        hdtype: str,
+        shrink: str | float,
+        n_p: int,
+        n_s: int,
+    ) -> str:
+        hb_s = "diag" if hb == "diag" else (f"B={hb}" if isinstance(hb, int) else "full")
+        dt_s = f"({hdtype})" if hb != "diag" else "(fp32)"
+        sh_s = f" · OAS {shrink}" if shrink not in (None, 0, 0.0) else ""
+        return f"ldlq · {hb_s} {dt_s}{sh_s} · {n_p}p×{n_s}s"
+
+    # 1. Explicit cached Hessian bundle provided: inherit its exact structure for instant cache reuse.
+    if isinstance(bundle_meta, dict) and bundle_meta:
+        layout = str(bundle_meta.get("layout") or "")
+        raw_hb = bundle_meta.get("hessian_block")
+        hb: int | str | None
+        if layout == "diag" or raw_hb == "diag":
+            hb = "diag"
+        elif isinstance(raw_hb, int) and raw_hb >= 32:
+            hb = int(raw_hb)
+        else:
+            hb = None
+        raw_dt = str(bundle_meta.get("dtype") or ("fp32" if hb == "diag" else "corr16")).lower()
+        hdtype = "fp32" if hb == "diag" else ("corr16" if raw_dt in ("fp16", "corr16") else "fp32")
+        shrink: str | float = "auto" if isinstance(hb, int) else 0.0
+        n_p = max(1, int(bundle_meta.get("n_prompts") or 8))
+        n_s = max(1, int(bundle_meta.get("steps") or workload_steps))
+        acc_g, disk_m = _footprint(hb, hdtype)
+        return {
+            "algorithm": "ldlq",
+            "hessian_block": hb,
+            "hessian_dtype": hdtype,
+            "hessian_shrinkage": shrink,
+            "max_prompts": n_p,
+            "calib_steps": n_s,
+            "actorder": actorder,
+            "scale_override": "amax" if (hb == "diag" and not uses_4bit) else None,
+            "nvfp4_awq": bool(uses_nvfp4 and hb != "diag"),
+            "est_acc_gib": acc_g,
+            "est_disk_mib": disk_m,
+            "tier": "bundle_reuse",
+            "summary": _format_summary(hb, hdtype, shrink, n_p, n_s),
+            "reason": "matched provided cached Hessian bundle",
+        }
+
+    vram_gib = (float(vram_total_bytes) / gib) if (vram_total_bytes and vram_total_bytes > 0) else 16.0
+    model_gib = float(model_bytes) / gib if model_bytes > 0 else 4.0
+    is_offload = (model_gib + 2.5) > (vram_gib * 0.92)
+    is_slow_workload = (
+        float(cfg_scale) > 1.5
+        or workload_steps >= 16
+        or (step_sec is not None and float(step_sec) >= 0.45)
+    )
+
+    # 2. Ultra-tight VRAM + mid/large model -> 0-SYRK 1-D diag knee (4p x <=4s)
+    use_diag = (
+        (vram_gib <= 9.0 and model_gib >= 6.0)
+        or (vram_gib <= 12.5 and model_gib >= 14.0)
+        or (not dynamic_vram and is_offload and model_gib >= 9.0)
+    )
+    if use_diag:
+        hb = "diag"
+        hdtype = "fp32"
+        shrink = 0.0
+        n_p = 4
+        n_s = min(workload_steps, 4)
+        acc_g, disk_m = _footprint(hb, hdtype)
+        return {
+            "algorithm": "ldlq",
+            "hessian_block": hb,
+            "hessian_dtype": hdtype,
+            "hessian_shrinkage": shrink,
+            "max_prompts": n_p,
+            "calib_steps": n_s,
+            "actorder": actorder,
+            # Post-345933b: scale: mse wins strongly on 4-bit convrot_w4a4 under diag;
+            # amax is slightly faster with tighter tail on pure INT8.
+            "scale_override": "amax" if not uses_4bit else None,
+            # Empirically: nvfp4 + diag performs better & faster without AWQ.
+            "nvfp4_awq": False,
+            "est_acc_gib": acc_g,
+            "est_disk_mib": disk_m,
+            "tier": "ultra_fast_diag",
+            "summary": _format_summary(hb, hdtype, shrink, n_p, n_s),
+            "reason": f"0-SYRK diag knee for {model_gib:.1f} GiB model on {vram_gib:.0f} GiB GPU",
+        }
+
+    # 3. Consumer & workstation Pareto sweet spot: B=256 + corr16 + per-block OAS auto shrinkage
+    hb = 256
+    hdtype = "corr16"
+    shrink = "auto"
+    acc_g, disk_m = _footprint(hb, hdtype)
+
+    if uses_w4a4_i4:
+        # Native INT4 W4A4 saturates completely by B=256 8p×4s (INT4 act noise floor)
+        n_p, n_s = 8, min(workload_steps, 4)
+        tier = "sweet_spot_b256_fast"
+        reason = "native W4A4 saturates at B=256 8p×4s (OAS auto)"
+    elif vram_gib <= 13.0 or is_offload or (is_slow_workload and profile == "speed"):
+        n_p, n_s = 8, min(workload_steps, 4)
+        tier = "sweet_spot_b256_fast"
+        why = (
+            f"1-pass {acc_g:.2f} GiB acc on {vram_gib:.0f} GiB GPU"
+            if (vram_gib <= 13.0 or is_offload)
+            else "fast 4-step budget for high-step/CFG speed profile"
+        )
+        reason = f"B=256 + OAS auto fast knee ({why})"
+    elif vram_gib >= 22.0 and not is_slow_workload and uses_w4a4_i8:
+        # W4A8 convrot_w4a4 reaches 92%/94% capture at 16p×8s, beating Full 32p
+        n_p, n_s = 16, min(workload_steps, 8)
+        tier = "high_quality_b256"
+        reason = f"B=256 + OAS auto 16p×8s knee (beats Full 32p on 4-bit W4A8, {vram_gib:.0f} GiB GPU)"
+    else:
+        # Standard sweet spot across 16–32+ GiB GPUs (INT8 quality, NVFP4 speed, and CFG capped <=8s)
+        n_p, n_s = 8, min(workload_steps, 8)
+        tier = "sweet_spot_b256"
+        reason = f"B=256 + OAS auto standard knee ({acc_g:.2f} GiB acc, {disk_m:.0f} MiB disk)"
+
+    return {
+        "algorithm": "ldlq",
+        "hessian_block": hb,
+        "hessian_dtype": hdtype,
+        "hessian_shrinkage": shrink,
+        "max_prompts": n_p,
+        "calib_steps": n_s,
+        "actorder": actorder,
+        "scale_override": None,
+        "nvfp4_awq": bool(uses_nvfp4),
+        "est_acc_gib": acc_g,
+        "est_disk_mib": disk_m,
+        "tier": tier,
+        "summary": _format_summary(hb, hdtype, shrink, n_p, n_s),
+        "reason": reason,
+    }
+
+
 def build_yaml_config(
     alloc: dict[str, str],
     summary: dict[str, Any],
@@ -1239,8 +1446,10 @@ def build_yaml_config(
     prompts_path: str | None = None,
     gpu_name: str = "",
     model_name: str = "",
+    calibration_recipe: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Build a compact, `ditquant.config.parse` + `Plan.resolve`-verified YAML config."""
+    eff_algo = str(calibration_recipe["algorithm"]) if calibration_recipe else str(algorithm)
     all_layers = set(alloc.keys())
     counts: dict[str, int] = defaultdict(int)
     for fmt in alloc.values():
@@ -1251,7 +1460,14 @@ def build_yaml_config(
     uses_nvfp4 = counts.get("nvfp4", 0) > 0
 
     # Top-level scale: `mse` benefits INT8 & W4A4; NVFP4 uses `amax`
-    top_scale = "mse" if (not uses_nvfp4 or counts.get("int8_tensorwise", 0) > 0 or counts.get("convrot_w4a4", 0) > 0) else "amax"
+    if calibration_recipe and calibration_recipe.get("scale_override"):
+        top_scale = str(calibration_recipe["scale_override"])
+    else:
+        top_scale = (
+            "mse"
+            if (not uses_nvfp4 or counts.get("int8_tensorwise", 0) > 0 or counts.get("convrot_w4a4", 0) > 0)
+            else "amax"
+        )
 
     def _rule_entry(match_list: list[str], fmt: str) -> dict[str, Any]:
         if fmt == "bf16":
@@ -1260,8 +1476,11 @@ def build_yaml_config(
             entry: dict[str, Any] = {"match": match_list, "policy": "nvfp4"}
             if top_scale != "amax":
                 entry["scale"] = "amax"
-            if algorithm != "rtn":
-                entry["options"] = {"input_scale": True}
+            if eff_algo != "rtn":
+                opts: dict[str, Any] = {"input_scale": True}
+                if calibration_recipe and calibration_recipe.get("nvfp4_awq"):
+                    opts["awq"] = True
+                entry["options"] = opts
             return entry
         return {"match": match_list, "policy": fmt}
 
@@ -1289,8 +1508,8 @@ def build_yaml_config(
         "scale": top_scale,
         "rules": rules,
     }
-    if algorithm != "rtn":
-        raw["algorithm"] = algorithm
+    if eff_algo != "rtn":
+        raw["algorithm"] = eff_algo
         cal: dict[str, Any] = {}
         if clip_path:
             cal["clip"] = {"path": clip_path}
@@ -1298,8 +1517,12 @@ def build_yaml_config(
                 cal["clip"]["type"] = clip_type
         if vae_path:
             cal["vae"] = {"path": vae_path}
-        if int(steps) != int(CALIBRATION_DEFAULTS["steps"]):
-            cal["steps"] = int(steps)
+        eff_steps = int(calibration_recipe["calib_steps"]) if calibration_recipe else int(steps)
+        if calibration_recipe:
+            cal["max_prompts"] = int(calibration_recipe["max_prompts"])
+            cal["steps"] = eff_steps
+        elif eff_steps != int(CALIBRATION_DEFAULTS["steps"]):
+            cal["steps"] = eff_steps
         if abs(float(cfg_scale) - float(CALIBRATION_DEFAULTS["cfg"])) > 1e-6:
             cal["cfg"] = float(cfg_scale)
         if sampler and sampler != CALIBRATION_DEFAULTS["sampler"]:
@@ -1318,7 +1541,18 @@ def build_yaml_config(
         if portable_prompts and portable_prompts != "prompts/default-64.txt":
             cal["prompts"] = portable_prompts
         cal["max_ram_gb"] = 16
-        cal["ptq"] = {"actorder": "group" if uses_nvfp4 else True}
+        if calibration_recipe:
+            g_blk: dict[str, Any] = {"hessian_dtype": str(calibration_recipe["hessian_dtype"])}
+            if calibration_recipe.get("hessian_block") is not None:
+                g_blk["hessian_block"] = calibration_recipe["hessian_block"]
+            cal["global"] = g_blk
+            ptq_blk: dict[str, Any] = {"actorder": calibration_recipe["actorder"]}
+            sh_val = calibration_recipe.get("hessian_shrinkage", 0.0)
+            if sh_val not in (None, 0, 0.0):
+                ptq_blk["hessian_shrinkage"] = sh_val
+            cal["ptq"] = ptq_blk
+        else:
+            cal["ptq"] = {"actorder": "group" if uses_nvfp4 else True}
         raw["calibration"] = cal
 
     # Validate syntax/options AND prove every allocated layer resolves to its exact planned policy!
@@ -1337,14 +1571,19 @@ def build_yaml_config(
     i8_txt = f", {pm['ratio_vs_int8']:.2f}x int8 time" if pm.get("ratio_vs_int8") else ""
     hist_txt = ", ".join(f"{k}={v}" for k, v in summary["histogram"].items())
     rat_txt = f", ratios={aspect_ratios}" if (aspect_ratios and list(aspect_ratios) != [DEFAULT_ASPECT_RATIO]) else ""
+    algo_hdr = f"auto -> {eff_algo}" if calibration_recipe else eff_algo
     hdr_lines = [
         f"# Auto-planned by `main.py plan --profile {summary['profile']}`",
         f"# Model: {model_name or 'unknown'} | Target GPU: {gpu_name or 'unknown'}",
-        f"# Workload: res={resolutions or [1024]}{rat_txt}, cfg={cfg_scale}, steps={steps}, algo={algorithm}",
+        f"# Workload: res={resolutions or [1024]}{rat_txt}, cfg={cfg_scale}, steps={steps}, algo={algo_hdr}",
         f"# Allocation ({summary['num_layers']} layers): {hist_txt}",
         f"# Predicted GEMM: {pm['planned']:.1f} ms/step ({sp_txt}{i8_txt}; peak={pm['peak_free_speed']:.1f} ms, max_slowdown={summary['max_slowdown']:.2f})",
         f"# Estimated size: ~{summary['est_file_gib']:.2f} GiB (quantized layers avg {summary['achieved_quant_bpw']:.2f} bpw)",
     ]
+    if calibration_recipe:
+        hdr_lines.append(
+            f"# Auto-calibration: {calibration_recipe['summary']} ({calibration_recipe['reason']})"
+        )
     if summary.get("low4_note"):
         hdr_lines.append(f"# Note: {summary['low4_note']}")
     body = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True, default_flow_style=False)
@@ -1551,6 +1790,10 @@ def _run_plan(args: argparse.Namespace) -> int:
     step_calls_by_layer: dict[str, list[list[ShapeCallKey]]] = defaultdict(list)
     layer_shapes: dict[str, tuple[int, int]] = {}
     gpu_name = ""
+    vram_total_bytes: int | None = None
+    env_dynamic = False
+    triton_gpu = False
+    step_sec: float | None = None
     nvfp4_fast_matmul = False
     convrot_w4a4_int4_act = False
     used_checkpointing = False
@@ -1566,6 +1809,17 @@ def _run_plan(args: argparse.Namespace) -> int:
         dev = env.device()
         env_dynamic = bool(getattr(env, "_dynamic", False))
         gpu_name = torch.cuda.get_device_name(dev) if torch.cuda.is_available() else "CPU"
+        if torch.cuda.is_available():
+            try:
+                vram_total_bytes = int(torch.cuda.get_device_properties(dev).total_memory)
+            except Exception:
+                vram_total_bytes = None
+        try:
+            from ditquant.ptq.kernels import triton_available
+
+            triton_gpu = bool(triton_available(dev))
+        except Exception:
+            triton_gpu = False
         nvfp4_fast_matmul = bool(
             hasattr(qo.TensorCoreNVFP4Layout, "supports_fast_matmul")
             and qo.TensorCoreNVFP4Layout.supports_fast_matmul()
@@ -1746,9 +2000,11 @@ def _run_plan(args: argparse.Namespace) -> int:
                 prompt_calls.clear()
             conds = []
             neg = None
+            t_a2 = time.perf_counter() - t0
+            step_sec = t_a2 / max(1, n_prompts * steps)
             print(
                 f"[plan] captured {len(captured_calls)} probe states ({n_prompts}p x "
-                f"<={probe_steps}/{steps} steps @ {probe_res}px) in {time.perf_counter() - t0:.2f}s",
+                f"<={probe_steps}/{steps} steps @ {probe_res}px) in {t_a2:.2f}s",
                 flush=True,
             )
 
@@ -1963,7 +2219,11 @@ def _run_plan(args: argparse.Namespace) -> int:
 
     qts = {}
     fmt_cfgs = {}
-    scored_algo = args.algorithm if (bundle is not None and args.algorithm in ("ldlq", "gptq")) else "rtn"
+    scored_algo = (
+        ("ldlq" if args.algorithm == "auto" else args.algorithm)
+        if (bundle is not None and args.algorithm in ("auto", "ldlq", "gptq"))
+        else "rtn"
+    )
     for fmt in cand_fmts:
         if fmt == "bf16":
             qts[fmt] = (None, None)
@@ -2062,6 +2322,7 @@ def _run_plan(args: argparse.Namespace) -> int:
             del w, H
 
     src.close()
+    bundle_meta_snap = dict(bundle.meta) if (bundle is not None and isinstance(bundle.meta, dict)) else None
     if bundle is not None:
         bundle.close()
     print(f"[plan] scored {len(rows)} layers in {time.perf_counter() - t0:.2f}s", flush=True)
@@ -2071,6 +2332,7 @@ def _run_plan(args: argparse.Namespace) -> int:
     reports: dict[str, Any] = {
         "model": model_path.name,
         "gpu": gpu_name,
+        "vram_total_gib": round(vram_total_bytes / (1 << 30), 2) if vram_total_bytes else None,
         "nvfp4_fast_matmul": nvfp4_fast_matmul,
         "convrot_w4a4_int4_act": convrot_w4a4_int4_act,
         "resolutions": res_list,
@@ -2102,6 +2364,23 @@ def _run_plan(args: argparse.Namespace) -> int:
             max_vram_gb=args.max_vram_gb,
             non_quant_bytes=non_quant_bytes,
         )
+        cal_rec: dict[str, Any] | None = None
+        if args.algorithm == "auto":
+            cal_rec = recommend_calibration_recipe(
+                profile=prof,
+                alloc=alloc,
+                model_bytes=total_ckpt_bytes,
+                layer_shapes=layer_shapes,
+                vram_total_bytes=vram_total_bytes,
+                dynamic_vram=env_dynamic,
+                triton_gpu=triton_gpu,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                convrot_w4a4_int4_act=convrot_w4a4_int4_act,
+                step_sec=step_sec,
+                bundle_meta=bundle_meta_snap,
+            )
+            summary["calibration_recipe"] = cal_rec
         _, yaml_text = build_yaml_config(
             alloc,
             summary,
@@ -2120,6 +2399,7 @@ def _run_plan(args: argparse.Namespace) -> int:
             prompts_path=args.prompts,
             gpu_name=gpu_name,
             model_name=model_path.name,
+            calibration_recipe=cal_rec,
         )
 
         pm = summary["pred_gemm_ms"]
@@ -2133,6 +2413,8 @@ def _run_plan(args: argparse.Namespace) -> int:
             f"  est size   : ~{summary['est_file_gib']:.2f} GiB (quant {summary['achieved_quant_bpw']:.2f} bpw)",
             flush=True,
         )
+        if cal_rec:
+            print(f"  auto calib : {cal_rec['summary']} ({cal_rec['reason']})", flush=True)
         if summary.get("low4_note"):
             print(f"  note       : {summary['low4_note']}", flush=True)
 
@@ -2185,9 +2467,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--algorithm",
-        choices=("ldlq", "gptq", "gptaq", "rtn"),
+        choices=("auto", "ldlq", "gptq", "gptaq", "rtn"),
         default="ldlq",
-        help="Target quantization algorithm written to emitted YAML (default: ldlq; supports rtn)",
+        help="Target quantization algorithm written to emitted YAML (default: ldlq; 'auto' picks Pareto-optimal PTQ settings from GPU VRAM & model size)",
     )
     ap.add_argument(
         "--max-slowdown",

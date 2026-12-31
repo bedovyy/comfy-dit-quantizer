@@ -917,6 +917,8 @@ button.active-toggle { background: var(--accent-soft); border-color: var(--accen
 .combo-wrap { position: relative; display: flex; align-items: stretch; }
 .combo-wrap input { border-top-right-radius: 0; border-bottom-right-radius: 0; border-right: none; }
 .combo-btn { border-top-left-radius: 0; border-bottom-left-radius: 0; padding: 0 8px; flex: 0 0 auto; }
+.combo-wrap input:disabled,
+.combo-btn:disabled { opacity: 0.48; cursor: not-allowed; }
 .combo-menu {
   position: absolute;
   left: 0;
@@ -2024,6 +2026,22 @@ button.accent-btn:hover:not(:disabled) {
   padding: 0 5px;
   font-size: 10px;
   line-height: 1.5;
+}
+.plan-auto-chk {
+  font-size: 10.5px;
+  color: var(--cyan);
+  font-weight: 500;
+  gap: 4px;
+  user-select: none;
+}
+.plan-auto-hint {
+  margin-top: 3px;
+  line-height: 1.35;
+  color: var(--cyan);
+}
+#planAlgo:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .plan-console {
   min-height: 150px;
