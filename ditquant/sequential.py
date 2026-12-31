@@ -813,6 +813,28 @@ def run_sequential(
                 dynamic=not bool(s.conf),
                 require_weight_update=True,
             ) as env:
+                # Encode CLIP BEFORE loading the diffusion model so non-dynamic
+                # setups never hold both a large text encoder and the DiT in
+                # Host RAM at once.
+                negative = None
+                positives = None
+                if cal.get("clip"):
+                    clip = env.load_clip(
+                        cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
+                    )
+                    encoded_cache: dict[str, object] = {}
+
+                    def _enc(text: str):
+                        if text not in encoded_cache:
+                            encoded_cache[text] = inputs.encode(clip, text)
+                        return encoded_cache[text]
+
+                    negative = _enc(sampling["negative"])
+                    positives = [_enc(prompt) for prompt in prompts]
+                    encoded_cache.clear()
+                    env.unload_clip(clip)
+                    clip = None
+
                 compute_dtype = str(cal.get("compute_dtype", "auto"))
                 model = env.load_diffusion_model(src, dtype=compute_dtype, quiet=quiet)
                 groups = _drop_nonlinear(groups, model, s, writer, cfg, quiet)
@@ -862,26 +884,6 @@ def run_sequential(
                         else None
                     )
                     return h_col, awq_col
-                clip = None
-                if cal.get("clip"):
-                    clip = env.load_clip(
-                        cal["clip"]["path"], cal["clip"].get("type", "stable_diffusion")
-                    )
-                if clip is not None:
-                    encoded_cache: dict[str, object] = {}
-
-                    def _enc(text: str):
-                        if text not in encoded_cache:
-                            encoded_cache[text] = inputs.encode(clip, text)
-                        return encoded_cache[text]
-
-                    negative = _enc(sampling["negative"])
-                    positives = [_enc(prompt) for prompt in prompts]
-                    env.unload_clip(clip)
-                    clip = None
-                else:
-                    negative = None
-                    positives = None
 
                 if _needs_topo_order(order):
                     probe_latent = inputs.empty_latent(model, bucket_for_prompt(buckets, 0))

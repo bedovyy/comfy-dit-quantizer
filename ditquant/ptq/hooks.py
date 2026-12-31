@@ -286,7 +286,7 @@ def _pause_malloc_graph():
     return pause() if callable(pause) else _NULL_CTX
 
 
-def gpu_budget(reserve: int = 0) -> int | None:
+def gpu_budget(reserve: int = 0, *, dynamic: bool | None = None) -> int | None:
     """Bytes of Hessian accumulators one pass may keep on the GPU, or None.
 
     Without DynamicVRAM the weights are pinned in VRAM and are loaded when
@@ -299,7 +299,8 @@ def gpu_budget(reserve: int = 0) -> int | None:
     free = _free_vram()
     if free is None:
         return None
-    if _dynamic_vram():
+    use_dynamic = _dynamic_vram() if dynamic is None else bool(dynamic)
+    if use_dynamic:
         return max(0, free - ACCUMULATOR_RESERVE)
     return max(0, int((free - reserve) * 0.5))
 
@@ -609,14 +610,26 @@ class BlockChainProbe:
     def __init__(self, indexed_blocks: list[tuple[int, object]]):
         self.indexed_blocks = list(indexed_blocks)
         self._records: dict[int, dict] = {}
-        self._keep: list = []
+        # Per-block call-0 tensor refs kept only until the immediately following
+        # block captures its call-0 inputs so no graph-scoped GPU activation
+        # outlives `forward()` / `malloc_graph_scope()`.
+        self._keep_by_gi: dict[int, list] = {}
         self._handles: list = []
 
-    def _record_value(self, val, path: tuple, tensor_paths: dict, obj_paths: dict, scalar_paths: dict):
+    def _record_value(
+        self,
+        val,
+        path: tuple,
+        tensor_paths: dict,
+        obj_paths: dict,
+        scalar_paths: dict,
+        keep_bucket: list | None,
+    ):
         if isinstance(val, torch.Tensor):
             tid = id(val)
             tensor_paths.setdefault(tid, path)
-            self._keep.append(val)
+            if keep_bucket is not None:
+                keep_bucket.append(val)
             return ("tensor", tid)
         if isinstance(val, _SCALAR_TYPES):
             scalar_paths[path] = val
@@ -625,7 +638,9 @@ class BlockChainProbe:
             return (
                 "tuple",
                 tuple(
-                    self._record_value(v, path + (i,), tensor_paths, obj_paths, scalar_paths)
+                    self._record_value(
+                        v, path + (i,), tensor_paths, obj_paths, scalar_paths, keep_bucket
+                    )
                     for i, v in enumerate(val)
                 ),
             )
@@ -637,7 +652,9 @@ class BlockChainProbe:
                 path,
                 lid,
                 [
-                    self._record_value(v, path + (i,), tensor_paths, obj_paths, scalar_paths)
+                    self._record_value(
+                        v, path + (i,), tensor_paths, obj_paths, scalar_paths, keep_bucket
+                    )
                     for i, v in enumerate(val)
                 ],
             )
@@ -647,16 +664,28 @@ class BlockChainProbe:
             # Snapshot dict entries immediately (dicts like transformer_options
             # are mutated in-place between consecutive blocks).
             items = {
-                k: self._record_value(v, path + (k,), tensor_paths, obj_paths, scalar_paths)
+                k: self._record_value(
+                    v, path + (k,), tensor_paths, obj_paths, scalar_paths, keep_bucket
+                )
                 for k, v in val.items()
             }
             return ("dict", path, did, items)
         oid = id(val)
         obj_paths.setdefault(oid, path)
-        self._keep.append(val)
+        if keep_bucket is not None:
+            keep_bucket.append(val)
         return ("obj", oid)
 
     def attach(self) -> None:
+        prev_gi_of: dict[int, int] = {}
+        has_next: set[int] = set()
+        for idx in range(len(self.indexed_blocks) - 1):
+            gi_cur = self.indexed_blocks[idx][0]
+            gi_nxt = self.indexed_blocks[idx + 1][0]
+            if gi_nxt == gi_cur + 1:
+                prev_gi_of[gi_nxt] = gi_cur
+                has_next.add(gi_cur)
+
         for gi, mod in self.indexed_blocks:
             rec = {
                 "gi": gi,
@@ -672,47 +701,69 @@ class BlockChainProbe:
                 "out_ids": None,
             }
             self._records[gi] = rec
+            need_keep = gi in has_next
+            prev_gi = prev_gi_of.get(gi)
 
-            def _make_pre(r):
+            def _make_pre(r, keep_self: bool, p_gi: int | None):
                 def _pre(_m, args, kwargs):
                     r["calls"] += 1
+                    # Never retain call-0 tensors across steps (especially under malloc_graph).
+                    if r["calls"] == 2 and self._keep_by_gi:
+                        self._keep_by_gi.clear()
                     for k, v in (kwargs or {}).items():
                         if k.endswith("_out") and isinstance(v, torch.Tensor):
                             r["has_out_kwarg"] = True
                     if r["captured_in"]:
                         return
                     r["captured_in"] = True
+                    bucket = self._keep_by_gi.setdefault(r["gi"], []) if keep_self else None
                     r["args_struct"] = self._record_value(
-                        args, ("arg",), r["tensor_paths"], r["obj_paths"], r["scalar_paths"]
+                        args, ("arg",), r["tensor_paths"], r["obj_paths"], r["scalar_paths"], bucket
                     )
                     r["kwargs_struct"] = self._record_value(
-                        kwargs or {}, ("kw",), r["tensor_paths"], r["obj_paths"], r["scalar_paths"]
+                        kwargs or {},
+                        ("kw",),
+                        r["tensor_paths"],
+                        r["obj_paths"],
+                        r["scalar_paths"],
+                        bucket,
                     )
+                    # Once this block recorded its call-0 input IDs, the preceding
+                    # block's call-0 tensors no longer need to stay pinned.
+                    if p_gi is not None and self._records[p_gi]["captured_out"]:
+                        self._keep_by_gi.pop(p_gi, None)
 
                 return _pre
 
-            def _make_post(r):
+            def _make_post(r, keep_self: bool):
                 def _post(_m, _args, out):
                     if r["captured_out"]:
                         return
                     r["captured_out"] = True
+                    next_done = keep_self and self._records[r["gi"] + 1]["captured_in"]
                     if isinstance(out, torch.Tensor):
                         r["out_ids"] = {id(out): 0}
-                        self._keep.append(out)
+                        if keep_self and not next_done:
+                            self._keep_by_gi.setdefault(r["gi"], []).append(out)
                     elif (
                         isinstance(out, (tuple, list))
                         and len(out) > 0
                         and all(isinstance(t, torch.Tensor) for t in out)
                     ):
                         r["out_ids"] = {id(t): k for k, t in enumerate(out)}
-                        self._keep.append(out)
+                        if keep_self and not next_done:
+                            self._keep_by_gi.setdefault(r["gi"], []).append(out)
                     else:
                         r["out_ids"] = None
+                    if keep_self and next_done:
+                        self._keep_by_gi.pop(r["gi"], None)
 
                 return _post
 
-            self._handles.append(mod.register_forward_pre_hook(_make_pre(rec), with_kwargs=True))
-            self._handles.append(mod.register_forward_hook(_make_post(rec)))
+            self._handles.append(
+                mod.register_forward_pre_hook(_make_pre(rec, need_keep, prev_gi), with_kwargs=True)
+            )
+            self._handles.append(mod.register_forward_hook(_make_post(rec, need_keep)))
 
     def detach(self) -> None:
         for h in self._handles:
@@ -820,7 +871,7 @@ class BlockChainProbe:
                 end_gi = gi_nxt
             return end_gi, edges
         finally:
-            self._keep.clear()
+            self._keep_by_gi.clear()
             self._records.clear()
 
 
@@ -2469,7 +2520,11 @@ class AWQCollector:
                     for cand_owner, (cref, csig, cprobe) in reversed(self._discover.items()):
                         if cref() is None:
                             continue
-                        if self._calls[cand_owner] == 1 and _sig_matches(x, sig, csig, cprobe):
+                        if self._calls[cand_owner] == 1 and sig == csig:
+                            with _pause_malloc_graph():
+                                matched = _sig_matches(x, sig, csig, cprobe)
+                            if not matched:
+                                continue
                             self._alias_of[name] = cand_owner
                             self._aliases.setdefault(cand_owner, set()).add(name)
                             self._calls[name] = 1

@@ -646,6 +646,9 @@ def test_block_chain_probe_linear_and_flux_boundary_detection():
     probe2 = BlockChainProbe(all_blocks[2:])
     probe2.attach()
     net(imgs[0], txts[0], vec, sigmas[0])
+    # Call-0 tensor references must be released by the end of the first forward
+    # so no activation outlives `forward()` / `malloc_graph_scope()`.
+    assert probe2._keep_by_gi == {}
     end_gi2, edges2 = probe2.finish()
     assert end_gi2 == 3 and len(edges2) == 1
 

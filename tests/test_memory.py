@@ -495,3 +495,21 @@ def test_estimate_accounts_for_awq_input_scale_and_clip(tmp_path, monkeypatch):
     est_in = memory.estimate_memory(cfg_in, [str(src)], Plan(cfg_in), hessian_dir=str(hdir))
     assert est_in.vram_est >= 9 << 30
     assert any("input_scale calibration pass" in n for n in est_in.notes)
+
+
+def test_global_streaming_estimate_uses_single_layer_host_buffer(tmp_path):
+    """When `hessian_dir` is set (uncached), global calibration streams per-layer to disk."""
+    tensors = {
+        f"blocks.{i}.mlp.down.weight": torch.zeros(16, 64, dtype=torch.bfloat16)
+        for i in range(8)
+    }
+    src = _model(tmp_path, "multi.safetensors", tensors=tensors)
+    hdir = tmp_path / "empty_hess"
+    hdir.mkdir()
+    cfg = _cfg(algorithm="ldlq")
+    plan = Plan(cfg)
+
+    est_mem = memory.estimate_memory(cfg, [str(src)], plan, hessian_dir=None)
+    est_stream = memory.estimate_memory(cfg, [str(src)], plan, hessian_dir=str(hdir))
+    assert est_stream.ram_est < est_mem.ram_est
+    assert any("hessian stream buffer" in n for n in est_stream.notes)

@@ -186,3 +186,83 @@ def test_missing_triton_warning_is_os_aware_and_respects_disable_flag(monkeypatc
     monkeypatch.delenv("DITQUANT_DISABLE_TRITON", raising=False)
     monkeypatch.setattr(kernels, "HAS_TRITON", True)
     assert kernels.missing_triton_warning("cuda") is None
+
+
+def test_passes_streaming_does_not_split_for_host_ram_on_large_models(tmp_path):
+    """Streaming global calibration must not explode into dozens of passes on 25 GiB models."""
+    src = tmp_path / "krea2.safetensors"
+    src.write_bytes(b"")
+    # 28 blocks x K=16384 (~14 GiB packed GPU / ~28 GiB host bundle) with only 24 GiB RAM free.
+    shapes = {f"blocks.{i}.mlp.down": (6144, 16384) for i in range(28)}
+    fake_stat = type("S", (), {"st_size": 25 << 30})()
+
+    with mock.patch("ditquant.ptq.calibration.gpu_budget", lambda reserve=0, **_kw: 28 << 30), \
+            mock.patch("ditquant.ptq.calibration._available_bytes", lambda: 24 << 30), \
+            mock.patch("ditquant.ptq.calibration.triton_available", lambda *a, **k: True), \
+            mock.patch("pathlib.Path.stat", return_value=fake_stat):
+        # Streaming to disk: fits GPU budget in 1 pass regardless of host RAM vs checkpoint size.
+        stream_groups = _passes(
+            shapes, str(src), None, lambda _m: None,
+            reserve=0, dtype="fp32", streaming=True, model_loaded=True,
+        )
+        assert len(stream_groups) == 1
+
+        # Non-streaming with model already loaded (or DynamicVRAM reserve=0): does NOT
+        # subtract the 25 GiB checkpoint size again from available RAM.
+        dyn_groups = _passes(
+            shapes, str(src), None, lambda _m: None,
+            reserve=0, dtype="corr16", streaming=False, model_loaded=True,
+        )
+        assert len(dyn_groups) == 1
+
+        # Non-streaming non-dynamic before model load (reserve > 0): still accounts for model RAM.
+        nondyn_groups = _passes(
+            shapes, str(src), None, lambda _m: None,
+            reserve=25 << 30, dtype="corr16", streaming=False, model_loaded=False,
+        )
+        assert len(nondyn_groups) > 1
+
+
+def test_inputs_sample_runs_aimdo_cleanup_on_success_and_error(monkeypatch):
+    import sys
+    import types
+
+    import torch
+
+    from ditquant.ptq import inputs
+
+    cleaned: list[str] = []
+    should_fail = [False]
+
+    def fake_prepare_noise(lat, seed):
+        return torch.zeros_like(lat)
+
+    def fake_sample(*_a, **_kw):
+        if should_fail[0]:
+            raise RuntimeError("boom")
+        return torch.zeros(1, 4, 2, 2)
+
+    fake_sample_mod = types.SimpleNamespace(prepare_noise=fake_prepare_noise, sample=fake_sample)
+    fake_cmm = types.SimpleNamespace(aimdo_enabled=True)
+    fake_pref = types.SimpleNamespace(cleanup_prefetch_queues=lambda: cleaned.append("ok"))
+    fake_comfy = types.SimpleNamespace(
+        sample=fake_sample_mod,
+        memory_management=fake_cmm,
+        model_prefetch=fake_pref,
+    )
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.sample", fake_sample_mod)
+    monkeypatch.setitem(sys.modules, "comfy.memory_management", fake_cmm)
+    monkeypatch.setitem(sys.modules, "comfy.model_prefetch", fake_pref)
+
+    inputs.sample(None, None, None, torch.zeros(1, 4, 2, 2), 1)
+    assert cleaned == ["ok"]
+
+    should_fail[0] = True
+    try:
+        inputs.sample(None, None, None, torch.zeros(1, 4, 2, 2), 1)
+    except RuntimeError as exc:
+        assert "boom" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError")
+    assert cleaned == ["ok", "ok"]

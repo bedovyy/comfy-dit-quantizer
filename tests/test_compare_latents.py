@@ -1038,3 +1038,33 @@ def test_compare_resolution_and_aspect_ratio_buckets_preserve_spec_indices(tmp_p
     with pytest.raises(SystemExit, match="cannot be combined"):
         cl._resolve_run_inputs(args_bad)
 
+
+def test_decode_falls_back_to_tiled_on_aimdo_systemerror():
+    """comfy_aimdo's ctypes log callback can wrap a CUDA OOM into SystemError."""
+
+    class _FakeVAE:
+        def __init__(self, exc):
+            self.exc = exc
+            self.tiled_calls = 0
+
+        def decode(self, _lat):
+            raise self.exc
+
+        def decode_tiled(self, lat, **_kw):
+            self.tiled_calls += 1
+            return torch.zeros(1, 3, 8, 8)
+
+    lat = torch.zeros(1, 4, 2, 2)
+    vae_aimdo = _FakeVAE(SystemError("error return without exception set"))
+    out = cl._decode(vae_aimdo, lat, torch.device("cpu"))
+    assert out.shape == (1, 3, 8, 8)
+    assert vae_aimdo.tiled_calls == 1
+    # Latched: second call skips untiled decode directly.
+    cl._decode(vae_aimdo, lat, torch.device("cpu"))
+    assert vae_aimdo.tiled_calls == 2
+
+    # Unrelated SystemError must still propagate.
+    vae_other = _FakeVAE(SystemError("unrelated internal error"))
+    with pytest.raises(SystemError, match="unrelated"):
+        cl._decode(vae_other, lat, torch.device("cpu"))
+

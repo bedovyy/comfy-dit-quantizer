@@ -37,7 +37,7 @@ import sys
 import tempfile
 import time
 from collections import defaultdict, deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -113,7 +113,7 @@ def _to_plain_cpu(obj: Any) -> Any:
 
 
 @contextmanager
-def _backward_cast_guard(comfy_ops, mm):
+def _backward_cast_guard(comfy_ops, mm, *, state: dict[str, Any] | None = None):
     """Protect autograd saved weights from VBAR eviction, prefetch unpinning, and malloc_graph.
 
     Under ComfyUI's `ModelPatcherDynamic`, three inference-only mechanisms break
@@ -130,16 +130,42 @@ def _backward_cast_guard(comfy_ops, mm):
     This guard:
       1. Temporarily disables ComfyUI's inference `malloc_graph` compiler and
          block prefetch queue during backward probing.
-      2. Defers `vbar_unpin()` until the surrounding forward+backward probe exits,
-         preventing VBAR eviction with zero extra VRAM copies when weights fit.
+      2. Defers `vbar_unpin()` until the surrounding forward+backward probe exits
+         (or, under block-level activation checkpointing, skips deferring/cloning
+         during checkpointed forward passes whose saved tensors are discarded, and
+         flushes each recomputed block's VBAR pins via `guard.flush_recompute()`
+         as soon as that block's backward completes).
       3. Clones weights only when a layer spilled to a shared scratch buffer
          (`offload_state[1] is None` under VBAR or `offload_state[0] is not None`
          under non-dynamic offload), leaving GPU-resident weights untouched.
     """
+    deferred: list[Any] = []
+    recompute_deferred: list[Any] = []
+
+    class _GuardHandle:
+        def __init__(self) -> None:
+            self.ckpt_fwd_depth = 0
+
+        def flush_recompute(self, dev: torch.device | None = None) -> None:
+            if not recompute_deferred:
+                return
+            if dev is not None and dev.type == "cuda":
+                try:
+                    torch.cuda.current_stream(dev).synchronize()
+                except Exception:
+                    pass
+            while recompute_deferred:
+                st = recompute_deferred.pop()
+                try:
+                    orig_uncast(st)
+                except Exception:
+                    pass
+
+    guard = _GuardHandle()
     orig_cast = getattr(comfy_ops, "cast_bias_weight", None)
     orig_uncast = getattr(mm, "uncast_weights", None)
     if orig_cast is None or orig_uncast is None:
-        yield
+        yield guard
         return
 
     cli_args_obj = None
@@ -167,11 +193,12 @@ def _backward_cast_guard(comfy_ops, mm):
     except Exception:
         model_prefetch = None
 
-    deferred: list[Any] = []
-
     def _safe_cast(s, *args, **kwargs):
         res = orig_cast(s, *args, **kwargs)
-        if not torch.is_grad_enabled():
+        # During a checkpointed block's initial forward pass (`use_reentrant=False`),
+        # PyTorch discards all saved tensors even though `is_grad_enabled()` is True,
+        # so cloning spilled weights here wastes gigabytes of VRAM for nothing.
+        if not torch.is_grad_enabled() or guard.ckpt_fwd_depth > 0:
             return res
         if isinstance(res, tuple) and len(res) == 3:
             w, b, st = res
@@ -199,20 +226,41 @@ def _backward_cast_guard(comfy_ops, mm):
     def _safe_uncast(offload_state):
         if (
             torch.is_grad_enabled()
+            and guard.ckpt_fwd_depth == 0
             and offload_state is not None
             and isinstance(offload_state[1], torch.device)
         ):
-            deferred.append(offload_state)
+            if state is not None and state.get("in_backward"):
+                recompute_deferred.append(offload_state)
+            else:
+                deferred.append(offload_state)
             return
         orig_uncast(offload_state)
 
     comfy_ops.cast_bias_weight = _safe_cast
     mm.uncast_weights = _safe_uncast
     try:
-        yield
+        yield guard
     finally:
         comfy_ops.cast_bias_weight = orig_cast
         mm.uncast_weights = orig_uncast
+        if recompute_deferred or deferred:
+            cuda_devs = {
+                st[1]
+                for st in (*recompute_deferred, *deferred)
+                if isinstance(st[1], torch.device) and st[1].type == "cuda"
+            }
+            for cdev in cuda_devs:
+                try:
+                    torch.cuda.current_stream(cdev).synchronize()
+                except Exception:
+                    pass
+        for st in recompute_deferred:
+            try:
+                orig_uncast(st)
+            except Exception:
+                pass
+        recompute_deferred.clear()
         for st in deferred:
             try:
                 orig_uncast(st)
@@ -2005,6 +2053,9 @@ def _run_plan(args: argparse.Namespace) -> int:
                 finally:
                     for h in sh_handles:
                         h.remove()
+                    from ditquant.ptq.inputs import cleanup_aimdo_sampling
+
+                    cleanup_aimdo_sampling()
                 for lname, calls in run_calls.items():
                     step_calls_by_layer[lname].append(calls)
 
@@ -2042,6 +2093,9 @@ def _run_plan(args: argparse.Namespace) -> int:
                         )
                 finally:
                     h_cap.remove()
+                    from ditquant.ptq.inputs import cleanup_aimdo_sampling
+
+                    cleanup_aimdo_sampling()
                 keep_idxs = _select_probe_indices(len(prompt_calls), probe_steps)
                 for ki in keep_idxs:
                     captured_calls.append(prompt_calls[ki])
@@ -2129,20 +2183,38 @@ def _run_plan(args: argparse.Namespace) -> int:
                     handles.append(mod.register_full_backward_hook(_mk_bwd(lname)))
 
                 orig_forwards: list[tuple[torch.nn.Module, Any]] = []
+                active_guard: list[Any] = [None]
                 if use_ckpt:
                     from torch.utils.checkpoint import checkpoint as _ckpt
+
+                    def _on_blk_bwd(_m, _gi, _go):
+                        g = active_guard[0]
+                        if g is not None:
+                            g.flush_recompute(dev)
 
                     for blk in _find_checkpointable_blocks(dm_mod):
                         orig_fwd = blk.forward
                         orig_forwards.append((blk, orig_fwd))
+                        handles.append(blk.register_full_backward_hook(_on_blk_bwd))
 
                         def _wrap(fn):
+                            def _inner(*a, **kw):
+                                g = active_guard[0]
+                                is_fwd = not state["in_backward"]
+                                if g is not None and is_fwd:
+                                    g.ckpt_fwd_depth += 1
+                                try:
+                                    return fn(*a, **kw)
+                                finally:
+                                    if g is not None and is_fwd:
+                                        g.ckpt_fwd_depth -= 1
+
                             def _wrapped(*a, **kw):
                                 if torch.is_grad_enabled() and any(
                                     torch.is_tensor(t) and t.requires_grad
                                     for t in (*a, *kw.values())
                                 ):
-                                    return _ckpt(fn, *a, use_reentrant=False, **kw)
+                                    return _ckpt(_inner, *a, use_reentrant=False, **kw)
                                 return fn(*a, **kw)
 
                             return _wrapped
@@ -2156,25 +2228,40 @@ def _run_plan(args: argparse.Namespace) -> int:
                 t_b0 = time.perf_counter()
                 n_done = 0
                 try:
-                    with _differentiable_comfy_kitchen(), torch.enable_grad():
+                    ckpt_early_stop_ctx: Any = nullcontext()
+                    if use_ckpt:
+                        import torch.utils.checkpoint as _torch_ckpt
+
+                        if hasattr(_torch_ckpt, "set_checkpoint_early_stop"):
+                            # Disable `_StopRecomputationError` early-stop unwind inside
+                            # recompute_fn: under `comfy_aimdo`'s C pluggable allocator,
+                            # destroying temporary CUDA tensors while that sentinel Python
+                            # exception is active invokes `_native_log` via ctypes and
+                            # clobbers PyErr into `SystemError: error return without exception set`.
+                            ckpt_early_stop_ctx = _torch_ckpt.set_checkpoint_early_stop(False)
+                    with _differentiable_comfy_kitchen(), ckpt_early_stop_ctx, torch.enable_grad():
                         for c_args, c_kwargs in calls_list:
-                            with _backward_cast_guard(comfy_ops, mm):
-                                ma = _move_to_dev_grad_safe(c_args, dev)
-                                mkw = _move_to_dev_grad_safe(c_kwargs, dev)
-                                ma, mkw, ok = _mark_floats_requires_grad(ma, mkw)
-                                if not ok:
-                                    raise RuntimeError("no floating-point input tensor found for diffusion_model")
-                                state["in_backward"] = False
-                                out = dm_mod(*ma, **mkw)
-                                ot = out[0] if isinstance(out, (tuple, list)) else out
-                                rms = ot.detach().float().pow(2).mean().sqrt().clamp(min=1e-6)
-                                v = torch.randint(0, 2, ot.shape, device=dev, generator=gen, dtype=torch.float32) * 2.0 - 1.0
-                                loss = ((ot.float() / rms) * v).sum() / math.sqrt(ot.numel())
-                                state["in_backward"] = True
-                                loss.backward()
-                                state["in_backward"] = False
-                                n_done += 1
-                                del ma, mkw, out, ot, v, loss
+                            with _backward_cast_guard(comfy_ops, mm, state=state) as guard:
+                                active_guard[0] = guard
+                                try:
+                                    ma = _move_to_dev_grad_safe(c_args, dev)
+                                    mkw = _move_to_dev_grad_safe(c_kwargs, dev)
+                                    ma, mkw, ok = _mark_floats_requires_grad(ma, mkw)
+                                    if not ok:
+                                        raise RuntimeError("no floating-point input tensor found for diffusion_model")
+                                    state["in_backward"] = False
+                                    out = dm_mod(*ma, **mkw)
+                                    ot = out[0] if isinstance(out, (tuple, list)) else out
+                                    rms = ot.detach().float().pow(2).mean().sqrt().clamp(min=1e-6)
+                                    v = torch.randint(0, 2, ot.shape, device=dev, generator=gen, dtype=torch.float32) * 2.0 - 1.0
+                                    loss = ((ot.float() / rms) * v).sum() / math.sqrt(ot.numel())
+                                    state["in_backward"] = True
+                                    loss.backward()
+                                    state["in_backward"] = False
+                                    n_done += 1
+                                    del ma, mkw, out, ot, v, loss
+                                finally:
+                                    active_guard[0] = None
                     torch.cuda.synchronize(dev)
                     elapsed = time.perf_counter() - t_b0
                     peak = torch.cuda.max_memory_allocated(dev) / (1024 ** 3)
@@ -2190,25 +2277,45 @@ def _run_plan(args: argparse.Namespace) -> int:
                 ae_norm = {k: (val / max(1, ae_calls[k])).float() for k, val in ae_acc.items()}
                 return om_norm, ia_norm, ae_norm, elapsed, peak
 
-            oom = False
-            try:
-                omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
-                    dm, target_mods, captured_calls, use_ckpt=False
-                )
-            except torch.OutOfMemoryError:
-                oom = True
-            if oom:
-                # Exit the `except` block first so the failed frame's autograd graph is released.
-                gc.collect()
-                torch.cuda.empty_cache()
-                print(
-                    "[plan] OOM during backward probe; retrying with block-level activation checkpointing...",
-                    flush=True,
-                )
+            # Large models (>60% of total GPU VRAM) cannot hold both all pinned weights
+            # and full activation graphs simultaneously — start directly with block
+            # checkpointing to avoid a guaranteed OOM and comfy_aimdo native-log unwind issues.
+            prefer_ckpt = bool(
+                vram_total_bytes
+                and total_ckpt_bytes > 0.60 * float(vram_total_bytes)
+                and _find_checkpointable_blocks(dm)
+            )
+            if prefer_ckpt:
                 used_checkpointing = True
                 omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
                     dm, target_mods, captured_calls, use_ckpt=True
                 )
+            else:
+                oom = False
+                try:
+                    omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
+                        dm, target_mods, captured_calls, use_ckpt=False
+                    )
+                except (torch.OutOfMemoryError, SystemError) as exc:
+                    # comfy_aimdo's ctypes _native_log callback can turn a C++ CUDA OOM
+                    # during tensor unwind into SystemError("error return without exception set").
+                    if isinstance(exc, SystemError) and "exception" not in str(exc).lower():
+                        raise
+                    oom = True
+                if oom:
+                    # Exit the `except` block first so the failed frame's autograd graph is released.
+                    gc.collect()
+                    if hasattr(mm, "soft_empty_cache"):
+                        mm.soft_empty_cache()
+                    torch.cuda.empty_cache()
+                    print(
+                        "[plan] OOM during backward probe; retrying with block-level activation checkpointing...",
+                        flush=True,
+                    )
+                    used_checkpointing = True
+                    omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
+                        dm, target_mods, captured_calls, use_ckpt=True
+                    )
 
             print(
                 f"[plan] Fisher backward ({len(captured_calls)} probes, ckpt={used_checkpointing}): "

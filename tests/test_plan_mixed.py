@@ -525,6 +525,81 @@ def test_backward_cast_guard_defers_vbar_unpin_and_clones_shared_buffer(monkeypa
     assert fake_mp.make_prefetch_queue is orig_make_prefetch
 
 
+def test_backward_cast_guard_checkpoint_skips_fwd_defer_and_flushes_recompute(monkeypatch) -> None:
+    import sys
+    import types
+
+    import torch
+
+    from tools.plan_mixed import _backward_cast_guard
+
+    w_outer = torch.randn(4, 4)
+    w_ckpt_fwd = torch.randn(4, 4)
+    w_spill = torch.randn(4, 4)
+    w_recomp = torch.randn(4, 4)
+    unpinned: list[object] = []
+
+    def orig_cast(s, *args, **kwargs):
+        return s._ret
+
+    def orig_uncast(st):
+        unpinned.append(st)
+
+    fake_ops = types.SimpleNamespace(cast_bias_weight=orig_cast)
+    fake_mm = types.SimpleNamespace(uncast_weights=orig_uncast)
+    fake_cli_args = types.SimpleNamespace(args=types.SimpleNamespace(disable_comfy_compiler=False))
+    fake_mp = types.SimpleNamespace(
+        cleanup_malloc_graph=lambda: None,
+        make_prefetch_queue=lambda *_a, **_kw: [],
+    )
+    fake_comfy = types.SimpleNamespace(cli_args=fake_cli_args, model_prefetch=fake_mp)
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.cli_args", fake_cli_args)
+    monkeypatch.setitem(sys.modules, "comfy.model_prefetch", fake_mp)
+
+    st_outer = (None, torch.device("cpu"), "outer")
+    st_ckpt_fwd = (None, torch.device("cpu"), "ckpt-fwd")
+    st_spill = (None, None, "spill")
+    st_recomp = (None, torch.device("cpu"), "recomp")
+
+    s_outer = types.SimpleNamespace(_v=object(), _ret=(w_outer, None, st_outer))
+    s_ckpt_fwd = types.SimpleNamespace(_v=object(), _ret=(w_ckpt_fwd, None, st_ckpt_fwd))
+    s_spill = types.SimpleNamespace(_v=object(), _ret=(w_spill, None, st_spill))
+    s_recomp = types.SimpleNamespace(_v=object(), _ret=(w_recomp, None, st_recomp))
+
+    state = {"in_backward": False}
+    with _backward_cast_guard(fake_ops, fake_mm, state=state) as guard, torch.enable_grad():
+        # Outer non-checkpointed layer: deferred until probe exit.
+        fake_ops.cast_bias_weight(s_outer, offloadable=True)
+        fake_mm.uncast_weights(st_outer)
+        assert unpinned == []
+
+        # Checkpointed block initial forward: no clone on spill, immediate unpin on VBAR.
+        guard.ckpt_fwd_depth += 1
+        try:
+            w_s, _, _ = fake_ops.cast_bias_weight(s_spill, offloadable=True)
+            assert w_s is w_spill
+            fake_ops.cast_bias_weight(s_ckpt_fwd, offloadable=True)
+            fake_mm.uncast_weights(st_ckpt_fwd)
+            assert unpinned == [st_ckpt_fwd]
+        finally:
+            guard.ckpt_fwd_depth -= 1
+
+        # Backward recompute of a checkpointed block: deferred to recompute_deferred,
+        # flushed as soon as the block finishes backward without touching outer pins.
+        state["in_backward"] = True
+        fake_ops.cast_bias_weight(s_recomp, offloadable=True)
+        fake_mm.uncast_weights(st_recomp)
+        assert st_recomp not in unpinned
+
+        guard.flush_recompute(torch.device("cpu"))
+        assert st_recomp in unpinned
+        assert st_outer not in unpinned
+
+    # Outer pin is released on guard exit.
+    assert st_outer in unpinned
+
+
 def test_discard_non_dynamic_patcher_skips_cpu_offload() -> None:
     import types
 

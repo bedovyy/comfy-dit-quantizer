@@ -21,6 +21,32 @@ def empty_latent(model, size: int | tuple[int, int], batch: int = 1) -> torch.Te
     return comfy.sample.fix_empty_latent_channels(model, x, 8)
 
 
+def cleanup_aimdo_sampling() -> None:
+    """Mirror ComfyUI's post-node prefetch/malloc_graph cleanup after `sample()`.
+
+    ComfyUI's `comfy.sample.sample()` relies on `execution.py` to invoke
+    `comfy.model_prefetch.cleanup_prefetch_queues()` after each sampler node.
+    Without it, `malloc_graph_scope()` architectures (Krea2, Qwen-Image-2.1,
+    etc.) retain stale `MallocGraph` physical VRAM across prompt/bucket changes
+    and accumulate `PREFETCH_QUEUES` entries (plus pinned VBAR blocks if
+    sampling aborts). Resident VBAR weight pages stay warm in VRAM.
+    """
+    try:
+        import comfy.memory_management as cmm
+    except Exception:
+        return
+    if not getattr(cmm, "aimdo_enabled", False):
+        return
+    try:
+        import comfy.model_prefetch as mp_pref
+
+        fn = getattr(mp_pref, "cleanup_prefetch_queues", None)
+        if callable(fn):
+            fn()
+    except Exception:
+        pass
+
+
 def sample(
     model,
     positive,
@@ -46,22 +72,25 @@ def sample(
     """
     import comfy.sample
 
-    with torch.inference_mode():
-        noise = comfy.sample.prepare_noise(latent, seed)
-        return comfy.sample.sample(
-            model,
-            noise,
-            steps,
-            cfg,
-            sampler,
-            scheduler,
-            positive,
-            negative,
-            latent,
-            denoise=1.0,
-            callback=callback,
-            disable_pbar=disable_pbar,
-        )
+    try:
+        with torch.inference_mode():
+            noise = comfy.sample.prepare_noise(latent, seed)
+            return comfy.sample.sample(
+                model,
+                noise,
+                steps,
+                cfg,
+                sampler,
+                scheduler,
+                positive,
+                negative,
+                latent,
+                denoise=1.0,
+                callback=callback,
+                disable_pbar=disable_pbar,
+            )
+    finally:
+        cleanup_aimdo_sampling()
 
 
 def encode(clip, prompt: str):

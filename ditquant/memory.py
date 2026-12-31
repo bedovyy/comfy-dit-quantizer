@@ -10,6 +10,7 @@ imported lazily) so `ditquant.cli` keeps working without torch for --help.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 from dataclasses import dataclass, field
@@ -485,9 +486,19 @@ def estimate_memory(
     stream_buf = min(model_bytes, max(max_layer_bytes, 1) * 3) if model_bytes else 0
 
     try:
+        import torch
+
+        from .ptq import comfy_env as envmod
         from .ptq import hooks as hooksmod
 
-        dynamic = bool(hooksmod._dynamic_vram())
+        if "comfy.memory_management" in sys.modules:
+            dynamic = bool(hooksmod._dynamic_vram())
+        else:
+            dynamic = bool(
+                torch.cuda.is_available()
+                and not envmod._dynamic_vram_disabled()
+                and importlib.util.find_spec("comfy_aimdo") is not None
+            )
     except Exception:
         dynamic = False
     from .safetensors_meta import effective_resolution_stats, format_resolution_display
@@ -724,6 +735,7 @@ def estimate_memory(
         pass_shapes = base if base else extras
         pass_acc = base_acc if base else extra_acc
         other_acc = extra_acc if base else 0
+        streaming_hess = bool(hessian_dir)
         try:
             from .ptq import calibration as calmod
 
@@ -732,37 +744,46 @@ def estimate_memory(
                 reserve=0 if dynamic else model_bytes,
                 dtype=str(cal.get("hessian_dtype", "fp32")),
                 hessian_block=hessian_block,
+                streaming=streaming_hess,
+                dynamic=dynamic,
             )
             n_passes = max(1, len(groups))
         except Exception:
             n_passes = 1
         per_pass_bytes = max(pass_acc / n_passes if pass_acc else 0, other_acc)
         calib_vram = max((0 if dynamic else model_bytes) + per_pass_bytes + margin, clip_vram)
-        # finish_packed stores 1-D lower triangles (~1*K^2 corr16, ~2*K^2 fp32,
-        # or 8x-32x smaller with hessian_block).
+        # When `hessian_dir` is set, `_collect()` streams one layer at a time to
+        # disk via `StreamingSafetensorsWriter`; otherwise `finish_packed` holds
+        # all 1-D lower triangles in host RAM.
+        all_h_shapes = list(base.values()) + list(extras.values())
+        h_dtype = str(cal.get("hessian_dtype", "fp32"))
         if hessian_block == "diag":
             from .ptq.block_diag import diag_bytes
 
-            hess_host = sum(
-                diag_bytes(s[-1]) for s in list(base.values()) + list(extras.values())
+            hess_host = (
+                diag_bytes(k_max)
+                if streaming_hess
+                else sum(diag_bytes(s[-1]) for s in all_h_shapes)
             )
         elif isinstance(hessian_block, int):
             from .ptq.block_diag import block_tril_len
 
-            bpe = 4 if str(cal.get("hessian_dtype", "fp32")) == "fp32" else 2
-            hess_host = sum(
-                block_tril_len(s[-1], hessian_block) * bpe
-                for s in list(base.values()) + list(extras.values())
+            bpe = 4 if h_dtype == "fp32" else 2
+            hess_host = (
+                block_tril_len(k_max, hessian_block) * bpe
+                if streaming_hess
+                else sum(block_tril_len(s[-1], hessian_block) * bpe for s in all_h_shapes)
             )
         else:
-            hess_host = 2 * sum_k2 if str(cal.get("hessian_dtype", "fp32")) == "fp32" else sum_k2
+            elem = 2 if h_dtype == "fp32" else 1
+            hess_host = (elem * k_max * k_max) if streaming_hess else (elem * sum_k2)
         notes.append(
             f"calibration: {n_passes} pass(es) over {len(base)} base + {len(extras)} extra layer(s)"
             + (f" (hessian_block={hessian_block})" if hessian_block is not None else "")
         )
         notes.append(
-            f"hessian host buffer {hess_host / GIB:.1f} GiB "
-            f"({cal.get('hessian_dtype', 'fp32')})"
+            f"hessian {'stream' if streaming_hess else 'host'} buffer {hess_host / GIB:.1f} GiB "
+            f"({h_dtype})"
         )
         if awq_targets:
             if awq_cached:

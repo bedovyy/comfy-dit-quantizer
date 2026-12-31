@@ -313,11 +313,22 @@ def _decode(vae, latent: torch.Tensor, device) -> torch.Tensor:
             return vae.decode_tiled(lat, tile_x=64, tile_y=64, overlap=16)
         try:
             pixels = vae.decode(lat)
-        except torch.OutOfMemoryError:
+        except (torch.OutOfMemoryError, SystemError) as exc:
+            # comfy_aimdo's ctypes _native_log callback can turn a C++ CUDA OOM
+            # during tensor unwind into SystemError("error return without exception set").
+            if isinstance(exc, SystemError) and "exception" not in str(exc).lower():
+                raise
             pixels = None
         if pixels is None:
             tiled_shapes.add(shape)
             gc.collect()
+            try:
+                import comfy.model_management as mm
+
+                if hasattr(mm, "soft_empty_cache"):
+                    mm.soft_empty_cache()
+            except Exception:
+                pass
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             pixels = vae.decode_tiled(lat, tile_x=64, tile_y=64, overlap=16)

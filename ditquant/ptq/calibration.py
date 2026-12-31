@@ -145,18 +145,22 @@ def _passes(
     *,
     dtype: str = "fp32",
     hessian_block: int | str | None = None,
+    streaming: bool = False,
+    model_loaded: bool = False,
+    dynamic: bool | None = None,
 ) -> list[dict[str, tuple[int, ...]]]:
     """One pass when the Hessians fit, otherwise as many as needed.
 
     A pass's fp32 accumulators have to fit the GPU budget (`hooks.gpu_budget`:
     most of free VRAM with DynamicVRAM, half of it minus `reserve` without)
-    and the host has to hold the bundle at `finish()`. Splitting costs one
-    extra sampling run per pass and changes nothing else.
+    and, when not streaming straight to disk, the host has to hold the bundle
+    at `finish()`. Splitting costs one extra sampling run per pass and changes
+    nothing else.
     """
+    budget = gpu_budget(reserve) if dynamic is None else gpu_budget(reserve, dynamic=dynamic)
     if requested is not None and requested >= 1:
         if requested == 1:
             gpu_need = _estimate_gpu_bytes(shapes, hessian_block=hessian_block)
-            budget = gpu_budget(reserve)
             if budget is not None and gpu_need > budget:
                 log(
                     f"warning: calibration forced to 1 pass by groups=1 "
@@ -169,14 +173,22 @@ def _passes(
         return groups
     need = _estimate_bytes(shapes, dtype=dtype, hessian_block=hessian_block)
     gpu_need = _estimate_gpu_bytes(shapes, hessian_block=hessian_block)
-    budget = gpu_budget(reserve)
     n_gpu = math.ceil(gpu_need / budget) if budget else 1
-    avail = _available_bytes()
-    if avail:
-        avail = avail - Path(src).stat().st_size - (2 << 30)
-        n_host = math.ceil(need / max(avail * 0.8, 512 << 20))
+    if streaming:
+        # `StreamingSafetensorsWriter` flushes each layer directly to disk one
+        # layer at a time, so host RAM never buffers the whole bundle.
+        n_host = 1
     else:
-        n_host = 1  # unknown host RAM: do not split for it
+        avail = _available_bytes()
+        if avail:
+            # Subtract checkpoint bytes only when the model is not yet loaded
+            # AND will sit in host RAM (non-dynamic, `reserve > 0`). Under
+            # DynamicVRAM (`reserve == 0`), weights are file-backed mmaps.
+            model_ram = Path(src).stat().st_size if (not model_loaded and reserve > 0) else 0
+            avail = avail - model_ram - (2 << 30)
+            n_host = math.ceil(need / max(avail * 0.8, 512 << 20))
+        else:
+            n_host = 1  # unknown host RAM: do not split for it
     n = max(n_gpu, n_host)
     if n <= 1:
         return [shapes]
@@ -1182,6 +1194,8 @@ def _collect(
                     reserve=model_reserve(model),
                     dtype=out_dtype,
                     hessian_block=hessian_block,
+                    streaming=writer is not None,
+                    model_loaded=True,
                 )
                 if hessian_block == "diag":
                     log("  hessian_block: diag (1D diagonal, 0 SYRK)")
@@ -1291,6 +1305,11 @@ def _collect(
                             )
                             del awq_collector
                         if len(passes) > 1 and torch.cuda.is_available():
+                            if env._dynamic and hasattr(env._cm, "reset_cast_buffers"):
+                                try:
+                                    env._cm.reset_cast_buffers()
+                                except Exception:
+                                    pass
                             torch.cuda.empty_cache()
                         if aliased and i == 0:
                             log(f"  shared-input dedup: {aliased}/{len(group)} layers aliased")
