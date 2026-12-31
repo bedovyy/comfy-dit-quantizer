@@ -212,7 +212,7 @@ function populateFromSchema(schema) {
   fillSelectOptions($("cfgHessianDtype"), schema.hessian_dtypes || ["fp32", "corr16"], { preserveValue: false });
   const hbSel = $("cfgHessianBlock");
   if (hbSel) {
-    const blocks = schema.hessian_blocks || [256, 128, 512];
+    const blocks = schema.hessian_blocks || [256, "diag", 128, 512];
     hbSel.innerHTML = "";
     const optFull = document.createElement("option");
     optFull.value = "";
@@ -221,7 +221,9 @@ function populateFromSchema(schema) {
     for (const b of blocks) {
       const opt = document.createElement("option");
       opt.value = String(b);
-      opt.textContent = b === 256 ? "256 (fast / low VRAM)" : String(b);
+      if (b === 256) opt.textContent = "256 (fast / low VRAM)";
+      else if (b === "diag") opt.textContent = "diag (1D, ultra-fast / 0 SYRK)";
+      else opt.textContent = String(b);
       hbSel.appendChild(opt);
     }
   }

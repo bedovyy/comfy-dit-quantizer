@@ -69,6 +69,19 @@ class MXFP8(QuantType):
         s = _scale_of(grid[:, b])
         return (w.float() / s).clamp_(-MAXV, MAXV).to(torch.float8_e4m3fn).float() * s
 
+    def quantize_all(self, w, grid):
+        n, k = w.shape
+        m = k // BLOCK
+        if isinstance(grid, dict):
+            s = grid["scale"].to(device=w.device, dtype=torch.float32).unsqueeze(-1)
+            inv = grid["inv"].to(device=w.device, dtype=torch.float32).unsqueeze(-1)
+        else:
+            s = _scale_of(grid).to(device=w.device, dtype=torch.float32).unsqueeze(-1)
+            inv = _inv_scale_of(grid).to(device=w.device, dtype=torch.float32).unsqueeze(-1)
+        x = w.float().reshape(n, m, BLOCK)
+        q = (x * inv).clamp_(-MAXV, MAXV).to(torch.float8_e4m3fn).float() * s
+        return q.reshape(n, k)
+
     def _pack(self, w: torch.Tensor, exp: torch.Tensor, orig_dtype=None) -> QuantizedTensor:
         """Pack FP32/BF16/FP16 weights directly onto E8M0 block exponents without dtype round-trip."""
         n, k = w.shape

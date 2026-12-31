@@ -580,7 +580,11 @@ def estimate_memory(
                 dedup=True,
                 hessian_block=hessian_block,
             )
-        if hessian_block is not None:
+        if hessian_block == "diag":
+            from .ptq.block_diag import diag_bytes
+
+            return sum(diag_bytes(s[-1]) for s in shapes_obj)
+        if isinstance(hessian_block, int):
             from .ptq.block_diag import block_diag_dense_bytes, block_diag_tile_bytes
 
             return sum(
@@ -664,7 +668,13 @@ def estimate_memory(
     extras = {layer: shape for layer, shape in calibrated.items() if layer not in base}
     sum_k2 = sum(s[-1] * s[-1] for s in base.values()) + sum(s[-1] * s[-1] for s in extras.values())
     k_max = max([k_max] + [s[-1] for s in base.values()] + [s[-1] for s in extras.values()])
-    if hessian_block is not None:
+    if hessian_block == "diag":
+        # ConvRot promotes 1-D diag to 256x256 block-diagonal; unrotated stays O(K).
+        eff_b = min(k_max, 256)
+        n_blk_max = max(1, (k_max + 255) // 256)
+        phase1 = phase1_mult * n_blk_max * eff_b * eff_b
+        index_cache = 0
+    elif isinstance(hessian_block, int):
         eff_b = min(k_max, hessian_block)
         n_blk_max = max(1, (k_max + hessian_block - 1) // hessian_block)
         phase1 = phase1_mult * n_blk_max * eff_b * eff_b
@@ -725,7 +735,13 @@ def estimate_memory(
         calib_vram = max((0 if dynamic else model_bytes) + per_pass_bytes + margin, clip_vram)
         # finish_packed stores 1-D lower triangles (~1*K^2 corr16, ~2*K^2 fp32,
         # or 8x-32x smaller with hessian_block).
-        if hessian_block is not None:
+        if hessian_block == "diag":
+            from .ptq.block_diag import diag_bytes
+
+            hess_host = sum(
+                diag_bytes(s[-1]) for s in list(base.values()) + list(extras.values())
+            )
+        elif isinstance(hessian_block, int):
             from .ptq.block_diag import block_tril_len
 
             bpe = 4 if str(cal.get("hessian_dtype", "fp32")) == "fp32" else 2

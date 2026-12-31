@@ -221,6 +221,54 @@ class NVFP4(QuantType):
         grid["_total"][:, g] = tot_g
         grid["_inv"][:, g] = inv_g
 
+    def fit_all_diag(
+        self,
+        w: torch.Tensor,
+        grid,
+        col_weight: torch.Tensor,
+    ) -> None:
+        """Refit all 16-column block scales in one fused Triton sweep under 1-D diagonal weights."""
+        s = grid["scale"]
+        sz = grid.get("_scale_zero")
+        if sz is True:
+            return
+        if sz is None and float(s.float()) == 0.0:
+            grid["_scale_zero"] = True
+            return
+        wp, _n_pad, k_pad = _padded(w)
+        n = w.shape[0]
+        d = col_weight.to(device=w.device, dtype=torch.float32)
+        if d.numel() < k_pad:
+            d = F.pad(d, (0, k_pad - d.numel()))
+        d_blk = d[:k_pad].view(-1, BLOCK)
+        h_blocks = torch.diag_embed(d_blk)
+        zero_blk = d_blk.abs().amax(dim=1) == 0
+        if bool(zero_blk.any()):
+            h_blocks = h_blocks.clone()
+            h_blocks[zero_blk] = torch.eye(BLOCK, dtype=torch.float32, device=w.device)
+        bs = nvfp4_sweep_hessian(wp, s, h_blocks, block_size=BLOCK)
+        total = (s.float() * bs[:n].float()).contiguous()
+        inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal()).contiguous()
+        grid["block_scale"] = bs.contiguous()
+        grid["_total"] = total
+        grid["_inv"] = inv
+
+    def quantize_all(self, w: torch.Tensor, grid) -> torch.Tensor:
+        """Vectorized zero-feedback quantization of `[N, K]` onto the frozen NVFP4 block grid."""
+        n, k = w.shape
+        wp, _n_pad, k_pad = _padded(w)
+        m = k_pad // BLOCK
+        if "_total" in grid and "_inv" in grid and grid["_total"].shape == (n, m):
+            total = grid["_total"].to(device=w.device, dtype=torch.float32)
+            inv = grid["_inv"].to(device=w.device, dtype=torch.float32)
+        else:
+            bs = grid["block_scale"][:n, :m].to(device=w.device, dtype=torch.float32)
+            total = grid["scale"].to(device=w.device, dtype=torch.float32) * bs
+            inv = torch.where(total == 0, torch.zeros_like(total), total.reciprocal())
+        x = wp[:n].float().reshape(n, m, BLOCK)
+        q = _e2m1_deq(x * inv.unsqueeze(-1)) * total.unsqueeze(-1)
+        return q.reshape(n, k_pad)[:, :k].contiguous()
+
     def grid_step(self, grid):
         # The grid is a dict now: without this the trust region would silently
         # turn off (base returns None for non-tensor grids).

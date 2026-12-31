@@ -86,6 +86,7 @@ def collect(bundle: Path) -> dict:
         "damp": meta.get("damp"),
         "dtype": meta.get("dtype"),
         "layout": meta.get("layout"),
+        "hessian_block": meta.get("hessian_block"),
         "created": meta.get("created"),
         "layers": count,
         "nonlinear": meta.get("nonlinear"),

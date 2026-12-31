@@ -63,7 +63,7 @@ CALIBRATION_KEYS = {
 CALIBRATION_MODES = ("global", "sequential")
 COMPUTE_DTYPES = ("auto", "fp32", "bf16")
 HESSIAN_DTYPES = ("fp32", "corr16")
-HESSIAN_BLOCKS = (256, 128, 512)
+HESSIAN_BLOCKS = (256, "diag", 128, 512)
 
 
 def normalize_hessian_dtype(value: str) -> str:
@@ -71,7 +71,7 @@ def normalize_hessian_dtype(value: str) -> str:
     return "corr16" if value == "fp16" else value
 
 
-def normalize_hessian_block(value) -> int | None:
+def normalize_hessian_block(value) -> int | str | None:
     """Validate and normalize `calibration.global.hessian_block`."""
     from .safetensors_meta import normalize_hessian_block as _norm
 

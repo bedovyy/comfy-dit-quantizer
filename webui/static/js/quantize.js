@@ -1230,7 +1230,8 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
       setSub("global", "hessian_dir", $("cfgHessianDir").value.trim(), "");
       setSub("global", "hessian_dtype", $("cfgHessianDtype").value, defs.hessian_dtype || "fp32");
       const hbRaw = $("cfgHessianBlock") ? $("cfgHessianBlock").value.trim() : "";
-      setSub("global", "hessian_block", hbRaw ? parseInt(hbRaw, 10) : null, null);
+      const hbVal = !hbRaw ? null : (hbRaw === "diag" ? "diag" : parseInt(hbRaw, 10));
+      setSub("global", "hessian_block", hbVal, null);
       const g = $("cfgGroups").value.trim();
       setSub("global", "groups", g ? parseInt(g, 10) : null, null);
     } else {

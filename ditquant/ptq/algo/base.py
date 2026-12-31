@@ -462,6 +462,83 @@ def _damped_cholesky(
 
 
 @dataclass
+class DiagFactor:
+    """Zero-Cholesky diagonal factor for `DiagHessian` (unrotated formats).
+
+    Because all off-diagonal entries of `H = diag(d)` are identically zero,
+    exact LDLQ (`Lu = I`, `diag = sqrt(d_eff)`) and GPTQ (`U = diag(1/sqrt(d_eff))`)
+    have zero column-to-column feedback; every column/group quantizes in a
+    single vectorized pass with `d_eff`-weighted scales.
+    """
+
+    d_eff: torch.Tensor
+    _ldlq_diag: torch.Tensor | None = None
+
+    def diagonal(self) -> torch.Tensor:
+        return self.d_eff.clamp_min(1e-16).rsqrt()
+
+    def to(
+        self,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> DiagFactor:
+        d = self.d_eff.to(device=device, dtype=torch.float32)
+        ld = (
+            None
+            if self._ldlq_diag is None
+            else self._ldlq_diag.to(device=device, dtype=torch.float32)
+        )
+        return DiagFactor(d, _ldlq_diag=ld)
+
+
+def make_diag_factor(
+    H_diag,
+    damp: float,
+    *,
+    for_ldlq: bool,
+    layer: str = "",
+) -> DiagFactor:
+    """Build a zero-Cholesky `DiagFactor` matching damped `diag(d)` identically."""
+    d = H_diag.diagonal().float()
+    base = float(d.mean().item()) if d.numel() > 0 else 0.0
+    if base <= 0.0:
+        report_runtime_fallback(
+            "zero_hessian",
+            "zero Hessian diagonal -> fallback: identity factor (RTN equivalent)",
+            layer=layer,
+        )
+        d_eff = torch.ones_like(d)
+    else:
+        d_eff = d.clamp_min(0.0) + float(damp) * base
+    ld = d_eff.clamp_min(0.0).sqrt() if for_ldlq else None
+    return DiagFactor(d_eff=d_eff, _ldlq_diag=ld)
+
+
+def run_diag_factor(
+    W: torch.Tensor,
+    factor: DiagFactor,
+    qtype,
+    grid,
+) -> torch.Tensor:
+    """Exact zero-feedback quantization pass for `DiagFactor` (no column loop)."""
+    d_eff = factor.d_eff.to(device=W.device, dtype=torch.float32).clamp_min(1e-12)
+    otfg = (
+        qtype.on_the_fly_group_size(grid)
+        if hasattr(qtype, "on_the_fly_group_size")
+        else None
+    )
+    if otfg is not None and otfg > 0:
+        if hasattr(qtype, "fit_all_diag"):
+            qtype.fit_all_diag(W, grid, d_eff)
+        elif W.shape[1] % otfg == 0:
+            n_groups = W.shape[1] // otfg
+            for g in range(n_groups):
+                s0 = g * otfg
+                qtype.fit_group(W[:, s0 : s0 + otfg], grid, g, col_weight=d_eff[s0 : s0 + otfg])
+    return qtype.quantize_all(W, grid)
+
+
+@dataclass
 class BlockDiagFactor:
     """Compact block-diagonal triangular factor (`Lu` for LDLQ or `U` for GPTQ)."""
 

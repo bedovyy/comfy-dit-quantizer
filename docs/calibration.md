@@ -32,6 +32,8 @@ export COMFYUI_PATH=/opt/ComfyUI          # Windows: set COMFYUI_PATH=C:\ComfyUI
 | **4-bit balanced** (`nvfp4`, `asym_w4a8_int8`) | `algorithm: ldlq`, `mode: global`, `32` prompts, `ptq.actorder: group` | Captures ~97% of 64p SNR gain in ~63% of the time; `group` keeps on-the-fly `fit_group` active. |
 | **4-bit max tail stability** | Same as above with `64` prompts | Extra time mainly improves worst-case outliers (`LPIPS max`, `SNR min`). |
 | **High-step CFG models** (`steps: 20–50`, `cfg > 1`) | Keep native `cfg`, use `steps: 8–15` (fast: `4–8`) | `steps: 4–8` captures ~75–85% of full 30-step gain in 3–4× less time. Do not drop `cfg` to `1.0` to save time — cutting `steps` at native `cfg` is strictly better at the same budget. |
+| **Fast low-VRAM / quality-first** (`8–12 GiB` GPUs) | `global.hessian_block: 256`, `hessian_dtype: corr16`, `8–16` prompts (`+ ptq.hessian_shrinkage: 0.15` for `nvfp4`/`mxfp8`/`w4a8`, `0.05` for ConvRot) | **`3.0×–3.5×` faster cold**, `0.5 GiB` VRAM (single pass on 8–12 GiB GPUs), `129 MiB` disk; matches or beats full 32p LDLQ on `nvfp4` & `mxfp8`. |
+| **Ultra-fast / 0 SYRK** (`6–12 GiB` GPUs, faster than full LDLQ, beats RTN) | `global.hessian_block: diag`, `4–8` prompts, `steps: 4–8` (`scale: amax` for ConvRot `int8`/`w4a4`; `nvfp4` works with or without `awq`) | **`5.0×–6.9×` faster cold**, **`0.2–0.4 GiB` VRAM**, **`2.2 MiB` disk** (0 SYRK, zero-Cholesky fast path on unrotated formats). |
 | **Tight VRAM / `gptaq`** | `mode: sequential`, `sequential.per_block: 4` | Fits under default `max_ram_gb: 8` at `steps: 8` with auto-chained block propagation. |
 
 Full 64-sample quality and cold/cached timing tables live in [spec_docs/model-benchmarks.md](../spec_docs/model-benchmarks.md) (historical ablations in [spec_docs/benchmarks.md](../spec_docs/benchmarks.md)).
@@ -80,7 +82,7 @@ calibration:
   global:
     hessian_dir: null           # null (temp dir) | cache directory path (--hessian-dir)
     hessian_dtype: fp32         # fp32 (default) | corr16 (50% size, FP32 diag + INT16 corr)
-    hessian_block: null         # null (full KxK) | multiple of 32 >= 32, e.g. 256 (fast / low-VRAM block-diagonal)
+    hessian_block: null         # null (full KxK) | 256 (fast block-diagonal) | "diag" (1D channel energy, 0 SYRK)
     groups: null                # null (auto split) | 1 (force 1 pass) | N >= 2 (-g / --calibration-groups)
 
   # (2) mode: sequential only (block-by-block calibration)
@@ -140,7 +142,7 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored.
 |---|---|---|
 | `global.hessian_dir` | temp dir | Bundle cache directory (`--hessian-dir`). |
 | `global.hessian_dtype` | `fp32` | Bundle storage dtype (`fp32` or `corr16`; `--hessian-dtype`). `fp32` keeps cumulative extensions exact; `corr16` stores the exact FP32 diagonal plus 15-bit INT16 normalized correlations — halving disk size and SSD Phase 1 I/O while matching FP32 Cholesky stability and quantization accuracy (`w_err` diff `<0.0002%`). Legacy `fp16` configs/flags automatically map to `corr16` (existing on-disk `fp16` bundles remain readable and are cleanly rebuilt on cache reuse). |
-| `global.hessian_block` | `null` | Block-diagonal Hessian width (`--hessian-block`; `null`/`full` for exact K×K, or a multiple of 32 ≥ 32 such as `256`). Setting `256` matches `convrot_groupsize: 256` (exact algebraic commutation), cuts Phase 0 accumulator VRAM by ~8×–32× (fitting single-pass calibration on 8–12 GiB GPUs), shrinks on-disk bundles by ~18×–36× (`~129 MiB` in `corr16` / `~254 MiB` in `fp32` on Anima), and speeds up both SYRK and Phase 1 LDLQ/GPTQ while staying near (or beating on 4-bit/MXFP8) full LDLQ quality. Combined with `max_prompts: 8..16` and `hessian_dtype: corr16`, it gives a fast low-VRAM alternative to full 32–64 prompt LDLQ that strongly outperforms RTN. Stored under a separate cache key (`layout: block_triangle`) so full and block-diagonal bundles never collide. |
+| `global.hessian_block` | `null` | Hessian structure (`--hessian-block`): `null`/`full` for exact K×K, a multiple of 32 ≥ 32 such as `256` for block-diagonal Hessians, or `"diag"` (also accepts `1`) for SYRK-free 1-D channel energy (`d_j = Σ x_j²`). **`256`** matches `convrot_groupsize: 256`, cuts Phase 0 VRAM by ~9× (`~0.5 GiB`, single pass on 8–12 GiB GPUs) and disk by ~18× (`~129 MiB` in `corr16`), and with `max_prompts: 8..16` + `hessian_shrinkage: 0.05..0.15` runs `3.0×–3.5×` faster cold while matching or beating full 32p LDLQ on 4-bit/MXFP8. **`"diag"`** eliminates 2-D SYRK completely (`~2.2 MiB` FP32 disk, `~0.2–0.4 GiB` VRAM, `5.0×–6.9×` faster cold at `4p×4s`), rotating `diag(d)` into exact dense `Bᵀ diag(d) B` blocks for ConvRot formats (pair with `scale: amax` on `int8_tensorwise` / `convrot_w4a4`) and taking a zero-Cholesky RTN-speed `d`-weighted sweep fast path on unrotated formats (`nvfp4`, `mxfp8`, `float8_*`). Each mode uses an isolated cache key (`triangle` / `block_triangle` / `diag`). |
 | `global.groups` | auto | Force global calibration into `N` passes (`-g`; `1` forces a single pass, `null`/omitted splits automatically to fit GPU VRAM). Installing `triton` (`triton-windows` on Windows) halves GPU accumulator VRAM via packed lower-triangle SYRK. |
 
 ### `calibration.sequential`

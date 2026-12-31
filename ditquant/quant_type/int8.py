@@ -135,6 +135,9 @@ class Int8Tensorwise(QuantType):
     def quantize_block(self, w, scale, col=None):
         return _qd(w, _flat(scale))
 
+    def quantize_all(self, w, scale):
+        return _qd(w, scale)
+
     def refit_channel(self, w, wq, H, *, mode: str = "ls", dXXT: torch.Tensor | None = None):
         """Per-output-row rescale under `H` (applied by pipeline when scale is rowwise)."""
         return compute_channel_refit(w, wq, H, mode=mode, dXXT=dXXT)

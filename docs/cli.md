@@ -56,7 +56,7 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--calibrate-only` | Collect Hessians and write only the bundle (`CONFIG` or `--policy` with one `SRC`, no `DST`; requires `--hessian-dir` or `calibration.global.hessian_dir`). |
 | `--hessian-dir DIR` | Directory for reusable Hessian bundles (overrides `calibration.global.hessian_dir`). |
 | `--hessian-dtype {fp32,corr16}` | Bundle storage precision: `fp32` (default) or `corr16` (50% size, FP32 diag + INT16 corr; legacy `fp16` maps to `corr16`). |
-| `--hessian-block N\|full` | Block-diagonal Hessian width (multiple of 32 ≥ 32, e.g. `256` for 8×–32× lower VRAM/disk and fast single-pass calibration on 8–12 GiB GPUs; `full` for exact K×K). |
+| `--hessian-block N\|diag\|full` | Hessian structure: `full` (exact K×K), multiple of 32 ≥ 32 (e.g. `256` for `3×–3.5×` faster, `0.5 GiB` VRAM block-diagonal calibration), or `diag` (`1D` channel energy only, 0 SYRK, `<3 MiB` VRAM/disk, `5×–7×` faster cold). |
 | `--hessian-shrinkage F` | Off-diagonal Hessian correlation shrinkage `λ ∈ [0, 1]` (`0.0` default; e.g. `0.15` boosts low-prompt/OOD NVFP4 & MXFP8, `0.05` gently regularizes ConvRot; overrides `calibration.ptq.hessian_shrinkage`). |
 | `--compute-dtype {auto,fp32,bf16}` | Precision for FP32 layers and Hessian math (`auto` preserves FP32 layers; `bf16` downcasts with a warning). |
 | `-g, --calibration-groups N` | Force global calibration into `N` passes (`1` forces a single pass; omit for auto VRAM-based splitting). |

@@ -20,16 +20,19 @@ from __future__ import annotations
 
 import torch
 
-from ..block_diag import BlockDiagHessian
+from ..block_diag import BlockDiagHessian, DiagHessian
 from ..kernels.ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format
 from .base import (
     Algorithm,
     BlockDiagFactor,
+    DiagFactor,
     _damped_cholesky,
     _damped_cholesky_block_diag,
     actorder_perm,
     actorder_perm_block_diag,
+    make_diag_factor,
     report_runtime_fallback,
+    run_diag_factor,
     use_fp64_factor,
 )
 
@@ -496,6 +499,8 @@ class LDLQ(Algorithm):
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
+        if isinstance(H, DiagHessian):
+            return make_diag_factor(H, self.damp, for_ldlq=True, layer=self.layer), None
         fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         if isinstance(H, BlockDiagHessian):
             if (
@@ -540,6 +545,8 @@ class LDLQ(Algorithm):
     def run(self, w, grid, qtype, state):
         Lu, perm = state
         W = w.detach().float().clone()
+        if isinstance(Lu, DiagFactor):
+            return run_diag_factor(W, Lu, qtype, grid).to(w.dtype)
         if isinstance(Lu, BlockDiagFactor):
             if perm is not None:
                 g_order = getattr(perm, "_group_order", None)

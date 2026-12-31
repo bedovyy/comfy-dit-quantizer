@@ -295,7 +295,7 @@
                     <input id="cfgHessianDir" placeholder="(default: output/hessians)" spellcheck="false">
                   </div>
                   <div><label class="field-lbl"><span>Hessian dtype</span></label><select id="cfgHessianDtype"></select></div>
-                  <div><label class="field-lbl"><span>Hessian block</span></label><select id="cfgHessianBlock" title="Full (exact K×K) or block-diagonal width (256 recommended for fast low-VRAM single-pass calibration)"></select></div>
+                  <div><label class="field-lbl"><span>Hessian block</span></label><select id="cfgHessianBlock" title="Full (exact K×K), block-diagonal width (256 recommended for fast low-VRAM calibration), or diag (1D channel energy only, 0 SYRK, &lt;3 MiB VRAM/disk)"></select></div>
                   <div><label class="field-lbl"><span>Pass groups</span></label><input id="cfgGroups" type="number" min="1" placeholder="auto" title="Leave blank for auto VRAM splitting; set 1 to force a single pass"></div>
                 </div>
               </div>

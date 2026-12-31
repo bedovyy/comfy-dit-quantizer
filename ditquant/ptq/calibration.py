@@ -60,10 +60,14 @@ def _estimate_bytes(
     shapes: dict[str, tuple[int, ...]],
     dtype: str = "fp16",
     *,
-    hessian_block: int | None = None,
+    hessian_block: int | str | None = None,
 ) -> int:
-    """Packed lower triangle bytes (~2*K^2 fp32 / ~K^2 corr16, or 8x-32x less with hessian_block)."""
-    if hessian_block is not None and hessian_block > 0:
+    """Packed lower triangle bytes (~2*K^2 fp32 / ~K^2 corr16, or 8x-32x less with hessian_block, or 4*K with 'diag')."""
+    if hessian_block == "diag":
+        from .block_diag import diag_bytes
+
+        return sum(diag_bytes(shape[-1]) for shape in shapes.values())
+    if isinstance(hessian_block, int) and hessian_block > 0:
         from .block_diag import block_tril_len
 
         bpe = 4 if dtype == "fp32" else 2
@@ -76,7 +80,7 @@ def _estimate_gpu_bytes(
     shapes: dict[str, tuple[int, ...]],
     *,
     dedup: bool = True,
-    hessian_block: int | None = None,
+    hessian_block: int | str | None = None,
 ) -> int:
     """GPU FP32 accumulator bytes: packed lower-triangle tiles with Triton, else dense."""
     return estimate_hessian_gpu_bytes(
@@ -140,7 +144,7 @@ def _passes(
     reserve: int = 0,
     *,
     dtype: str = "fp32",
-    hessian_block: int | None = None,
+    hessian_block: int | str | None = None,
 ) -> list[dict[str, tuple[int, ...]]]:
     """One pass when the Hessians fit, otherwise as many as needed.
 
@@ -1090,8 +1094,16 @@ def _collect(
     H: dict[str, PackedTriangle] = {}
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     hessian_block = cal.get("hessian_block")
-    packed_dtype = normalize_hessian_dtype(str(cal.get("hessian_dtype", "fp32")))
-    out_dtype = normalize_hessian_dtype(str(stream_dtype or packed_dtype)) if stream_to is not None else packed_dtype
+    packed_dtype = (
+        "fp32"
+        if hessian_block == "diag"
+        else normalize_hessian_dtype(str(cal.get("hessian_dtype", "fp32")))
+    )
+    out_dtype = (
+        "fp32"
+        if hessian_block == "diag"
+        else (normalize_hessian_dtype(str(stream_dtype or packed_dtype)) if stream_to is not None else packed_dtype)
+    )
     unseen: list[str] = []
     input_amax: dict[str, float] = {}
     written_layers: set[str] = set()
@@ -1171,7 +1183,9 @@ def _collect(
                     dtype=out_dtype,
                     hessian_block=hessian_block,
                 )
-                if hessian_block is not None:
+                if hessian_block == "diag":
+                    log("  hessian_block: diag (1D diagonal, 0 SYRK)")
+                elif hessian_block is not None:
                     log(f"  hessian_block: {hessian_block} (block-diagonal)")
                 # ComfyUI's own per-call bar is off: one bar over prompts, one over
                 # the steps of the pass that is running, both reused in place.
@@ -1348,7 +1362,11 @@ def _collect(
                     meta.update(meta_overrides)
                 if streamed_aliases:
                     meta["aliases"] = streamed_aliases
-                layout = "block_triangle" if hessian_block is not None else "triangle"
+                layout = (
+                    "diag"
+                    if hessian_block == "diag"
+                    else ("block_triangle" if hessian_block is not None else "triangle")
+                )
                 record = json.dumps(
                     {**meta, "layout": layout, "dtype": out_dtype}, separators=(",", ":")
                 )
@@ -1612,7 +1630,11 @@ def prepare_bundle(
     sampling_cfg = inputs.sampling(cal)
     buckets = resolution_buckets(sampling_cfg["resolution"], sampling_cfg.get("aspect_ratios"))
     run_hashes = prompt_hashes_for_buckets(prompts, buckets)
-    out_dtype = normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
+    out_dtype = (
+        "fp32"
+        if cal.get("hessian_block") == "diag"
+        else normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
+    )
     needed_shapes = dict(identity["shapes"])
     needed_layers = set(needed_shapes)
     # A base bundle always measures the full `_base_targets(src)` set so one
@@ -1871,7 +1893,11 @@ def calibrate(
     log(f"calibration: {len(shapes)} layers, source={src}")
     started = time.time()
     cal = calibration_settings(cfg)
-    out_dtype = normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
+    out_dtype = (
+        "fp32"
+        if cal.get("hessian_block") == "diag"
+        else normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
+    )
     collect_cfg = cfg
     if out_dtype != cal.get("hessian_dtype", "fp32"):
         collect_cfg = _with_hessian_dtype(cfg, out_dtype)
@@ -1944,7 +1970,11 @@ def calibrate_extras(
     log(f"calibration: {len(extras)} extra layers, source={src}")
     started = time.time()
     cal = calibration_settings(cfg)
-    out_dtype = normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
+    out_dtype = (
+        "fp32"
+        if cal.get("hessian_block") == "diag"
+        else normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
+    )
     collect_cfg = cfg
     if out_dtype != cal.get("hessian_dtype", "fp32"):
         collect_cfg = _with_hessian_dtype(cfg, out_dtype)

@@ -29,10 +29,12 @@ from ditquant.ptq.algo.gptq import GPTQ
 from ditquant.ptq.algo.ldlq import LDLQ
 from ditquant.ptq.block_diag import (
     BlockDiagHessian,
+    DiagHessian,
     block_diag_dense_bytes,
     block_diag_tile_bytes,
     block_tril_k_from_len,
     block_tril_len,
+    diag_bytes,
     from_dense,
     pack_block_tril_1d,
     pack_corr16_block_tril_1d,
@@ -587,3 +589,223 @@ def test_hessian_shrinkage_config_cli_layer_runner_and_webui():
     )
     assert any("hessian_shrinkage" in e for e in res_bad["schema_errors"])
     assert "--hessian-shrinkage" in build_flag_args({"hessian_shrinkage": 0.15})
+
+
+def test_diag_hessian_algebra_bundle_and_collector(tmp_path):
+    # 1. Normalization & cache-key isolation
+    assert normalize_hessian_block("diag") == "diag"
+    assert normalize_hessian_block("DIAG") == "diag"
+    assert normalize_hessian_block("1d") == "diag"
+    assert normalize_hessian_block(1) == "diag"
+    assert normalize_hessian_block("1") == "diag"
+    p_full = hessian_settings_parts("sha", "arch", None, 8, 1024, 1.0, 39, "euler", "simple", "")
+    p_256 = hessian_settings_parts("sha", "arch", None, 8, 1024, 1.0, 39, "euler", "simple", "", hessian_block=256)
+    p_diag = hessian_settings_parts("sha", "arch", None, 8, 1024, 1.0, 39, "euler", "simple", "", hessian_block="diag")
+    assert len({hessian_settings_key(p_full), hessian_settings_key(p_256), hessian_settings_key(p_diag)}) == 3
+
+    # CLI & config
+    args = build_parser().parse_args(["--policy", "int8_tensorwise", "-a", "ldlq", "--hessian-block", "diag", "a", "b"])
+    c_cli = _overrides(cfgmod.single_policy("int8_tensorwise", "amax", "ldlq"), args)
+    assert cfgmod.calibration_settings(c_cli)["hessian_block"] == "diag"
+
+    # 2. Algebraic parity with torch.diag(d)
+    gen = torch.Generator().manual_seed(31)
+    d = torch.rand((256,), generator=gen, dtype=torch.float32) + 0.1
+    H_d = DiagHessian(d)
+    H_dense = torch.diag(d)
+    W = torch.randn((40, 256), generator=gen)
+    Wq = W + 0.05 * torch.randn_like(W)
+    pqs = torch.rand((256,), generator=gen) + 0.5
+
+    assert H_d.shape == (256, 256)
+    assert torch.equal(H_d.diagonal(), d)
+    assert torch.allclose(H_d.trace(), d.sum())
+    assert torch.allclose(H_d.matmul_right(W), W @ H_dense, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(H_d.scale_channels(pqs).to_dense(), H_dense * pqs[:, None] * pqs[None, :], atol=1e-5)
+    assert H_d.shrink(0.15) is H_d
+    assert torch.allclose(H_d.rotate_convrot(64).to_dense(), rotate_matrix(H_dense, 64), atol=1e-4, rtol=1e-4)
+    assert isinstance(H_d.rotate_convrot(64), BlockDiagHessian)
+    assert weighted(W, Wq, H_d) == pytest.approx(weighted(W, Wq, H_dense), rel=1e-4, abs=1e-5)
+    for mode in ("ls", "energy", "unit_gain"):
+        r1 = compute_channel_refit(W, Wq, H_d, mode=mode)
+        r2 = compute_channel_refit(W, Wq, H_dense, mode=mode)
+        assert r1 is not None and r2 is not None
+        assert torch.allclose(r1[1], r2[1], atol=1e-4, rtol=1e-4)
+
+    # 3. 1D collector + CoD dedup parity with diag(X^T X)
+    class ToyNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q = nn.Linear(128, 64, bias=False)
+            self.k = nn.Linear(128, 64, bias=False)
+            self.out = nn.Linear(64, 64, bias=False)
+
+        def forward(self, x):
+            return self.out(self.q(x) + self.k(x))
+
+    mod = ToyNet()
+    patcher = SimpleNamespace(model=mod)
+    shapes = {"q": (64, 128), "k": (64, 128), "out": (64, 64)}
+    c_diag = HessianCollector(shapes, device="cpu", dedup=True, hessian_block="diag")
+    c_full = HessianCollector(shapes, device="cpu", dedup=True)
+    c_diag.attach(patcher)
+    c_full.attach(patcher)
+    with torch.inference_mode():
+        for _ in range(3):
+            mod(torch.randn((4, 16, 128), generator=gen))
+
+    assert c_diag.aliased_layers == 1
+    packed_d = c_diag.finish_packed(dtype="corr16")  # corr16 still stores exact FP32 diag
+    out_full = c_full.finish()
+    for name in shapes:
+        assert packed_d[name].block_size == "diag"
+        assert torch.allclose(packed_d[name].data, out_full[name].diagonal(), atol=1e-4, rtol=1e-4)
+
+    # 4. Save/load/merge round-trip for layout="diag"
+    meta = {"layers": sorted(shapes), "hessian_block": "diag"}
+    p1 = tmp_path / "d1.safetensors"
+    p2 = tmp_path / "d2.safetensors"
+    merged = tmp_path / "dm.safetensors"
+    save_bundle(p1, {k: PackedTriangle(data=v.data.clone(), k=v.k, block_size="diag") for k, v in packed_d.items()}, meta, dtype="corr16")
+    save_bundle(p2, {k: PackedTriangle(data=v.data.clone(), k=v.k, block_size="diag") for k, v in packed_d.items()}, meta, dtype="fp32")
+    stream_merge_bundles([p1, p2], merged, meta, dtype="corr16")
+
+    with load_bundle(merged) as bm:
+        assert bm.meta["layout"] == "diag"
+        assert bm.meta["dtype"] == "fp32"
+        assert bm.meta["hessian_block"] == "diag"
+        for name in shapes:
+            hd = bm.get_on_device(name, "cpu")
+            assert isinstance(hd, DiagHessian)
+            assert torch.allclose(hd.diag, 2.0 * out_full[name].diagonal(), atol=1e-4, rtol=1e-4)
+            raw = bm.read_raw_host(name)
+            hd2 = bm.unpack_raw_to_device(raw, "cpu")
+            assert isinstance(hd2, DiagHessian)
+            assert torch.allclose(hd2.diag, hd.diag)
+            assert torch.allclose(bm[name], torch.diag(hd.diag))
+
+    # 5. Memory estimate is tiny (< 5 MiB for full Anima-sized model!)
+    anima_shapes = {
+        **{f"blocks.{i}.mlp.layer2": (2048, 8192) for i in range(28)},
+        **{f"blocks.{i}.mlp.layer1": (8192, 2048) for i in range(28)},
+        **{f"blocks.{i}.self_attn.{p}": (2048, 2048) for i in range(28) for p in ("q_proj", "k_proj", "v_proj", "output_proj")},
+    }
+    diag_vram = estimate_hessian_gpu_bytes(anima_shapes, packed=True, dedup=True, hessian_block="diag")
+    assert diag_vram < 3 * (1 << 20)
+    assert diag_bytes(8192) == 32768
+
+
+@pytest.mark.parametrize("algo_cls", [LDLQ, GPTQ])
+@pytest.mark.parametrize(
+    "policy,scale,opts",
+    [
+        ("float8_e4m3fn", "mse", {}),
+        ("int8_tensorwise", "mse", {"convrot": False, "per_channel": True}),
+        ("int8_tensorwise", "amax", {"convrot": True, "convrot_groupsize": 64}),
+        ("mxfp8", "amax", {}),
+        ("nvfp4", "amax", {"four_over_six": True, "scale_sweep": True}),
+    ],
+)
+def test_diag_hessian_solver_matches_dense_diag(algo_cls, policy, scale, opts):
+    from ditquant.layer_runner import _quantize
+
+    k, n = 128, 32
+    gen = torch.Generator().manual_seed(88)
+    W = torch.randn((n, k), generator=gen, dtype=torch.bfloat16)
+    d = torch.rand((k,), generator=gen, dtype=torch.float32) * 10.0 + 0.05
+    H_d = DiagHessian(d)
+    H_dense = torch.diag(d)
+
+    # Exact parity under actorder=False (under ConvRot, diag(B^T diag(d) B) is
+    # constant within each block so actorder=True breaks exact ties on 1e-7 noise).
+    cfg = cfgmod.parse({
+        "algorithm": algo_cls.name,
+        "scale": scale,
+        "rules": [{"match": ["q"], "policy": policy, "options": opts}],
+        "calibration": {"ptq": {"damp": 0.01, "actorder": False}},
+    })
+    qtype = get_type(policy)
+    ctx = cfg.context(cfg.rules[0])
+
+    q_diag = _quantize(W, qtype, ctx, "q", None, cfg, torch.device("cpu"), True, H_preloaded=H_d)
+    q_dense = _quantize(W, qtype, ctx, "q", None, cfg, torch.device("cpu"), True, H_preloaded=H_dense)
+    rel = (q_diag.dequantize().float() - q_dense.dequantize().float()).norm().item() / max(
+        q_dense.dequantize().float().norm().item(), 1e-8
+    )
+    assert rel < 1e-3, f"{algo_cls.name} {policy}: rel_diff={rel:.4e}"
+
+    # Also verify actorder=True produces matching Hessian-weighted objective
+    cfg_ao = cfgmod.parse({
+        "algorithm": algo_cls.name,
+        "scale": scale,
+        "rules": [{"match": ["q"], "policy": policy, "options": opts}],
+        "calibration": {"ptq": {"damp": 0.01, "actorder": True}},
+    })
+    q_diag_ao = _quantize(W, qtype, ctx, "q", None, cfg_ao, torch.device("cpu"), True, H_preloaded=H_d)
+    q_dense_ao = _quantize(W, qtype, ctx, "q", None, cfg_ao, torch.device("cpu"), True, H_preloaded=H_dense)
+    e_diag = weighted(W.float(), q_diag_ao.dequantize().float(), H_dense)
+    e_dense = weighted(W.float(), q_dense_ao.dequantize().float(), H_dense)
+    assert e_diag == pytest.approx(e_dense, rel=3e-2, abs=1e-4)
+
+
+@pytest.mark.gpu
+def test_diag_hessian_cuda_collector_and_nvfp4_fast_path(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from ditquant.layer_runner import _quantize
+    from ditquant.streaming import StreamingSafetensorsWriter
+
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q = nn.Linear(512, 128, bias=False)
+            self.k = nn.Linear(512, 128, bias=False)
+
+        def forward(self, x):
+            return self.q(x) + self.k(x)
+
+    mod = Net().to(device="cuda", dtype=torch.bfloat16)
+    patcher = SimpleNamespace(model=mod)
+    shapes = {"q": (128, 512), "k": (128, 512)}
+    c_diag = HessianCollector(shapes, device="cuda", dedup=True, hessian_block="diag")
+    c_full = HessianCollector(shapes, device="cuda", dedup=True)
+    c_diag.attach(patcher)
+    c_full.attach(patcher)
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    with torch.inference_mode():
+        for _ in range(3):
+            mod(torch.randn((2, 64, 512), generator=gen, device="cuda", dtype=torch.bfloat16))
+    out_full = c_full.finish()
+
+    bundle_p = tmp_path / "cuda_diag.safetensors"
+    aliases: dict[str, str] = {}
+    layers_w: set[str] = set()
+    with StreamingSafetensorsWriter(bundle_p, expected_tensors=8) as w:
+        c_diag.stream_packed_to(w, dtype="fp32", aliases_out=aliases, layers_out=layers_w)
+        import json as _json
+
+        rec = _json.dumps(
+            {"layout": "diag", "dtype": "fp32", "hessian_block": "diag", "layers": sorted(layers_w), "aliases": aliases}
+        )
+        w.finalize(bundle_p, metadata={"ditquant": rec})
+
+    with load_bundle(bundle_p) as bun:
+        hd = bun.get_on_device("q", "cuda")
+        assert isinstance(hd, DiagHessian)
+        assert torch.allclose(hd.diag.cpu(), out_full["q"].diagonal(), atol=5e-2, rtol=1e-2)
+
+        # Verify CUDA NVFP4 zero-Cholesky fast path matches dense LDLQ(diag(d))
+        W = torch.randn((128, 512), device="cuda", dtype=torch.bfloat16)
+        cfg = cfgmod.parse({
+            "algorithm": "ldlq",
+            "rules": [{"match": ["q"], "policy": "nvfp4", "options": {"four_over_six": True, "scale_sweep": True}}],
+            "calibration": {"ptq": {"actorder": "group"}},
+        })
+        qtype = get_type("nvfp4")
+        ctx = cfg.context(cfg.rules[0])
+        q_fast = _quantize(W, qtype, ctx, "q", None, cfg, torch.device("cuda"), True, H_preloaded=hd)
+        q_ref = _quantize(W, qtype, ctx, "q", None, cfg, torch.device("cuda"), True, H_preloaded=hd.to_dense())
+        rel = (q_fast.dequantize().float() - q_ref.dequantize().float()).norm().item() / max(
+            q_ref.dequantize().float().norm().item(), 1e-8
+        )
+        assert rel < 1e-2, f"CUDA NVFP4 diag fast path mismatch: {rel:.4e}"

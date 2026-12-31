@@ -51,7 +51,7 @@ def _parse_hessian_dtype(value: str) -> str:
     )
 
 
-def _parse_hessian_block(value: str) -> int | None:
+def _parse_hessian_block(value: str) -> int | str | None:
     from .safetensors_meta import normalize_hessian_block
 
     try:
@@ -113,8 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--hessian-block",
         type=_parse_hessian_block,
         default=argparse.SUPPRESS,
-        metavar="N|full",
-        help="block-diagonal Hessian width (multiple of 32 >= 32, e.g. 256 for 8x-32x lower VRAM/disk and fast single-pass calibration; 'full' for exact KxK)",
+        metavar="N|diag|full",
+        help="Hessian structure: 'full' (exact KxK), multiple of 32 >= 32 (e.g. 256 for fast low-VRAM block-diagonal), or 'diag' (1D channel energy only, 0 SYRK, <3 MiB VRAM/disk)",
     )
     p.add_argument(
         "--hessian-shrinkage",

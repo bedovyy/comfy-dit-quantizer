@@ -8,16 +8,19 @@ from __future__ import annotations
 
 import torch
 
-from ..block_diag import BlockDiagHessian
+from ..block_diag import BlockDiagHessian, DiagHessian
 from ..kernels.ptq_block import launch_ptq_block, perm_to_int32, prepare_triton_format
 from .base import (
     Algorithm,
     BlockDiagFactor,
+    DiagFactor,
     actorder_perm,
     actorder_perm_block_diag,
     hessian_factor,
     hessian_factor_block_diag,
+    make_diag_factor,
     report_runtime_fallback,
+    run_diag_factor,
     use_fp64_factor,
 )
 
@@ -416,6 +419,8 @@ class GPTQ(Algorithm):
         k = w.shape[1]
         if H.shape != (k, k):
             raise ValueError(f"Hessian {tuple(H.shape)} does not match in_features {k}")
+        if isinstance(H, DiagHessian):
+            return make_diag_factor(H, self.damp, for_ldlq=False, layer=self.layer), None
         fp64 = use_fp64_factor(self.weight_dtype or w.dtype, self.compute_dtype)
         if isinstance(H, BlockDiagHessian):
             if (
@@ -452,6 +457,8 @@ class GPTQ(Algorithm):
     def run(self, w, grid, qtype, state):
         U, perm = state
         W = w.detach().float().clone()
+        if isinstance(U, DiagFactor):
+            return run_diag_factor(W, U, qtype, grid).to(w.dtype)
         if isinstance(U, BlockDiagFactor):
             if perm is None:
                 out = _loop_block_diag(W, U, qtype, grid, self.block, self.carry, layer=self.layer)

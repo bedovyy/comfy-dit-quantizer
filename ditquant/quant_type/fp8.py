@@ -50,6 +50,9 @@ class _FP8(QuantType):
         # passes it, and a format that cannot take it cannot run an algorithm.
         return self._qd(w, grid)
 
+    def quantize_all(self, w, grid):
+        return self._qd(w, grid)
+
     @classmethod
     def load(cls, prefix, get, conf):
         q = get(prefix)

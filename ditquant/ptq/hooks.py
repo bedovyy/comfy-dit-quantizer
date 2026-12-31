@@ -1301,7 +1301,7 @@ class HessianCollector:
         dedup: bool = True,
         streaming_native: bool = False,
         consume_native: bool = False,
-        hessian_block: int | None = None,
+        hessian_block: int | str | None = None,
     ):
         self.compute_dtype = compute_dtype
         self._warned_fp32_bf16 = False
@@ -1315,13 +1315,18 @@ class HessianCollector:
         self._step_calls: dict[str, int] = {}
         self.paused = False
         has_delta = (native is not None) or self.streaming_native
-        self.hessian_block: int | None = (
-            int(hessian_block) if (hessian_block is not None and int(hessian_block) > 0 and not has_delta) else None
-        )
+        if has_delta or hessian_block is None:
+            self.hessian_block: int | str | None = None
+        elif hessian_block == "diag":
+            self.hessian_block = "diag"
+        elif isinstance(hessian_block, int) and hessian_block > 0:
+            self.hessian_block = int(hessian_block)
+        else:
+            self.hessian_block = None
 
         # Packed lower-triangle Triton SYRK cuts GPU accumulator VRAM in half
         # (~2*K^2 vs 4*K^2) and eliminates the temporary fp32 activation cast.
-        # Block-diagonal mode shrinks VRAM another 8x–32x.
+        # Block-diagonal mode shrinks VRAM another 8x–32x; `diag` uses 1-D [K] only.
         can_triton_cuda = (not delta_only) and triton_available("cuda")
         gpu_total = estimate_hessian_gpu_bytes(
             self.shapes,
@@ -1329,7 +1334,11 @@ class HessianCollector:
             dedup=bool(dedup and not delta_only and len(self.k) > 1),
             hessian_block=self.hessian_block,
         )
-        if self.hessian_block is not None:
+        if self.hessian_block == "diag":
+            from .block_diag import diag_bytes
+
+            host_total = sum(diag_bytes(k) for k in self.k.values())
+        elif isinstance(self.hessian_block, int):
             from .block_diag import block_diag_dense_bytes
 
             host_total = sum(block_diag_dense_bytes(k, self.hessian_block) for k in self.k.values())
@@ -1347,10 +1356,15 @@ class HessianCollector:
             )
 
         self._use_packed = (
-            self.device.type == "cuda" and not delta_only and triton_available(self.device)
+            self.device.type == "cuda"
+            and not delta_only
+            and self.hessian_block != "diag"
+            and triton_available(self.device)
         )
-        if self.hessian_block is not None:
-            self._is_packed: dict[str, bool] = {n: bool(self._use_packed) for n in self.k}
+        if self.hessian_block == "diag":
+            self._is_packed: dict[str, bool] = {n: False for n in self.k}
+        elif isinstance(self.hessian_block, int):
+            self._is_packed = {n: bool(self._use_packed) for n in self.k}
         else:
             self._is_packed = {
                 n: bool(self._use_packed and k >= MIN_PACKED_K) for n, k in self.k.items()
@@ -1405,7 +1419,9 @@ class HessianCollector:
 
     def _alloc_h(self, name: str) -> torch.Tensor:
         k = self.k[name]
-        if self.hessian_block is not None:
+        if self.hessian_block == "diag":
+            return torch.zeros((k,), dtype=torch.float32, device=self.device)
+        if isinstance(self.hessian_block, int):
             B = self.hessian_block
             if self._is_packed[name]:
                 from .block_diag import block_diag_tile_count, block_diag_tile_size
@@ -1490,7 +1506,20 @@ class HessianCollector:
     def _accum_h(self, name: str, x: torch.Tensor, alpha: float = 1.0) -> None:
         buf = self.H[name]
         want = self.k[name]
-        if self.hessian_block is not None:
+        if self.hessian_block == "diag":
+            host = self.device.type == "cpu"
+            # Cap temporary FP32 reduction workspace at ~64 MiB while staying 1 call
+            # on normal 1024px layers (4096 x 2048 = 32 MiB).
+            step = max(1, min(self.chunk_bytes, 64 << 20) // (4 * want))
+            for a in range(0, x.shape[0], step):
+                part = x[a : a + step]
+                if part.dtype == torch.float32 and self.compute_dtype == "bf16":
+                    self._warn_fp32_to_bf16()
+                    part = part.to(torch.bfloat16)
+                sq = torch.linalg.vector_norm(part, ord=2, dim=0, dtype=torch.float32).square_()
+                buf.add_(sq.cpu() if host else sq, alpha=alpha)
+            return
+        if isinstance(self.hessian_block, int):
             B = self.hessian_block
             if self._is_packed[name]:
                 from .kernels import syrk_block_diag_tiles
@@ -1828,7 +1857,9 @@ class HessianCollector:
         # large layers allocate their dense temporary.
         for name in sorted(self.H, key=lambda n: self.k[n]):
             buf = self.H.pop(name)
-            if self.hessian_block is not None:
+            if self.hessian_block == "diag":
+                out[name] = torch.diag(buf.float().cpu())
+            elif isinstance(self.hessian_block, int):
                 from .block_diag import pack_padded_blocks_tril_1d, unpack_block_tril_1d
                 from .kernels import block_tiles_to_tril_1d
 
@@ -1895,7 +1926,13 @@ class HessianCollector:
         for name in sorted(self.H, key=lambda n: self.k[n]):
             buf = self.H.pop(name)
             k = self.k[name]
-            if B is not None:
+            if B == "diag":
+                out[name] = PackedTriangle(
+                    data=buf.float().cpu(), scale=None, k=k, block_size="diag"
+                )
+                del buf
+                continue
+            if isinstance(B, int):
                 from .block_diag import pack_corr16_block_tril_1d, pack_padded_blocks_tril_1d
                 from .kernels import block_tiles_to_tril_1d
 
@@ -2034,7 +2071,10 @@ class HessianCollector:
         for owner in sorted(self.H, key=lambda n: self.k[n]):
             buf = self.H.pop(owner)
             k = self.k[owner]
-            if B is not None:
+            if B == "diag":
+                v = buf.float()
+                del buf
+            elif isinstance(B, int):
                 from .block_diag import pack_padded_blocks_tril_1d
                 from .kernels import block_tiles_to_tril_1d
 

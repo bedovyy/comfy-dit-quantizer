@@ -78,6 +78,11 @@ def block_diag_tile_bytes(k: int, block_size: int) -> int:
     return block_diag_tile_count(k, block_size) * tile * tile * 4
 
 
+def diag_bytes(k: int) -> int:
+    """GPU/host/disk bytes for a 1-D FP32 diagonal Hessian vector `[k]`."""
+    return int(k) * 4
+
+
 def block_diag_dense_bytes(k: int, block_size: int) -> int:
     """GPU/host bytes for dense `[n_blocks, B, B]` FP32 block-diagonal accumulators."""
     eff_b = min(k, block_size)
@@ -343,7 +348,114 @@ class BlockDiagHessian:
         return out
 
 
-def shrink_hessian(H: BlockDiagHessian | torch.Tensor, lam: float):
+@dataclass
+class DiagHessian:
+    """Compact 1-D diagonal Hessian `H = diag(d)` (`calibration.global.hessian_block: "diag"`).
+
+    Collects only per-channel input energy `d_j = sum_t x_{t,j}^2` (`K * 4` bytes
+    per layer, zero 2-D SYRK). Under ConvRot (`groupsize=g`), `rotate_convrot(g)`
+    produces the exact dense block-diagonal matrix `B^T diag(d_m) B` as a
+    `BlockDiagHessian` for batched LDLQ/GPTQ; on unrotated formats (`nvfp4`,
+    `mxfp8`, `float8_*`), `LDLQ`/`GPTQ` take the zero-Cholesky diagonal fast path.
+    """
+
+    diag: torch.Tensor
+
+    @property
+    def k(self) -> int:
+        return int(self.diag.shape[0])
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        k = self.k
+        return (k, k)
+
+    @property
+    def ndim(self) -> int:
+        return 2
+
+    @property
+    def device(self) -> torch.device:
+        return self.diag.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.diag.dtype
+
+    def to(
+        self,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+        *,
+        non_blocking: bool = False,
+    ) -> DiagHessian:
+        return DiagHessian(self.diag.to(device=device, dtype=dtype, non_blocking=non_blocking))
+
+    def float(self) -> DiagHessian:
+        if self.diag.dtype == torch.float32:
+            return self
+        return DiagHessian(self.diag.float())
+
+    def symmetrize(self) -> DiagHessian:
+        return self
+
+    def diagonal(self) -> torch.Tensor:
+        return self.diag
+
+    def trace(self) -> torch.Tensor:
+        return self.diag.sum()
+
+    def scale_channels(self, pqs: torch.Tensor) -> DiagHessian:
+        """Compute exact `diag(pqs) diag(d) diag(pqs) = diag(d * pqs^2)`."""
+        pf = pqs.to(device=self.device, dtype=torch.float32)
+        return DiagHessian(self.diag.float() * pf * pf)
+
+    def shrink(self, lam: float) -> DiagHessian:
+        """No-op: a diagonal Hessian already has zero off-diagonal correlations."""
+        return self
+
+    def rotate_convrot(self, group_size: int) -> BlockDiagHessian:
+        """Compute exact `A^T diag(d) A` as a `BlockDiagHessian` of width `group_size` in O(K * g^2)."""
+        from ..quant_type.base import convrot_block
+        from .algo.base import no_tf32
+
+        g = int(group_size)
+        k = self.k
+        if k % g != 0:
+            raise ValueError(f"in_features {k} must be divisible by convrot_groupsize {g}")
+        blk = convrot_block(g, device=self.device, dtype=torch.float32)
+        dm = self.diag.float().view(k // g, g)
+        with no_tf32(self.device):
+            blocks = (blk.T.unsqueeze(0) * dm.unsqueeze(1)) @ blk
+        return BlockDiagHessian(blocks, None, g, k)
+
+    def extract_diag_blocks(self, sub: int = 16) -> torch.Tensor:
+        """Extract `[ceil(K / sub), sub, sub]` diagonal sub-blocks (e.g. NVFP4 `sub=16`)."""
+        k = self.k
+        rem = k % sub
+        df = self.diag.float()
+        if rem:
+            df = torch.cat([df, torch.zeros(sub - rem, dtype=torch.float32, device=df.device)])
+        d_blk = df.view(-1, sub)
+        out = torch.diag_embed(d_blk)
+        zero_blk = d_blk.abs().amax(dim=1) == 0
+        if bool(zero_blk.any()):
+            out = out.clone()
+            out[zero_blk] = torch.eye(sub, dtype=torch.float32, device=out.device)
+        return out
+
+    def matmul_right(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute exact `x @ diag(d)` in O(N * K) with zero GEMM."""
+        xf = x if x.dtype == torch.float32 else x.float()
+        df = self.diag.to(device=xf.device, dtype=torch.float32)
+        return xf * df.unsqueeze(0)
+
+    def to_dense(self) -> torch.Tensor:
+        """Materialize dense `[K, K]` diagonal matrix."""
+        return torch.diag(self.diag)
+
+
+def shrink_hessian(H: BlockDiagHessian | DiagHessian | torch.Tensor, lam: float):
     """Apply correlation shrinkage `(1 - lam) * H + lam * diag(diag(H))` non-destructively.
 
     Works uniformly on `BlockDiagHessian` and dense `[K, K]` tensors. A value of

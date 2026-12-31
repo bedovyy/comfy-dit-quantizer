@@ -536,12 +536,14 @@ def effective_resolution_stats(
     return max_eff, mean_eff, buckets
 
 
-def normalize_hessian_block(value: Any) -> int | None:
+def normalize_hessian_block(value: Any) -> int | str | None:
     """Validate and normalize `calibration.global.hessian_block`.
 
-    Accepts `None`, `False`, `0`, `""`, or `"full"` for exact full KxK Hessians,
-    or a positive integer multiple of 32 >= 32 (e.g. 64, 128, 256, 512) for
-    block-diagonal Hessians.
+    Accepts:
+    - `None`, `False`, `0`, `""`, or `"full"` for exact full KxK Hessians (`None`).
+    - `"diag"`, `"1d"`, or `1` for SYRK-free 1-D diagonal Hessians (`"diag"`).
+    - A positive integer multiple of 32 >= 32 (e.g. 64, 128, 256, 512) for
+      block-diagonal Hessians (`int`).
     """
     if value is None or value is False:
         return None
@@ -549,23 +551,27 @@ def normalize_hessian_block(value: Any) -> int | None:
         s = value.strip().lower()
         if not s or s in ("full", "none", "null", "0", "off", "false"):
             return None
+        if s in ("diag", "1d", "1"):
+            return "diag"
         try:
             value = int(s)
         except ValueError:
             raise ValueError(
-                f"calibration.global.hessian_block: expected null/'full' or a multiple of 32 >= 32 "
+                f"calibration.global.hessian_block: expected null/'full', 'diag', or a multiple of 32 >= 32 "
                 f"(e.g. 256, 128, 512), got {value!r}"
             ) from None
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(
-            f"calibration.global.hessian_block: expected null or an integer multiple of 32 >= 32, "
+            f"calibration.global.hessian_block: expected null, 'diag', or an integer multiple of 32 >= 32, "
             f"got {value!r}"
         )
     if value == 0:
         return None
+    if value == 1:
+        return "diag"
     if value < 32 or value % 32 != 0:
         raise ValueError(
-            f"calibration.global.hessian_block: expected null or a multiple of 32 >= 32 "
+            f"calibration.global.hessian_block: expected null, 'diag', or a multiple of 32 >= 32 "
             f"(e.g. 256, 128, 512), got {value!r}"
         )
     return int(value)

@@ -19,6 +19,7 @@ from ..provenance import file_sha16  # noqa: F401 (re-exported for callers)
 from ..streaming import ColdSafetensorsReader, StreamingSafetensorsWriter
 from .block_diag import (
     BlockDiagHessian,
+    DiagHessian,
     block_tril_k_from_len,
     pack_corr16_block_tril_1d,
     unpack_block_tril_1d,
@@ -163,10 +164,12 @@ class PackedTriangle:
     scale: torch.Tensor | None = None
     k: int = 0
     diag: torch.Tensor | None = None
-    block_size: int | None = None
+    block_size: int | str | None = None
 
     def to_fp32_tril(self) -> torch.Tensor:
-        if self.block_size is not None:
+        if self.block_size == "diag":
+            return self.data.float()
+        if isinstance(self.block_size, int):
             if self.diag is not None:
                 return unpack_corr16_block_tril_1d(self.data, self.diag, self.block_size)
             v = self.data.float()
@@ -181,7 +184,9 @@ class PackedTriangle:
         return v
 
     def unpack(self) -> torch.Tensor:
-        if self.block_size is not None:
+        if self.block_size == "diag":
+            return torch.diag(self.data.float())
+        if isinstance(self.block_size, int):
             return unpack_block_tril_1d(
                 self.data, self.block_size, diag=self.diag, scale=self.scale
             ).to_dense()
@@ -237,10 +242,13 @@ def write_tril_fp32(
     dtype: str = "fp32",
     k: int | None = None,
     use_gpu_corr16: bool | None = None,
-    block_size: int | None = None,
+    block_size: int | str | None = None,
 ) -> None:
-    """Write a single 1-D FP32 packed lower triangle (full or block-diagonal) to *writer*."""
-    if block_size is not None:
+    """Write a single 1-D FP32 packed lower triangle (full, block-diagonal, or 1-D diag) to *writer*."""
+    if block_size == "diag":
+        writer.write_tensor(f"{layer_name}.H", (v.cpu() if v.is_cuda else v).float())
+        return
+    if isinstance(block_size, int):
         if dtype == "corr16":
             c_i16, diag_f32 = pack_corr16_block_tril_1d(v, block_size, k)
             writer.write_tensor(f"{layer_name}.H_diag", diag_f32.cpu())
@@ -323,19 +331,29 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
     meta_out = {k: v for k, v in meta.items() if k != "aliases"}
     if aliases:
         meta_out["aliases"] = aliases
-    block_size: int | None = meta_out.get("hessian_block")
+    block_size: int | str | None = meta_out.get("hessian_block")
     if block_size is None:
         for layer in ordered:
             m0 = H[layer]
             if isinstance(m0, PackedTriangle) and m0.block_size is not None:
-                block_size = int(m0.block_size)
+                block_size = m0.block_size
                 break
-    if block_size is not None:
+    if block_size == "diag":
+        meta_out["hessian_block"] = "diag"
+        layout = "diag"
+        eff_dtype = "fp32"
+        half = False
+        corr16 = False
+    elif block_size is not None:
         block_size = int(block_size)
         meta_out["hessian_block"] = block_size
-    layout = "block_triangle" if block_size is not None else "triangle"
+        layout = "block_triangle"
+        eff_dtype = dtype
+    else:
+        layout = "triangle"
+        eff_dtype = dtype
     # Serialize metadata first so invalid metadata fails before touching disk.
-    record = json.dumps({**meta_out, "layout": layout, "dtype": dtype}, separators=(",", ":"))
+    record = json.dumps({**meta_out, "layout": layout, "dtype": eff_dtype}, separators=(",", ":"))
     unique_count = len(ordered) - len(aliases)
     expected = max(16, unique_count * (2 if (half or corr16) else 1))
 
@@ -350,7 +368,9 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                 del m
                 continue
             if isinstance(m, PackedTriangle):
-                if corr16 and m.data.dtype == torch.int16 and m.diag is not None:
+                if block_size == "diag" or m.block_size == "diag":
+                    write_tril_fp32(writer, layer, m.to_fp32_tril(), dtype="fp32", block_size="diag")
+                elif corr16 and m.data.dtype == torch.int16 and m.diag is not None:
                     writer.write_tensor(f"{layer}.H_diag", m.diag.float())
                     writer.write_tensor(f"{layer}.H", m.data)
                 elif half and m.data.dtype == torch.float16 and m.scale is not None:
@@ -361,7 +381,7 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                         writer,
                         layer,
                         m.to_fp32_tril(),
-                        dtype=dtype,
+                        dtype=eff_dtype,
                         k=m.k or None,
                         use_gpu_corr16=use_gpu_corr16,
                         block_size=m.block_size if m.block_size is not None else block_size,
@@ -371,11 +391,19 @@ def save_bundle(path: str | Path, H: dict[str, torch.Tensor], meta: dict,
                     writer,
                     layer,
                     m.float(),
-                    dtype=dtype,
+                    dtype=eff_dtype,
                     use_gpu_corr16=use_gpu_corr16,
                     block_size=block_size,
                 )
-            elif block_size is not None:
+            elif block_size == "diag":
+                write_tril_fp32(
+                    writer,
+                    layer,
+                    m.diagonal().float().contiguous(),
+                    dtype="fp32",
+                    block_size="diag",
+                )
+            elif isinstance(block_size, int):
                 from .block_diag import from_dense as _bd_from_dense
                 from .block_diag import pack_block_tril_1d
 
@@ -457,7 +485,9 @@ def fold_bundle_into(
         bs = bundle._block_size
 
         def _k_for(n_elems: int) -> int:
-            return block_tril_k_from_len(n_elems, bs) if bs is not None else _tril_size_from_len(n_elems)
+            if bs == "diag":
+                return int(n_elems)
+            return block_tril_k_from_len(n_elems, bs) if isinstance(bs, int) else _tril_size_from_len(n_elems)
 
         for canon, members in by_canon.items():
             v = bundle.get_tril_fp32(canon)
@@ -525,7 +555,11 @@ def stream_merge_bundles(
     try:
         bs_set = {b._block_size for b in bundles}
         if len(bs_set) > 1:
-            raise ValueError(f"cannot merge bundles with different hessian_block layouts: {sorted(bs_set, key=lambda x: -1 if x is None else x)}")
+            ordered_bs = sorted(
+                bs_set,
+                key=lambda x: (0, 0) if x is None else ((1, 0) if x == "diag" else (2, int(x))),
+            )
+            raise ValueError(f"cannot merge bundles with different hessian_block layouts: {ordered_bs}")
         block_size = next(iter(bs_set), None)
         all_layers = sorted({layer for b in bundles for layer in b.keys()})
         by_sig: dict[tuple[str | None, ...], list[str]] = {}
@@ -545,12 +579,20 @@ def stream_merge_bundles(
         meta_out["layers"] = all_layers
         if aliases:
             meta_out["aliases"] = aliases
-        if block_size is not None:
+        if block_size == "diag":
+            meta_out["hessian_block"] = "diag"
+            layout = "diag"
+            eff_dtype = "fp32"
+        elif block_size is not None:
             meta_out["hessian_block"] = block_size
-        layout = "block_triangle" if block_size is not None else "triangle"
-        record = json.dumps({**meta_out, "layout": layout, "dtype": dtype}, separators=(",", ":"))
-        expected = max(16, len(owner_sigs) * (2 if dtype in ("fp16", "corr16") else 1))
-        use_gpu_corr16 = dtype == "corr16" and triton_available("cuda")
+            layout = "block_triangle"
+            eff_dtype = dtype
+        else:
+            layout = "triangle"
+            eff_dtype = dtype
+        record = json.dumps({**meta_out, "layout": layout, "dtype": eff_dtype}, separators=(",", ":"))
+        expected = max(16, len(owner_sigs) * (2 if eff_dtype in ("fp16", "corr16") else 1))
+        use_gpu_corr16 = eff_dtype == "corr16" and triton_available("cuda")
 
         with StreamingSafetensorsWriter(
             out, expected_tensors=expected, extra_header_bytes=len(record) + 4096, async_write=True
@@ -568,15 +610,19 @@ def stream_merge_bundles(
                         del v
                 assert acc is not None
                 k = (
-                    block_tril_k_from_len(acc.numel(), block_size)
-                    if block_size is not None
-                    else _tril_size_from_len(acc.numel())
+                    int(acc.numel())
+                    if block_size == "diag"
+                    else (
+                        block_tril_k_from_len(acc.numel(), block_size)
+                        if isinstance(block_size, int)
+                        else _tril_size_from_len(acc.numel())
+                    )
                 )
                 write_tril_fp32(
                     writer,
                     owner,
                     acc,
-                    dtype=dtype,
+                    dtype=eff_dtype,
                     k=k,
                     use_gpu_corr16=use_gpu_corr16,
                     block_size=block_size,
@@ -629,10 +675,15 @@ class Bundle:
         raw = self._reader.meta.get(MANIFEST_KEY)
         self.meta = json.loads(raw) if raw else {}
         self._triangle = self.meta.get("layout") == "triangle"
-        self._block_size: int | None = (
-            int(self.meta["hessian_block"])
-            if (self.meta.get("layout") == "block_triangle" and self.meta.get("hessian_block"))
-            else None
+        self._diag_only = self.meta.get("layout") == "diag"
+        self._block_size: int | str | None = (
+            "diag"
+            if self._diag_only
+            else (
+                int(self.meta["hessian_block"])
+                if (self.meta.get("layout") == "block_triangle" and self.meta.get("hessian_block"))
+                else None
+            )
         )
         self._scaled = self.meta.get("dtype") == "fp16"
         self._corr16 = self.meta.get("dtype") == "corr16"
@@ -670,7 +721,9 @@ class Bundle:
             raise KeyError(layer)
         target = self.canonical(layer)
         t = self._reader.get_tensor(f"{target}.H")
-        if self._block_size is not None:
+        if self._diag_only:
+            return torch.diag(t.float())
+        if isinstance(self._block_size, int):
             diag = self._reader.get_tensor(f"{target}.H_diag") if self._corr16 else None
             scale = self._reader.get_tensor(f"{target}.H_scale") if self._scaled else None
             return unpack_block_tril_1d(t, self._block_size, diag=diag, scale=scale).to_dense()
@@ -687,12 +740,14 @@ class Bundle:
         return self[layer] if layer in self._layers else None
 
     def get_tril_fp32(self, layer: str) -> torch.Tensor:
-        """1-D FP32 lower triangle (full or block-diagonal) directly from disk."""
+        """1-D FP32 lower triangle (full, block-diagonal, or 1-D diag) directly from disk."""
         if layer not in self._layers:
             raise KeyError(layer)
         target = self.canonical(layer)
         t = self._reader.get_tensor(f"{target}.H")
-        if self._block_size is not None:
+        if self._diag_only:
+            return t.float()
+        if isinstance(self._block_size, int):
             if self._corr16:
                 diag = self._reader.get_tensor(f"{target}.H_diag")
                 return unpack_corr16_block_tril_1d(t, diag, self._block_size)
@@ -712,12 +767,14 @@ class Bundle:
 
     def read_raw_host(
         self, layer: str
-    ) -> tuple[torch.Tensor, torch.Tensor | None, bool, int | None] | None:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, bool, int | str | None] | None:
         """Read compact raw Hessian tensor(s) from disk into Host RAM (0 VRAM, thread-safe)."""
         if layer not in self._layers:
             return None
         target = self.canonical(layer)
         v = self._reader.get_tensor(f"{target}.H")
+        if self._diag_only:
+            return (v, None, False, "diag")
         if self._corr16:
             aux = self._reader.get_tensor(f"{target}.H_diag")
         elif self._scaled:
@@ -729,7 +786,7 @@ class Bundle:
     @staticmethod
     def unpack_raw_to_device(
         raw: tuple, device: torch.device | str
-    ) -> torch.Tensor | BlockDiagHessian:
+    ) -> torch.Tensor | BlockDiagHessian | DiagHessian:
         """Move prefetched Host raw Hessian tensor(s) to *device* and unpack on GPU when available."""
         if len(raw) == 4:
             v_cpu, aux_cpu, is_triangle, block_size = raw
@@ -737,8 +794,10 @@ class Bundle:
             v_cpu, aux_cpu, is_triangle = raw
             block_size = None
         dev = torch.device(device)
+        if block_size == "diag":
+            return DiagHessian(v_cpu.to(dev, non_blocking=True).float())
         is_corr16 = v_cpu.dtype == torch.int16 and aux_cpu is not None
-        if block_size is not None:
+        if isinstance(block_size, int):
             v_dev = v_cpu.to(dev, non_blocking=True)
             if is_corr16:
                 diag_dev = aux_cpu.to(dev, non_blocking=True)
@@ -763,13 +822,15 @@ class Bundle:
 
     def get_on_device(
         self, layer: str, device: torch.device | str
-    ) -> torch.Tensor | BlockDiagHessian | None:
-        """Load FP32 `H` (dense or compact `BlockDiagHessian`) directly on `device`."""
+    ) -> torch.Tensor | BlockDiagHessian | DiagHessian | None:
+        """Load FP32 `H` (dense, `BlockDiagHessian`, or `DiagHessian`) directly on `device`."""
         if layer not in self._layers:
             return None
         target = self.canonical(layer)
         dev = torch.device(device)
-        if self._block_size is not None:
+        if self._diag_only:
+            return DiagHessian(self._reader.get_tensor_on_device(f"{target}.H", dev).float())
+        if isinstance(self._block_size, int):
             v = self._reader.get_tensor_on_device(f"{target}.H", dev)
             if self._corr16:
                 diag = self._reader.get_tensor_on_device(f"{target}.H_diag", dev)

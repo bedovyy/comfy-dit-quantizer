@@ -94,6 +94,33 @@ Phase 1 regularization `H^(λ) = (1 - λ) H + λ diag(H)` (`λ ∈ [0, 1]`, defa
 | `int8_tensorwise` (ConvRot-256, 5090) | `15.18 dB` (`p10 9.75`, `PSNR 21.35`) | **`λ=0.05`: `15.33 dB`** (`p10 12.02`, `MS 0.9053`) | **`+0.15 dB`**, highest `p10` (`λ ≥ 0.10` trades in-domain mean for OOD tails) |
 | `convrot_w4a4` (W4A4, 5090) | `6.72 dB` (`MS 0.6349`) | **`λ=0.05`: `6.89 dB`** (`PSNR 14.08`, `MS 0.6399`) | **`+0.17 dB`** |
 
+### 2.5 SYRK-Free 1D `Diag-LDLQ` (`calibration.global.hessian_block: "diag"`, 2026-12-31)
+
+Ultra-fast, minimum-VRAM PTQ mode collecting only per-channel input energy `d_j = Σ_t x_{t,j}²` via chunked `vector_norm(ord=2, dim=0)^2` (**zero 2-D SYRK**, always exact FP32 `layout: diag` bundles). Under ConvRot formats (`int8_tensorwise`, `convrot_w4a4`, `w*a8_int8`), `DiagHessian.rotate_convrot(g)` computes the exact dense block-diagonal rotated covariance `Bᵀ diag(d_m) B` in `O(K·g²)` and feeds the batched Block-Diagonal LDLQ/GPTQ solver; on unrotated formats (`nvfp4`, `mxfp8`, `float8_*`), `DiagFactor` takes a zero-Cholesky, zero-column-loop vectorized fast path (running `nvfp4` `d`-weighted 126-scale sweep in **5.80 s** cached — matching RTN speed).
+
+**Cross-GPU Cold End-to-End Speed & Footprint (`Anima Turbo`, 280L, `1024px` 3-AR `1:1, 2:3, 3:2`, single GPU)**:
+
+| Mode / Recipe | Bundle Disk | RTX 5090 (`v1.2b`) | RTX 3090 (`v1.0`) | AMD R9700 (`v1.2b`) | Cold Speedup vs Full 32p | Phase 0 Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| **RTN (`amax`)** | `0` | `4.8 s` | — | — | `~14×` | `0` |
+| **`diag` `4p×4s` (`int8 amax`)** | **`2.18 MiB`** | **`13.85 s`** | **`20.56 s`** | **`19.30 s`** | **`5.0× – 6.9×`** | **`0.20–0.39 GiB`** |
+| **`B=256` `8p×8s` (`int8 corr16`)** | **`129.1 MiB`** | **`23.1 s`** | **`37.27 s`** | **`37.82 s`** | **`3.0× – 3.5×`** | **`0.51–0.54 GiB`** |
+| **`diag` `8p×8s` (`nvfp4 + AWQ`)** | **`2.18 MiB`** | **`25.51 s`** *(cached `11.5s`, no-AWQ `5.8s`)* | **`42.74 s`** | **`46.36 s`** | **`~2.7× – 3.2×`** | **`0.21–0.40 GiB`** |
+| **`B=256` `8p×8s` (`nvfp4 + AWQ λ=0.15`)** | **`129.1 MiB`** | **`28.74 s`** | — | — | **`~2.8×`** | **`0.52 GiB`** |
+| **`diag` `32p×8s` (`int8`)** | `2.18 MiB` | — | `85.82 s` | — | `1.52×` *(0-SYRK floor)* | `0.20 GiB` |
+| **Full `K×K` `32p×8s` (`int8 corr16`)** | `2,355.8 MiB` | `69.4 s` | `130.52 s` | `133.09 s` | `1.0×` *(ref)* | `4.92–4.95 GiB` |
+
+**Real E2E 32-Sample Multi-AR Quality (`Anima Turbo v1.2b`, `samples/anime-danbooru-64.json`, `1024px` 3-AR, RTX 5090 native W4A4/INT8)**:
+
+| Format | RTN (`4.8–5.2 s`) | `diag 4p×4s` (`13.85 s` cold / `5.8–9.5 s` cached, `2.18 MiB`) | `B=256 + Shrinkage 8p×8s` (`23–28.7 s` cold / `9.1 s` cached, `129 MiB`) |
+|---|---|---|---|
+| **`int8_tensorwise`** (`scale: amax` for `diag`) | `15.25 dB` (`min 6.12`, `PSNR 22.34`, `MS 0.9059`, `ms_min 0.658`) | **`15.90 dB` (`+0.65 dB`)**, `min 7.80`, `PSNR 23.07`, `MS 0.9123`, `ms_min 0.712` | **`15.87 dB`**, `p10 11.68`, `min 8.30`, **`MS 0.9206`**, **`ms_min 0.772`** (`λ=0.05`) |
+| **`convrot_w4a4`** (W4A4, `scale: amax`) | `4.54 dB` (`min 1.12`, `PSNR 12.90`, `MS 0.5454`) | **`5.80 dB` (`+1.26 dB`)**, `min 2.39`, `PSNR 13.97`, `MS 0.6040` | `dit-natural`: `6.89 dB`, `PSNR 14.08`, `MS 0.6399` (`λ=0.05`) |
+| **`asym_w4a8_int8`** | `7.33 dB` (`min 2.66`, `PSNR 15.42`, `MS 0.6888`, `ms_min 0.420`) | **`8.12 dB` (`+0.79 dB`)**, `min 2.93`, `PSNR 16.16`, `MS 0.7210`, `ms_min 0.452` | R9700: `8.50 dB`, `LPIPS 0.270`, `lp_max 0.512` (`λ=0.15`) |
+| **`nvfp4`** (W4A4) | `6.93 dB` (`min 2.14`, `PSNR 14.98`, `MS 0.6647`, `ms_min 0.418`) | **`no-AWQ`: `7.22 dB` (`+0.29 dB`)**, `PSNR 15.23`, `MS 0.6735`, `ms_min 0.442` (`5.80 s` cached) | **`+AWQ λ=0.15`: `7.42 dB` (`+0.49 dB`)**, **`min 3.34`**, **`PSNR 15.40`**, **`MS 0.6864`**, **`ms_min 0.457`** |
+
+*Recipe note*: On ConvRot formats (`int8_tensorwise`, `convrot_w4a4`), pair `hessian_block: diag` with **`scale: amax`** (without off-diagonal covariance, `scale: mse` over-clips and drops back toward RTN: `14.53` vs `15.53 dB` on `dit-natural` `int8`, `5.43` vs `5.74 dB` on `w4a4`). On `nvfp4` under `diag`, `awq: false` generalizes cleanly across domains at literal RTN Phase 1 speed (`5.80 s`), while `awq: true, input_scale: false` gains further when calibration prompts match the target domain (`7.26 dB` vs `6.80 dB` on `dit-natural`). For maximum 4-bit / tail quality across domains, use `hessian_block: 256` with `hessian_shrinkage: 0.15`.
+
 ---
 
 ## 3. Format & Solver Quality Ablations
@@ -108,6 +135,7 @@ Full tables & root-cause proofs: [history/17-next-gen-ptq-opt.md](history/17-nex
 | **Q2** | MXFP8 `exp` vs `exp - 1` 2-candidate MSE sweep | `E8M0` power-of-2 is bijectively invariant on normal FP8 E4M3 values: only `0.00004%` (RTN) / `0.00055%` (LDLQ) blocks change; true W8A8 LDLQ regressed **`-0.24 dB`** (`10.86 → 10.62 dB`) | **Rejected** |
 | **Q3** | Post-LDLQ fused Triton Coordinate Descent (CDQuant, 2 passes) | Cuts calib `w_err -2.5%..-3.3%` (`+2.9–5.0 s`), but overfits calibration set (`nvfp4` unseen SNR **`7.30 → 7.12 dB`**, weight `sqnr 17.75 → 17.57 dB`) | **Rejected** |
 | **Q5** | Data-Free HQQ ($L_p$ scale search, $p=0.7, 1.0$) vs `amax`/`mse` ($p=2.0$) | Aggressively clips large weights (quadratic output distortion `tr(ΔW H ΔWᵀ)`): regressed across all 4 RTN formats (`int8` `14.42 → 9.10 dB`, `w4a4` `5.48 → 1.62 dB`, `fp8` `10.63 → 9.81 dB`, `nvfp4` `6.77 → 5.91 dB`, 10/32 wins) | **Rejected** |
+| **Q6** | Data-Free Norm-Scale Proxy (`RMSNorm`/`LayerNorm` affine weights as `d_j`) | Modern AdaLN DiTs (`Anima`, Flux, SD3, etc.) use parameter-free `LayerNorm` driven by dynamic timestep modulation: `0 / 280` `Anima` diffusion layers carry static `norm.weight` | **Rejected** |
 
 ### 3.2 Earlier Adopted Solver & Format Upgrades (Chronological Highlights in [benchmarks.md](benchmarks.md))
 
