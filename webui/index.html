@@ -92,10 +92,19 @@
 
           <div id="dstWrap">
             <label class="field-lbl">
-              <span>Output path (leave blank for auto)</span>
-              <span class="hint" id="dstAutoHint">using auto name</span>
+              <span>Output path</span>
+              <span class="flex-row row-tight">
+                <span class="hint" id="dstAutoHint">auto</span>
+                <button class="xs" id="dstFillBtn" type="button" title="Copy auto-generated filename into the box to edit it">Fill</button>
+                <button class="xs hidden" id="dstClearBtn" type="button" title="Clear custom filename and return to live auto-naming">Auto</button>
+              </span>
             </label>
-            <input id="dst" placeholder="quantized/model.safetensors" spellcheck="false">
+            <div class="dst-row">
+              <input id="dstDir" class="dst-dir" list="dstDirList" placeholder="(root)" title="Output subfolder under diffusion_models/ (remembered across sessions; leave blank for root)" spellcheck="false">
+              <span class="dst-sep">/</span>
+              <input id="dst" class="dst-file" placeholder="model-int8-ldlq.safetensors" spellcheck="false">
+            </div>
+            <datalist id="dstDirList"></datalist>
           </div>
           <div class="checks">
             <label><input type="checkbox" id="calibrateOnly"> calibrate only (save Hessian bundle, no output file)</label>
@@ -236,12 +245,12 @@
                 <div><label class="field-lbl"><span>Downcast FP32</span></label><select id="cfgDowncast"><option value="">none</option></select></div>
                 <div><label class="field-lbl"><span>Container</span></label><select id="cfgContainer"></select></div>
               </div>
-              <div class="flex-row mt-sm grid-end">
-                <div class="flex-1">
-                  <label class="field-lbl"><span>Scope prefixes (comma-separated, empty = all layers)</span></label>
-                  <input id="cfgScope" placeholder="e.g. blocks., transformer_blocks." spellcheck="false">
-                </div>
-                <label class="inline-chk"><input type="checkbox" id="cfgRegex"> regex</label>
+              <div class="mt-sm">
+                <label class="field-lbl">
+                  <span>Scope prefixes (comma-separated, empty = all layers)</span>
+                  <span class="hint">top-level prefix or /regex/</span>
+                </label>
+                <input id="cfgScope" placeholder="e.g. blocks, last, model.diffusion_model.blocks., /^blocks\./" title="Matches from the top-level layer prefix (dot-segment boundary). Wrap in /.../ for regex." spellcheck="false">
               </div>
             </section>
 

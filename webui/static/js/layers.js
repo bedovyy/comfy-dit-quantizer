@@ -119,11 +119,22 @@ export function isSlashRegex(pat) {
 }
 
 /**
- * Validate regex syntax in all rules of *cfgObj* (both `regex: true` and inline `/.../`).
+ * Validate regex syntax in `scope` (inline `/.../`) and `rules` (`regex: true` or inline `/.../`).
  */
 export function validateRulePatterns(cfgObj) {
   const errs = [];
-  if (!cfgObj || !Array.isArray(cfgObj.rules)) return errs;
+  if (!cfgObj || typeof cfgObj !== "object") return errs;
+  if (Array.isArray(cfgObj.scope)) {
+    for (const pat of cfgObj.scope) {
+      if (typeof pat !== "string" || !isSlashRegex(pat)) continue;
+      try {
+        new RegExp(pat.slice(1, -1));
+      } catch (exc) {
+        errs.push(`Scope: invalid regex ${pat} (${exc.message})`);
+      }
+    }
+  }
+  if (!Array.isArray(cfgObj.rules)) return errs;
   const globalRe = Boolean(cfgObj.regex);
   cfgObj.rules.forEach((r, idx) => {
     if (!r || !Array.isArray(r.match)) return;
@@ -143,11 +154,30 @@ export function validateRulePatterns(cfgObj) {
   return errs;
 }
 
+function _scopePrefixMatch(name, prefix) {
+  if (!prefix) return true;
+  if (prefix.endsWith(".")) return name.startsWith(prefix);
+  return name === prefix || name.startsWith(prefix + ".");
+}
+
 // ---------------------------------------------------------------------------
 // Client-side Plan.resolve + selection.quantizable mirror
 // ---------------------------------------------------------------------------
 function compilePlan(cfgObj) {
-  const scope = Array.isArray(cfgObj?.scope) ? cfgObj.scope.filter((s) => typeof s === "string") : [];
+  const scopeRaw = Array.isArray(cfgObj?.scope) ? cfgObj.scope.filter((s) => typeof s === "string") : [];
+  const scopeMatchers = scopeRaw.includes("")
+    ? []
+    : scopeRaw.map((pat) => {
+        if (isSlashRegex(pat)) {
+          try {
+            const re = new RegExp(pat.slice(1, -1));
+            return (name) => re.test(name);
+          } catch (_) {
+            return () => false;
+          }
+        }
+        return (name) => _scopePrefixMatch(name, pat);
+      });
   const globalRe = Boolean(cfgObj?.regex);
   const defPol = String(cfgObj?.default || "keep");
   const rawRules = Array.isArray(cfgObj?.rules) ? cfgObj.rules : [];
@@ -178,7 +208,7 @@ function compilePlan(cfgObj) {
     };
   });
 
-  return { scope, defPol, rules };
+  return { scopeMatchers, defPol, rules };
 }
 
 function overridesDeny(denyTokens, patterns) {
@@ -223,8 +253,8 @@ function resolveLayer(layer, plan) {
   const name = layer.n;
   const wkey = `${name}.weight`;
   const rej = layer.r || null;
-  const inScope = !plan.scope.length || plan.scope.some((s) => name.includes(s));
-  const inDropScope = inScope || plan.scope.some((s) => wkey.includes(s));
+  const inScope = !plan.scopeMatchers.length || plan.scopeMatchers.some((fn) => fn(name));
+  const inDropScope = inScope || plan.scopeMatchers.some((fn) => fn(wkey));
 
   // Mirror Plan.is_dropped: named `drop` rules apply even outside scope or on non-2D/small-N weights.
   for (const r of plan.rules) {

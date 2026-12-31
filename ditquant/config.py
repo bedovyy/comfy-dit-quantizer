@@ -588,10 +588,21 @@ def parse(raw: dict, source: str = "<inline>") -> Config:
     default = raw.get("default", "keep")
     _check_policy(default, "default")
 
+    scope = _str_list(raw.get("scope"), "scope")
+    if scope:
+        import re
+
+        for pat in scope:
+            if is_slash_regex(pat):
+                try:
+                    re.compile(pat[1:-1])
+                except re.error as exc:
+                    raise ConfigError(f"scope: bad regex {pat!r}: {exc}") from None
+
     base = Config(
         container=container,
         downcast_fp32=DTYPES[down] if down else None,
-        scope=_str_list(raw.get("scope"), "scope"),
+        scope=scope,
         regex=bool(raw.get("regex", False)),
         default=default,
         scale=raw.get("scale", "amax"),

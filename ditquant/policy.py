@@ -3,15 +3,44 @@ from __future__ import annotations
 
 import re
 
-from .config import Config, ConfigError, Rule, split_rule_pattern
+from .config import Config, ConfigError, Rule, is_slash_regex, split_rule_pattern
 from .quant_type import QuantContext, QuantType
 from .quant_type import get as get_type
+
+
+def _prefix_matches(layer: str, prefix: str) -> bool:
+    """Top-level dot-segment prefix match (`blocks` and `blocks.` both match `blocks.*`)."""
+    if not prefix:
+        return True
+    if prefix.endswith("."):
+        return layer.startswith(prefix)
+    return layer == prefix or layer.startswith(prefix + ".")
 
 
 class Plan:
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        self._scope_match = self._compile_scope(cfg.scope)
         self._rules = [(self._matcher(r), r) for r in cfg.rules]
+
+    @staticmethod
+    def _compile_scope(scope: tuple[str, ...]):
+        if not scope or "" in scope:
+            return lambda _layer: True
+        compiled: list[re.Pattern] = []
+        prefixes: list[str] = []
+        for pat in scope:
+            if is_slash_regex(pat):
+                compiled.append(re.compile(pat[1:-1]))
+            else:
+                prefixes.append(pat)
+        if compiled and prefixes:
+            return lambda layer: any(_prefix_matches(layer, s) for s in prefixes) or any(
+                p.search(layer) for p in compiled
+            )
+        if compiled:
+            return lambda layer: any(p.search(layer) for p in compiled)
+        return lambda layer: any(_prefix_matches(layer, s) for s in prefixes)
 
     def _matcher(self, rule: Rule):
         compiled: list[re.Pattern] = []
@@ -40,7 +69,7 @@ class Plan:
         return () if "" in rule.match else tuple(rule.match)
 
     def in_scope(self, layer: str) -> bool:
-        return not self.cfg.scope or any(s in layer for s in self.cfg.scope)
+        return bool(self._scope_match(layer))
 
     def is_dropped(self, key: str) -> bool:
         """Return True if tensor *key* is excluded from the output by a `policy: drop` rule.

@@ -103,6 +103,19 @@ def inspect_config_text(
 
     algo = str(raw.get("algorithm") or "rtn")
     scale = str(raw.get("scale") or "amax")
+    raw_scope = raw.get("scope")
+    if isinstance(raw_scope, str):
+        scope_pats = [raw_scope]
+    elif isinstance(raw_scope, list):
+        scope_pats = [p for p in raw_scope if isinstance(p, str)]
+    else:
+        scope_pats = []
+    for pat in scope_pats:
+        if len(pat) >= 3 and pat.startswith("/") and pat.endswith("/"):
+            try:
+                re.compile(pat[1:-1])
+            except re.error as exc:
+                schema_errors.append(f"scope: bad regex {pat!r}: {exc}")
     rules = raw.get("rules") if isinstance(raw.get("rules"), list) else []
 
     policies: list[str] = []

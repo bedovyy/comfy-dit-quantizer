@@ -45,7 +45,7 @@ python main.py quantize my.yaml model.safetensors out.safetensors
 ```yaml
 container: comfy_quant          # comfy_quant (default) | metadata
 downcast_fp32: null             # null (default, keep) | bf16 | fp16 — cast unquantized FP32 tensors
-scope: []                       # list[str] — substrings to include; [] = all layers
+scope: []                       # list[str] — top-level prefixes or /regex/; [] = all layers
 regex: false                    # false (substring) | true (regex search)
 default: keep                   # keep | error | <policy name>
 scale: amax                     # amax (default) | mse | percentile | none
@@ -86,7 +86,7 @@ calibration: {}                 # see calibration.md (only read when PTQ / awq /
 |---|---|---|
 | `container` | `comfy_quant` | how the per-layer format is stored. `comfy_quant` writes a `<layer>.comfy_quant` tensor per layer; `metadata` writes one `_quantization_metadata` blob into `__metadata__`. |
 | `downcast_fp32` | unset | `bf16` or `fp16`. Casts FP32 tensors that stay unquantized (kept weights, biases, norms). Unset leaves them untouched. |
-| `scope` | all | Substrings of layer names to consider. A layer outside the scope is copied as is. |
+| `scope` | all | Top-level layer prefixes (dot-segment boundary, e.g. `["blocks", "last"]` or `["blocks."]`) or inline `/regex/` patterns (e.g. `["/^blocks\\./"]`). A layer outside the scope is copied as is. |
 | `regex` | `false` | Treat `match` entries as regexes (searched, not anchored) instead of substrings. Rules can override it. |
 | `default` | `keep` | What an in-scope layer gets when no rule matches: `keep` (copy), `error` (fail the build), or any policy name. |
 | `scale` | `amax` | Scale search for every rule that does not override it (`amax`, `mse`, `percentile`, `none`). |

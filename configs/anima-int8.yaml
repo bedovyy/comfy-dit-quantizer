@@ -1,5 +1,5 @@
 scale: mse
-scope: ["net.blocks.", "diffusion_model.blocks."]
+scope: ["net.blocks.", "model.diffusion_model.blocks.", "diffusion_model.blocks."]
 rules:
   - {match: ["adaln_modulation"], policy: "keep"}
   # Negligible speed difference vs int8; keeps text K/V projections lossless

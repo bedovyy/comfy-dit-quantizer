@@ -294,7 +294,7 @@ function _fmtMap(obj) {
   return entries.length ? entries.map(([k, v]) => `${k} ×${v}`).join(", ") : "none";
 }
 
-function _renderProfileCard(profKey, profObj, modelFile) {
+function _renderProfileCard(profKey, profObj, modelFile, { skippedSensitivity = false } = {}) {
   const s = profObj.summary || {};
   const pm = s.pred_gemm_ms || {};
   const hist = s.histogram || {};
@@ -352,7 +352,7 @@ function _renderProfileCard(profKey, profObj, modelFile) {
       </div>
       <div class="plan-promo-lines">
         <div><span class="hint">Free-speed:</span> <span class="mono">${esc(_fmtMap(s.free_promoted))}</span></div>
-        <div><span class="hint">Fisher upcast:</span> <span class="mono">${esc(_fmtMap(s.sensitivity_promoted))}</span></div>
+        <div><span class="hint">Fisher upcast:</span> <span class="mono">${skippedSensitivity ? "skipped (0% slowdown)" : esc(_fmtMap(s.sensitivity_promoted))}</span></div>
         ${s.calibration_recipe && s.calibration_recipe.summary ? `<div title="${esc(s.calibration_recipe.reason || "")}"><span class="hint">Auto PTQ:</span> <span class="mono">${esc(s.calibration_recipe.summary)}</span></div>` : ""}
         ${s.low4_note ? `<div class="plan-note">${esc(s.low4_note)}</div>` : ""}
       </div>
@@ -423,6 +423,12 @@ export function renderPlanResult(data) {
     ? `<span class="pill violet">nvfp4 fast_matmul</span>`
     : `<span class="pill warn">nvfp4_fast_matmul=off</span>`;
   const ckptBadge = data.used_checkpointing ? `<span class="pill cyan">grad-ckpt</span>` : "";
+  const fastBadge = data.skipped_sensitivity
+    ? `<span class="pill cyan" title="max_slowdown=0 (no BPW/VRAM cap): skipped probe trajectory, Fisher backward, and weight scoring">fast-path (0% slowdown)</span>`
+    : "";
+  const peakBadge = data.peak_vram_gib != null
+    ? `<span class="pill">peak ${esc(`${data.peak_vram_gib} GiB`)}</span>`
+    : "";
 
   banner.innerHTML = `
     <div class="flex-row row-between row-wrap">
@@ -430,15 +436,18 @@ export function renderPlanResult(data) {
         <strong>${esc(data.gpu || "GPU")}</strong>
         ${nvBadge}
         ${ckptBadge}
+        ${fastBadge}
         <span class="pill">${esc(data.elapsed_seconds != null ? `${data.elapsed_seconds}s` : "")}</span>
-        <span class="pill">peak ${esc(data.peak_vram_gib != null ? `${data.peak_vram_gib} GiB` : "–")}</span>
+        ${peakBadge}
         <span class="hint mono">${esc(data.model || "")} · res=${esc((data.resolutions || []).join(","))} · cfg=${esc(data.cfg)} · steps=${esc(data.steps)} · ${esc(data.algorithm)}</span>
       </div>
       ${profKeys.length > 1 ? `<button class="xs" id="planSaveBothBtn" type="button" title="Save both Quality and Speed YAMLs to user/configs/">Save Both</button>` : ""}
     </div>
   `;
 
-  cardsEl.innerHTML = profKeys.map((k) => _renderProfileCard(k, profs[k], data.model)).join("");
+  cardsEl.innerHTML = profKeys
+    .map((k) => _renderProfileCard(k, profs[k], data.model, { skippedSensitivity: Boolean(data.skipped_sensitivity) }))
+    .join("");
   shapesEl.innerHTML = _renderShapeTable(data.shape_timings_ms);
 
   cardsEl.querySelectorAll("[data-plan-load]").forEach((btn) => {

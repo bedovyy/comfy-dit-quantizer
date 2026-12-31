@@ -576,6 +576,31 @@ nav.sidebar.collapsed .sidebar-status { justify-content: center; padding: 2px 0;
 .field-lbl:first-child { margin-top: 0; }
 .filter-input { margin-bottom: 4px; }
 
+.dst-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.dst-dir {
+  flex: 0 0 88px;
+  min-width: 64px;
+  width: 88px;
+  font-size: 11px;
+}
+.dst-dir.overridden { opacity: 0.45; }
+.dst-sep {
+  color: var(--muted);
+  font: 12px var(--mono);
+  flex: 0 0 auto;
+  user-select: none;
+}
+.dst-file {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+}
+
 input, select, textarea {
   width: 100%;
   font: 12px var(--mono);

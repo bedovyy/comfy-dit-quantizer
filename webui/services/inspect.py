@@ -334,7 +334,7 @@ def _identify_prompt_preset(
         for phs in phs_list:
             if len(phs) == n and Counter(phs) == want:
                 return name
-            if len(phs) > n and phs[:n] == prompt_hashes:
+            if len(phs) > n and (phs[:n] == prompt_hashes or Counter(phs[:n]) == want):
                 return f"{name}[:{n}]"
     return ""
 
@@ -358,6 +358,25 @@ def _rule_matches_layer(layer: str, rule: dict[str, Any], *, default_regex: bool
             except re.error:
                 continue
         elif pat in layer:
+            return True
+    return False
+
+
+def _scope_matches_layer(layer: str, scopes: list[str]) -> bool:
+    """Zero-torch mirror of `ditquant.policy.Plan.in_scope` (top-level prefix or inline `/regex/`)."""
+    if not scopes or "" in scopes:
+        return True
+    for pat in scopes:
+        if len(pat) >= 3 and pat.startswith("/") and pat.endswith("/"):
+            try:
+                if re.search(pat[1:-1], layer):
+                    return True
+            except re.error:
+                continue
+        elif pat.endswith("."):
+            if layer.startswith(pat):
+                return True
+        elif layer == pat or layer.startswith(pat + "."):
             return True
     return False
 
@@ -395,8 +414,8 @@ def _split_calibrated_targets(
         shape = tuple(int(d) for d in (tinfo.get("shape") or ()))
         if len(shape) != 2:
             continue
-        # Mirror Plan.in_scope: empty scope allows all layers; non-empty uses substring match.
-        if scopes and not any(sc in layer for sc in scopes):
+        # Mirror Plan.in_scope: empty scope allows all layers; non-empty uses top-level prefix or /regex/.
+        if scopes and not _scope_matches_layer(layer, scopes):
             continue
 
         chosen_pol: str | None = None
@@ -628,6 +647,10 @@ def _build_apply_settings(
         except ValueError:
             b_bk = None
     preset_m = _identify_prompt_preset(phs_m, known_presets, buckets=b_bk)
+    # `_identify_prompt_preset` appends `[:N]` for display when the bundle holds a prefix
+    # slice of a larger preset file; `max_prompts` already carries `N`, so strip the slice
+    # suffix here so `Apply Cached` selects the real prompt file rather than a bogus custom path.
+    preset_file_m = re.sub(r"\[:\d+\]$", "", preset_m) if preset_m else ""
     mc = m.get("clip") if isinstance(m.get("clip"), dict) else {}
     cfg_m = m.get("cfg")
     return {
@@ -642,7 +665,7 @@ def _build_apply_settings(
         "scheduler": m.get("scheduler"),
         "negative": m.get("negative") if (cfg_m is not None and float(cfg_m) > 1.0) else None,
         "max_prompts": np_m,
-        "prompts": preset_m,
+        "prompts": preset_file_m,
         "clip": {"path": mc.get("name"), "type": mc.get("type")} if mc.get("name") else None,
         "compute_dtype": str(m.get("compute_dtype") or "auto"),
         "label": f"{hb_lbl} {np_m or '?'}p×{st_m or '?'}s",

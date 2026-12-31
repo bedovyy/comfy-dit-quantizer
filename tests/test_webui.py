@@ -2583,21 +2583,51 @@ def test_hessian_cache_target_rules_parity_and_overlay_only(tmp_path):
     })
     assert r1["status"] == "exact" and r1["overlay_layers"] == 0 and not r1.get("overlay_miss")
 
-    # 2. Substring `scope: ["diffusion_model.double_blocks."]` matches `model.diffusion_model.double_blocks.0.*`
-    #    and root `regex: true` + `supports_shape` selects ONLY aligned `adaln_modulation` (not K=48 `adaln_small`).
-    cfg_sub_scope = (
+    # 2. Top-level prefix `scope: ["model.diffusion_model.double_blocks."]` matches `model.diffusion_model.double_blocks.0.*`
+    #    (while non-top-level `double_blocks.` does NOT), and inline `/regex/` in scope also works.
+    cfg_non_top_scope = (
+        "algorithm: ldlq\n"
+        "scope: ['double_blocks.']\n"
+        "calibration:\n  negative: ''\n"
+        "rules:\n  - {match: [''], policy: int8_tensorwise}\n"
+    )
+    r2_miss = br.check_hessian_cache(cfg_b, {
+        "config": "t.yaml", "config_text": cfg_non_top_scope, "src": [str(ckpt)], "prompt_text": prompt_text,
+    })
+    assert r2_miss["status"] == "none"
+
+    cfg_prefix_scope = (
         "algorithm: ldlq\n"
         "regex: true\n"
-        "scope: ['diffusion_model.double_blocks.']\n"
+        "scope: ['model.diffusion_model.double_blocks.']\n"
         "calibration:\n  negative: ''\n"
         "rules:\n"
         "  - {match: ['adaln_.*'], policy: int8_tensorwise}\n"
         "  - {match: ['.*'], policy: int8_tensorwise}\n"
     )
     r2 = br.check_hessian_cache(cfg_b, {
-        "config": "t.yaml", "config_text": cfg_sub_scope, "src": [str(ckpt)], "prompt_text": prompt_text,
+        "config": "t.yaml", "config_text": cfg_prefix_scope, "src": [str(ckpt)], "prompt_text": prompt_text,
     })
     assert r2["overlay_layers"] == 1 and r2["overlay_miss"] is True and r2["status"] == "partial"
+
+    cfg_re_scope = (
+        "algorithm: ldlq\n"
+        "scope: ['/diffusion_model\\.double_blocks\\./']\n"
+        "calibration:\n  negative: ''\n"
+        "rules:\n"
+        "  - {match: ['adaln_modulation'], policy: int8_tensorwise}\n"
+        "  - {match: [''], policy: int8_tensorwise}\n"
+    )
+    r2_re = br.check_hessian_cache(cfg_b, {
+        "config": "t.yaml", "config_text": cfg_re_scope, "src": [str(ckpt)], "prompt_text": prompt_text,
+    })
+    assert r2_re["overlay_layers"] == 1 and r2_re["overlay_miss"] is True and r2_re["status"] == "partial"
+
+    # Invalid `/regex/` in scope is caught by zero-torch inspect_config_text
+    bad_scope_info = br.inspect_config_text(
+        REPO, "scope: ['/[unclosed/']\nrules:\n  - {match: [''], policy: keep}\n", ".yaml"
+    )
+    assert any("scope: bad regex" in e for e in bad_scope_info.get("schema_errors") or ())
 
     # 3. Empty `scope: []` allows all layers (does NOT filter everything out)
     cfg_empty_scope = (
@@ -3772,6 +3802,52 @@ def test_check_hessian_cache_projected_best_cached_and_runtime_clip(tmp_path):
     apply_s = res_miss["closest"]["apply_settings"]
     assert apply_s["steps"] == 8 and apply_s["hessian_block"] is None and apply_s["max_prompts"] == 4
     assert res_miss["best_cached"]["apply_settings"]["steps"] == 8
+
+
+def test_apply_settings_strips_prompt_slice_suffix():
+    """Apply Cached must pass the real prompt filename (without `[:N]`) alongside `max_prompts`."""
+    from ditquant.safetensors_meta import (
+        prompt_hash16,
+        prompt_hashes_for_buckets,
+        resolution_buckets,
+    )
+    from webui.services.inspect import _build_apply_settings, _identify_prompt_preset
+
+    lines = [f"anime prompt line {i}" for i in range(16)]
+    plain_phs = [prompt_hash16(p) for p in lines]
+    known = [("user/anime-prompt-64.txt", lines, plain_phs)]
+
+    # 1. Single-bucket prefix slice (8 of 16 lines)
+    assert _identify_prompt_preset(plain_phs[:8], known) == "user/anime-prompt-64.txt[:8]"
+    # Reordered prefix slice (e.g. merged cumulative shards) still matches
+    assert _identify_prompt_preset(list(reversed(plain_phs[:8])), known) == "user/anime-prompt-64.txt[:8]"
+
+    manifest = {
+        "dtype": "corr16",
+        "hessian_block": 256,
+        "n_prompts": 8,
+        "steps": 8,
+        "resolution": 1024,
+        "aspect_ratios": ["1:1", "2:3", "3:2"],
+        "cfg": 1.0,
+        "seed": 39,
+        "sampler": "euler",
+        "scheduler": "simple",
+        "compute_dtype": "auto",
+        "prompt_hashes": prompt_hashes_for_buckets(
+            lines[:8], resolution_buckets(1024, ["1:1", "2:3", "3:2"])
+        ),
+    }
+    assert _identify_prompt_preset(
+        manifest["prompt_hashes"], known, buckets=resolution_buckets(1024, ["1:1", "2:3", "3:2"])
+    ) == "user/anime-prompt-64.txt[:8]"
+
+    apply_cfg = _build_apply_settings(manifest, known)
+    assert apply_cfg is not None
+    assert apply_cfg["prompts"] == "user/anime-prompt-64.txt"
+    assert apply_cfg["max_prompts"] == 8
+    assert apply_cfg["label"] == "B=256 8p×8s"
+
 
 
 

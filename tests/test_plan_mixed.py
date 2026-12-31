@@ -867,6 +867,71 @@ def test_allow_torchmetrics_legacy_load_scopes_only_to_torchmetrics(tmp_path, mo
     assert seen[2][1] is True
 
 
+def test_estimate_format_bpw_matches_storage_bits() -> None:
+    """_estimate_format_bpw matches actual storage_bits(q, n*k) for every plan format."""
+    import torch
+
+    from ditquant.metrics import storage_bits
+    from ditquant.quant_type import QuantContext
+    from ditquant.quant_type import get as get_qt
+    from tools.plan_mixed import _estimate_format_bpw, _fmt_specs
+
+    specs = _fmt_specs(use_nvfp4_input_scale=False)
+    for n, k in ((256, 256), (1024, 1024), (2048, 4096)):
+        w = torch.randn(n, k, dtype=torch.bfloat16)
+        assert _estimate_format_bpw("bf16", n, k, 16.0) == 16.0
+        assert _estimate_format_bpw("bf16", n, k, 32.0) == 32.0
+        for fmt in ("int8_tensorwise", "convrot_w4a4", "nvfp4"):
+            pol, opts = specs[fmt]
+            qt = get_qt(pol)
+            ctx = QuantContext(scale="amax", algorithm="rtn", options=dict(opts))
+            q = qt.quantize(w, ctx)
+            assert _estimate_format_bpw(fmt, n, k, 16.0) == pytest.approx(
+                round(storage_bits(q, n * k), 4), abs=1e-4
+            )
+
+
+@pytest.mark.parametrize("profile", ["quality", "speed"])
+@pytest.mark.parametrize("nvfp4_fast", [True, False])
+def test_max_slowdown_zero_fast_path_matches_full_fisher_allocation(
+    profile: str, nvfp4_fast: bool
+) -> None:
+    """At max_slowdown=0 (no BPW/VRAM cap), zeroed fast-path scores give identical allocations to real Fisher scores."""
+    rows_real = [
+        _mk_row(
+            "blocks.0.attn.q",
+            ms={"bf16": 2.0, "int8_tensorwise": 1.0, "nvfp4": 0.6, "convrot_w4a4": 0.9},
+            score={"bf16": 0.0, "int8_tensorwise": 4.2, "nvfp4": 55.0, "convrot_w4a4": 80.0},
+        ),
+        _mk_row(
+            "blocks.0.cross_attn.k",
+            ms={"bf16": 0.05, "int8_tensorwise": 0.18, "nvfp4": 0.22, "convrot_w4a4": 0.14},
+            score={"bf16": 0.0, "int8_tensorwise": 1.5, "nvfp4": 12.0, "convrot_w4a4": 30.0},
+        ),
+        _mk_row(
+            "blocks.0.mlp.down",
+            ms={"bf16": 2.5, "int8_tensorwise": 0.95, "nvfp4": 1.05, "convrot_w4a4": 1.15},
+            score={"bf16": 0.0, "int8_tensorwise": 2.1, "nvfp4": 19.0, "convrot_w4a4": 40.0},
+        ),
+    ]
+    rows_fast = [
+        {**r, "score": {k: (0.0 if v is not None else None) for k, v in r["score"].items()}}
+        for r in rows_real
+    ]
+    alloc_real, sum_real = allocate_profile(
+        rows_real, profile=profile, max_slowdown=0.0, nvfp4_fast_matmul=nvfp4_fast
+    )
+    alloc_fast, sum_fast = allocate_profile(
+        rows_fast, profile=profile, max_slowdown=0.0, nvfp4_fast_matmul=nvfp4_fast
+    )
+    assert alloc_fast == alloc_real
+    assert sum_fast["free_promoted"] == sum_real["free_promoted"]
+    assert sum_fast["sensitivity_promoted"] == {}
+    assert sum_real["sensitivity_promoted"] == {}
+    assert sum_fast["pred_gemm_ms"] == sum_real["pred_gemm_ms"]
+
+
+
 
 
 

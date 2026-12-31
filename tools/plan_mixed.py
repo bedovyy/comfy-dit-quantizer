@@ -650,6 +650,25 @@ def _fmt_specs(*, use_nvfp4_input_scale: bool) -> dict[str, tuple[str, dict[str,
     }
 
 
+def _estimate_format_bpw(fmt: str, n: int, k: int, orig_bits: float = 16.0) -> float:
+    """Analytical storage bits/weight matching `ditquant.metrics.storage_bits` without quantizing."""
+    numel = max(1, int(n) * int(k))
+    if fmt == "bf16":
+        return float(orig_bits)
+    if fmt == "int8_tensorwise":
+        total_bytes = int(n) * int(k) + int(n) * 4
+        return round(8.0 * total_bytes / numel, 4)
+    if fmt == "convrot_w4a4":
+        total_bytes = int(n) * (int(k) // 2) + int(n) * 4
+        return round(8.0 * total_bytes / numel, 4)
+    if fmt == "nvfp4":
+        n_pad = ((int(n) + 15) // 16) * 16
+        k_pad = ((int(k) + 15) // 16) * 16
+        total_bytes = n_pad * (k_pad // 2) + n_pad * (k_pad // 16) + 4
+        return round(8.0 * total_bytes / numel, 4)
+    return float(orig_bits)
+
+
 @torch.no_grad()
 def _convrot_w4a4_uses_int4_activations(device: torch.device) -> bool:
     """Empirically detect whether `convrot_w4a4` runs true W4A4 (int4 activations) on *device*.
@@ -1820,6 +1839,16 @@ def _run_plan(args: argparse.Namespace) -> int:
     max_slowdown = float(args.max_slowdown)
     if max_slowdown < 0.0:
         raise SystemExit(f"error: --max-slowdown must be >= 0 (e.g. 0.05), got {max_slowdown}")
+    # When max_slowdown == 0 with no BPW/VRAM cap, allocate_profile is determined
+    # purely by Step 1 free-speed latencies (Step 2 and feasibility demotion never
+    # fire), so trajectory probing, 1-Backward Fisher, and weight scoring can be
+    # skipped for an exact fast path.
+    skip_sensitivity = (
+        max_slowdown == 0.0
+        and args.target_bpw is None
+        and args.max_vram_gb is None
+    )
+    total_steps = 5 if skip_sensitivity else 7
 
     # Note: GPU selection uses CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES (same as other CLI tools).
 
@@ -1924,7 +1953,7 @@ def _run_plan(args: argparse.Namespace) -> int:
         t0 = time.perf_counter()
         if not args.clip:
             raise SystemExit("error: --clip is required to run real forward/backward probing")
-        _emit_progress(0, 7, f"Encoding {len(sel_prompts)} prompt(s) with CLIP…", t0=t_start)
+        _emit_progress(0, total_steps, f"Encoding {len(sel_prompts)} prompt(s) with CLIP…", t0=t_start)
         clip_type = args.clip_type or "stable_diffusion"
         neg_text = args.negative if args.negative is not None else str(CALIBRATION_DEFAULTS["negative"])
         effective_neg = neg_text if cfg_scale > 1.0 else ""
@@ -1981,7 +2010,7 @@ def _run_plan(args: argparse.Namespace) -> int:
         print(f"[plan] encoded {n_prompts} prompt(s) ({enc_mode}) in {time.perf_counter() - t0:.1f}s", flush=True)
 
         t0 = time.perf_counter()
-        _emit_progress(1, 7, f"Loading {model_path.name}…", t0=t_start)
+        _emit_progress(1, total_steps, f"Loading {model_path.name}…", t0=t_start)
         model = cl.load_model(env, model_path, loaders)
         dm = model.model.diffusion_model
         print(f"[plan] loaded {model_path.name} in {time.perf_counter() - t0:.1f}s", flush=True)
@@ -2010,11 +2039,15 @@ def _run_plan(args: argparse.Namespace) -> int:
 
         # Ensure ComfyUI CombinedLinear / linear_input_act execute forward() so hooks fire
         forced_mods = [mod for mod in target_mods.values() if enable_force_forward(mod)]
+        captured_calls: list[tuple[Any, Any]] = []
         try:
             # A1. Capture exact runtime (M, N, K, fused_tag) call lists across target buckets & prompts
             t0 = time.perf_counter()
             n_a1_runs = max(len(buckets), len(conds))
-            _emit_progress(2, 7, f"Capturing runtime shapes ({len(buckets)} bucket(s), cfg={cfg_scale})…", t0=t_start)
+            a1_run_stats: list[tuple[float, int]] = []
+            _emit_progress(
+                2, total_steps, f"Capturing runtime shapes ({len(buckets)} bucket(s), cfg={cfg_scale})…", t0=t_start
+            )
             for run_i in range(n_a1_runs):
                 wh = buckets[run_i % len(buckets)]
                 pos = conds[run_i % len(conds)]
@@ -2042,6 +2075,7 @@ def _run_plan(args: argparse.Namespace) -> int:
 
                 for lname, mod in target_mods.items():
                     sh_handles.append(mod.register_forward_hook(_mk_sh(lname, layer_shapes[lname])))
+                t_r0 = time.perf_counter()
                 try:
                     with _intercept_linear_input_act(comfy_ops, active_fused), torch.no_grad():
                         lat = empty_latent(model, wh)
@@ -2056,6 +2090,7 @@ def _run_plan(args: argparse.Namespace) -> int:
                     from ditquant.ptq.inputs import cleanup_aimdo_sampling
 
                     cleanup_aimdo_sampling()
+                a1_run_stats.append((time.perf_counter() - t_r0, max(1, int(wh[0]) * int(wh[1]))))
                 for lname, calls in run_calls.items():
                     step_calls_by_layer[lname].append(calls)
 
@@ -2073,255 +2108,277 @@ def _run_plan(args: argparse.Namespace) -> int:
                 flush=True,
             )
 
-            # A2. Capture forward inputs across the actual `--steps` schedule at `probe_res`
-            t0 = time.perf_counter()
-            _emit_progress(3, 7, f"Capturing denoising trajectory ({steps} steps @ {probe_res}px)…", t0=t_start)
-            captured_calls: list[tuple[Any, Any]] = []
-            for p_idx, pos in enumerate(conds):
-                prompt_calls: list[tuple[Any, Any]] = []
-                h_cap = dm.register_forward_pre_hook(
-                    lambda _m, a, kw, buf=prompt_calls: buf.append((_clone_to_cpu(a), _clone_to_cpu(kw))),
-                    with_kwargs=True,
-                )
-                try:
-                    with torch.no_grad():
-                        lat = empty_latent(model, probe_res)
-                        noise = cs.prepare_noise(lat, int(args.seed) + p_idx)
-                        cs.sample(
-                            model, noise, steps, cfg_scale, args.sampler, args.scheduler,
-                            pos, neg, lat, denoise=1.0, disable_pbar=True,
-                        )
-                finally:
-                    h_cap.remove()
-                    from ditquant.ptq.inputs import cleanup_aimdo_sampling
-
-                    cleanup_aimdo_sampling()
-                keep_idxs = _select_probe_indices(len(prompt_calls), probe_steps)
-                for ki in keep_idxs:
-                    captured_calls.append(prompt_calls[ki])
-                prompt_calls.clear()
-            conds = []
-            neg = None
-            t_a2 = time.perf_counter() - t0
-            step_sec = t_a2 / max(1, n_prompts * steps)
-            print(
-                f"[plan] captured {len(captured_calls)} probe states ({n_prompts}p x "
-                f"<={probe_steps}/{steps} steps @ {probe_res}px) in {t_a2:.2f}s",
-                flush=True,
-            )
-
-            # A3. 1-Backward Hutchinson output sensitivity (auto block checkpointing fallback on OOM)
-            _emit_progress(4, 7, f"Measuring 1-Backward Fisher sensitivity ({len(captured_calls)} probes)…", t0=t_start)
-            mm.load_models_gpu([model])
-            for p in dm.parameters():
-                if p.is_inference():
-                    p.data = p.data.clone()
-                p.requires_grad_(False)
-            for b in dm.buffers():
-                if b.is_inference():
-                    b.data = b.data.clone()
-
-            def _run_backward_probes(
-                dm_mod: torch.nn.Module,
-                mods_map: dict[str, torch.nn.Module],
-                calls_list: list[tuple[Any, Any]],
-                *,
-                use_ckpt: bool,
-            ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
-                om_acc: dict[str, torch.Tensor] = {}
-                ia_acc: dict[str, torch.Tensor] = {}
-                ae_acc: dict[str, torch.Tensor] = {}
-                fwd_calls: dict[str, int] = defaultdict(int)
-                ae_calls: dict[str, int] = defaultdict(int)
-                handles = []
-                state = {"in_backward": False}
-
-                def _mk_fwd(name: str):
-                    def _fn(_m, inp, _out):
-                        # Ignore activation-checkpoint recomputation passes during backward
-                        if state["in_backward"]:
-                            return
-                        if not inp or not torch.is_tensor(inp[0]):
-                            return
-                        x = inp[0].detach()
-                        x2 = x.reshape(-1, x.shape[-1])
-                        e = (
-                            torch.linalg.vector_norm(x2, ord=2, dim=0, dtype=torch.float32)
-                            .double()
-                            .square()
-                            .cpu()
-                            / max(1, x2.shape[0])
-                        )
-                        ia_acc[name] = ia_acc[name].add_(e) if name in ia_acc else e
-                        fwd_calls[name] += 1
-                        if convrot_w4a4_int4_act:
-                            ae = _convrot_w4_act_err(x2, 256)
-                            if ae is not None:
-                                ae_acc[name] = ae_acc[name].add_(ae) if name in ae_acc else ae
-                                ae_calls[name] += 1
-
-                    return _fn
-
-                def _mk_bwd(name: str):
-                    def _fn(_m, _gi, go):
-                        if not go or not torch.is_tensor(go[0]):
-                            return
-                        g = go[0].detach()
-                        g2 = g.reshape(-1, g.shape[-1])
-                        e = (
-                            torch.linalg.vector_norm(g2, ord=2, dim=0, dtype=torch.float32)
-                            .double()
-                            .square()
-                            .cpu()
-                        )
-                        om_acc[name] = om_acc[name].add_(e) if name in om_acc else e
-
-                    return _fn
-
-                for lname, mod in mods_map.items():
-                    handles.append(mod.register_forward_hook(_mk_fwd(lname)))
-                    handles.append(mod.register_full_backward_hook(_mk_bwd(lname)))
-
-                orig_forwards: list[tuple[torch.nn.Module, Any]] = []
-                active_guard: list[Any] = [None]
-                if use_ckpt:
-                    from torch.utils.checkpoint import checkpoint as _ckpt
-
-                    def _on_blk_bwd(_m, _gi, _go):
-                        g = active_guard[0]
-                        if g is not None:
-                            g.flush_recompute(dev)
-
-                    for blk in _find_checkpointable_blocks(dm_mod):
-                        orig_fwd = blk.forward
-                        orig_forwards.append((blk, orig_fwd))
-                        handles.append(blk.register_full_backward_hook(_on_blk_bwd))
-
-                        def _wrap(fn):
-                            def _inner(*a, **kw):
-                                g = active_guard[0]
-                                is_fwd = not state["in_backward"]
-                                if g is not None and is_fwd:
-                                    g.ckpt_fwd_depth += 1
-                                try:
-                                    return fn(*a, **kw)
-                                finally:
-                                    if g is not None and is_fwd:
-                                        g.ckpt_fwd_depth -= 1
-
-                            def _wrapped(*a, **kw):
-                                if torch.is_grad_enabled() and any(
-                                    torch.is_tensor(t) and t.requires_grad
-                                    for t in (*a, *kw.values())
-                                ):
-                                    return _ckpt(_inner, *a, use_reentrant=False, **kw)
-                                return fn(*a, **kw)
-
-                            return _wrapped
-
-                        blk.forward = _wrap(orig_fwd)  # type: ignore[method-assign]
-
-                prev_tr = getattr(mm, "in_training", False)
-                mm.in_training = True
-                gen = torch.Generator(device=dev).manual_seed(1234)
-                torch.cuda.reset_peak_memory_stats(dev)
-                t_b0 = time.perf_counter()
-                n_done = 0
-                try:
-                    ckpt_early_stop_ctx: Any = nullcontext()
-                    if use_ckpt:
-                        import torch.utils.checkpoint as _torch_ckpt
-
-                        if hasattr(_torch_ckpt, "set_checkpoint_early_stop"):
-                            # Disable `_StopRecomputationError` early-stop unwind inside
-                            # recompute_fn: under `comfy_aimdo`'s C pluggable allocator,
-                            # destroying temporary CUDA tensors while that sentinel Python
-                            # exception is active invokes `_native_log` via ctypes and
-                            # clobbers PyErr into `SystemError: error return without exception set`.
-                            ckpt_early_stop_ctx = _torch_ckpt.set_checkpoint_early_stop(False)
-                    with _differentiable_comfy_kitchen(), ckpt_early_stop_ctx, torch.enable_grad():
-                        for c_args, c_kwargs in calls_list:
-                            with _backward_cast_guard(comfy_ops, mm, state=state) as guard:
-                                active_guard[0] = guard
-                                try:
-                                    ma = _move_to_dev_grad_safe(c_args, dev)
-                                    mkw = _move_to_dev_grad_safe(c_kwargs, dev)
-                                    ma, mkw, ok = _mark_floats_requires_grad(ma, mkw)
-                                    if not ok:
-                                        raise RuntimeError("no floating-point input tensor found for diffusion_model")
-                                    state["in_backward"] = False
-                                    out = dm_mod(*ma, **mkw)
-                                    ot = out[0] if isinstance(out, (tuple, list)) else out
-                                    rms = ot.detach().float().pow(2).mean().sqrt().clamp(min=1e-6)
-                                    v = torch.randint(0, 2, ot.shape, device=dev, generator=gen, dtype=torch.float32) * 2.0 - 1.0
-                                    loss = ((ot.float() / rms) * v).sum() / math.sqrt(ot.numel())
-                                    state["in_backward"] = True
-                                    loss.backward()
-                                    state["in_backward"] = False
-                                    n_done += 1
-                                    del ma, mkw, out, ot, v, loss
-                                finally:
-                                    active_guard[0] = None
-                    torch.cuda.synchronize(dev)
-                    elapsed = time.perf_counter() - t_b0
-                    peak = torch.cuda.max_memory_allocated(dev) / (1024 ** 3)
-                finally:
-                    state["in_backward"] = False
-                    mm.in_training = prev_tr
-                    for blk, ofn in orig_forwards:
-                        blk.forward = ofn  # type: ignore[method-assign]
-                    for h in handles:
-                        h.remove()
-                om_norm = {k: (val / max(1, n_done)).float() for k, val in om_acc.items()}
-                ia_norm = {k: (val / max(1, fwd_calls[k])).float() for k, val in ia_acc.items()}
-                ae_norm = {k: (val / max(1, ae_calls[k])).float() for k, val in ae_acc.items()}
-                return om_norm, ia_norm, ae_norm, elapsed, peak
-
-            # Large models (>60% of total GPU VRAM) cannot hold both all pinned weights
-            # and full activation graphs simultaneously — start directly with block
-            # checkpointing to avoid a guaranteed OOM and comfy_aimdo native-log unwind issues.
-            prefer_ckpt = bool(
-                vram_total_bytes
-                and total_ckpt_bytes > 0.60 * float(vram_total_bytes)
-                and _find_checkpointable_blocks(dm)
-            )
-            if prefer_ckpt:
-                used_checkpointing = True
-                omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
-                    dm, target_mods, captured_calls, use_ckpt=True
+            if skip_sensitivity:
+                conds = []
+                neg = None
+                # Estimate 512px-equivalent per-step latency from steady-state A1 runs
+                # (run 0 includes cold model load / warmup when multiple runs exist).
+                steady = a1_run_stats[1:] if len(a1_run_stats) >= 2 else a1_run_stats
+                if steady:
+                    probe_area = float(probe_res * probe_res)
+                    scaled = [sec * (probe_area / float(area)) for sec, area in steady]
+                    step_sec = sum(scaled) / len(scaled)
+                print(
+                    "[plan] max_slowdown=0 (no BPW/VRAM cap): skipping probe trajectory, "
+                    "Fisher backward, and weight scoring",
+                    flush=True,
                 )
             else:
-                oom = False
-                try:
-                    omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
-                        dm, target_mods, captured_calls, use_ckpt=False
+                # A2. Capture forward inputs across the actual `--steps` schedule at `probe_res`
+                t0 = time.perf_counter()
+                _emit_progress(
+                    3, total_steps, f"Capturing denoising trajectory ({steps} steps @ {probe_res}px)…", t0=t_start
+                )
+                for p_idx, pos in enumerate(conds):
+                    prompt_calls: list[tuple[Any, Any]] = []
+                    h_cap = dm.register_forward_pre_hook(
+                        lambda _m, a, kw, buf=prompt_calls: buf.append((_clone_to_cpu(a), _clone_to_cpu(kw))),
+                        with_kwargs=True,
                     )
-                except (torch.OutOfMemoryError, SystemError) as exc:
-                    # comfy_aimdo's ctypes _native_log callback can turn a C++ CUDA OOM
-                    # during tensor unwind into SystemError("error return without exception set").
-                    if isinstance(exc, SystemError) and "exception" not in str(exc).lower():
-                        raise
-                    oom = True
-                if oom:
-                    # Exit the `except` block first so the failed frame's autograd graph is released.
-                    gc.collect()
-                    if hasattr(mm, "soft_empty_cache"):
-                        mm.soft_empty_cache()
-                    torch.cuda.empty_cache()
-                    print(
-                        "[plan] OOM during backward probe; retrying with block-level activation checkpointing...",
-                        flush=True,
-                    )
+                    try:
+                        with torch.no_grad():
+                            lat = empty_latent(model, probe_res)
+                            noise = cs.prepare_noise(lat, int(args.seed) + p_idx)
+                            cs.sample(
+                                model, noise, steps, cfg_scale, args.sampler, args.scheduler,
+                                pos, neg, lat, denoise=1.0, disable_pbar=True,
+                            )
+                    finally:
+                        h_cap.remove()
+                        from ditquant.ptq.inputs import cleanup_aimdo_sampling
+
+                        cleanup_aimdo_sampling()
+                    keep_idxs = _select_probe_indices(len(prompt_calls), probe_steps)
+                    for ki in keep_idxs:
+                        captured_calls.append(prompt_calls[ki])
+                    prompt_calls.clear()
+                conds = []
+                neg = None
+                t_a2 = time.perf_counter() - t0
+                step_sec = t_a2 / max(1, n_prompts * steps)
+                print(
+                    f"[plan] captured {len(captured_calls)} probe states ({n_prompts}p x "
+                    f"<={probe_steps}/{steps} steps @ {probe_res}px) in {t_a2:.2f}s",
+                    flush=True,
+                )
+
+                # A3. 1-Backward Hutchinson output sensitivity (auto block checkpointing fallback on OOM)
+                _emit_progress(
+                    4,
+                    total_steps,
+                    f"Measuring 1-Backward Fisher sensitivity ({len(captured_calls)} probes)…",
+                    t0=t_start,
+                )
+                mm.load_models_gpu([model])
+                for p in dm.parameters():
+                    if p.is_inference():
+                        p.data = p.data.clone()
+                    p.requires_grad_(False)
+                for b in dm.buffers():
+                    if b.is_inference():
+                        b.data = b.data.clone()
+
+                def _run_backward_probes(
+                    dm_mod: torch.nn.Module,
+                    mods_map: dict[str, torch.nn.Module],
+                    calls_list: list[tuple[Any, Any]],
+                    *,
+                    use_ckpt: bool,
+                ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
+                    om_acc: dict[str, torch.Tensor] = {}
+                    ia_acc: dict[str, torch.Tensor] = {}
+                    ae_acc: dict[str, torch.Tensor] = {}
+                    fwd_calls: dict[str, int] = defaultdict(int)
+                    ae_calls: dict[str, int] = defaultdict(int)
+                    handles = []
+                    state = {"in_backward": False}
+
+                    def _mk_fwd(name: str):
+                        def _fn(_m, inp, _out):
+                            # Ignore activation-checkpoint recomputation passes during backward
+                            if state["in_backward"]:
+                                return
+                            if not inp or not torch.is_tensor(inp[0]):
+                                return
+                            x = inp[0].detach()
+                            x2 = x.reshape(-1, x.shape[-1])
+                            e = (
+                                torch.linalg.vector_norm(x2, ord=2, dim=0, dtype=torch.float32)
+                                .double()
+                                .square()
+                                .cpu()
+                                / max(1, x2.shape[0])
+                            )
+                            ia_acc[name] = ia_acc[name].add_(e) if name in ia_acc else e
+                            fwd_calls[name] += 1
+                            if convrot_w4a4_int4_act:
+                                ae = _convrot_w4_act_err(x2, 256)
+                                if ae is not None:
+                                    ae_acc[name] = ae_acc[name].add_(ae) if name in ae_acc else ae
+                                    ae_calls[name] += 1
+
+                        return _fn
+
+                    def _mk_bwd(name: str):
+                        def _fn(_m, _gi, go):
+                            if not go or not torch.is_tensor(go[0]):
+                                return
+                            g = go[0].detach()
+                            g2 = g.reshape(-1, g.shape[-1])
+                            e = (
+                                torch.linalg.vector_norm(g2, ord=2, dim=0, dtype=torch.float32)
+                                .double()
+                                .square()
+                                .cpu()
+                            )
+                            om_acc[name] = om_acc[name].add_(e) if name in om_acc else e
+
+                        return _fn
+
+                    for lname, mod in mods_map.items():
+                        handles.append(mod.register_forward_hook(_mk_fwd(lname)))
+                        handles.append(mod.register_full_backward_hook(_mk_bwd(lname)))
+
+                    orig_forwards: list[tuple[torch.nn.Module, Any]] = []
+                    active_guard: list[Any] = [None]
+                    if use_ckpt:
+                        from torch.utils.checkpoint import checkpoint as _ckpt
+
+                        def _on_blk_bwd(_m, _gi, _go):
+                            g = active_guard[0]
+                            if g is not None:
+                                g.flush_recompute(dev)
+
+                        for blk in _find_checkpointable_blocks(dm_mod):
+                            orig_fwd = blk.forward
+                            orig_forwards.append((blk, orig_fwd))
+                            handles.append(blk.register_full_backward_hook(_on_blk_bwd))
+
+                            def _wrap(fn):
+                                def _inner(*a, **kw):
+                                    g = active_guard[0]
+                                    is_fwd = not state["in_backward"]
+                                    if g is not None and is_fwd:
+                                        g.ckpt_fwd_depth += 1
+                                    try:
+                                        return fn(*a, **kw)
+                                    finally:
+                                        if g is not None and is_fwd:
+                                            g.ckpt_fwd_depth -= 1
+
+                                def _wrapped(*a, **kw):
+                                    if torch.is_grad_enabled() and any(
+                                        torch.is_tensor(t) and t.requires_grad
+                                        for t in (*a, *kw.values())
+                                    ):
+                                        return _ckpt(_inner, *a, use_reentrant=False, **kw)
+                                    return fn(*a, **kw)
+
+                                return _wrapped
+
+                            blk.forward = _wrap(orig_fwd)  # type: ignore[method-assign]
+
+                    prev_tr = getattr(mm, "in_training", False)
+                    mm.in_training = True
+                    gen = torch.Generator(device=dev).manual_seed(1234)
+                    torch.cuda.reset_peak_memory_stats(dev)
+                    t_b0 = time.perf_counter()
+                    n_done = 0
+                    try:
+                        ckpt_early_stop_ctx: Any = nullcontext()
+                        if use_ckpt:
+                            import torch.utils.checkpoint as _torch_ckpt
+
+                            if hasattr(_torch_ckpt, "set_checkpoint_early_stop"):
+                                # Disable `_StopRecomputationError` early-stop unwind inside
+                                # recompute_fn: under `comfy_aimdo`'s C pluggable allocator,
+                                # destroying temporary CUDA tensors while that sentinel Python
+                                # exception is active invokes `_native_log` via ctypes and
+                                # clobbers PyErr into `SystemError: error return without exception set`.
+                                ckpt_early_stop_ctx = _torch_ckpt.set_checkpoint_early_stop(False)
+                        with _differentiable_comfy_kitchen(), ckpt_early_stop_ctx, torch.enable_grad():
+                            for c_args, c_kwargs in calls_list:
+                                with _backward_cast_guard(comfy_ops, mm, state=state) as guard:
+                                    active_guard[0] = guard
+                                    try:
+                                        ma = _move_to_dev_grad_safe(c_args, dev)
+                                        mkw = _move_to_dev_grad_safe(c_kwargs, dev)
+                                        ma, mkw, ok = _mark_floats_requires_grad(ma, mkw)
+                                        if not ok:
+                                            raise RuntimeError("no floating-point input tensor found for diffusion_model")
+                                        state["in_backward"] = False
+                                        out = dm_mod(*ma, **mkw)
+                                        ot = out[0] if isinstance(out, (tuple, list)) else out
+                                        rms = ot.detach().float().pow(2).mean().sqrt().clamp(min=1e-6)
+                                        v = torch.randint(0, 2, ot.shape, device=dev, generator=gen, dtype=torch.float32) * 2.0 - 1.0
+                                        loss = ((ot.float() / rms) * v).sum() / math.sqrt(ot.numel())
+                                        state["in_backward"] = True
+                                        loss.backward()
+                                        state["in_backward"] = False
+                                        n_done += 1
+                                        del ma, mkw, out, ot, v, loss
+                                    finally:
+                                        active_guard[0] = None
+                        torch.cuda.synchronize(dev)
+                        elapsed = time.perf_counter() - t_b0
+                        peak = torch.cuda.max_memory_allocated(dev) / (1024 ** 3)
+                    finally:
+                        state["in_backward"] = False
+                        mm.in_training = prev_tr
+                        for blk, ofn in orig_forwards:
+                            blk.forward = ofn  # type: ignore[method-assign]
+                        for h in handles:
+                            h.remove()
+                    om_norm = {k: (val / max(1, n_done)).float() for k, val in om_acc.items()}
+                    ia_norm = {k: (val / max(1, fwd_calls[k])).float() for k, val in ia_acc.items()}
+                    ae_norm = {k: (val / max(1, ae_calls[k])).float() for k, val in ae_acc.items()}
+                    return om_norm, ia_norm, ae_norm, elapsed, peak
+
+                # Large models (>60% of total GPU VRAM) cannot hold both all pinned weights
+                # and full activation graphs simultaneously — start directly with block
+                # checkpointing to avoid a guaranteed OOM and comfy_aimdo native-log unwind issues.
+                prefer_ckpt = bool(
+                    vram_total_bytes
+                    and total_ckpt_bytes > 0.60 * float(vram_total_bytes)
+                    and _find_checkpointable_blocks(dm)
+                )
+                if prefer_ckpt:
                     used_checkpointing = True
                     omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
                         dm, target_mods, captured_calls, use_ckpt=True
                     )
+                else:
+                    oom = False
+                    try:
+                        omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
+                            dm, target_mods, captured_calls, use_ckpt=False
+                        )
+                    except (torch.OutOfMemoryError, SystemError) as exc:
+                        # comfy_aimdo's ctypes _native_log callback can turn a C++ CUDA OOM
+                        # during tensor unwind into SystemError("error return without exception set").
+                        if isinstance(exc, SystemError) and "exception" not in str(exc).lower():
+                            raise
+                        oom = True
+                    if oom:
+                        # Exit the `except` block first so the failed frame's autograd graph is released.
+                        gc.collect()
+                        if hasattr(mm, "soft_empty_cache"):
+                            mm.soft_empty_cache()
+                        torch.cuda.empty_cache()
+                        print(
+                            "[plan] OOM during backward probe; retrying with block-level activation checkpointing...",
+                            flush=True,
+                        )
+                        used_checkpointing = True
+                        omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
+                            dm, target_mods, captured_calls, use_ckpt=True
+                        )
 
-            print(
-                f"[plan] Fisher backward ({len(captured_calls)} probes, ckpt={used_checkpointing}): "
-                f"{t_bwd:.2f}s | peak VRAM {peak_vram_gib:.2f} GiB | layers={len(omega_cpu)}/{len(target_mods)}",
-                flush=True,
-            )
+                print(
+                    f"[plan] Fisher backward ({len(captured_calls)} probes, ckpt={used_checkpointing}): "
+                    f"{t_bwd:.2f}s | peak VRAM {peak_vram_gib:.2f} GiB | layers={len(omega_cpu)}/{len(target_mods)}",
+                    flush=True,
+                )
         finally:
             for mod in forced_mods:
                 disable_force_forward(mod)
@@ -2349,7 +2406,12 @@ def _run_plan(args: argparse.Namespace) -> int:
                 cand_fmts.append("nvfp4")
             cand_fmts.append("convrot_w4a4")
         t0 = time.perf_counter()
-        _emit_progress(5, 7, f"Benchmarking {len(unique_shapes)} shape(s) on {gpu_name}…", t0=t_start)
+        _emit_progress(
+            3 if skip_sensitivity else 5,
+            total_steps,
+            f"Benchmarking {len(unique_shapes)} shape(s) on {gpu_name}…",
+            t0=t_start,
+        )
         shape_timings = benchmark_unique_shapes(
             unique_shapes,
             cand_fmts,
@@ -2370,19 +2432,34 @@ def _run_plan(args: argparse.Namespace) -> int:
             print(f"  shape ({m_s:5d}x{k_s:4d}->{n_s:5d}){tag_disp}: {parts}", flush=True)
 
     # Phase C: Score every layer across candidate formats with 1-Backward Fisher
+    # (or assemble latency/size rows analytically on the max_slowdown=0 fast path).
     t0 = time.perf_counter()
-    _emit_progress(6, 7, f"Scoring {len(target_layer_names)} layers & allocating profiles…", t0=t_start)
+    _emit_progress(
+        4 if skip_sensitivity else 6,
+        total_steps,
+        (
+            f"Allocating profiles for {len(target_layer_names)} layers (fast-path)…"
+            if skip_sensitivity
+            else f"Scoring {len(target_layer_names)} layers & allocating profiles…"
+        ),
+        t0=t_start,
+    )
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    src = Source(model_path)
-    bun_keys = set(bundle.keys()) if bundle is not None else set()
+    src = None if skip_sensitivity else Source(model_path)
+    bun_keys = set(bundle.keys()) if (bundle is not None and not skip_sensitivity) else set()
 
     qts = {}
     fmt_cfgs = {}
-    scored_algo = (
-        ("ldlq" if args.algorithm == "auto" else args.algorithm)
-        if (bundle is not None and args.algorithm in ("auto", "ldlq", "gptq"))
-        else "rtn"
+    scored_algo: str | None = (
+        None
+        if skip_sensitivity
+        else (
+            ("ldlq" if args.algorithm == "auto" else args.algorithm)
+            if (bundle is not None and args.algorithm in ("auto", "ldlq", "gptq"))
+            else "rtn"
+        )
     )
+    ctx_algo = scored_algo or "rtn"
     for fmt in cand_fmts:
         if fmt == "bf16":
             qts[fmt] = (None, None)
@@ -2390,31 +2467,25 @@ def _run_plan(args: argparse.Namespace) -> int:
             pol, opts = specs[fmt]
             qts[fmt] = (
                 get_qt(pol),
-                QuantContext(scale=_plan_format_scale(fmt), algorithm=scored_algo, options=dict(opts)),
+                QuantContext(scale=_plan_format_scale(fmt), algorithm=ctx_algo, options=dict(opts)),
             )
-            fmt_cfgs[fmt] = _build_plan_layer_cfg(fmt, pol, dict(opts), algorithm=scored_algo)
+            if not skip_sensitivity:
+                fmt_cfgs[fmt] = _build_plan_layer_cfg(fmt, pol, dict(opts), algorithm=ctx_algo)
 
     rows: list[dict[str, Any]] = []
     with torch.no_grad():
         for lname in target_layer_names:
-            if lname not in omega_cpu or lname not in in_cpu:
-                continue
-            wkey = ckpt_wkey[lname]
-            orig_dt = ckpt_orig_dtype.get(lname, torch.bfloat16)
+            runs_calls = step_calls_by_layer.get(lname) or []
+            if skip_sensitivity:
+                if not runs_calls:
+                    continue
+                n, k = layer_shapes[lname]
+            else:
+                if lname not in omega_cpu or lname not in in_cpu:
+                    continue
             orig_bits = float(ckpt_orig_bits.get(lname, 16.0))
-            w = src.get_on_device(wkey, dev).float()
-            n, k = w.shape
-            om = omega_cpu[lname].to(dev)
-            ain = in_cpu[lname].to(dev)
-            H = None
-            if bundle is not None:
-                hkey = lname if lname in bun_keys else lname.removeprefix("model.diffusion_model.")
-                if hkey in bun_keys:
-                    H = bundle.get_on_device(hkey, device=dev).float()
-                    H = H.symmetrize() if hasattr(H, "symmetrize") else 0.5 * (H + H.T)
 
             # Expected latency per denoising step: mean across A1 runs of sum(call latencies in step)
-            runs_calls = step_calls_by_layer.get(lname) or []
             ms_map: dict[str, float | None] = {}
             for fmt in cand_fmts:
                 run_totals: list[float] = []
@@ -2434,40 +2505,68 @@ def _run_plan(args: argparse.Namespace) -> int:
 
             bits_map: dict[str, float | None] = {}
             score_map: dict[str, float | None] = {}
-            for fmt in cand_fmts:
-                if fmt == "bf16":
-                    bits_map[fmt] = orig_bits
+            if skip_sensitivity:
+                for fmt in cand_fmts:
+                    if fmt == "bf16":
+                        bits_map[fmt] = orig_bits
+                        score_map[fmt] = 0.0
+                        continue
+                    qt, ctx = qts[fmt]
+                    if not qt.supports_shape(n, k, ctx):
+                        bits_map[fmt] = None
+                        score_map[fmt] = None
+                        continue
+                    bits_map[fmt] = _estimate_format_bpw(fmt, n, k, orig_bits)
                     score_map[fmt] = 0.0
-                    continue
-                qt, ctx = qts[fmt]
-                if not qt.supports_shape(n, k, ctx):
-                    bits_map[fmt] = None
-                    score_map[fmt] = None
-                    continue
-                q = _quantize_for_plan(
-                    w, orig_dt, qt, ctx, H, fmt=fmt, algorithm=scored_algo,
-                    layer=lname, layer_cfg=fmt_cfgs.get(fmt),
-                )
-                wq_f = q.dequantize().float()
-                score_map[fmt] = _score_layer_format(
-                    w,
-                    wq_f,
-                    om,
-                    ain,
-                    H,
-                    act_err_rot=(
-                        act_err_w4_cpu.get(lname)
-                        if (fmt == "convrot_w4a4" and convrot_w4a4_int4_act)
-                        else None
-                    ),
-                    convrot_groupsize=(
-                        int(ctx.opt("convrot_groupsize", 256))
-                        if fmt == "convrot_w4a4"
-                        else None
-                    ),
-                )
-                bits_map[fmt] = round(storage_bits(q, n * k), 4)
-                del q, wq_f
+            else:
+                wkey = ckpt_wkey[lname]
+                orig_dt = ckpt_orig_dtype.get(lname, torch.bfloat16)
+                assert src is not None
+                w = src.get_on_device(wkey, dev).float()
+                n, k = w.shape
+                om = omega_cpu[lname].to(dev)
+                ain = in_cpu[lname].to(dev)
+                H = None
+                if bundle is not None:
+                    hkey = lname if lname in bun_keys else lname.removeprefix("model.diffusion_model.")
+                    if hkey in bun_keys:
+                        H = bundle.get_on_device(hkey, device=dev).float()
+                        H = H.symmetrize() if hasattr(H, "symmetrize") else 0.5 * (H + H.T)
+                for fmt in cand_fmts:
+                    if fmt == "bf16":
+                        bits_map[fmt] = orig_bits
+                        score_map[fmt] = 0.0
+                        continue
+                    qt, ctx = qts[fmt]
+                    if not qt.supports_shape(n, k, ctx):
+                        bits_map[fmt] = None
+                        score_map[fmt] = None
+                        continue
+                    q = _quantize_for_plan(
+                        w, orig_dt, qt, ctx, H, fmt=fmt, algorithm=ctx_algo,
+                        layer=lname, layer_cfg=fmt_cfgs.get(fmt),
+                    )
+                    wq_f = q.dequantize().float()
+                    score_map[fmt] = _score_layer_format(
+                        w,
+                        wq_f,
+                        om,
+                        ain,
+                        H,
+                        act_err_rot=(
+                            act_err_w4_cpu.get(lname)
+                            if (fmt == "convrot_w4a4" and convrot_w4a4_int4_act)
+                            else None
+                        ),
+                        convrot_groupsize=(
+                            int(ctx.opt("convrot_groupsize", 256))
+                            if fmt == "convrot_w4a4"
+                            else None
+                        ),
+                    )
+                    bits_map[fmt] = round(storage_bits(q, n * k), 4)
+                    del q, wq_f
+                del w, H
 
             rows.append({
                 "layer": lname,
@@ -2478,13 +2577,16 @@ def _run_plan(args: argparse.Namespace) -> int:
                 "bits": bits_map,
                 "score": score_map,
             })
-            del w, H
 
-    src.close()
+    if src is not None:
+        src.close()
     bundle_meta_snap = dict(bundle.meta) if (bundle is not None and isinstance(bundle.meta, dict)) else None
     if bundle is not None:
         bundle.close()
-    print(f"[plan] scored {len(rows)} layers in {time.perf_counter() - t0:.2f}s", flush=True)
+    if skip_sensitivity:
+        print(f"[plan] assembled {len(rows)} latency-only layers in {time.perf_counter() - t0:.2f}s", flush=True)
+    else:
+        print(f"[plan] scored {len(rows)} layers in {time.perf_counter() - t0:.2f}s", flush=True)
 
     # Phase D: Allocate requested profile(s) and emit validated YAML(s)
     profiles_to_run = ["quality", "speed"] if args.profile == "both" else [args.profile]
@@ -2501,10 +2603,11 @@ def _run_plan(args: argparse.Namespace) -> int:
         "steps": steps,
         "algorithm": args.algorithm,
         "scored_algorithm": scored_algo,
-        "used_hessian_bundle": bundle is not None,
+        "skipped_sensitivity": skip_sensitivity,
+        "used_hessian_bundle": bundle is not None and not skip_sensitivity,
         "used_checkpointing": used_checkpointing,
         "elapsed_seconds": round(time.perf_counter() - t_start, 2),
-        "peak_vram_gib": round(peak_vram_gib, 2),
+        "peak_vram_gib": None if skip_sensitivity else round(peak_vram_gib, 2),
         "shape_timings_ms": {
             _format_shape_key(k): v
             for k, v in sorted(shape_timings.items(), key=lambda kv: _unpack_shape_key(kv[0]))
@@ -2606,7 +2709,7 @@ def _run_plan(args: argparse.Namespace) -> int:
         jp.write_text(json.dumps(reports, indent=2), encoding="utf-8")
         print(f"\n[plan] wrote report: {jp}", flush=True)
 
-    _emit_progress(7, 7, "Auto-plan complete", t0=t_start)
+    _emit_progress(total_steps, total_steps, "Auto-plan complete", t0=t_start)
     print(f"[plan] total elapsed: {time.perf_counter() - t_start:.1f}s", flush=True)
     return 0
 

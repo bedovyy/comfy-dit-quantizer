@@ -35,9 +35,32 @@ def test_embeddings_are_kept_by_selection_defaults_on_catch_all():
 
 
 def test_scope_limits():
+    # Plain prefixes match from the top-level segment only (never mid-path substrings like `layerwise_blocks`).
     p = plan(scope=["blocks."], rules=[{"match": [""], "policy": "nvfp4"}])
     assert p.resolve("t_embedder.mlp")[0] is None
+    assert p.resolve("txtfusion.layerwise_blocks.0.attn.wq")[0] is None
+    assert p.resolve("blocks_extra.0.mlp")[0] is None
     assert name(p, "blocks.1.mlp") == "nvfp4"
+
+    # Without trailing dot, matches exact segment or segment + "." (e.g. `blocks`, `last`).
+    p_seg = plan(scope=["blocks", "last"], rules=[{"match": [""], "policy": "nvfp4"}])
+    assert name(p_seg, "blocks.0.attn.wq") == "nvfp4"
+    assert name(p_seg, "last") == "nvfp4"
+    assert name(p_seg, "last.down") == "nvfp4"
+    assert p_seg.resolve("last_norm")[0] is None
+    assert p_seg.resolve("blocks_extra.0.attn")[0] is None
+    assert p_seg.resolve("txtfusion.layerwise_blocks.0.attn.wq")[0] is None
+
+    # Inline /regex/ patterns work in `scope` alongside plain prefixes.
+    p_re = plan(
+        scope=["last", r"/^(model\.diffusion_model\.)?blocks\./"],
+        rules=[{"match": [""], "policy": "nvfp4"}],
+    )
+    assert name(p_re, "blocks.0.attn.wq") == "nvfp4"
+    assert name(p_re, "model.diffusion_model.blocks.0.attn.wq") == "nvfp4"
+    assert name(p_re, "last.down") == "nvfp4"
+    assert p_re.resolve("txtfusion.layerwise_blocks.0.attn.wq")[0] is None
+    assert p_re.resolve("model.diffusion_model.txtfusion.layerwise_blocks.0.attn.wq")[0] is None
 
 
 def test_regex_rule():

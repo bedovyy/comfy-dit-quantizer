@@ -337,7 +337,7 @@ function renderEnvStrip(env) {
   $("envHessiansBtn")?.addEventListener("click", openHessianModal);
   $("envCmpCacheBtn")?.addEventListener("click", openCompareCacheModal);
 
-  if (saveDir) $("dst").title = `Relative output paths save under ${saveDir}`;
+  if (saveDir && $("dstDir")) $("dstDir").title = `Output subfolder under ${saveDir} (remembered across sessions; leave blank for root)`;
   if (env.hessians_dir) $("cfgHessianDir").placeholder = `(default: ${env.hessians_dir})`;
 
   const hasComfy = Boolean(env.comfyui);

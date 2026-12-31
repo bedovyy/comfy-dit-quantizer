@@ -363,6 +363,9 @@ def test_inline_slash_regex_mixed_with_substrings():
     with pytest.raises(ConfigError, match="bad regex"):
         parse({"rules": [{"match": ["/[unclosed/"], "policy": "keep"}]})
 
+    with pytest.raises(ConfigError, match="scope: bad regex"):
+        parse({"scope": ["/[unclosed/"], "rules": [{"match": [""], "policy": "keep"}]})
+
 
 def test_as_dict_preserves_replace_names():
     cfg = parse({

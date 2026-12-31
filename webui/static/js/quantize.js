@@ -68,6 +68,7 @@ export function renderConfigSelect({ preserveValue = true, selectName = null } =
 }
 
 export function renderQuantizeModelList() {
+  renderDstDirOptions();
   const q = ($("modelFilter").value || "").trim().toLowerCase();
   const quantizable = state.models.filter((m) => m.quantizable !== false);
   const list = q ? quantizable.filter((m) => m.name.toLowerCase().includes(q)) : quantizable;
@@ -649,12 +650,19 @@ async function applyCachedSettings(settings) {
 
   let promptPresetChanged = null;
   if (settings.prompts) {
-    const pName = String(settings.prompts).trim();
+    // Defensively strip any display slice suffix (`file.txt[:8]`) before matching presets.
+    const pName = String(settings.prompts).trim().replace(/\[:\d+\]$/, "");
     if (pName === "default-64.txt") {
       delete cal.prompts;
       promptPresetChanged = "default-64.txt";
     } else {
-      const found = (state.prompts || []).find((p) => p.name === pName || p.path === pName);
+      let found = (state.prompts || []).find((p) => p.name === pName || p.path === pName);
+      if (!found) {
+        try {
+          state.prompts = await api.listFiles("prompts");
+          found = (state.prompts || []).find((p) => p.name === pName || p.path === pName);
+        } catch { /* ignore prompt list refresh failure */ }
+      }
       cal.prompts = found ? found.path : pName;
       promptPresetChanged = found ? found.name : pName;
     }
@@ -970,7 +978,6 @@ export function renderConfigGui() {
   $("cfgDowncast").value = String(raw.downcast_fp32 || "");
   $("cfgContainer").value = String(raw.container || "comfy_quant");
   $("cfgScope").value = Array.isArray(raw.scope) ? raw.scope.join(", ") : "";
-  $("cfgRegex").checked = Boolean(raw.regex);
   $("effectiveAlgoPill").textContent = s.effAlgo + (s.needsCal ? ` · ${s.effMode}` : "");
 
   const rules = renderRuleCards(raw, s);
@@ -997,14 +1004,12 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
 
   const scopeStr = $("cfgScope").value.trim();
   if (scopeStr) {
-    raw.scope = scopeStr.split(",").map((p) => {
-      const t = p.trim();
-      return (t === '""' || t === "''") ? "" : t;
-    });
+    const parsedScope = splitMatchPatterns(scopeStr).filter((p) => p !== "");
+    if (parsedScope.length) raw.scope = parsedScope;
+    else delete raw.scope;
   } else {
     delete raw.scope;
   }
-  if ($("cfgRegex").checked) raw.regex = true; else delete raw.regex;
 
   const hasGptaqRule = Array.isArray(raw.rules) && raw.rules.some((r) => r && r.algorithm === "gptaq");
   if (raw.algorithm === "gptaq" || hasGptaqRule) {
@@ -1163,17 +1168,201 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
 // ---------------------------------------------------------------------------
 // Quantize Payload, Pre-flight, Preview, Validate & Run
 // ---------------------------------------------------------------------------
-function computeAutoDst(s) {
-  const m = state.models.find((it) => it.path === state.qSelectedModel);
-  const cfg = ($("config").value || "").replace(/\.(yaml|yml|json)$/i, "").split("/").pop();
-  const base = m ? m.name.replace(/\.safetensors$/i, "").split("/").pop() : "model";
-  return `quantized/${base}-${cfg || s.effAlgo}.safetensors`;
+const DST_DIR_STORAGE_KEY = "dq_dst_dir";
+
+const _POLICY_RANK = {
+  w3a8_int8: 3,
+  convrot_w4a4: 4,
+  nvfp4: 4,
+  asym_w4a8_int8: 4,
+  mxfp4: 4,
+  awq_w4a16: 4,
+  svdquant_w4a4: 4,
+  w5a8_int8: 5,
+  w6a8_int8: 6,
+  int8_tensorwise: 8,
+  mxfp8: 8,
+  float8_e4m3fn: 8,
+  float8_e5m2: 8,
+  float8_blockwise: 8,
+};
+
+function _policySlug(policy, opts) {
+  const o = (opts && typeof opts === "object") ? opts : {};
+  switch (policy) {
+    case "int8_tensorwise":
+      if (o.per_channel === false && o.convrot === false) return "int8tw";
+      if (o.per_channel === false) return "int8tw-cr";
+      if (o.convrot === false) return "int8row";
+      return "int8";
+    case "convrot_w4a4":
+      return o.linear_dtype === "int8" ? "w4a8" : "w4a4";
+    case "nvfp4": return "nvfp4";
+    case "mxfp8": return "mxfp8";
+    case "mxfp4": return "mxfp4";
+    case "float8_e4m3fn": return "fp8";
+    case "float8_e5m2": return "fp8e5";
+    case "float8_blockwise": return "fp8blk";
+    case "asym_w4a8_int8": return "aw4a8";
+    case "w3a8_int8": return "w3a8";
+    case "w5a8_int8": return "w5a8";
+    case "w6a8_int8": return "w6a8";
+    case "awq_w4a16": return "w4a16";
+    case "svdquant_w4a4": return "svdw4a4";
+    default: return String(policy || "").replace(/[^a-zA-Z0-9_-]+/g, "");
+  }
 }
 
-function normalizeDstInput(raw, fallback) {
-  const s = (raw || "").trim() || fallback || "";
-  if (!s) return "";
-  return s.toLowerCase().endsWith(".safetensors") ? s : s + ".safetensors";
+function _effectivePromptCountForName(s) {
+  const maxP = Number(s && s.effCal && s.effCal.max_prompts);
+  const selName = resolveSelectedPromptName();
+  const selItem = (state.prompts || []).find((p) => p.name === selName);
+  const rawCount = (selItem && selItem.count) || (s && s.effPromptCount) || 0;
+  if (Number.isFinite(maxP) && maxP > 0) {
+    return rawCount > 0 ? Math.min(rawCount, maxP) : maxP;
+  }
+  return rawCount || (s && s.effPromptCount) || 0;
+}
+
+function computeAutoDstFilename(s) {
+  const m = state.models.find((it) => it.path === state.qSelectedModel);
+  const base = m ? m.name.replace(/\.safetensors$/i, "").split("/").pop() : "model";
+  const raw = (s && s.raw) || {};
+  const rules = Array.isArray(raw.rules) ? raw.rules : [];
+  const SPECIAL = new Set(["keep", "drop", "error", ""]);
+
+  const quantEntries = [];
+  for (const r of rules) {
+    if (!r || typeof r !== "object") continue;
+    const pol = String(r.policy || "");
+    if (SPECIAL.has(pol)) continue;
+    const matchArr = Array.isArray(r.match) ? r.match : (typeof r.match === "string" ? [r.match] : []);
+    quantEntries.push({
+      policy: pol,
+      slug: _policySlug(pol, r.options),
+      rank: _POLICY_RANK[pol] ?? 8,
+      scale: String(r.scale || s.effScale || "amax"),
+      algo: String(r.algorithm || s.effAlgo || "rtn"),
+      catchAll: matchArr.includes(""),
+    });
+  }
+  const defPol = String(raw.default || "");
+  if (!SPECIAL.has(defPol)) {
+    quantEntries.push({
+      policy: defPol,
+      slug: _policySlug(defPol, null),
+      rank: _POLICY_RANK[defPol] ?? 8,
+      scale: String(s.effScale || "amax"),
+      algo: String(s.effAlgo || "rtn"),
+      catchAll: true,
+    });
+  }
+
+  if (!quantEntries.length) {
+    return `${base}-${s.effAlgo || "quant"}.safetensors`;
+  }
+
+  const uniqueSlugs = [];
+  for (const e of quantEntries) {
+    if (e.slug && !uniqueSlugs.includes(e.slug)) uniqueSlugs.push(e.slug);
+  }
+  const primary =
+    quantEntries.find((e) => e.catchAll) ||
+    quantEntries.slice().sort((a, b) => a.rank - b.rank)[0];
+  const fmtTag = uniqueSlugs.length > 1 ? `${primary.slug}mixed` : primary.slug;
+
+  const parts = [base, fmtTag];
+  const ptqAlgo = s.isPtq
+    ? (s.effAlgo !== "rtn" ? s.effAlgo : (quantEntries.find((e) => e.algo !== "rtn")?.algo || "ldlq"))
+    : "rtn";
+
+  if (ptqAlgo === "rtn") {
+    parts.push("rtn");
+    if (s.usesAwq) parts.push("awq");
+  } else if (s.effMode === "sequential") {
+    const perBlk = Number(s.effCal.per_block || 4);
+    parts.push(`${ptqAlgo}-seq${perBlk}`);
+  } else {
+    const hb = s.effCal.hessian_block;
+    const nP = _effectivePromptCountForName(s);
+    if (hb === "diag") {
+      parts.push(`${ptqAlgo}-diag${nP ? `${nP}p` : ""}`);
+    } else if (typeof hb === "number" && hb > 0) {
+      parts.push(`${ptqAlgo}-b${hb}${nP ? `-${nP}p` : ""}`);
+    } else {
+      parts.push(`${ptqAlgo}${nP ? `-${nP}p` : ""}`);
+    }
+  }
+
+  const cap = policyCap(primary.policy);
+  const scaleAllowed = !cap || !Array.isArray(cap.scales) || cap.scales.includes(primary.scale);
+  if (scaleAllowed) {
+    if (primary.scale === "mse") parts.push("mse");
+    else if (primary.scale === "percentile") parts.push("pct");
+  }
+
+  return `${parts.join("-")}.safetensors`;
+}
+
+function cleanDstDir(raw) {
+  return String(raw || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+}
+
+function renderDstDirOptions() {
+  const dl = $("dstDirList");
+  if (!dl) return;
+  const dirs = new Set(["quantized"]);
+  for (const m of state.models || []) {
+    const nm = String(m.name || "").replace(/\\/g, "/");
+    const slash = nm.lastIndexOf("/");
+    if (slash > 0) {
+      const sub = nm.slice(0, slash).replace(/^\/+|\/+$/g, "");
+      if (sub) dirs.add(sub);
+    }
+  }
+  const cur = cleanDstDir($("dstDir")?.value);
+  if (cur) dirs.add(cur);
+  const sorted = ["quantized", ...[...dirs].filter((d) => d !== "quantized").sort()];
+  dl.innerHTML = sorted.map((d) => `<option value="${esc(d)}"></option>`).join("");
+}
+
+function resolveQuantizeDst(s) {
+  const autoFile = computeAutoDstFilename(s);
+  const dir = cleanDstDir($("dstDir")?.value);
+  const rawFile = ($("dst")?.value || "").trim().replace(/\\/g, "/");
+  if (!rawFile) {
+    return {
+      path: dir ? `${dir}/${autoFile}` : autoFile,
+      autoFile,
+      dirOverridden: false,
+      hint: "auto",
+    };
+  }
+  if (rawFile.endsWith("/")) {
+    return {
+      path: `${rawFile}${autoFile}`,
+      autoFile,
+      dirOverridden: true,
+      hint: "dir + auto",
+    };
+  }
+  const hasSlash = rawFile.includes("/") || /^[a-zA-Z]:/.test(rawFile);
+  const needsExt = !rawFile.toLowerCase().endsWith(".safetensors");
+  const withExt = needsExt ? `${rawFile}.safetensors` : rawFile;
+  if (hasSlash) {
+    return {
+      path: withExt,
+      autoFile,
+      dirOverridden: true,
+      hint: needsExt ? "will append .safetensors" : "custom path",
+    };
+  }
+  return {
+    path: dir ? `${dir}/${withExt}` : withExt,
+    autoFile,
+    dirOverridden: false,
+    hint: needsExt ? "will append .safetensors" : "custom name",
+  };
 }
 
 function buildQuantizeFlags() {
@@ -1201,7 +1390,7 @@ function buildQuantizeFlags() {
 function quantizePayload() {
   const s = effectiveQuantizeState();
   const srcs = state.qSelectedModel ? [state.qSelectedModel] : [];
-  const dst = normalizeDstInput($("dst").value, computeAutoDst(s));
+  const dst = resolveQuantizeDst(s).path;
   const payload = {
     config: $("config").value,
     src: srcs,
@@ -1240,7 +1429,7 @@ export function runQuantizePreflight(s, selectedSrcs) {
       errs.push("Select a source model.");
       $("qModelList").classList.add("invalid");
     }
-    if (!isCalOnly && !normalizeDstInput($("dst").value, computeAutoDst(s))) {
+    if (!isCalOnly && !resolveQuantizeDst(s).path) {
       errs.push("Output path is required.");
       $("dst").classList.add("invalid");
     }
@@ -1460,12 +1649,21 @@ export function updateQuantizeUI() {
   $("dstWrap").classList.toggle("hidden", isDryRun || isCalOnly);
   $("srcReqStar").classList.toggle("hidden", isDryRun);
 
-  const autoDst = computeAutoDst(s);
-  $("dst").placeholder = autoDst;
+  const dstInfo = resolveQuantizeDst(s);
+  $("dst").placeholder = dstInfo.autoFile;
+  const saveDir = state.env && state.env.save_dir;
+  $("dst").title = saveDir ? `${dstInfo.path} (under ${saveDir})` : dstInfo.path;
+  $("dstAutoHint").textContent = dstInfo.hint;
   const typedDst = $("dst").value.trim();
-  if (!typedDst) $("dstAutoHint").textContent = "using auto name";
-  else if (!typedDst.toLowerCase().endsWith(".safetensors")) $("dstAutoHint").textContent = "will append .safetensors";
-  else $("dstAutoHint").textContent = "custom path";
+  $("dstFillBtn")?.classList.toggle("hidden", Boolean(typedDst));
+  $("dstClearBtn")?.classList.toggle("hidden", !typedDst);
+  const dstDirEl = $("dstDir");
+  if (dstDirEl) {
+    dstDirEl.classList.toggle("overridden", dstInfo.dirOverridden);
+    dstDirEl.title = dstInfo.dirOverridden
+      ? "Ignored because filename box includes a directory path"
+      : `Output subfolder under ${saveDir || "diffusion_models/"} (remembered across sessions; leave blank for root)`;
+  }
 
   const selectedSrcs = state.qSelectedModel ? [state.qSelectedModel] : [];
   const planBtn = $("openAutoPlanBtn");
@@ -1830,8 +2028,9 @@ function initCalibrationEvents() {
   $("cfgClipType").addEventListener("change", () => onAssetSelectChange(false));
   $("cfgVaePath").addEventListener("change", () => onAssetSelectChange(false));
 
+  $("cfgScope").addEventListener("input", () => applyCfgGuiToObj({ rerenderGui: false }));
   for (const id of [
-    "cfgDowncast", "cfgContainer", "cfgScope", "cfgRegex",
+    "cfgDowncast", "cfgContainer", "cfgScope",
     "cfgComputeDtype",
     "cfgHessianDir", "cfgHessianDtype", "cfgGroups", "cfgPerBlock",
     "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",
@@ -1887,6 +2086,39 @@ export function initQuantize({ onHandoffToCompare }) {
 
   $("modelFilter").addEventListener("input", renderQuantizeModelList);
   $("refreshModels").addEventListener("click", () => hooks.loadModels({ refresh: true }));
+
+  const dstDirEl = $("dstDir");
+  if (dstDirEl) {
+    try {
+      const savedDir = localStorage.getItem(DST_DIR_STORAGE_KEY);
+      dstDirEl.value = savedDir !== null ? savedDir : "quantized";
+    } catch {
+      dstDirEl.value = "quantized";
+    }
+    const onDstDirChange = () => {
+      try { localStorage.setItem(DST_DIR_STORAGE_KEY, cleanDstDir(dstDirEl.value)); } catch {}
+      renderDstDirOptions();
+      updateQuantizeUI();
+    };
+    dstDirEl.addEventListener("input", onDstDirChange);
+    dstDirEl.addEventListener("change", onDstDirChange);
+  }
+  $("dstFillBtn")?.addEventListener("click", () => {
+    const autoFile = computeAutoDstFilename(effectiveQuantizeState());
+    const el = $("dst");
+    el.value = autoFile;
+    updateQuantizeUI();
+    el.focus();
+    const dot = autoFile.toLowerCase().lastIndexOf(".safetensors");
+    const pos = dot > 0 ? dot : autoFile.length;
+    el.setSelectionRange(pos, pos);
+  });
+  $("dstClearBtn")?.addEventListener("click", () => {
+    $("dst").value = "";
+    updateQuantizeUI();
+    $("dst").focus();
+  });
+
   for (const id of [
     "dst", "calibrateOnly", "metrics", "failUnder",
     "requantize", "verify", "saveMetadata", "test", "quiet", "verbose",

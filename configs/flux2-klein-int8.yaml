@@ -1,5 +1,5 @@
 scale: amax
-scope: ["double_blocks.", "single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
+scope: ["double_blocks.", "single_blocks.", "model.diffusion_model.double_blocks.", "model.diffusion_model.single_blocks.", "diffusion_model.double_blocks.", "diffusion_model.single_blocks."]
 rules:
   - {match: ["double_blocks", "single_blocks"], policy: "int8_tensorwise"}
 algorithm: gptq
