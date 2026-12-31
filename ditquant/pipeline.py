@@ -380,12 +380,13 @@ def _prepare_global_calibration(
         bundle_path,
         calibrate,
         calibrate_extras,
+        find_projectable_bundle,
         overlay_identity,
         prepare_bundle,
         split_targets,
         verify_bundle,
     )
-    from .ptq.hessian import Overlay, load_bundle
+    from .ptq.hessian import Overlay, ProjectedBundle, load_bundle
 
     nonlinear: set[str] = set()
     unseen: set[str] = set()
@@ -416,35 +417,72 @@ def _prepare_global_calibration(
 
     try:
         base = None
+        proj_note = ""
         if base_path is not None and identity is not None:
-            if hessian_dir:
-                base_path = prepare_bundle(
-                    cfg, src, identity, hessian_dir, quiet=quiet,
-                    dtype=hessian_dtype, groups=groups,
-                    awq_shapes=awq_targets, awq_out=awq_out,
-                    gpus=gpus,
+            proj_hit = (
+                find_projectable_bundle(
+                    cfg, src, identity, hessian_dir, dtype=hessian_dtype, extra=False
                 )
-            elif not base_path.is_file():
-                log(f"calibrating -> {base_path}", quiet)
-                calibrate(cfg, src, base_path, quiet=quiet, dtype=hessian_dtype,
-                          groups=groups, identity=identity,
-                          awq_shapes=awq_targets, awq_out=awq_out, gpus=gpus)
-            base = load_bundle(base_path)
-            verify_bundle(base.meta, identity, quiet=quiet)
+                if (hessian_dir and not calibrate_only)
+                else None
+            )
+            if proj_hit is not None:
+                sup_path, sup_hb = proj_hit
+                base_path = sup_path
+                raw_base = load_bundle(sup_path)
+                sup_ident = {**identity, "hessian_block": sup_hb}
+                verify_bundle(raw_base.meta, sup_ident, quiet=quiet)
+                base = ProjectedBundle(raw_base, identity["hessian_block"])
+                src_lbl = "full" if sup_hb is None else f"B={sup_hb}"
+                dst_lbl = (
+                    "diag"
+                    if identity["hessian_block"] == "diag"
+                    else f"B={identity['hessian_block']}"
+                )
+                proj_note = f" [projected {src_lbl} -> {dst_lbl}]"
+            else:
+                if hessian_dir:
+                    base_path = prepare_bundle(
+                        cfg, src, identity, hessian_dir, quiet=quiet,
+                        dtype=hessian_dtype, groups=groups,
+                        awq_shapes=awq_targets, awq_out=awq_out,
+                        gpus=gpus,
+                    )
+                elif not base_path.is_file():
+                    log(f"calibrating -> {base_path}", quiet)
+                    calibrate(cfg, src, base_path, quiet=quiet, dtype=hessian_dtype,
+                              groups=groups, identity=identity,
+                              awq_shapes=awq_targets, awq_out=awq_out, gpus=gpus)
+                base = load_bundle(base_path)
+                verify_bundle(base.meta, identity, quiet=quiet)
         overlay = None
         if extra_path is not None and extra is not None:
-            if hessian_dir:
-                extra_path = prepare_bundle(
-                    cfg, src, extra, hessian_dir, quiet=quiet,
-                    dtype=hessian_dtype, groups=groups, extra=True,
-                    gpus=gpus,
+            ov_proj_hit = (
+                find_projectable_bundle(
+                    cfg, src, extra, hessian_dir, dtype=hessian_dtype, extra=True
                 )
-            elif not extra_path.is_file():
-                log(f"calibrating extras -> {extra_path}", quiet)
-                calibrate_extras(cfg, src, extra_path, quiet=quiet,
-                                 dtype=hessian_dtype, groups=groups, identity=extra, gpus=gpus)
-            overlay = load_bundle(extra_path)
-            verify_bundle(overlay.meta, extra, quiet=quiet)
+                if (hessian_dir and not calibrate_only)
+                else None
+            )
+            if ov_proj_hit is not None:
+                sup_ov_path, sup_ov_hb = ov_proj_hit
+                extra_path = sup_ov_path
+                raw_ov = load_bundle(sup_ov_path)
+                verify_bundle(raw_ov.meta, {**extra, "hessian_block": sup_ov_hb}, quiet=quiet)
+                overlay = ProjectedBundle(raw_ov, extra["hessian_block"])
+            else:
+                if hessian_dir:
+                    extra_path = prepare_bundle(
+                        cfg, src, extra, hessian_dir, quiet=quiet,
+                        dtype=hessian_dtype, groups=groups, extra=True,
+                        gpus=gpus,
+                    )
+                elif not extra_path.is_file():
+                    log(f"calibrating extras -> {extra_path}", quiet)
+                    calibrate_extras(cfg, src, extra_path, quiet=quiet,
+                                     dtype=hessian_dtype, groups=groups, identity=extra, gpus=gpus)
+                overlay = load_bundle(extra_path)
+                verify_bundle(overlay.meta, extra, quiet=quiet)
         if calibrate_only:
             return None, nonlinear, unseen, True
         if base is not None:
@@ -467,7 +505,7 @@ def _prepare_global_calibration(
             for p, bundle in ((base_path, base), (extra_path, overlay))
             if p is not None and bundle is not None
         ]
-        log(f"hessians: {len(hess)} layers from {' + '.join(loaded)}", quiet)
+        log(f"hessians: {len(hess)} layers from {' + '.join(loaded)}{proj_note}", quiet)
         return hess, nonlinear, unseen, False
     finally:
         if tmp:

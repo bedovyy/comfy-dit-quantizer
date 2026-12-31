@@ -97,6 +97,15 @@ from .services.inspect import (  # noqa: F401
     inspect_model_layers,
     list_hessian_bundles,
 )
+from .services.model_assets import (  # noqa: F401
+    extract_quantize_assets,
+    list_model_assets,
+    make_compare_asset_recorder,
+    make_plan_asset_recorder,
+    make_quantize_asset_recorder,
+    model_family_keys,
+    record_model_assets,
+)
 from .services.patch import (  # noqa: F401
     build_patch_argv,
     inspect_patch_checkpoint,

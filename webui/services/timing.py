@@ -128,7 +128,7 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
                 n_passes = 2
 
     hess_status = str(payload.get("hessian_status") or "").strip().lower()
-    hess_cached = hess_status in ("exact", "cumulative", "merged")
+    hess_cached = hess_status in ("exact", "cumulative", "merged", "projected")
     src_sha = _lookup_fast_sha16(cfg, src_paths[0])
     awq_cached = False
     if uses_awq and src_sha:

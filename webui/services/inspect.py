@@ -605,6 +605,270 @@ def _check_bundle_family(
     }
 
 
+def _build_apply_settings(
+    m: dict[str, Any], known_presets: list[tuple[str, list[str], list[str]]]
+) -> dict[str, Any] | None:
+    """Build one-click UI settings payload from a reusable bundle manifest."""
+    from ditquant.safetensors_meta import resolution_buckets
+
+    raw_dt = str(m.get("dtype") or "fp32")
+    if raw_dt == "fp16":
+        # Legacy fp16 bundles cannot satisfy corr16/fp32 cache reuse.
+        return None
+    hb_m = m.get("hessian_block")
+    hb_lbl = "diag" if hb_m == "diag" else (f"B={hb_m}" if isinstance(hb_m, int) else "Full")
+    np_m = m.get("n_prompts")
+    st_m = m.get("steps")
+    dt_m = raw_dt if raw_dt in ("fp32", "corr16") else "fp32"
+    phs_m = m.get("prompt_hashes") if isinstance(m.get("prompt_hashes"), list) else None
+    b_bk = None
+    if m.get("resolution") is not None:
+        try:
+            b_bk = resolution_buckets(m.get("resolution"), m.get("aspect_ratios"))
+        except ValueError:
+            b_bk = None
+    preset_m = _identify_prompt_preset(phs_m, known_presets, buckets=b_bk)
+    mc = m.get("clip") if isinstance(m.get("clip"), dict) else {}
+    cfg_m = m.get("cfg")
+    return {
+        "hessian_block": hb_m,
+        "hessian_dtype": dt_m,
+        "steps": st_m,
+        "resolution": m.get("resolution"),
+        "aspect_ratios": m.get("aspect_ratios") or ["1:1"],
+        "cfg": cfg_m,
+        "seed": m.get("seed"),
+        "sampler": m.get("sampler"),
+        "scheduler": m.get("scheduler"),
+        "negative": m.get("negative") if (cfg_m is not None and float(cfg_m) > 1.0) else None,
+        "max_prompts": np_m,
+        "prompts": preset_m,
+        "clip": {"path": mc.get("name"), "type": mc.get("type")} if mc.get("name") else None,
+        "compute_dtype": str(m.get("compute_dtype") or "auto"),
+        "label": f"{hb_lbl} {np_m or '?'}p×{st_m or '?'}s",
+    }
+
+
+def _find_best_cached_bundle(
+    hdir: Path,
+    source_sha: str,
+    want_extras: str | None,
+    known_presets: list[tuple[str, list[str], list[str]]],
+) -> dict[str, Any] | None:
+    """Select the highest-coverage reusable bundle (`Full > B=N > diag`, more prompts) for UI chip."""
+    if not hdir.is_dir():
+        return None
+    best_rank: tuple[int, int, int, float] | None = None
+    best_rec: dict[str, Any] | None = None
+    for p in sorted(hdir.glob(f"{source_sha}-*.safetensors")):
+        if p.name.endswith("-awq.safetensors"):
+            continue
+        m = _read_hessian_manifest(p)
+        if not m or m.get("kind") == "awq" or m.get("extras") != want_extras:
+            continue
+        apply_cfg = _build_apply_settings(m, known_presets)
+        if apply_cfg is None:
+            continue
+        hb_m = m.get("hessian_block")
+        struct_r = 3 if hb_m is None else (2 if isinstance(hb_m, int) else 1)
+        np_m = int(m.get("n_prompts") or 0)
+        st_m = int(m.get("steps") or 0)
+        try:
+            mt = float(p.stat().st_mtime)
+        except OSError:
+            mt = 0.0
+        rank = (struct_r, np_m, st_m, mt)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_rec = {
+                "file": p.name,
+                "layers": len(m.get("layers") or ()),
+                "apply_settings": apply_cfg,
+            }
+    return best_rec
+
+
+def _find_projected_bundle_hit(
+    hdir: Path,
+    source_sha: str,
+    arch: str,
+    clip_rec: dict[str, Any] | None,
+    *,
+    steps: int,
+    resolution: Any,
+    aspect_ratios: Any,
+    cfg_val: float,
+    seed: int,
+    sampler: str,
+    scheduler: str,
+    negative: str,
+    compute_dtype: str,
+    want_hessian_block: int | str,
+    want_hessian_dtype: str,
+    prompts: list[str],
+    prompts_hash: str,
+    run_hashes: list[str],
+    base_layer_count: int,
+    buckets: list[tuple[int, int]],
+) -> dict[str, Any] | None:
+    """Check whether a superior cached bundle (`Full` or wider divisor `B`) covers 100% of prompts."""
+    from ditquant.safetensors_meta import (
+        hessian_exact_key,
+        hessian_settings_key,
+        hessian_settings_parts,
+    )
+
+    if want_hessian_block == "diag":
+        sup_cands: list[int | None] = [None, 256, 512, 128, 64, 32]
+        sup_want_dt = "corr16"
+    elif isinstance(want_hessian_block, int):
+        wider = [
+            b for b in (512, 256, 128, 64)
+            if b > want_hessian_block and b % want_hessian_block == 0
+        ]
+        sup_cands = [None, *wider]
+        sup_want_dt = want_hessian_dtype
+    else:
+        return None
+
+    for sup_hb in sup_cands:
+        sup_parts = hessian_settings_parts(
+            source_sha,
+            arch,
+            clip_rec,
+            steps,
+            resolution,
+            cfg_val,
+            seed,
+            sampler,
+            scheduler,
+            negative,
+            compute_dtype,
+            aspect_ratios=aspect_ratios,
+            hessian_block=sup_hb,
+        )
+        sup_sk = hessian_settings_key(sup_parts)
+        sup_ek = hessian_exact_key(sup_parts, prompts_hash)
+        sup_hit = _check_bundle_family(
+            hdir,
+            source_sha,
+            sup_sk,
+            sup_ek,
+            sup_parts,
+            prompts,
+            run_hashes,
+            extras_sig=None,
+            base_layer_count=base_layer_count,
+            want_dtype=sup_want_dt,
+            buckets=buckets,
+        )
+        if sup_hit is not None and sup_hit.get("status") in ("exact", "cumulative", "merged"):
+            sup_hit["status"] = "projected"
+            sup_hit["projected_from"] = "full" if sup_hb is None else f"B={sup_hb}"
+            sup_hit["projected_to"] = (
+                "diag" if want_hessian_block == "diag" else f"B={want_hessian_block}"
+            )
+            return sup_hit
+    return None
+
+
+def _diagnose_cache_miss(
+    hdir: Path,
+    source_sha: str,
+    want_extras: str | None,
+    *,
+    steps: int,
+    cfg_val: float,
+    want_res_key: str,
+    want_res_disp: str,
+    sampler: str,
+    scheduler: str,
+    seed: int,
+    negative: str,
+    clip_rec: dict[str, Any] | None,
+    compute_dtype: str,
+    want_hessian_dtype: str,
+    want_hessian_block: int | str | None,
+    run_hashes: list[str],
+    known_presets: list[tuple[str, list[str], list[str]]],
+) -> tuple[int, dict[str, Any] | None]:
+    """Rank same-model bundles by closeness to explain why cache lookup missed."""
+    from ditquant.safetensors_meta import (
+        canonical_resolution_key,
+        covered_prompt_hashes,
+        format_resolution_display,
+    )
+
+    if not hdir.is_dir():
+        return 0, None
+    want_set = Counter(run_hashes)
+    same_model_bundles: list[tuple[int, dict[str, Any]]] = []
+    for p in sorted(hdir.glob(f"{source_sha}-*.safetensors")):
+        if p.name.endswith("-awq.safetensors"):
+            continue
+        m = _read_hessian_manifest(p)
+        if not m or m.get("kind") == "awq" or m.get("extras") != want_extras:
+            continue
+        diffs: list[str] = []
+        if m.get("steps") is not None and int(m["steps"]) != steps:
+            diffs.append(f"steps: cache {m['steps']} vs {steps}")
+        if m.get("cfg") is not None and float(m["cfg"]) != cfg_val:
+            diffs.append(f"cfg: cache {m['cfg']} vs {cfg_val}")
+        if m.get("resolution") is not None:
+            try:
+                cache_rk = canonical_resolution_key(m.get("resolution"), m.get("aspect_ratios"))
+                cache_rd = format_resolution_display(m.get("resolution"), m.get("aspect_ratios"))
+            except ValueError:
+                cache_rk = str(m.get("resolution"))
+                cache_rd = f"{m.get('resolution')}px"
+            if cache_rk != want_res_key:
+                diffs.append(f"res: cache {cache_rd} vs {want_res_disp}")
+        if m.get("sampler") and str(m["sampler"]) != sampler:
+            diffs.append(f"sampler: cache {m['sampler']} vs {sampler}")
+        if m.get("scheduler") and str(m["scheduler"]) != scheduler:
+            diffs.append(f"scheduler: cache {m['scheduler']} vs {scheduler}")
+        if m.get("seed") is not None and int(m["seed"]) != seed:
+            diffs.append(f"seed: cache {m['seed']} vs {seed}")
+        if str(m.get("negative") or "") != negative:
+            diffs.append("negative prompt differs")
+        m_clip = m.get("clip") if isinstance(m.get("clip"), dict) else {}
+        if clip_rec and (
+            m_clip.get("name") != clip_rec.get("name") or m_clip.get("type") != clip_rec.get("type")
+        ):
+            diffs.append(f"clip: cache {m_clip.get('name')} vs {clip_rec.get('name')}")
+        m_cd = str(m.get("compute_dtype") or "auto")
+        if m_cd != compute_dtype:
+            diffs.append(f"compute_dtype: cache {m_cd} vs {compute_dtype}")
+        if not _bundle_dtype_matches(m, want_hessian_dtype):
+            diffs.append(f"hessian_dtype: cache {m.get('dtype')} vs {want_hessian_dtype}")
+        m_hb = m.get("hessian_block")
+        if m_hb != want_hessian_block:
+            diffs.append(f"hessian_block: cache {m_hb or 'full'} vs {want_hessian_block or 'full'}")
+        cov = covered_prompt_hashes(m) or (
+            m.get("prompt_hashes") if isinstance(m.get("prompt_hashes"), list) else []
+        )
+        overlap = sum((Counter(cov) & want_set).values()) if cov else 0
+        if (not diffs and len(cov) != len(run_hashes)) or (cov and overlap < len(run_hashes)):
+            diffs.append(
+                f"prompts: {overlap}/{len(run_hashes)} overlap (cache has {m.get('n_prompts', len(cov))})"
+            )
+        if not diffs:
+            diffs.append("different prompt set or arch")
+        score = len(diffs) * 100 - overlap
+        same_model_bundles.append((
+            score,
+            {
+                "file": p.name,
+                "n_prompts": m.get("n_prompts"),
+                "layers": len(m.get("layers") or ()),
+                "diffs": diffs[:4],
+                "apply_settings": _build_apply_settings(m, known_presets),
+            },
+        ))
+    same_model_bundles.sort(key=lambda x: x[0])
+    return len(same_model_bundles), (same_model_bundles[0][1] if same_model_bundles else None)
+
+
 def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     """Predict whether the current Quantize config + checkpoint will hit `hessians_dir` (zero torch)."""
     root_str = str(cfg.repo_root)
@@ -614,7 +878,6 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     from ditquant import selection
     from ditquant.safetensors_meta import (
         arch_hash16,
-        covered_prompt_hashes,
         hessian_exact_key,
         hessian_settings_key,
         hessian_settings_parts,
@@ -740,8 +1003,12 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     sha_dir = effective_compare_cache_dir(cfg)
     source_sha, src_hashing = sha16_cached_or_background(src_path, sha_dir)
 
-    # Resolve CLIP identity identically to `calibration._clip_identity`
-    clip_cfg = eff_cal.get("clip") if isinstance(eff_cal.get("clip"), dict) else {}
+    # Resolve CLIP identity identically to `calibration._clip_identity` (runtime flags override YAML)
+    clip_cfg = dict(eff_cal.get("clip") or {}) if isinstance(eff_cal.get("clip"), dict) else {}
+    if flags.get("clip"):
+        clip_cfg["path"] = str(flags["clip"]).strip()
+    if flags.get("clip_type"):
+        clip_cfg["type"] = str(flags["clip_type"]).strip()
     clip_rec: dict[str, Any] | None = None
     clip_hashing = False
     if clip_cfg.get("path"):
@@ -875,89 +1142,75 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         else None
     )
 
+    known_presets = _known_prompt_presets_by_hashes(cfg) if hdir.is_dir() else []
+    want_extras = None if need_base else extras_sig
+    best_cached = _find_best_cached_bundle(hdir, source_sha, want_extras, known_presets)
+
+    if base_res is None and need_base and not calibrate_only and want_hessian_block is not None:
+        base_res = _find_projected_bundle_hit(
+            hdir,
+            source_sha,
+            arch,
+            clip_rec,
+            steps=steps,
+            resolution=resolution,
+            aspect_ratios=aspect_ratios,
+            cfg_val=cfg_val,
+            seed=seed,
+            sampler=sampler,
+            scheduler=scheduler,
+            negative=negative,
+            compute_dtype=compute_dtype,
+            want_hessian_block=want_hessian_block,
+            want_hessian_dtype=want_hessian_dtype,
+            prompts=prompts,
+            prompts_hash=prompts_hash,
+            run_hashes=run_hashes,
+            base_layer_count=base_layer_count,
+            buckets=buckets,
+        )
+
     if not need_base and extras_sig and ov_res is not None:
         ov_res["overlay_layers"] = len(extra_targets)
         ov_res["overlay_status"] = ov_res["status"]
         ov_res["overlay_file"] = ov_res["matched_file"]
         ov_res["overlay_only"] = True
+        ov_res["best_cached"] = best_cached
         return ov_res
 
     if base_res is not None:
         base_res["overlay_layers"] = len(extra_targets)
+        base_res["best_cached"] = best_cached
         if extras_sig:
             ov_status = ov_res["status"] if ov_res is not None else "miss"
             base_res["overlay_status"] = ov_status
             if ov_res is not None:
                 base_res["overlay_file"] = ov_res["matched_file"]
-            if base_res["status"] in ("exact", "cumulative", "merged") and ov_status not in ("exact", "cumulative", "merged"):
+            if base_res["status"] in ("exact", "cumulative", "merged", "projected") and ov_status not in ("exact", "cumulative", "merged", "projected"):
                 base_res["overlay_miss"] = True
                 base_res["status"] = "partial"
                 base_res["missing_prompts"] = ov_res["missing_prompts"] if ov_res is not None else len(run_hashes)
         return base_res
 
-    # 3. Miss — inspect existing bundles for the same source checkpoint to explain why!
-    same_model_bundles: list[tuple[int, dict[str, Any]]] = []
-    if hdir.is_dir():
-        want_set = Counter(run_hashes)
-        want_extras = None if need_base else extras_sig
-        for p in sorted(hdir.glob(f"{source_sha}-*.safetensors")):
-            if p.name.endswith("-awq.safetensors"):
-                continue
-            m = _read_hessian_manifest(p)
-            if not m or m.get("kind") == "awq" or m.get("extras") != want_extras:
-                continue
-            diffs: list[str] = []
-            if m.get("steps") is not None and int(m["steps"]) != steps:
-                diffs.append(f"steps: cache {m['steps']} vs {steps}")
-            if m.get("cfg") is not None and float(m["cfg"]) != cfg_val:
-                diffs.append(f"cfg: cache {m['cfg']} vs {cfg_val}")
-            if m.get("resolution") is not None:
-                try:
-                    cache_rk = canonical_resolution_key(m.get("resolution"), m.get("aspect_ratios"))
-                    cache_rd = format_resolution_display(m.get("resolution"), m.get("aspect_ratios"))
-                except ValueError:
-                    cache_rk = str(m.get("resolution"))
-                    cache_rd = f"{m.get('resolution')}px"
-                if cache_rk != want_res_key:
-                    diffs.append(f"res: cache {cache_rd} vs {want_res_disp}")
-            if m.get("sampler") and str(m["sampler"]) != sampler:
-                diffs.append(f"sampler: cache {m['sampler']} vs {sampler}")
-            if m.get("scheduler") and str(m["scheduler"]) != scheduler:
-                diffs.append(f"scheduler: cache {m['scheduler']} vs {scheduler}")
-            if m.get("seed") is not None and int(m["seed"]) != seed:
-                diffs.append(f"seed: cache {m['seed']} vs {seed}")
-            if str(m.get("negative") or "") != negative:
-                diffs.append("negative prompt differs")
-            m_clip = m.get("clip") if isinstance(m.get("clip"), dict) else {}
-            if clip_rec and (m_clip.get("name") != clip_rec.get("name") or m_clip.get("type") != clip_rec.get("type")):
-                diffs.append(f"clip: cache {m_clip.get('name')} vs {clip_rec.get('name')}")
-            m_cd = str(m.get("compute_dtype") or "auto")
-            if m_cd != compute_dtype:
-                diffs.append(f"compute_dtype: cache {m_cd} vs {compute_dtype}")
-            if not _bundle_dtype_matches(m, want_hessian_dtype):
-                diffs.append(f"hessian_dtype: cache {m.get('dtype')} vs {want_hessian_dtype}")
-            m_hb = m.get("hessian_block")
-            if m_hb != want_hessian_block:
-                diffs.append(
-                    f"hessian_block: cache {m_hb or 'full'} vs {want_hessian_block or 'full'}"
-                )
-            cov = covered_prompt_hashes(m) or (m.get("prompt_hashes") if isinstance(m.get("prompt_hashes"), list) else [])
-            overlap = sum((Counter(cov) & want_set).values()) if cov else 0
-            if (not diffs and len(cov) != len(run_hashes)) or (cov and overlap < len(run_hashes)):
-                diffs.append(f"prompts: {overlap}/{len(run_hashes)} overlap (cache has {m.get('n_prompts', len(cov))})")
-            if not diffs:
-                diffs.append("different prompt set or arch")
-            score = len(diffs) * 100 - overlap
-            same_model_bundles.append((
-                score,
-                {
-                    "file": p.name,
-                    "n_prompts": m.get("n_prompts"),
-                    "layers": len(m.get("layers") or ()),
-                    "diffs": diffs[:4],
-                },
-            ))
-    same_model_bundles.sort(key=lambda x: x[0])
+    same_model_count, closest = _diagnose_cache_miss(
+        hdir,
+        source_sha,
+        want_extras,
+        steps=steps,
+        cfg_val=cfg_val,
+        want_res_key=want_res_key,
+        want_res_disp=want_res_disp,
+        sampler=sampler,
+        scheduler=scheduler,
+        seed=seed,
+        negative=negative,
+        clip_rec=clip_rec,
+        compute_dtype=compute_dtype,
+        want_hessian_dtype=want_hessian_dtype,
+        want_hessian_block=want_hessian_block,
+        run_hashes=run_hashes,
+        known_presets=known_presets,
+    )
     return {
         "status": "miss",
         "matched_file": None,
@@ -970,8 +1223,9 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         "settings_key": settings_key,
         "exact_key": exact_key,
         "hessian_dir": str(hdir),
-        "same_model_count": len(same_model_bundles),
-        "closest": same_model_bundles[0][1] if same_model_bundles else None,
+        "same_model_count": same_model_count,
+        "closest": closest,
+        "best_cached": best_cached,
     }
 
 

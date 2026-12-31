@@ -8,9 +8,9 @@
  */
 import { api } from "../api.js";
 import {
-  $, esc, fillGroupedAssetSelect, fillModelSelect, fillNamedFileSelect,
-  hooks, normalizeRatiosClient, parseResolutionInput, renderPreflight,
-  renderRatioChipsControl, state,
+  $, applyAssetSelects, esc, fillGroupedAssetSelect, fillModelSelect, fillNamedFileSelect,
+  hooks, lookupModelAssets, normalizeRatiosClient, parseResolutionInput,
+  renderAssetMemoryBadge, renderPreflight, renderRatioChipsControl, state,
 } from "./state.js";
 import { handleCancel, runPlanJob } from "./jobs.js";
 import { bindBackdropClose, showErrorModal } from "./modals.js";
@@ -99,6 +99,26 @@ function _setModalMode(mode) {
   updatePlanUI();
 }
 
+function _applyRememberedPlanAssets(modelVal, { force = false } = {}) {
+  const badge = $("planAssetMemBadge");
+  const mem = modelVal ? lookupModelAssets(modelVal) : null;
+  if (!mem || (!mem.clip && !mem.vae)) {
+    if (force) renderAssetMemoryBadge(badge, null);
+    return;
+  }
+  const applied = applyAssetSelects({
+    clipEl: $("planClip"),
+    clipTypeEl: $("planClipType"),
+    vaeEl: $("planVae"),
+    mem,
+    force,
+    emptyClip: "(select CLIP / text encoder)",
+    emptyClipType: "(auto / default)",
+    emptyVae: "(optional)",
+  });
+  renderAssetMemoryBadge(badge, applied ? mem : null);
+}
+
 function _syncDropdowns({ resetFields = false } = {}) {
   const safetensorsModels = (state.models || []).filter((m) =>
     String(m.path || m.name || "").toLowerCase().endsWith(".safetensors")
@@ -160,6 +180,9 @@ function _syncDropdowns({ resetFields = false } = {}) {
     if ($("planProbeRes")) $("planProbeRes").value = "512";
     if ($("planProbeSteps")) $("planProbeSteps").value = "4";
     if ($("planNegative")) $("planNegative").value = "";
+    _applyRememberedPlanAssets(curModel, { force: true });
+  } else if (!$("planClip")?.value) {
+    _applyRememberedPlanAssets(curModel, { force: false });
   }
   _renderPlanRatioChips();
 }
@@ -544,12 +567,16 @@ export function initPlanModal() {
 
   $("planModel")?.addEventListener("change", () => {
     _lastConfiguredModel = $("planModel")?.value || "";
+    _applyRememberedPlanAssets(_lastConfiguredModel, { force: true });
     updatePlanUI();
   });
   $("planClip")?.addEventListener("change", () => {
+    $("planAssetMemBadge")?.classList.add("hidden");
     if (!$("planClip").value.trim() && $("planClipType")) $("planClipType").value = "";
     updatePlanUI();
   });
+  $("planClipType")?.addEventListener("change", () => $("planAssetMemBadge")?.classList.add("hidden"));
+  $("planVae")?.addEventListener("change", () => $("planAssetMemBadge")?.classList.add("hidden"));
   $("planRes")?.addEventListener("input", () => {
     _renderPlanRatioChips();
     updatePlanUI();

@@ -134,6 +134,7 @@ async function startAndStreamJob(url, payload, handlers = {}) {
 export const api = {
   ApiError,
   getEnv: () => requestJSON("/api/env"),
+  getModelAssets: () => requestJSON("/api/model-assets"),
   getSchema: () => requestJSON("/api/schema"),
   getJobStatus: () => requestJSON("/api/job/status"),
   streamJob: (afterSeq = 0, handlers = {}, opts = {}) => streamJobEventSource(afterSeq, handlers, opts),

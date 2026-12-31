@@ -194,12 +194,53 @@ def _file(path: str | Path | None) -> dict | None:
     return record
 
 
-def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
-    """Serialize a fully-resolved, portable YAML config with all defaults expanded.
+def _active_features(cfg, cal: dict) -> dict[str, bool]:
+    """Identify which calibration/algorithm subsystems actually participated in this build."""
+    from .config import SPECIAL_POLICIES
 
-    Writing every default explicitly (including per-format rule options and
-    calibration sub-blocks) lets a checkpoint be reproduced even if built-in
-    defaults change in future versions. Machine-specific paths are stripped to
+    active_rules = [r for r in cfg.rules if r.policy not in SPECIAL_POLICIES]
+    algos = {(r.algorithm or cfg.algorithm) for r in active_rules} or {cfg.algorithm}
+    uses_ptq = any(a != "rtn" for a in algos)
+    uses_gptq_block = any(a in ("gptq", "gptaq") for a in algos)
+    uses_gptaq = "gptaq" in algos
+    uses_awq = any(
+        r.policy == "nvfp4" and bool((r.options or {}).get("awq")) for r in active_rules
+    )
+    uses_input_scale = any(
+        bool((r.options or {}).get("input_scale")) for r in active_rules
+    )
+    needs_cal = uses_ptq or uses_awq or uses_input_scale
+    mode = str(cal.get("mode") or "global")
+    hb = cal.get("hessian_block")
+    uses_global = uses_ptq and mode == "global"
+    uses_sequential = uses_ptq and mode == "sequential"
+    uses_shrinkage = uses_ptq and not (uses_global and hb == "diag")
+    try:
+        cfg_val = float(cal.get("cfg") if cal.get("cfg") is not None else 5.0)
+    except (TypeError, ValueError):
+        cfg_val = 5.0
+    return {
+        "uses_ptq": uses_ptq,
+        "uses_gptq_block": uses_gptq_block,
+        "uses_gptaq": uses_gptaq,
+        "uses_awq": uses_awq,
+        "uses_input_scale": uses_input_scale,
+        "needs_cal": needs_cal,
+        "uses_global": uses_global,
+        "uses_sequential": uses_sequential,
+        "uses_shrinkage": uses_shrinkage,
+        "uses_negative": cfg_val > 1.0,
+    }
+
+
+def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
+    """Serialize a portable YAML config expanding only the active defaults used in this run.
+
+    Writing every active default explicitly (including per-format rule options and
+    active calibration sub-blocks) lets a checkpoint be reproduced even if built-in
+    defaults change in future versions, while omitting inactive blocks (e.g.
+    `sequential` on `global`, `gptaq` on `ldlq`, `awq` when no rule enables AWQ,
+    `calibration` on pure data-free `rtn`). Machine-specific paths are stripped to
     portable file names and `global.hessian_dir` is omitted (`null`).
     """
     import yaml
@@ -210,6 +251,7 @@ def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
     cal = dict(calibration_settings(cfg))
     if calibration:
         cal.update(calibration)
+    feat = _active_features(cfg, cal)
 
     clip_raw = dict(cal.get("clip") or {})
     clip_out = (
@@ -244,8 +286,6 @@ def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
                 entry["options"] = opts
         rules_out.append(entry)
 
-    per_block_val = cal.get("per_block")
-
     doc: dict = {
         "container": cfg.container,
         "default": cfg.default,
@@ -256,47 +296,74 @@ def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
         **({"downcast_fp32": downcast} if downcast is not None else {}),
         **({"replace_names": dict(cfg.replace_names)} if cfg.replace_names else {}),
         "rules": rules_out,
-        "calibration": {
-            "mode": cal.get("mode"),
-            "prompts": prompts_out,
-            "max_prompts": cal.get("max_prompts"),
-            "steps": cal.get("steps"),
-            "resolution": cal.get("resolution"),
-            "aspect_ratios": list(cal.get("aspect_ratios") or ["1:1"]),
-            "cfg": cal.get("cfg"),
-            "sampler": cal.get("sampler"),
-            "scheduler": cal.get("scheduler"),
-            "negative": cal.get("negative"),
-            "seed": cal.get("seed"),
-            "clip": clip_out,
-            "vae": vae_out,
-            "max_ram_gb": cal.get("max_ram_gb"),
-            "compute_dtype": cal.get("compute_dtype"),
-            "global": {
+    }
+
+    if feat["needs_cal"]:
+        cal_out: dict = {}
+        if feat["uses_ptq"]:
+            cal_out["mode"] = cal.get("mode")
+        cal_out["prompts"] = prompts_out
+        if cal.get("max_prompts") is not None:
+            cal_out["max_prompts"] = cal.get("max_prompts")
+        cal_out["steps"] = cal.get("steps")
+        cal_out["resolution"] = cal.get("resolution")
+        cal_out["aspect_ratios"] = list(cal.get("aspect_ratios") or ["1:1"])
+        cal_out["cfg"] = cal.get("cfg")
+        cal_out["sampler"] = cal.get("sampler")
+        cal_out["scheduler"] = cal.get("scheduler")
+        if feat["uses_negative"] and cal.get("negative") is not None:
+            cal_out["negative"] = cal.get("negative")
+        cal_out["seed"] = cal.get("seed")
+        if clip_out is not None:
+            cal_out["clip"] = clip_out
+        if vae_out is not None:
+            cal_out["vae"] = vae_out
+        if feat["uses_ptq"] or feat["uses_awq"]:
+            cal_out["max_ram_gb"] = cal.get("max_ram_gb")
+        if feat["uses_ptq"]:
+            cal_out["compute_dtype"] = cal.get("compute_dtype")
+        if feat["uses_global"]:
+            glob_out: dict = {
                 "hessian_dir": None,
                 "hessian_dtype": cal.get("hessian_dtype"),
                 "hessian_block": cal.get("hessian_block"),
-                "groups": cal.get("groups"),
-            },
-            "sequential": {
-                "per_block": per_block_val,
-            },
-            "ptq": {
+            }
+            if cal.get("groups") is not None:
+                glob_out["groups"] = cal.get("groups")
+            cal_out["global"] = glob_out
+        if feat["uses_sequential"]:
+            cal_out["sequential"] = {"per_block": cal.get("per_block")}
+        if feat["uses_ptq"]:
+            ptq_out: dict = {
                 "damp": cal.get("damp"),
-                "hessian_shrinkage": cal.get("hessian_shrinkage"),
                 "actorder": normalize_actorder(cal.get("actorder", False)),
-                "block": cal.get("block"),
-                "carry": cal.get("carry"),
                 "refit_channel": cal.get("refit_channel"),
-                "rtn_frozen": cal.get("rtn_frozen"),
-            },
-            "gptaq": {
+            }
+            if feat["uses_shrinkage"]:
+                ptq_out["hessian_shrinkage"] = cal.get("hessian_shrinkage")
+            if feat["uses_gptq_block"]:
+                ptq_out["block"] = cal.get("block")
+                ptq_out["carry"] = cal.get("carry")
+            if cal.get("rtn_frozen"):
+                ptq_out["rtn_frozen"] = True
+            cal_out["ptq"] = ptq_out
+        if feat["uses_gptaq"]:
+            cal_out["gptaq"] = {
                 "alpha": cal.get("alpha"),
                 "trust": cal.get("trust"),
-            },
-            "awq": dict(cal.get("awq") or {}),
-        },
-    }
+            }
+        if feat["uses_awq"]:
+            cal_out["awq"] = dict(cal.get("awq") or {})
+        doc["calibration"] = cal_out
+    elif clip_out is not None or vae_out is not None:
+        # Pure RTN with explicit CLIP/VAE kept only so Compare tools can inherit them.
+        cal_min: dict = {}
+        if clip_out is not None:
+            cal_min["clip"] = clip_out
+        if vae_out is not None:
+            cal_min["vae"] = vae_out
+        doc["calibration"] = cal_min
+
     return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
 
 
@@ -306,94 +373,103 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
 
     `calibration` overrides the config's calibration block in the record: a
     resolved runtime value (per_block: null -> the prompt count actually used)
-    is what a rerun needs, not the "auto" that was written.
+    is what a rerun needs, not the "auto" that was written. Inactive calibration
+    and algorithm fields are omitted so metadata reflects only what ran.
     """
     from .config import calibration_settings, normalize_actorder
 
     cal = dict(calibration_settings(cfg))
     if calibration:
         cal.update(calibration)
+    feat = _active_features(cfg, cal)
     clip = dict(cal.get("clip") or {})
+    vae_path = (cal.get("vae") or {}).get("path")
+
+    settings_out: dict = {
+        "scale": cfg.scale,
+        "algorithm": cfg.algorithm,
+        **({"actorder": normalize_actorder(cal.get("actorder", False))} if feat["uses_ptq"] else {}),
+        "attention": attention(),
+        "rules": [
+            {
+                "match": list(r.match),
+                "policy": r.policy,
+                **({"regex": True} if r.regex else {}),
+                **({"scale": r.scale} if r.scale is not None else {}),
+                **({"algorithm": r.algorithm} if r.algorithm is not None else {}),
+                **({"options": r.options} if r.options else {}),
+            }
+            for r in cfg.rules
+        ],
+    }
+
+    cal_rec: dict = {}
+    if feat["needs_cal"]:
+        cal_rec = {
+            "prompts": _file(cal.get("prompts")),
+            **({"max_prompts": cal.get("max_prompts")} if cal.get("max_prompts") is not None else {}),
+            **({"clip": _file(clip.get("path"))} if clip.get("path") else {}),
+            **({"clip_type": clip.get("type")} if clip.get("path") and clip.get("type") else {}),
+            **({"vae": _file(vae_path)} if vae_path else {}),
+            "steps": cal.get("steps"),
+            "resolution": cal.get("resolution"),
+            **(
+                {"aspect_ratios": cal.get("aspect_ratios")}
+                if cal.get("aspect_ratios") not in (None, ["1:1"])
+                else {}
+            ),
+            "cfg": cal.get("cfg"),
+            "seed": cal.get("seed"),
+            "sampler": cal.get("sampler"),
+            "scheduler": cal.get("scheduler"),
+            **({"negative": cal.get("negative")} if feat["uses_negative"] and cal.get("negative") is not None else {}),
+        }
+        if feat["uses_ptq"]:
+            cal_rec["mode"] = cal.get("mode")
+            cal_rec["compute_dtype"] = cal.get("compute_dtype")
+            cal_rec["damp"] = cal.get("damp")
+            cal_rec["refit_channel"] = cal.get("refit_channel")
+            if feat["uses_shrinkage"] and (
+                cal.get("hessian_shrinkage") == "auto"
+                or float(cal.get("hessian_shrinkage") or 0.0) > 0.0
+            ):
+                cal_rec["hessian_shrinkage"] = cal.get("hessian_shrinkage")
+            if feat["uses_global"]:
+                cal_rec["hessian_dtype"] = cal.get("hessian_dtype")
+                if cal.get("hessian_block") is not None:
+                    cal_rec["hessian_block"] = cal.get("hessian_block")
+                if cal.get("groups") is not None:
+                    cal_rec["groups"] = cal.get("groups")
+            if feat["uses_sequential"] or (calibration and "per_block" in calibration):
+                cal_rec["per_block"] = cal.get("per_block")
+            if feat["uses_gptq_block"]:
+                cal_rec["block"] = cal.get("block")
+                cal_rec["carry"] = cal.get("carry")
+            if feat["uses_gptaq"]:
+                cal_rec["alpha"] = cal.get("alpha")
+                cal_rec["trust"] = cal.get("trust")
+        if feat["uses_awq"] and cal.get("awq"):
+            cal_rec["awq"] = cal.get("awq")
+    elif clip.get("path") or vae_path:
+        if clip.get("path"):
+            cal_rec["clip"] = _file(clip.get("path"))
+            if clip.get("type"):
+                cal_rec["clip_type"] = clip.get("type")
+        if vae_path:
+            cal_rec["vae"] = _file(vae_path)
+
+    payload: dict = {
+        "version": __version__,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source": _file(src),
+        "settings": settings_out,
+        **({"calibration": cal_rec} if cal_rec else {}),
+        **({"extra": extra} if extra else {}),
+    }
+
     record = {
         "format": "pt",
-        "ditquant": json.dumps(
-            {
-                "version": __version__,
-                "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "source": _file(src),
-                "settings": {
-                    "scale": cfg.scale,
-                    "algorithm": cfg.algorithm,
-                    "actorder": normalize_actorder(cal.get("actorder", False)),
-                    "attention": attention(),
-                    "rules": [
-                        {
-                            "match": list(r.match),
-                            "policy": r.policy,
-                            **({"regex": True} if r.regex else {}),
-                            **({"scale": r.scale} if r.scale is not None else {}),
-                            **({"algorithm": r.algorithm} if r.algorithm is not None else {}),
-                            **({"options": r.options} if r.options else {}),
-                        }
-                        for r in cfg.rules
-                    ],
-                },
-                "calibration": {
-                    "prompts": _file(cal.get("prompts")),
-                    "max_prompts": cal.get("max_prompts"),
-                    "clip": _file(clip.get("path")),
-                    "clip_type": clip.get("type"),
-                    "vae": _file((cal.get("vae") or {}).get("path")),
-                    "steps": cal.get("steps"),
-                    "resolution": cal.get("resolution"),
-                    **(
-                        {"aspect_ratios": cal.get("aspect_ratios")}
-                        if cal.get("aspect_ratios") not in (None, ["1:1"])
-                        else {}
-                    ),
-                    "cfg": cal.get("cfg"),
-                    "seed": cal.get("seed"),
-                    "sampler": cal.get("sampler"),
-                    "scheduler": cal.get("scheduler"),
-                    "negative": cal.get("negative"),
-                    "mode": cal.get("mode"),
-                    "groups": cal.get("groups"),
-                    "per_block": (
-                        cal.get("per_block")
-                        if (
-                            cal.get("mode") == "sequential"
-                            or (calibration and "per_block" in calibration)
-                        )
-                        else None
-                    ),
-                    "damp": cal.get("damp"),
-                    **(
-                        {"hessian_shrinkage": cal.get("hessian_shrinkage")}
-                        if (
-                            cal.get("hessian_shrinkage") == "auto"
-                            or float(cal.get("hessian_shrinkage") or 0.0) > 0.0
-                        )
-                        else {}
-                    ),
-                    "block": cal.get("block"),
-                    "carry": cal.get("carry"),
-                    "refit_channel": cal.get("refit_channel"),
-                    "trust": cal.get("trust"),
-                    "hessian_dtype": cal.get("hessian_dtype"),
-                    **(
-                        {"hessian_block": cal.get("hessian_block")}
-                        if cal.get("hessian_block") is not None
-                        else {}
-                    ),
-                    "compute_dtype": cal.get("compute_dtype"),
-                    "alpha": cal.get("alpha"),
-                    **({"awq": cal.get("awq")} if cal.get("awq") else {}),
-                },
-                **({"extra": extra} if extra else {}),
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-        ),
+        "ditquant": json.dumps(payload, separators=(",", ":"), sort_keys=True),
         "ditquant_config": build_config_yaml(cfg, calibration=calibration),
     }
     return record

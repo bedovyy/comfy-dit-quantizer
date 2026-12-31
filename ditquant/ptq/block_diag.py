@@ -749,3 +749,64 @@ def unpack_block_tril_1d(
         tail[r_t, c_t] = vt
         tail[c_t, r_t] = vt
     return BlockDiagHessian(blocks, tail, int(block_size), k)
+
+
+def project_dense_to_block_diag(H: torch.Tensor, block_size: int) -> BlockDiagHessian:
+    """Slice exact `block_size × block_size` diagonal blocks from a dense `[K, K]` Hessian."""
+    if H.ndim != 2 or H.shape[0] != H.shape[1]:
+        raise ValueError(f"expected square 2D Hessian, got {tuple(H.shape)}")
+    k = int(H.shape[0])
+    bs = int(block_size)
+    n_full, rem = divmod(k, bs)
+    hf = H.float()
+    if n_full > 0:
+        blocks = torch.stack(
+            [hf[i * bs : (i + 1) * bs, i * bs : (i + 1) * bs] for i in range(n_full)],
+            dim=0,
+        ).contiguous()
+    else:
+        blocks = torch.empty((0, bs, bs), dtype=torch.float32, device=hf.device)
+    tail = hf[n_full * bs :, n_full * bs :].contiguous() if rem > 0 else None
+    return BlockDiagHessian(blocks, tail, bs, k)
+
+
+def project_hessian(
+    H: torch.Tensor | BlockDiagHessian | DiagHessian,
+    target_block: int | str,
+) -> BlockDiagHessian | DiagHessian:
+    """Project a superior Hessian (`Full` or wider `BlockDiag`) down to `target_block` (`B` or `'diag'`)."""
+    if target_block == "diag":
+        if isinstance(H, DiagHessian):
+            return H
+        return DiagHessian(H.diagonal().float().contiguous())
+    bs = int(target_block)
+    if isinstance(H, BlockDiagHessian):
+        if H.block_size == bs:
+            return H
+        if H.block_size < bs or H.block_size % bs != 0:
+            raise ValueError(
+                f"cannot project BlockDiagHessian(block_size={H.block_size}) to block_size={bs}"
+            )
+        sub = H.block_size // bs
+        chunks: list[torch.Tensor] = []
+        if H.n_full > 0:
+            bf = H.blocks.float()
+            for bi in range(H.n_full):
+                blk = bf[bi]
+                for si in range(sub):
+                    chunks.append(blk[si * bs : (si + 1) * bs, si * bs : (si + 1) * bs])
+        tail: torch.Tensor | None = None
+        if H.tail is not None:
+            t_proj = project_dense_to_block_diag(H.tail, bs)
+            if t_proj.n_full > 0:
+                chunks.extend(t_proj.blocks[i] for i in range(t_proj.n_full))
+            tail = t_proj.tail
+        blocks = (
+            torch.stack(chunks, dim=0).contiguous()
+            if chunks
+            else torch.empty((0, bs, bs), dtype=torch.float32, device=H.device)
+        )
+        return BlockDiagHessian(blocks, tail, bs, H.k)
+    if isinstance(H, DiagHessian):
+        raise ValueError(f"cannot project DiagHessian upward to block_size={bs}")
+    return project_dense_to_block_diag(H, bs)

@@ -1595,6 +1595,125 @@ def _cover(
     return cover_prompt_bundles(candidates, run_hashes)
 
 
+def _superior_block_candidates(want_hb: int | str | None) -> list[int | None]:
+    """Ordered superior `hessian_block` values that can project losslessly down to *want_hb*."""
+    if want_hb is None:
+        return []
+    if want_hb == "diag":
+        return [None, 256, 512, 128, 64, 32]
+    if isinstance(want_hb, int):
+        # Full K×K always projects to any B; wider multiples of B (e.g. 512 -> 256) do too.
+        wider = [b for b in (512, 256, 128, 64) if b > want_hb and b % want_hb == 0]
+        return [None, *wider]
+    return []
+
+
+def _has_direct_bundle_hit(
+    identity: dict,
+    run_hashes: list[str],
+    hessian_dir: str | Path,
+    *,
+    needed_layers: set[str],
+    want_dtype: str,
+) -> bool:
+    """True when an exact or full-coverage cumulative bundle already exists for *identity*."""
+    exact = bundle_path(hessian_dir, identity)
+    if exact.is_file():
+        em = read_manifest(exact)
+        if _bundle_dtype_ok(em, want_dtype) and _bundle_covers_layers(em, needed_layers):
+            return True
+    cum = cumulative.cumulative_path(hessian_dir, identity)
+    if cum.is_file():
+        cm = read_manifest(cum)
+        cov = cumulative.covered(cm)
+        gap = cumulative.missing_indices(cov, run_hashes) if cov is not None else None
+        if (
+            gap == []
+            and _bundle_dtype_ok(cm, want_dtype)
+            and _bundle_covers_layers(cm, needed_layers)
+        ):
+            return True
+    return False
+
+
+def find_projectable_bundle(
+    cfg: Config,
+    src: str,
+    identity: dict,
+    hessian_dir: str | Path,
+    *,
+    dtype: str | None = None,
+    extra: bool = False,
+) -> tuple[Path, int | None] | None:
+    """Find a cached superior bundle (`Full` or wider `B`) that covers 100% of this run's prompts.
+
+    Returns `(path, source_hessian_block)` ONLY when no direct hit exists for
+    `identity["hessian_block"]` and a superior bundle matches every sampling
+    parameter and covers the exact same prompt set (`missing_indices == []`).
+    """
+    from ..safetensors_meta import prompt_hashes_for_buckets
+
+    want_hb = identity.get("hessian_block")
+    sup_candidates = _superior_block_candidates(want_hb)
+    if not sup_candidates:
+        return None
+    hdir = Path(hessian_dir)
+    if not hdir.is_dir():
+        return None
+
+    cal = calibration_settings(cfg)
+    prompts = inputs.calibration_prompts(cal)
+    sampling_cfg = inputs.sampling(cal)
+    buckets = resolution_buckets(sampling_cfg["resolution"], sampling_cfg.get("aspect_ratios"))
+    run_hashes = prompt_hashes_for_buckets(prompts, buckets)
+    prompts_hash = identity["prompts"]
+    needed_layers = set(identity["shapes"])
+    direct_dtype = (
+        "fp32"
+        if want_hb == "diag"
+        else normalize_hessian_dtype(str(dtype or cal.get("hessian_dtype", "fp32")))
+    )
+    if _has_direct_bundle_hit(
+        identity, run_hashes, hdir, needed_layers=needed_layers, want_dtype=direct_dtype
+    ):
+        return None
+
+    # For `diag` projection, `corr16` stores the exact FP32 diagonal (`H_diag`), so
+    # `corr16` is lossless; for `B=256` projection, require at least the requested dtype.
+    sup_want_dtype = "corr16" if want_hb == "diag" else direct_dtype
+
+    for sup_hb in sup_candidates:
+        sup_ident = dict(identity)
+        sup_ident["hessian_block"] = sup_hb
+        sup_parts = _settings_parts(sup_ident)
+        sup_ident["settings_key"] = hessian_settings_key(sup_parts)
+        sup_ident["key"] = _key(sup_parts, prompts_hash)
+
+        exact = bundle_path(hdir, sup_ident)
+        if exact.is_file():
+            em = read_manifest(exact)
+            if (
+                em.get("hessian_block") == sup_hb
+                and _bundle_dtype_ok(em, sup_want_dtype)
+                and _bundle_covers_layers(em, needed_layers)
+            ):
+                return exact, sup_hb
+
+        cum = cumulative.cumulative_path(hdir, sup_ident)
+        if cum.is_file():
+            cm = read_manifest(cum)
+            cov = cumulative.covered(cm)
+            gap = cumulative.missing_indices(cov, run_hashes) if cov is not None else None
+            if (
+                gap == []
+                and cm.get("hessian_block") == sup_hb
+                and _bundle_dtype_ok(cm, sup_want_dtype)
+                and _bundle_covers_layers(cm, needed_layers)
+            ):
+                return cum, sup_hb
+    return None
+
+
 def prepare_bundle(
     cfg: Config,
     src: str,

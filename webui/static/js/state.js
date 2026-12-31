@@ -19,6 +19,10 @@ export const state = {
   clips: [],
   vaes: [],
   prompts: [],
+  modelAssets: { exact: {}, families: {} },
+  qRuntimeAssets: null,
+  qRuntimeAssetsDismissed: false,
+  qBestCached: null,
   activePromptFile: "default-64.txt",
   promptDirty: false,
   qSelectedModel: "",
@@ -121,6 +125,7 @@ export const hooks = {
   selectCompareRun: async () => {},
   refreshHessiansBadge: async () => {},
   openHessianModal: async () => {},
+  refreshModelAssets: async () => {},
   refreshCompareCacheBadge: async () => {},
   openCompareCacheModal: async () => {},
   checkHessianCache: async () => {},
@@ -313,6 +318,180 @@ export function fillNamedFileSelect(sel, items, currentVal, emptyLabel = "(none)
     sel.insertBefore(custom, sel.children[1] || null);
   }
   sel.value = val;
+}
+
+const _MODEL_EXT_RE = /\.(safetensors|sft|gguf|ckpt|pt|pth|bin)$/i;
+const _QUANT_TAIL_RE = /[-_.](?:int[48]|nvfp4|mxfp8|fp[48]|fp16|fp32|bf16|e4m3(?:fn)?|e5m2|w[3456]a[48](?:_int8)?|asym_w4a8(?:_int8)?|convrot(?:_w4a4)?|ldlq\w*|gptq\w*|gptaq\w*|rtn\w*|mixed\w*|mse|amax|awq|q[2-8]_[0k]\w*|iq[1-4]_\w+)(?:[-_.].*)?$/i;
+const _VER_TAIL_RE = /[-_.](?:v\d+(?:\.\d+)*[a-z]?|\d+\.\d+[a-z]?|r\d+|beta\d*|alpha\d*|rc\d*)$/i;
+const _GENERIC_FAMILIES = new Set([
+  "model", "models", "unet", "dit", "base", "test", "final", "quant", "quantized",
+  "flux", "sd", "sdxl", "lora", "clip", "vae", "image", "video",
+]);
+
+function _basenameOf(p) {
+  return String(p || "").trim().replace(/\\/g, "/").split("/").pop() || "";
+}
+
+export function modelFamilyKeysClient(filename) {
+  const base = _basenameOf(filename);
+  if (!base) return [];
+  const stem = base.replace(_MODEL_EXT_RE, "").trim().toLowerCase();
+  if (!stem) return [];
+  let cleaned = stem;
+  for (let i = 0; i < 4; i++) {
+    let nxt = cleaned.replace(_QUANT_TAIL_RE, "").replace(/^[-_. ]+|[-_. ]+$/g, "");
+    nxt = nxt.replace(_VER_TAIL_RE, "").replace(/^[-_. ]+|[-_. ]+$/g, "");
+    if (!nxt || nxt === cleaned) break;
+    cleaned = nxt;
+  }
+  const keys = [];
+  const add = (k) => {
+    const t = String(k || "").replace(/^[-_. ]+|[-_. ]+$/g, "");
+    if (t.length >= 3 && !_GENERIC_FAMILIES.has(t) && !keys.includes(t)) keys.push(t);
+  };
+  add(cleaned);
+  const parts = cleaned.split(/([-_])/);
+  if (parts.length >= 3) add(parts.slice(0, -2).join(""));
+  return keys;
+}
+
+export function resolveAssetInList(nameOrPath, items) {
+  const want = String(nameOrPath || "").trim().replace(/\\/g, "/");
+  if (!want || !Array.isArray(items) || !items.length) return "";
+  const wantBase = _basenameOf(want);
+  for (const it of items) {
+    const n = (it && typeof it === "object") ? String(it.name || "") : String(it || "");
+    const p = (it && typeof it === "object") ? String(it.path || "") : "";
+    if (n === want || (p && p.replace(/\\/g, "/") === want)) return n;
+  }
+  for (const it of items) {
+    const n = (it && typeof it === "object") ? String(it.name || "") : String(it || "");
+    if (n && _basenameOf(n) === wantBase) return n;
+  }
+  return "";
+}
+
+/**
+ * Look up remembered `{clip, clip_type, vae}` for a model checkpoint (exact match
+ * first, then sibling model-family fallback), filtered to currently installed files.
+ */
+export function lookupModelAssets(modelPathOrName) {
+  const mk = _basenameOf(modelPathOrName);
+  if (!mk) return null;
+  const store = state.modelAssets || {};
+  const exactMap = store.exact || {};
+  const famMap = store.families || {};
+
+  let raw = null;
+  let matchKind = "exact";
+  let fromModel = mk;
+  if (exactMap[mk]) {
+    raw = exactMap[mk];
+  } else {
+    for (const fk of modelFamilyKeysClient(mk)) {
+      if (famMap[fk]) {
+        raw = famMap[fk];
+        matchKind = "family";
+        fromModel = raw.from_model || fk;
+        break;
+      }
+    }
+  }
+  if (!raw) return null;
+  const clip = resolveAssetInList(raw.clip, state.clips);
+  const vae = resolveAssetInList(raw.vae, state.vaes);
+  const validTypes = new Set((state.schema && state.schema.clip_types) || []);
+  const rawType = String(raw.clip_type || "").trim();
+  const clipType = rawType && (!validTypes.size || validTypes.has(rawType)) ? rawType : "";
+  if (!clip && !vae) return null;
+  return {
+    clip,
+    clip_type: clip ? clipType : "",
+    vae,
+    matchKind,
+    from_model: fromModel,
+    source: raw.source || "saved",
+  };
+}
+
+/**
+ * Format human-readable label and tooltip summary for a remembered model-asset record.
+ */
+export function formatAssetMemoryMeta(mem) {
+  if (!mem) return { label: "", summary: "", via: "" };
+  const label = mem.matchKind === "exact" ? "✓ remembered" : "✦ matched";
+  const summary = [
+    mem.clip && `CLIP: ${mem.clip}`,
+    mem.clip_type && `type: ${mem.clip_type}`,
+    mem.vae && `VAE: ${mem.vae}`,
+  ].filter(Boolean).join(" · ");
+  const via = mem.matchKind === "family" ? ` (from ${mem.from_model})` : "";
+  return { label, summary, via };
+}
+
+/**
+ * Show or hide a compact inline remembered-asset badge (`✓ remembered` / `✦ matched`).
+ */
+export function renderAssetMemoryBadge(badgeEl, mem, { note = "" } = {}) {
+  if (!badgeEl) return;
+  if (!mem) {
+    badgeEl.classList.add("hidden");
+    return;
+  }
+  const { label, summary, via } = formatAssetMemoryMeta(mem);
+  badgeEl.textContent = label;
+  badgeEl.title = `${summary}${via}${note ? `\n${note}` : ""}`;
+  badgeEl.classList.remove("hidden");
+}
+
+/**
+ * Populate CLIP / CLIP type / VAE `<select>` elements from a remembered-asset record.
+ * Returns true if at least one control was updated.
+ */
+export function applyAssetSelects({
+  clipEl,
+  clipTypeEl,
+  vaeEl,
+  mem,
+  force = false,
+  emptyClip = "(none)",
+  emptyClipType = "(auto / default)",
+  emptyVae = "(none)",
+} = {}) {
+  if (!mem) return false;
+  const clipTypes = (state.schema && state.schema.clip_types) || [];
+  let applied = false;
+  if (mem.clip && clipEl && (force || !clipEl.value)) {
+    fillNamedFileSelect(clipEl, state.clips || [], mem.clip, emptyClip);
+    if (clipTypeEl) fillNamedFileSelect(clipTypeEl, clipTypes, mem.clip_type || "", emptyClipType);
+    applied = true;
+  } else if (mem.clip_type && clipTypeEl && !clipTypeEl.value) {
+    fillNamedFileSelect(clipTypeEl, clipTypes, mem.clip_type, emptyClipType);
+    applied = true;
+  }
+  if (mem.vae && vaeEl && (force || !vaeEl.value)) {
+    fillNamedFileSelect(vaeEl, state.vaes || [], mem.vae, emptyVae);
+    applied = true;
+  }
+  return applied;
+}
+
+/**
+ * Persist `<details>` drawer open/closed state in `localStorage`.
+ */
+export function bindPersistentDrawer(drawerEl, storageKey, defaultOpen = false) {
+  if (!drawerEl) return;
+  try {
+    const saved = localStorage.getItem(storageKey);
+    drawerEl.open = saved === null ? Boolean(defaultOpen) : saved === "1";
+  } catch (_) {
+    drawerEl.open = Boolean(defaultOpen);
+  }
+  drawerEl.addEventListener("toggle", () => {
+    try {
+      localStorage.setItem(storageKey, drawerEl.open ? "1" : "0");
+    } catch (_) {}
+  });
 }
 
 export function renderPreflight(box, errs, warns, okText) {

@@ -799,7 +799,10 @@ class Bundle:
         raw: tuple, device: torch.device | str
     ) -> torch.Tensor | BlockDiagHessian | DiagHessian:
         """Move prefetched Host raw Hessian tensor(s) to *device* and unpack on GPU when available."""
-        if len(raw) == 4:
+        proj_target: int | str | None = None
+        if len(raw) == 5:
+            v_cpu, aux_cpu, is_triangle, block_size, proj_target = raw
+        elif len(raw) == 4:
             v_cpu, aux_cpu, is_triangle, block_size = raw
         else:
             v_cpu, aux_cpu, is_triangle = raw
@@ -812,24 +815,35 @@ class Bundle:
             v_dev = v_cpu.to(dev, non_blocking=True)
             if is_corr16:
                 diag_dev = aux_cpu.to(dev, non_blocking=True)
-                return unpack_block_tril_1d(v_dev, block_size, diag=diag_dev)
-            scale_dev = aux_cpu.to(dev, non_blocking=True) if aux_cpu is not None else None
-            return unpack_block_tril_1d(v_dev, block_size, scale=scale_dev)
-        if is_triangle:
+                out: torch.Tensor | BlockDiagHessian | DiagHessian = unpack_block_tril_1d(
+                    v_dev, block_size, diag=diag_dev
+                )
+            else:
+                scale_dev = aux_cpu.to(dev, non_blocking=True) if aux_cpu is not None else None
+                out = unpack_block_tril_1d(v_dev, block_size, scale=scale_dev)
+        elif is_triangle:
             if triton_available(dev):
                 v_dev = v_cpu.to(dev, non_blocking=True)
                 if is_corr16:
                     diag_dev = aux_cpu.to(dev, non_blocking=True)
-                    return unpack_tril_1d_gpu(v_dev, diag=diag_dev)
-                return unpack_tril_1d_gpu(v_dev, aux_cpu)
-            if is_corr16:
-                return unpack_corr16_dense(v_cpu, aux_cpu).to(dev, non_blocking=True)
-            t = unpack(v_cpu)
-            if aux_cpu is not None:
-                t = t * aux_cpu
-            return t.to(dev, non_blocking=True)
-        t = v_cpu * aux_cpu if aux_cpu is not None else v_cpu
-        return t.to(dev, non_blocking=True)
+                    out = unpack_tril_1d_gpu(v_dev, diag=diag_dev)
+                else:
+                    out = unpack_tril_1d_gpu(v_dev, aux_cpu)
+            elif is_corr16:
+                out = unpack_corr16_dense(v_cpu, aux_cpu).to(dev, non_blocking=True)
+            else:
+                t = unpack(v_cpu)
+                if aux_cpu is not None:
+                    t = t * aux_cpu
+                out = t.to(dev, non_blocking=True)
+        else:
+            t = v_cpu * aux_cpu if aux_cpu is not None else v_cpu
+            out = t.to(dev, non_blocking=True)
+        if proj_target is not None:
+            from .block_diag import project_hessian
+
+            return project_hessian(out, proj_target)
+        return out
 
     def get_on_device(
         self, layer: str, device: torch.device | str
@@ -873,6 +887,92 @@ class Bundle:
 
 def load_bundle(path: str | Path) -> Bundle:
     return Bundle(path)
+
+
+class ProjectedBundle:
+    """Zero-copy view projecting a superior cached `Bundle` (`Full` or wider `B`) to `target_block`.
+
+    Mathematically bit-identical to collecting `target_block` (`B=256` or `'diag'`)
+    directly on the same prompts and sampling settings, without touching disk or
+    re-running ComfyUI. When projecting a `corr16` bundle to `'diag'`, reads only
+    the stored FP32 `H_diag` vector (~100x less I/O).
+    """
+
+    def __init__(self, inner: Bundle, target_block: int | str):
+        self._inner = inner
+        self.target_block = target_block
+        self.source_block = inner.meta.get("hessian_block")
+        self.meta = dict(inner.meta)
+        self.meta["hessian_block"] = target_block
+        self.meta["projected_from"] = (
+            "full" if self.source_block is None else str(self.source_block)
+        )
+        self._layers = inner._layers
+
+    def __contains__(self, layer: str) -> bool:
+        return layer in self._inner
+
+    def __len__(self) -> int:
+        return len(self._inner)
+
+    def canonical(self, layer: str) -> str:
+        return self._inner.canonical(layer)
+
+    def keys(self) -> list[str]:
+        return self._inner.keys()
+
+    def input_amax(self, layer: str) -> float | None:
+        return self._inner.input_amax(layer)
+
+    def get(self, layer: str) -> BlockDiagHessian | DiagHessian | None:
+        if layer not in self._inner:
+            return None
+        if self.target_block == "diag" and self._inner._corr16:
+            target = self._inner.canonical(layer)
+            return DiagHessian(self._inner._reader.get_tensor(f"{target}.H_diag").float())
+        from .block_diag import project_hessian
+
+        h = self._inner.get(layer)
+        return project_hessian(h, self.target_block) if h is not None else None
+
+    def read_raw_host(self, layer: str) -> tuple | None:
+        if layer not in self._inner:
+            return None
+        if self.target_block == "diag" and self._inner._corr16:
+            target = self._inner.canonical(layer)
+            diag_cpu = self._inner._reader.get_tensor(f"{target}.H_diag")
+            return (diag_cpu, None, False, "diag")
+        raw = self._inner.read_raw_host(layer)
+        if raw is None:
+            return None
+        if len(raw) == 4:
+            return (*raw, self.target_block)
+        return (*raw, None, self.target_block)
+
+    @staticmethod
+    def unpack_raw_to_device(
+        raw: tuple, device: torch.device | str
+    ) -> torch.Tensor | BlockDiagHessian | DiagHessian:
+        return Bundle.unpack_raw_to_device(raw, device)
+
+    def get_on_device(
+        self, layer: str, device: torch.device | str
+    ) -> BlockDiagHessian | DiagHessian | None:
+        if layer not in self._inner:
+            return None
+        dev = torch.device(device)
+        if self.target_block == "diag" and self._inner._corr16:
+            target = self._inner.canonical(layer)
+            return DiagHessian(
+                self._inner._reader.get_tensor_on_device(f"{target}.H_diag", dev).float()
+            )
+        from .block_diag import project_hessian
+
+        h = self._inner.get_on_device(layer, dev)
+        return project_hessian(h, self.target_block) if h is not None else None
+
+    def close(self) -> None:
+        self._inner.close()
 
 
 class Overlay:

@@ -4,8 +4,9 @@
  */
 import { api } from "../api.js";
 import {
-  $, appendLog, computeClientBuckets, esc, fillGroupedAssetSelect, fillNamedFileSelect,
-  fix, hooks, isNil, isUserAsset, normalizeRatiosClient, parseResolutionInput,
+  $, appendLog, applyAssetSelects, bindPersistentDrawer, esc, fillGroupedAssetSelect,
+  fillNamedFileSelect, fix, formatAssetMemoryMeta, hooks, isNil, isUserAsset,
+  lookupModelAssets, normalizeRatiosClient, parseResolutionInput, renderAssetMemoryBadge,
   renderPreflight, renderRatioChipsControl, renderTimeEstBox, state, stripUserPrefix,
 } from "./state.js";
 import {
@@ -16,8 +17,29 @@ import {
   initLayerTree, loadModelLayers, renderLayerTree, splitMatchPatterns,
   syncLayerPaneVisibility, validateRulePatterns,
 } from "./layers.js";
+import {
+  computeConfigFallbacks, policyBlockLimit, policyCap, policyFitGroupSize,
+  renderConfigFallbacks, renderShrinkageMenu, uniqueOrdered,
+} from "./quantize_fallbacks.js";
+import {
+  countPromptLines, initPromptEvents, loadPromptPreset, renderPromptPresetSelect,
+  resolveSelectedPromptName, updatePromptActionButtons,
+} from "./quantize_prompts.js";
+
+export {
+  computeConfigFallbacks, countPromptLines, loadPromptPreset,
+  renderPromptPresetSelect, resolveSelectedPromptName,
+};
 
 const SAMPLING_DRAWER_KEY = "dq_q_sampling_open";
+const ADV_PTQ_DRAWER_KEY = "dq_q_adv_ptq_open";
+const NEW_EMPTY_CONFIG_YAML = `default: keep
+scale: mse
+algorithm: rtn
+rules:
+  - match: [""]
+    policy: int8_tensorwise
+`;
 
 // ---------------------------------------------------------------------------
 // Quantize Config Picker & Model Picker
@@ -64,108 +86,15 @@ export function renderQuantizeModelList() {
   box.querySelectorAll(".pick-item").forEach((el) => {
     el.addEventListener("click", () => {
       state.qSelectedModel = el.dataset.path;
+      state.qBestCached = null;
+      state.qRuntimeAssetsDismissed = false;
       renderQuantizeModelList();
       loadModelLayers(state.qSelectedModel);
+      syncQuantizeAssetMemory({ updateSelects: true });
+      renderConfigBadges();
       updateQuantizeUI();
     });
   });
-}
-
-// ---------------------------------------------------------------------------
-// Calibration Prompts Preset Manager (prompts/*.txt)
-// ---------------------------------------------------------------------------
-export function countPromptLines(text) {
-  return String(text || "").split(/\r?\n/).filter((ln) => ln.trim() && !ln.trim().startsWith("#")).length;
-}
-
-export function resolveSelectedPromptName() {
-  const raw = (state.cfgObj && state.cfgObj.calibration && state.cfgObj.calibration.prompts) || "";
-  const trimmed = String(raw).trim().replace(/\\/g, "/");
-  if (!trimmed) {
-    const def = state.prompts.find((p) => p.name === "default-64.txt") || state.prompts[0];
-    return def ? def.name : "default-64.txt";
-  }
-  let norm = trimmed;
-  if (norm.startsWith("user/prompts/")) norm = "user/" + norm.slice("user/prompts/".length);
-  else if (norm.startsWith("prompts/")) norm = norm.slice("prompts/".length);
-  const match = state.prompts.find((p) => p.name === norm || p.path === trimmed);
-  return match ? match.name : norm;
-}
-
-function updatePromptActionButtons() {
-  const cur = state.activePromptFile || $("qPromptPreset").value || "";
-  const isUser = isUserAsset(cur);
-  const saveBtn = $("savePrompt");
-  if (saveBtn) {
-    saveBtn.textContent = isUser ? "Save" : "Save to user/";
-    saveBtn.title = isUser
-      ? "Save changes to this user prompt file"
-      : "Copy-on-write: saves a copy under user/prompts/ without modifying the built-in preset";
-  }
-  if ($("renamePrompt")) {
-    $("renamePrompt").disabled = !isUser;
-    $("renamePrompt").title = isUser ? "Rename this user prompt file" : "Built-in presets are read-only";
-  }
-  if ($("deletePrompt")) {
-    $("deletePrompt").disabled = !isUser;
-    $("deletePrompt").title = isUser ? "Delete this user prompt file" : "Built-in presets are read-only";
-  }
-}
-
-export function renderPromptPresetSelect() {
-  const sel = $("qPromptPreset");
-  const cur = resolveSelectedPromptName();
-  fillGroupedAssetSelect(sel, state.prompts || [], {
-    preserveValue: false,
-    labelFn: (val, p) => {
-      const base = stripUserPrefix(val);
-      const tag = val === "default-64.txt" ? " · default" : "";
-      return `${base} (${p.count}${tag})`;
-    },
-  });
-  const seen = new Set([...sel.options].map((o) => o.value));
-  if (cur && !seen.has(cur)) {
-    const custom = document.createElement("option");
-    custom.value = cur;
-    custom.textContent = `${cur} (custom)`;
-    sel.appendChild(custom);
-  }
-  if (cur) sel.value = cur;
-  const item = state.prompts.find((p) => p.name === sel.value);
-  $("qPromptMeta").textContent = item
-    ? `${item.count} prompts${item.name === "default-64.txt" ? " (default)" : (isUserAsset(item.name) ? " · user" : "")}`
-    : "custom file";
-  const ro = $("cfgPromptsReadout");
-  if (ro) ro.textContent = sel.value || "default-64.txt";
-  updatePromptActionButtons();
-}
-
-export async function loadPromptPreset(name) {
-  if (!name) return;
-  let clean = String(name).replace(/\\/g, "/");
-  if (clean.startsWith("user/prompts/")) clean = "user/" + clean.slice("user/prompts/".length);
-  else if (clean.startsWith("prompts/")) clean = clean.slice("prompts/".length);
-  state.activePromptFile = clean;
-  $("promptFilePill").textContent = clean;
-  updatePromptActionButtons();
-  const isKnown = state.prompts.some((p) => p.name === clean);
-  if (!isKnown) {
-    $("promptText").value = `# External prompt file: ${name}\n# Edit on disk or click Save As to create a copy under user/prompts/.`;
-    state.promptDirty = false;
-    $("promptDirtyHint").textContent = "";
-    $("promptCountPill").textContent = "ext";
-    return;
-  }
-  try {
-    const text = await api.getPrompt(clean);
-    $("promptText").value = text;
-    state.promptDirty = false;
-    $("promptDirtyHint").textContent = "";
-    $("promptCountPill").textContent = String(countPromptLines(text));
-  } catch (err) {
-    $("promptText").value = `# Failed to load ${clean}: ${err.message}`;
-    $("promptCountPill").textContent = "0";
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +115,8 @@ export async function openConfigInQuantize(
   clearTimeout(inspectTimer);
   clearTimeout(dumpTimer);
   state.cfgDumpPending = false;
+  state.qRuntimeAssetsDismissed = false;
+  state.qBestCached = null;
   const rawStem = String(modelName || "imported")
     .split(/[\\/]/).pop()
     .replace(/\.(safetensors|gguf|ckpt|pt|pth|bin)$/i, "")
@@ -219,6 +150,8 @@ export async function loadConfig(name) {
   clearTimeout(inspectTimer);
   clearTimeout(dumpTimer);
   state.cfgDumpPending = false;
+  state.qRuntimeAssetsDismissed = false;
+  state.qBestCached = null;
   try {
     const text = await api.getConfig(name);
     if (seq !== loadConfigSeq) return;
@@ -293,7 +226,9 @@ function updatePromptCountDisplays() {
   if (sumEl && s.effCal) {
     const pStr = pCount ? (maxP ? ` · ${pCount} prompts (max ${maxP})` : ` · ${pCount} prompts`) : "";
     const resStr = formatResSummary(s.effCal.resolution, s.effCal.aspect_ratios);
-    sumEl.textContent = `${s.effCal.steps} steps · ${resStr} · cfg ${s.effCal.cfg}${pStr}`;
+    const txt = `${s.effCal.steps} steps · ${resStr} · cfg ${s.effCal.cfg}${pStr}`;
+    sumEl.textContent = txt;
+    sumEl.title = txt;
   }
 }
 
@@ -443,7 +378,9 @@ export function renderConfigBadges() {
   if (info.uses_input_scale) pills.push(`<span class="pill ok">input_scale</span>`);
   if (info.has_drop) pills.push(`<span class="pill warn">drop</span>`);
   if (info.has_clip) pills.push(`<span class="pill">clip: ${esc(info.clip.path)}</span>`);
-  else if (info.needs_comfyui) pills.push(`<span class="pill warn">no calibration.clip</span>`);
+  else if (state.qRuntimeAssets && state.qRuntimeAssets.clip) {
+    pills.push(`<span class="pill ok" title="Remembered runtime override (--clip) — YAML unchanged">clip: ${esc(state.qRuntimeAssets.clip)}</span>`);
+  } else if (info.needs_comfyui) pills.push(`<span class="pill warn">no calibration.clip</span>`);
   const fbs = Array.isArray(info.fallbacks) ? info.fallbacks : [];
   if (fbs.length) {
     const tip = fbs.map((f) => f.message || f.fallback || "").filter(Boolean).join("\n");
@@ -477,7 +414,8 @@ export function effectiveQuantizeState() {
   const isGptaq = effAlgo === "gptaq" || rules.some((r) => r && r.algorithm === "gptaq");
   const needsCal = isPtq || usesAwq || usesInScale;
   const effMode = String(effCal.mode || "global");
-  const hasClip = Boolean(calRaw.clip && calRaw.clip.path);
+  const hasYamlClip = Boolean(calRaw.clip && calRaw.clip.path);
+  const hasClip = hasYamlClip || Boolean(state.qRuntimeAssets && state.qRuntimeAssets.clip);
   let rawPromptCount = (info && info.prompt_count) || (state.env && state.env.default_prompt_count) || 0;
   if (state.promptDirty && $("promptText")) {
     rawPromptCount = countPromptLines($("promptText").value);
@@ -490,451 +428,263 @@ export function effectiveQuantizeState() {
   return { raw, info, effCal, effAlgo, effScale, isPtq, isGptaq, usesAwq, usesInScale, needsCal, effMode, hasClip, effPromptCount };
 }
 
-function _policyCap(policy) {
-  const caps = (state.schema && state.schema.format_capabilities) || {};
-  return caps[policy] || null;
-}
+export function syncQuantizeAssetMemory({ updateSelects = false } = {}) {
+  const badge = $("cfgAssetMemBadge");
+  const applyBtn = $("cfgAssetMemApply");
+  const raw = state.cfgObj || (state.cfgInfo && state.cfgInfo.raw) || {};
+  const cal = (raw.calibration && typeof raw.calibration === "object") ? raw.calibration : {};
+  const yamlClip = String((cal.clip && cal.clip.path) || "").trim();
+  const yamlClipType = String((cal.clip && cal.clip.type) || "").trim();
+  const yamlVae = String((cal.vae && cal.vae.path) || "").trim();
+  const schema = state.schema || {};
+  const mem = state.qSelectedModel ? lookupModelAssets(state.qSelectedModel) : null;
 
-function _optInt(opts, key, defVal) {
-  const raw = opts && opts[key];
-  if (raw === undefined || raw === null || raw === "") return defVal;
-  const n = Number.parseInt(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : defVal;
-}
-
-function policyFitGroupSize(policy, opts) {
-  const cap = _policyCap(policy);
-  const spec = cap && cap.fit_group;
-  if (!spec || typeof spec !== "object") return null;
-  const o = opts || {};
-  if (typeof spec.when === "string") {
-    const active = Object.prototype.hasOwnProperty.call(o, spec.when)
-      ? Boolean(o[spec.when])
-      : Boolean(spec.when_default ?? true);
-    return active ? Number(spec.size) : null;
-  }
-  if (typeof spec.opt === "string") return _optInt(o, spec.opt, Number(spec.default));
-  return null;
-}
-
-function policySupportsRefit(policy, opts) {
-  const cap = _policyCap(policy);
-  if (!cap) return false;
-  const spec = cap.refit_channel;
-  if (typeof spec === "boolean") return spec;
-  if (spec && typeof spec === "object" && typeof spec.when === "string") {
-    const o = opts || {};
-    return Object.prototype.hasOwnProperty.call(o, spec.when)
-      ? Boolean(o[spec.when])
-      : Boolean(spec.when_default ?? true);
-  }
-  return false;
-}
-
-function policyBlockLimit(policy, opts) {
-  const cap = _policyCap(policy);
-  if (!cap) return null;
-  const spec = cap.block_limit;
-  if (typeof spec === "number") return spec;
-  if (spec && typeof spec === "object" && typeof spec.opt === "string") {
-    return _optInt(opts || {}, spec.opt, Number(spec.default));
-  }
-  return null;
-}
-
-function uniqueOrdered(arr) {
-  return [...new Set(arr)];
-}
-
-export function computeConfigFallbacks(s) {
-  const raw = s.raw || {};
-  const special = new Set((state.schema && state.schema.special_policies) || ["keep", "drop", "error"]);
-  const rules = Array.isArray(raw.rules) ? raw.rules : [];
-  const entries = [];
-  rules.forEach((r, idx) => {
-    if (!r || typeof r !== "object") return;
-    const pol = String(r.policy || "");
-    if (!pol || special.has(pol) || !_policyCap(pol)) return;
-    entries.push({
-      idx,
-      policy: pol,
-      algorithm: String(r.algorithm || s.effAlgo || "rtn"),
-      options: (r.options && typeof r.options === "object") ? r.options : {},
-    });
-  });
-  const defPol = String(raw.default || "keep");
-  if (!special.has(defPol) && _policyCap(defPol)) {
-    entries.push({ idx: null, policy: defPol, algorithm: String(s.effAlgo || "rtn"), options: {} });
-  }
-
-  const ptqEntries = entries.filter((e) => e.algorithm !== "rtn");
-  const rtnEntries = entries.filter((e) => e.algorithm === "rtn");
-  const fitGroupPolicies = uniqueOrdered(ptqEntries.filter((e) => policyFitGroupSize(e.policy, e.options) !== null).map((e) => e.policy));
-  const noFitGroupPolicies = uniqueOrdered(ptqEntries.filter((e) => policyFitGroupSize(e.policy, e.options) === null).map((e) => e.policy));
-  const refitSupportedPolicies = uniqueOrdered(ptqEntries.filter((e) => policySupportsRefit(e.policy, e.options)).map((e) => e.policy));
-  const refitUnsupportedPolicies = uniqueOrdered(ptqEntries.filter((e) => !policySupportsRefit(e.policy, e.options)).map((e) => e.policy));
-
-  const advisories = [];
-  const ignoredGs = entries
-    .filter((e) => e.policy === "int8_tensorwise" && e.idx !== null && e.options.convrot === false && Object.prototype.hasOwnProperty.call(e.options, "convrot_groupsize"))
-    .map((e) => e.idx);
-  if (ignoredGs.length) {
-    advisories.push({
-      code: "convrot_groupsize_ignored",
-      field: "rule_opt",
-      rule_indices: ignoredGs,
-      scope: ignoredGs.length === entries.length ? "all" : "partial",
-      fallback: "ignored (convrot: false)",
-      policies: ["int8_tensorwise"],
-      message: `rule ${ignoredGs.map((i) => `#${i + 1}`).join(", ")} (int8_tensorwise): convrot_groupsize is ignored while convrot=false`,
-    });
-  }
-
-  const ignored46 = entries
-    .filter((e) => e.policy === "nvfp4" && e.idx !== null && e.options.scale_sweep === false && e.options.four_over_six === true)
-    .map((e) => e.idx);
-  if (ignored46.length) {
-    advisories.push({
-      code: "nvfp4_four_over_six_requires_sweep",
-      field: "rule_opt",
-      rule_indices: ignored46,
-      scope: ignored46.length === entries.length ? "all" : "partial",
-      fallback: "fallback: four_over_six=false (448)",
-      policies: ["nvfp4"],
-      message: `rule ${ignored46.map((i) => `#${i + 1}`).join(", ")} (nvfp4): four_over_six=true requires scale_sweep=true -> fallback: four_over_six=false (448)`,
-    });
-  }
-
-  const cal = s.effCal || {};
-  if (Boolean(cal.rtn_frozen) && !rtnEntries.length && ptqEntries.length) {
-    advisories.push({
-      code: "rtn_frozen_ignored",
-      field: "rtn_frozen",
-      scope: "all",
-      fallback: "ignored (non-RTN)",
-      policies: uniqueOrdered(ptqEntries.map((e) => e.policy)),
-      message: "ptq.rtn_frozen=true only applies to algorithm=rtn (ignored for PTQ rules)",
-    });
-  }
-
-  if (ptqEntries.length) {
-    const ao = cal.actorder === "group" ? "group" : Boolean(cal.actorder);
-    if (ao === "group" && noFitGroupPolicies.length) {
-      advisories.push({
-        code: "actorder_group_fallback",
-        field: "actorder",
-        scope: fitGroupPolicies.length ? "partial" : "all",
-        fallback: fitGroupPolicies.length ? "partial fallback: true" : "fallback: true",
-        policies: noFitGroupPolicies,
-        message: fitGroupPolicies.length
-          ? `ptq.actorder='group' -> group-preserving on ${fitGroupPolicies.join(", ")}; fallback: true (global) on ${noFitGroupPolicies.join(", ")}`
-          : `ptq.actorder='group' -> fallback: true (global) on ${noFitGroupPolicies.join(", ")} (no active on-the-fly fit_group)`,
+  if (!yamlClip) {
+    if (!state.qRuntimeAssetsDismissed && mem && (mem.clip || mem.vae)) {
+      state.qRuntimeAssets = mem;
+      if (updateSelects) {
+        fillNamedFileSelect($("cfgClipPath"), state.clips, mem.clip || "", "(none)");
+        fillNamedFileSelect($("cfgClipType"), (schema.clip_types || []), mem.clip_type || "", "(auto / default)");
+        fillNamedFileSelect($("cfgVaePath"), state.vaes, mem.vae || "", "(none)");
+      }
+      renderAssetMemoryBadge(badge, mem, {
+        note: "Passed via --clip/--vae without modifying this config preset.",
       });
-    } else if (ao === true && fitGroupPolicies.length) {
-      advisories.push({
-        code: "actorder_disables_fit_group",
-        field: "actorder",
-        scope: noFitGroupPolicies.length ? "partial" : "all",
-        fallback: "fit_group: off",
-        policies: fitGroupPolicies,
-        message: `ptq.actorder=true disables on-the-fly fit_group on ${fitGroupPolicies.join(", ")} (use actorder: 'group' to keep fit_group active)`,
-      });
-    }
-
-    const refit = cal.refit_channel;
-    if (refit && refit !== "false") {
-      const refitLbl = refit === true ? "ls" : String(refit);
-      if (refitUnsupportedPolicies.length) {
-        advisories.push({
-          code: "refit_channel_unsupported",
-          field: "refit_channel",
-          scope: refitSupportedPolicies.length ? "partial" : "all",
-          fallback: refitSupportedPolicies.length ? "partial fallback: off" : "fallback: off",
-          policies: refitUnsupportedPolicies,
-          message: refitSupportedPolicies.length
-            ? `ptq.refit_channel=${refitLbl} -> applied on ${refitSupportedPolicies.join(", ")}; fallback: off on ${refitUnsupportedPolicies.join(", ")}`
-            : `ptq.refit_channel=${refitLbl} -> fallback: off (ignored on ${refitUnsupportedPolicies.join(", ")}: no per-channel scale)`,
-        });
-      }
-    }
-
-    const block = Number.parseInt(cal.block ?? 128, 10) || 128;
-    const carry = Boolean(cal.carry ?? true);
-    const ldlqEntries = ptqEntries.filter((e) => e.algorithm === "ldlq");
-    const gptqEntries = ptqEntries.filter((e) => e.algorithm === "gptq" || e.algorithm === "gptaq");
-
-    if (!carry && ldlqEntries.length) {
-      advisories.push({
-        code: "carry_ignored_ldlq",
-        field: "carry",
-        scope: gptqEntries.length ? "partial" : "all",
-        fallback: "fallback: carry=true (ldlq)",
-        policies: uniqueOrdered(ldlqEntries.map((e) => e.policy)),
-        message: "ptq.carry=false is ignored by ldlq (LDLQ always propagates error globally)",
-      });
-    }
-    if (!carry && gptqEntries.length) {
-      const capped = [];
-      for (const e of gptqEntries) {
-        const lim = policyBlockLimit(e.policy, e.options);
-        if (lim !== null && block > lim) capped.push([e.policy, lim]);
-      }
-      if (capped.length) {
-        const capPols = uniqueOrdered(capped.map(([p]) => p));
-        const minLim = Math.min(...capped.map(([, l]) => l));
-        const limsStr = [...new Set(capped.map(([, l]) => l))].sort((a, b) => a - b).join("/");
-        advisories.push({
-          code: "block_capped",
-          field: "block",
-          scope: capped.length === gptqEntries.length ? "all" : "partial",
-          fallback: `fallback: block=${minLim}`,
-          policies: capPols,
-          message: `ptq.block=${block} -> capped to ${limsStr} on ${capPols.join(", ")} (carry=false stays inside one scale group)`,
-        });
-      }
-    }
-
-    const tritonPols = [];
-    let tritonReason = "";
-    for (const e of ptqEntries) {
-      const fg = ao === true ? null : policyFitGroupSize(e.policy, e.options);
-      if (fg !== null) {
-        if (fg > 128) {
-          tritonPols.push(e.policy);
-          if (!tritonReason) tritonReason = `group_size=${fg} > 128`;
-        }
-      } else {
-        const lim = policyBlockLimit(e.policy, e.options);
-        const effB = (!carry && (e.algorithm === "gptq" || e.algorithm === "gptaq") && lim !== null)
-          ? Math.min(block, lim) : block;
-        if (effB > 128) {
-          tritonPols.push(e.policy);
-          if (!tritonReason) tritonReason = `ptq.block=${effB} > 128`;
-        }
-      }
-    }
-    if (tritonPols.length) {
-      const uPols = uniqueOrdered(tritonPols);
-      advisories.push({
-        code: "block_triton_fallback",
-        field: "block",
-        scope: uPols.length === ptqEntries.length ? "all" : "partial",
-        fallback: "fallback: PyTorch loop",
-        policies: uPols,
-        message: `${tritonReason} exceeds fused Triton kernel limit (<=128) on ${uPols.join(", ")} -> fallback: PyTorch column loop (slower)`,
-      });
-    }
-
-    const gptaqEntries = ptqEntries.filter((e) => e.algorithm === "gptaq");
-    if (gptaqEntries.length) {
-      const alpha = cal.alpha === undefined || cal.alpha === null || cal.alpha === "" ? 0.25 : Number(cal.alpha);
-      if (Number.isFinite(alpha) && alpha === 0) {
-        advisories.push({
-          code: "gptaq_alpha_zero",
-          field: "gptaq",
-          scope: gptaqEntries.length === ptqEntries.length ? "all" : "partial",
-          fallback: "fallback: gptq",
-          policies: uniqueOrdered(gptaqEntries.map((e) => e.policy)),
-          message: "gptaq.alpha=0.0 skips asymmetric target shift -> fallback: plain GPTQ",
-        });
-      }
-    }
-  }
-
-  return {
-    ptqEntries,
-    fitGroupPolicies,
-    noFitGroupPolicies,
-    refitSupportedPolicies,
-    refitUnsupportedPolicies,
-    advisories,
-  };
-}
-
-const SHRINKAGE_PRESETS = [
-  { value: "", label: "0.0", tag: "off (default)" },
-  { value: "0.05", label: "0.05", tag: "light" },
-  { value: "0.1", label: "0.1", tag: "moderate" },
-  { value: "0.15", label: "0.15", tag: "4-bit / OOD" },
-  { value: "0.2", label: "0.2", tag: "heavy" },
-  { value: "auto", label: "auto", tag: "OAS per-block" },
-];
-
-function renderShrinkageMenu() {
-  const menu = $("cfgShrinkageMenu");
-  const inp = $("cfgShrinkage");
-  if (!menu || !inp) return;
-  const cur = (inp.value || "").trim().toLowerCase();
-  const isZero = cur === "" || cur === "0" || cur === "0.0";
-  const curNum = !isZero && cur !== "auto" ? parseFloat(cur) : NaN;
-  menu.innerHTML = SHRINKAGE_PRESETS.map((it) => {
-    let active = false;
-    if (it.value === "") active = isZero;
-    else if (it.value === "auto") active = cur === "auto";
-    else if (Number.isFinite(curNum)) active = Math.abs(curNum - parseFloat(it.value)) < 1e-9;
-    return `<button type="button" class="combo-opt${active ? " active" : ""}" data-sh-pick="${esc(it.value)}">` +
-      `<span>${esc(it.label)}</span><span class="hint">${esc(it.tag)}</span></button>`;
-  }).join("");
-  menu.querySelectorAll("[data-sh-pick]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      inp.value = btn.dataset.shPick;
-      menu.classList.add("hidden");
-      applyCfgGuiToObj({ rerenderGui: false });
-      renderConfigFallbacks(getEditorCfgSummary());
-    });
-  });
-}
-
-function renderConfigFallbacks(s) {
-  const fb = computeConfigFallbacks(s);
-  const aoSel = $("cfgActorder");
-  const aoFb = $("cfgActorderFb");
-  const shEl = $("cfgShrinkage");
-  const shFb = $("cfgShrinkageFb");
-  const refSel = $("cfgRefit");
-  const refFb = $("cfgRefitFb");
-  const blkEl = $("cfgBlock");
-  const blkFb = $("cfgBlockCarryFb");
-  const gptaqFb = $("cfgGptaqFb");
-  const banner = $("qCfgFallbackBox");
-
-  if (aoSel) aoSel.classList.remove("field-has-fb");
-  if (shEl) shEl.classList.remove("field-has-fb");
-  if (refSel) refSel.classList.remove("field-has-fb");
-  if (blkEl) blkEl.classList.remove("field-has-fb");
-
-  if (s.needsCal && s.isPtq && aoSel && aoFb) {
-    const aoVal = aoSel.value;
-    const optGroup = [...aoSel.options].find((o) => o.value === "group");
-    if (optGroup) {
-      if (fb.ptqEntries.length && !fb.fitGroupPolicies.length) {
-        optGroup.textContent = "group (fallback: true)";
-        optGroup.disabled = aoVal !== "group";
-      } else if (fb.fitGroupPolicies.length && fb.noFitGroupPolicies.length) {
-        optGroup.textContent = "group (fit + fallback: true)";
-        optGroup.disabled = false;
-      } else {
-        optGroup.textContent = "group (group-preserving + fit)";
-        optGroup.disabled = false;
-      }
-    }
-    const aoAdv = fb.advisories.find((a) => a.field === "actorder");
-    if (aoAdv) {
-      aoFb.textContent = aoAdv.code === "actorder_group_fallback"
-        ? `${aoAdv.fallback} (${aoAdv.policies.join(", ")})`
-        : `${aoAdv.fallback} (${aoAdv.policies.join(", ")} · use group)`;
-      aoFb.title = aoAdv.message;
-      aoFb.className = "field-fb";
-      aoSel.classList.add("field-has-fb");
+      if (applyBtn) applyBtn.classList.add("hidden");
     } else {
-      aoFb.className = "field-fb hidden";
-      aoFb.textContent = "";
-    }
-  } else if (aoFb) {
-    aoFb.className = "field-fb hidden";
-  }
-
-  const shBtn = $("cfgShrinkageDropBtn");
-  if (s.needsCal && s.isPtq && shEl && shFb) {
-    const isDiagGlobal = s.effMode === "global"
-      && String(s.effCal.hessian_block ?? "").trim().toLowerCase() === "diag";
-    shEl.disabled = isDiagGlobal;
-    if (shBtn) shBtn.disabled = isDiagGlobal;
-    if (isDiagGlobal) {
-      $("cfgShrinkageMenu")?.classList.add("hidden");
-      shFb.textContent = "disabled on diag (0 off-diagonal)";
-      shFb.title = "DiagHessian has zero off-diagonal entries, so hessian_shrinkage is ignored.";
-      shFb.className = "field-fb muted";
-    } else {
-      shFb.className = "field-fb hidden";
-      shFb.textContent = "";
-    }
-  } else {
-    if (shEl) shEl.disabled = false;
-    if (shBtn) shBtn.disabled = false;
-    if (shFb) shFb.className = "field-fb hidden";
-  }
-
-  if (s.needsCal && s.isPtq && refSel && refFb) {
-    const refVal = refSel.value;
-    const noRefitSupport = fb.ptqEntries.length > 0 && fb.refitSupportedPolicies.length === 0;
-    const optOff = [...refSel.options].find((o) => o.value === "false");
-    if (optOff) {
-      optOff.textContent = noRefitSupport ? "off (unsupported · fallback: off)" : "off";
-    }
-    const refAdv = fb.advisories.find((a) => a.field === "refit_channel");
-    if (noRefitSupport && refVal === "false") {
-      refSel.disabled = true;
-      refFb.textContent = `fallback: off (${fb.refitUnsupportedPolicies.join(", ")})`;
-      refFb.title = `refit_channel requires per-channel scale (not supported on ${fb.refitUnsupportedPolicies.join(", ")})`;
-      refFb.className = "field-fb muted";
-    } else {
-      refSel.disabled = false;
-      if (refAdv) {
-        refFb.textContent = `${refAdv.fallback} (${refAdv.policies.join(", ")})`;
-        refFb.title = refAdv.message;
-        refFb.className = "field-fb";
-        refSel.classList.add("field-has-fb");
-      } else {
-        refFb.className = "field-fb hidden";
-        refFb.textContent = "";
+      state.qRuntimeAssets = null;
+      if (updateSelects) {
+        fillNamedFileSelect($("cfgClipPath"), state.clips, "", "(none)");
+        fillNamedFileSelect($("cfgClipType"), (schema.clip_types || []), "", "(auto / default)");
+        fillNamedFileSelect($("cfgVaePath"), state.vaes, yamlVae, "(none)");
+      }
+      renderAssetMemoryBadge(badge, null);
+      if (applyBtn) {
+        const canApply = Boolean(state.qRuntimeAssetsDismissed && mem && (mem.clip || mem.vae));
+        applyBtn.classList.toggle("hidden", !canApply);
       }
     }
-  } else if (refFb) {
-    refFb.className = "field-fb hidden";
-  }
-
-  if (s.needsCal && s.isPtq && blkFb) {
-    const blkAdvs = fb.advisories.filter((a) => a.field === "block" || a.field === "carry");
-    if (blkAdvs.length) {
-      blkFb.textContent = blkAdvs.map((a) => a.fallback).join(" · ");
-      blkFb.title = blkAdvs.map((a) => a.message).join("\n");
-      blkFb.className = "field-fb";
-      if (blkEl && blkAdvs.some((a) => a.field === "block")) blkEl.classList.add("field-has-fb");
-    } else {
-      blkFb.className = "field-fb hidden";
-      blkFb.textContent = "";
-    }
-  } else if (blkFb) {
-    blkFb.className = "field-fb hidden";
-  }
-
-  if (s.needsCal && s.isGptaq && gptaqFb) {
-    const gAdv = fb.advisories.find((a) => a.field === "gptaq");
-    if (gAdv) {
-      gptaqFb.textContent = `${gAdv.fallback} (alpha=0 skips shift)`;
-      gptaqFb.title = gAdv.message;
-      gptaqFb.className = "field-fb";
-    } else {
-      gptaqFb.className = "field-fb hidden";
-      gptaqFb.textContent = "";
-    }
-  } else if (gptaqFb) {
-    gptaqFb.className = "field-fb hidden";
-  }
-
-  if (banner) {
-    if (fb.advisories.length) {
-      banner.classList.remove("hidden");
-      banner.innerHTML =
-        `<div class="fb-head">⚠ Active fallbacks (${fb.advisories.length})</div>` +
-        `<ul>` + fb.advisories.map((a) => `<li>${esc(a.message)}</li>`).join("") + `</ul>`;
-    } else {
-      banner.classList.add("hidden");
-      banner.innerHTML = "";
-    }
-  }
-  return fb;
-}
-
-export function renderConfigGui() {
-  const raw = state.cfgObj;
-  const rulesBox = $("qCfgRules");
-  if (!raw) {
-    rulesBox.innerHTML = `<div class="muted">Fix syntax errors in Raw mode to edit visually.</div>`;
     return;
   }
-  const s = effectiveQuantizeState();
+
+  state.qRuntimeAssets = null;
+  renderAssetMemoryBadge(badge, null);
+  const differs = Boolean(
+    mem && (
+      (mem.clip && mem.clip !== yamlClip)
+      || (mem.clip && mem.clip === yamlClip && mem.clip_type && mem.clip_type !== yamlClipType)
+      || (mem.vae && mem.vae !== yamlVae)
+    )
+  );
+  if (applyBtn) {
+    applyBtn.classList.toggle("hidden", !differs);
+    if (differs) {
+      const { summary, via } = formatAssetMemoryMeta(mem);
+      applyBtn.title = `Apply remembered assets for selected model${via}:\n${summary}`;
+    }
+  }
+}
+
+function renderAdvPtqSummary(s) {
+  const el = $("cfgAdvPtqSummary");
+  if (!el || !s || !s.effCal) return;
+  const c = s.effCal;
+  const parts = [];
+  if (s.effMode === "global") {
+    const hd = String(c.hessian_dtype || "fp32");
+    if (hd !== "fp32") parts.push(hd === "fp16" ? "corr16" : hd);
+    if (c.groups != null && c.groups !== "") parts.push(`groups=${c.groups}`);
+    if (c.hessian_dir) parts.push("custom dir");
+  }
+  if (c.compute_dtype && c.compute_dtype !== "auto") parts.push(`compute=${c.compute_dtype}`);
+  if (s.isPtq) {
+    if (c.damp != null && Number(c.damp) !== 0.01) parts.push(`damp=${c.damp}`);
+    if (c.refit_channel && c.refit_channel !== "false") {
+      parts.push(`refit=${c.refit_channel === true ? "ls" : c.refit_channel}`);
+    }
+    const rules = Array.isArray(s.raw && s.raw.rules) ? s.raw.rules : [];
+    const hasBlockAlgo = s.effAlgo === "gptq" || s.effAlgo === "gptaq"
+      || rules.some((r) => r && (r.algorithm === "gptq" || r.algorithm === "gptaq"));
+    if (hasBlockAlgo && ((c.block != null && Number(c.block) !== 128) || c.carry === false)) {
+      parts.push(`block=${c.block ?? 128}${c.carry === false ? ", no-carry" : ""}`);
+    }
+  }
+  if (s.isGptaq) parts.push(`gptaq α=${c.alpha ?? 0.25}${c.trust === false ? ", no-trust" : ""}`);
+  if (s.usesAwq) parts.push("awq");
+  const txt = parts.length ? parts.join(" · ") : "defaults";
+  el.textContent = txt;
+  el.title = txt;
+}
+
+function renderCalPresetBar(s) {
+  const bar = $("cfgCalPresetBar");
+  if (!bar) return;
+  const show = Boolean(s && s.needsCal && s.isPtq && !s.isGptaq);
+  bar.classList.toggle("hidden", !show);
+  if (!show) return;
+
+  const c = s.effCal || {};
+  const isGlobal = s.effMode === "global";
+  const hb = c.hessian_block != null ? String(c.hessian_block) : "";
+  const sh = String(c.hessian_shrinkage ?? "").trim().toLowerCase();
+  const shZero = sh === "" || sh === "0" || sh === "0.0" || sh === "false";
+  const maxP = Number(c.max_prompts || 0);
+  const steps = Number(c.steps || 8);
+
+  const matchMap = {
+    ultrafast: isGlobal && hb === "diag" && maxP === 4 && steps === 4,
+    fast: isGlobal && hb === "256" && sh === "auto" && maxP === 8 && steps === 8,
+    release: isGlobal && !hb && shZero && !maxP && steps === 8,
+  };
+  bar.querySelectorAll("[data-cal-preset]").forEach((btn) => {
+    btn.classList.toggle("active-toggle", Boolean(matchMap[btn.dataset.calPreset]));
+  });
+
+  const cachedBtn = $("cfgCalPresetCached");
+  if (cachedBtn) {
+    const best = state.qBestCached;
+    const lbl = best && best.apply_settings && best.apply_settings.label;
+    if (lbl) {
+      cachedBtn.textContent = `✦ Cached (${lbl})`;
+      cachedBtn.title = `Reuse ${best.file} (${best.layers}L) with 0s calibration`;
+      cachedBtn.classList.remove("hidden");
+      const isHit = ["exact", "cumulative", "merged", "projected"].includes(state.qHessianStatus);
+      cachedBtn.classList.toggle("active-toggle", isHit);
+    } else {
+      cachedBtn.classList.add("hidden");
+      cachedBtn.classList.remove("active-toggle");
+    }
+  }
+}
+
+function applyCalPreset(presetKey) {
+  if (!state.cfgObj) return;
+  if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") {
+    state.cfgObj.calibration = {};
+  }
+  const cal = state.cfgObj.calibration;
+  delete cal.mode; // default global
+  delete cal.sequential;
+  if (!cal.global || typeof cal.global !== "object") cal.global = {};
+  if (!cal.ptq || typeof cal.ptq !== "object") cal.ptq = {};
+
+  if (presetKey === "ultrafast") {
+    cal.global.hessian_block = "diag";
+    delete cal.global.hessian_dtype;
+    delete cal.ptq.hessian_shrinkage;
+    cal.max_prompts = 4;
+    cal.steps = 4;
+  } else if (presetKey === "fast") {
+    cal.global.hessian_block = 256;
+    cal.global.hessian_dtype = "corr16";
+    cal.ptq.hessian_shrinkage = "auto";
+    cal.max_prompts = 8;
+    cal.steps = 8;
+  } else if (presetKey === "release") {
+    delete cal.global.hessian_block;
+    cal.global.hessian_dtype = "corr16";
+    delete cal.ptq.hessian_shrinkage;
+    delete cal.max_prompts;
+    cal.steps = 8;
+  }
+  if (!Object.keys(cal.global).length) delete cal.global;
+  if (!Object.keys(cal.ptq).length) delete cal.ptq;
+  commitCfgGuiChange({ rerenderGui: true });
+}
+
+async function applyCachedSettings(settings) {
+  if (!settings || !state.cfgObj) return;
+  const defs = (state.schema && state.schema.calibration_defaults) || {};
+  if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") {
+    state.cfgObj.calibration = {};
+  }
+  const cal = state.cfgObj.calibration;
+  delete cal.mode;
+  delete cal.sequential;
+  if (!cal.global || typeof cal.global !== "object") cal.global = {};
+  if (!cal.ptq || typeof cal.ptq !== "object") cal.ptq = {};
+
+  if (settings.hessian_block != null && settings.hessian_block !== "") {
+    cal.global.hessian_block = settings.hessian_block;
+  } else {
+    delete cal.global.hessian_block;
+  }
+  const dt = settings.hessian_dtype || "fp32";
+  if (dt === (defs.hessian_dtype || "fp32")) delete cal.global.hessian_dtype;
+  else cal.global.hessian_dtype = dt;
+
+  // Use OAS auto shrinkage for small block-diagonal bundles, off for Full / diag.
+  const hb = settings.hessian_block;
+  const np = Number(settings.max_prompts || 0);
+  if (typeof hb === "number" && np > 0 && np <= 16) {
+    cal.ptq.hessian_shrinkage = "auto";
+  } else {
+    delete cal.ptq.hessian_shrinkage;
+  }
+
+  const setCalOrDel = (k, val, defVal) => {
+    if (val === undefined || val === null || val === "" || val === defVal) delete cal[k];
+    else cal[k] = val;
+  };
+  setCalOrDel("steps", settings.steps, defs.steps ?? 8);
+  if (settings.resolution != null) {
+    const resVal = Array.isArray(settings.resolution) && settings.resolution.length === 1
+      ? settings.resolution[0]
+      : settings.resolution;
+    setCalOrDel("resolution", resVal, defs.resolution ?? 1024);
+  }
+  const ratios = normalizeRatiosClient(settings.aspect_ratios);
+  if (ratios.length === 1 && ratios[0] === "1:1") delete cal.aspect_ratios;
+  else cal.aspect_ratios = ratios;
+  setCalOrDel("cfg", settings.cfg, defs.cfg ?? 5.0);
+  setCalOrDel("seed", settings.seed, defs.seed ?? 39);
+  setCalOrDel("sampler", settings.sampler, defs.sampler || "euler");
+  setCalOrDel("scheduler", settings.scheduler, defs.scheduler || "simple");
+  setCalOrDel("compute_dtype", settings.compute_dtype, defs.compute_dtype || "auto");
+  if (settings.negative != null) {
+    setCalOrDel("negative", settings.negative, defs.negative ?? "");
+  }
+  if (np > 0) cal.max_prompts = np;
+  else delete cal.max_prompts;
+
+  let promptPresetChanged = null;
+  if (settings.prompts) {
+    const pName = String(settings.prompts).trim();
+    if (pName === "default-64.txt") {
+      delete cal.prompts;
+      promptPresetChanged = "default-64.txt";
+    } else {
+      const found = (state.prompts || []).find((p) => p.name === pName || p.path === pName);
+      cal.prompts = found ? found.path : pName;
+      promptPresetChanged = found ? found.name : pName;
+    }
+  }
+
+  // Apply bundle CLIP if YAML already specifies a different CLIP (or no runtime asset matches).
+  if (settings.clip && settings.clip.path) {
+    const curClip = (cal.clip && cal.clip.path) || (state.qRuntimeAssets && state.qRuntimeAssets.clip) || "";
+    const curType = (cal.clip && cal.clip.type) || (state.qRuntimeAssets && state.qRuntimeAssets.clip_type) || "";
+    if (curClip !== settings.clip.path || (settings.clip.type && curType !== settings.clip.type)) {
+      state.qRuntimeAssets = null;
+      cal.clip = { path: settings.clip.path };
+      if (settings.clip.type) cal.clip.type = settings.clip.type;
+    }
+  }
+
+  if (!Object.keys(cal.global).length) delete cal.global;
+  if (!Object.keys(cal.ptq).length) delete cal.ptq;
+
+  commitCfgGuiChange({ rerenderGui: true });
+  if (promptPresetChanged) {
+    renderPromptPresetSelect();
+    await loadPromptPreset(promptPresetChanged);
+  }
+  await flushConfigDump();
+  scheduleHessianHitCheck({ immediate: true });
+}
+
+function renderRuleCards(raw, s) {
+  const rulesBox = $("qCfgRules");
   const schema = state.schema || {};
   const cat = schema.catalog || {};
   const specialPolicies = schema.special_policies || ["keep", "drop", "error"];
@@ -943,204 +693,191 @@ export function renderConfigGui() {
   const algos = cat.algorithms || ["rtn", "gptq", "ldlq", "gptaq"];
   const fmtOpts = schema.format_options || {};
   const hasComfy = Boolean(state.env && state.env.comfyui);
-
-  $("cfgAlgorithm").value = s.effAlgo;
-  $("cfgScale").value = s.effScale;
-  const defSel = $("cfgDefault");
-  const wantDef = String(raw.default || "keep");
-  if (defSel && wantDef && ![...defSel.options].some((o) => o.value === wantDef)) {
-    const o = document.createElement("option");
-    o.value = wantDef;
-    o.textContent = `${wantDef} (unknown!)`;
-    defSel.appendChild(o);
-  }
-  if (defSel) defSel.value = wantDef;
-  $("cfgDowncast").value = String(raw.downcast_fp32 || "");
-  $("cfgContainer").value = String(raw.container || "comfy_quant");
-  $("cfgScope").value = Array.isArray(raw.scope) ? raw.scope.join(", ") : "";
-  $("cfgRegex").checked = Boolean(raw.regex);
-  $("effectiveAlgoPill").textContent = s.effAlgo + (s.needsCal ? ` · ${s.effMode}` : "");
-
   const rules = Array.isArray(raw.rules) ? raw.rules : [];
+
   $("cfgRuleCount").textContent = `${rules.length} rule${rules.length === 1 ? "" : "s"}`;
   if (!rules.length) {
     rulesBox.innerHTML = `<div class="muted">No rules — click <strong>+ Add Rule</strong> to select layers.</div>`;
-  } else {
-    rulesBox.innerHTML = rules.map((r, idx) => {
-      const matchStr = Array.isArray(r.match)
-        ? r.match.map((m) => (m === "" ? '""' : m)).join(", ")
-        : "";
-      const pol = String(r.policy || "keep");
-      const unknownPol = !policies.includes(pol);
-      const polOpts = (unknownPol ? [pol, ...policies] : policies)
-        .map((p) => `<option value="${esc(p)}"${p === pol ? " selected" : ""}>${esc(p)}${p === pol && unknownPol ? " (unknown!)" : ""}</option>`)
-        .join("");
-      const cap = _policyCap(pol);
-      const allowedScales = cap && Array.isArray(cap.scales) ? cap.scales : null;
-      const isSpecial = specialPolicies.includes(pol);
-      const effRuleScale = r.scale || s.effScale;
-      const scaleInvalid = !isSpecial && Boolean(allowedScales) && !allowedScales.includes(effRuleScale);
-      const inheritBad = !isSpecial && Boolean(allowedScales) && !allowedScales.includes(s.effScale);
-      const scOpts = `<option value="">scale (${esc(s.effScale)}${inheritBad ? " · unsupported!" : ""})</option>` +
-        scales.map((sc) => {
-          const unsupported = Boolean(allowedScales) && !allowedScales.includes(sc);
-          const selected = r.scale === sc;
-          const dis = unsupported && !selected ? " disabled" : "";
-          const suffix = unsupported ? " (unsupported)" : "";
-          return `<option value="${esc(sc)}"${selected ? " selected" : ""}${dis}>${esc(sc)}${suffix}</option>`;
-        }).join("");
-      const alOpts = `<option value="">algo (${esc(s.effAlgo)})</option>` +
-        algos.map((al) => `<option value="${esc(al)}"${r.algorithm === al ? " selected" : ""}${!hasComfy && al !== "rtn" ? " disabled" : ""}>${esc(al)}</option>`).join("");
+    return rules;
+  }
 
-      const specs = fmtOpts[pol] || [];
-      const optsObj = (r.options && typeof r.options === "object") ? r.options : {};
-      let optsHtml = "";
-      if (specs.length) {
-        const convrotOff = pol === "int8_tensorwise" && optsObj.convrot === false;
-        const sweepOff = pol === "nvfp4" && optsObj.scale_sweep === false;
-        optsHtml = `<div class="rule-opts"><span class="hint">options:</span>` + specs.map((sp) => {
-          const cur = optsObj[sp.key];
-          if (sp.type === "bool") {
-            const isIgnored46 = sweepOff && sp.key === "four_over_six";
-            const checked = isIgnored46 ? false : (cur !== undefined ? Boolean(cur) : Boolean(sp.default));
-            const disAttr = isIgnored46 ? " disabled" : "";
-            const clsAttr = isIgnored46 ? ` class="opt-disabled" title="Requires scale_sweep=true (falls back to 448)"` : "";
-            const fbTag = isIgnored46 ? ` <span class="opt-fb">fallback: off (448)</span>` : "";
-            return `<label${clsAttr}><input type="checkbox" data-ropt="${esc(sp.key)}" data-rtype="bool"${checked ? " checked" : ""}${disAttr}> ${esc(sp.key)}${fbTag}</label>`;
-          }
-          if (sp.type === "input_scale") {
-            const selVal = (cur === true || cur === "max") ? "true" : (cur === false || cur === undefined || cur === null ? "false" : String(cur));
-            const presets = [["false", "off"], ["true", "auto (1.0×)"], ["1.1", "1.1×"], ["1.25", "1.25×"], ["1.5", "1.5×"]];
-            if (!presets.some(([v]) => v === selVal)) presets.push([selVal, `${selVal}×`]);
-            return `<label>${esc(sp.key)} <select data-ropt="${esc(sp.key)}" data-rtype="input_scale">` +
-              presets.map(([v, lbl]) => `<option value="${esc(v)}"${v === selVal ? " selected" : ""}>${esc(lbl)}</option>`).join("") +
-              `</select></label>`;
-          }
-          if (sp.type === "enum") {
-            const choices = Array.isArray(sp.choices) ? sp.choices.map(String) : [];
-            const defStr = String(sp.default ?? choices[0] ?? "");
-            const selVal = (cur !== undefined && cur !== null && cur !== "") ? String(cur) : defStr;
-            const optsList = choices.includes(selVal) ? choices : [selVal, ...choices];
-            return `<label>${esc(sp.key)} <select data-ropt="${esc(sp.key)}" data-rtype="enum">` +
-              optsList.map((v) => `<option value="${esc(v)}"${v === selVal ? " selected" : ""}>${esc(v)}</option>`).join("") +
-              `</select></label>`;
-          }
-          const isIgnoredGs = convrotOff && sp.key === "convrot_groupsize";
-          const disAttr = isIgnoredGs ? " disabled" : "";
-          const clsAttr = isIgnoredGs ? ` class="opt-disabled" title="Ignored when convrot is false"` : "";
-          const fbTag = isIgnoredGs ? ` <span class="opt-fb">fallback: off</span>` : "";
-          return `<label${clsAttr}>${esc(sp.key)} <input type="number" min="1" data-ropt="${esc(sp.key)}" data-rtype="int" value="${cur ?? ""}" placeholder="${esc(sp.default)}"${disAttr}>${fbTag}</label>`;
-        }).join("") + `</div>`;
-      }
+  rulesBox.innerHTML = rules.map((r, idx) => {
+    const matchStr = Array.isArray(r.match)
+      ? r.match.map((m) => (m === "" ? '""' : m)).join(", ")
+      : "";
+    const pol = String(r.policy || "keep");
+    const unknownPol = !policies.includes(pol);
+    const polOpts = (unknownPol ? [pol, ...policies] : policies)
+      .map((p) => `<option value="${esc(p)}"${p === pol ? " selected" : ""}>${esc(p)}${p === pol && unknownPol ? " (unknown!)" : ""}</option>`)
+      .join("");
+    const cap = policyCap(pol);
+    const allowedScales = cap && Array.isArray(cap.scales) ? cap.scales : null;
+    const isSpecial = specialPolicies.includes(pol);
+    const effRuleScale = r.scale || s.effScale;
+    const scaleInvalid = !isSpecial && Boolean(allowedScales) && !allowedScales.includes(effRuleScale);
+    const inheritBad = !isSpecial && Boolean(allowedScales) && !allowedScales.includes(s.effScale);
+    const scOpts = `<option value="">scale (${esc(s.effScale)}${inheritBad ? " · unsupported!" : ""})</option>` +
+      scales.map((sc) => {
+        const unsupported = Boolean(allowedScales) && !allowedScales.includes(sc);
+        const selected = r.scale === sc;
+        const dis = unsupported && !selected ? " disabled" : "";
+        const suffix = unsupported ? " (unsupported)" : "";
+        return `<option value="${esc(sc)}"${selected ? " selected" : ""}${dis}>${esc(sc)}${suffix}</option>`;
+      }).join("");
+    const alOpts = `<option value="">algo (${esc(s.effAlgo)})</option>` +
+      algos.map((al) => `<option value="${esc(al)}"${r.algorithm === al ? " selected" : ""}${!hasComfy && al !== "rtn" ? " disabled" : ""}>${esc(al)}</option>`).join("");
 
-      return `<div class="rule-card" data-ridx="${idx}">
-        <div class="rule-row">
-          <input data-rf="match" value="${esc(matchStr)}" placeholder='e.g. "", blocks.0, /.*mlp.*[0-9]/' spellcheck="false" title='Comma-separated substrings or inline /regex/ patterns; use "" for catch-all'>
-          <select data-rf="policy" class="${unknownPol ? "invalid" : ""}">${polOpts}</select>
-          <select data-rf="scale" class="${scaleInvalid ? "invalid" : ""}"${isSpecial ? " disabled" : ""}${scaleInvalid ? ` title="${esc(pol)} only supports: ${esc(allowedScales.join(", "))}"` : ""}>${scOpts}</select>
-          <select data-rf="algorithm"${isSpecial ? " disabled" : ""}>${alOpts}</select>
-          <div class="flex-row row-tight">
-            <button class="xs" data-rmove="-1" type="button" title="Move up"${idx === 0 ? " disabled" : ""}>↑</button>
-            <button class="xs" data-rmove="1" type="button" title="Move down"${idx === rules.length - 1 ? " disabled" : ""}>↓</button>
-            <button class="xs danger" data-rdel="${idx}" type="button" title="Delete rule">×</button>
-          </div>
-        </div>
-        ${optsHtml}
-      </div>`;
-    }).join("");
-
-    rulesBox.querySelectorAll(".rule-card").forEach((card) => {
-      const idx = Number(card.dataset.ridx);
-      const getRule = () => state.cfgObj.rules[idx];
-      card.querySelector('[data-rf="match"]').addEventListener("change", (e) => {
-        getRule().match = splitMatchPatterns(e.target.value);
-        commitCfgGuiChange();
-      });
-      card.querySelector('[data-rf="policy"]').addEventListener("change", (e) => {
-        const r = getRule();
-        r.policy = e.target.value;
-        delete r.options;
-        if (specialPolicies.includes(r.policy)) {
-          delete r.scale;
-          delete r.algorithm;
+    const specs = fmtOpts[pol] || [];
+    const optsObj = (r.options && typeof r.options === "object") ? r.options : {};
+    let optsHtml = "";
+    if (specs.length) {
+      const convrotOff = pol === "int8_tensorwise" && optsObj.convrot === false;
+      const sweepOff = pol === "nvfp4" && optsObj.scale_sweep === false;
+      optsHtml = `<div class="rule-opts"><span class="hint">options:</span>` + specs.map((sp) => {
+        const cur = optsObj[sp.key];
+        if (sp.type === "bool") {
+          const isIgnored46 = sweepOff && sp.key === "four_over_six";
+          const checked = isIgnored46 ? false : (cur !== undefined ? Boolean(cur) : Boolean(sp.default));
+          const disAttr = isIgnored46 ? " disabled" : "";
+          const clsAttr = isIgnored46 ? ` class="opt-disabled" title="Requires scale_sweep=true (falls back to 448)"` : "";
+          const fbTag = isIgnored46 ? ` <span class="opt-fb">fallback: off (448)</span>` : "";
+          return `<label${clsAttr}><input type="checkbox" data-ropt="${esc(sp.key)}" data-rtype="bool"${checked ? " checked" : ""}${disAttr}> ${esc(sp.key)}${fbTag}</label>`;
         }
-        commitCfgGuiChange({ rerenderGui: true });
-      });
-      card.querySelector('[data-rf="scale"]').addEventListener("change", (e) => {
+        if (sp.type === "input_scale") {
+          const selVal = (cur === true || cur === "max") ? "true" : (cur === false || cur === undefined || cur === null ? "false" : String(cur));
+          const presets = [["false", "off"], ["true", "auto (1.0×)"], ["1.1", "1.1×"], ["1.25", "1.25×"], ["1.5", "1.5×"]];
+          if (!presets.some(([v]) => v === selVal)) presets.push([selVal, `${selVal}×`]);
+          return `<label>${esc(sp.key)} <select data-ropt="${esc(sp.key)}" data-rtype="input_scale">` +
+            presets.map(([v, lbl]) => `<option value="${esc(v)}"${v === selVal ? " selected" : ""}>${esc(lbl)}</option>`).join("") +
+            `</select></label>`;
+        }
+        if (sp.type === "enum") {
+          const choices = Array.isArray(sp.choices) ? sp.choices.map(String) : [];
+          const defStr = String(sp.default ?? choices[0] ?? "");
+          const selVal = (cur !== undefined && cur !== null && cur !== "") ? String(cur) : defStr;
+          const optsList = choices.includes(selVal) ? choices : [selVal, ...choices];
+          return `<label>${esc(sp.key)} <select data-ropt="${esc(sp.key)}" data-rtype="enum">` +
+            optsList.map((v) => `<option value="${esc(v)}"${v === selVal ? " selected" : ""}>${esc(v)}</option>`).join("") +
+            `</select></label>`;
+        }
+        const isIgnoredGs = convrotOff && sp.key === "convrot_groupsize";
+        const disAttr = isIgnoredGs ? " disabled" : "";
+        const clsAttr = isIgnoredGs ? ` class="opt-disabled" title="Ignored when convrot is false"` : "";
+        const fbTag = isIgnoredGs ? ` <span class="opt-fb">fallback: off</span>` : "";
+        return `<label${clsAttr}>${esc(sp.key)} <input type="number" min="1" data-ropt="${esc(sp.key)}" data-rtype="int" value="${cur ?? ""}" placeholder="${esc(sp.default)}"${disAttr}>${fbTag}</label>`;
+      }).join("") + `</div>`;
+    }
+
+    return `<div class="rule-card" data-ridx="${idx}">
+      <div class="rule-row">
+        <input data-rf="match" value="${esc(matchStr)}" placeholder='e.g. "", blocks.0, /.*mlp.*[0-9]/' spellcheck="false" title='Comma-separated substrings or inline /regex/ patterns; use "" for catch-all'>
+        <select data-rf="policy" class="${unknownPol ? "invalid" : ""}">${polOpts}</select>
+        <select data-rf="scale" class="${scaleInvalid ? "invalid" : ""}"${isSpecial ? " disabled" : ""}${scaleInvalid ? ` title="${esc(pol)} only supports: ${esc(allowedScales.join(", "))}"` : ""}>${scOpts}</select>
+        <select data-rf="algorithm"${isSpecial ? " disabled" : ""}>${alOpts}</select>
+        <div class="flex-row row-tight">
+          <button class="xs" data-rmove="-1" type="button" title="Move up"${idx === 0 ? " disabled" : ""}>↑</button>
+          <button class="xs" data-rmove="1" type="button" title="Move down"${idx === rules.length - 1 ? " disabled" : ""}>↓</button>
+          <button class="xs danger" data-rdel="${idx}" type="button" title="Delete rule">×</button>
+        </div>
+      </div>
+      ${optsHtml}
+    </div>`;
+  }).join("");
+
+  rulesBox.querySelectorAll(".rule-card").forEach((card) => {
+    const idx = Number(card.dataset.ridx);
+    const getRule = () => state.cfgObj.rules[idx];
+    card.querySelector('[data-rf="match"]').addEventListener("change", (e) => {
+      getRule().match = splitMatchPatterns(e.target.value);
+      commitCfgGuiChange();
+    });
+    card.querySelector('[data-rf="policy"]').addEventListener("change", (e) => {
+      const r = getRule();
+      r.policy = e.target.value;
+      delete r.options;
+      if (specialPolicies.includes(r.policy)) {
+        delete r.scale;
+        delete r.algorithm;
+      }
+      commitCfgGuiChange({ rerenderGui: true });
+    });
+    card.querySelector('[data-rf="scale"]').addEventListener("change", (e) => {
+      const r = getRule();
+      if (e.target.value) r.scale = e.target.value; else delete r.scale;
+      commitCfgGuiChange({ rerenderGui: true });
+    });
+    card.querySelector('[data-rf="algorithm"]').addEventListener("change", (e) => {
+      const r = getRule();
+      if (e.target.value) r.algorithm = e.target.value; else delete r.algorithm;
+      commitCfgGuiChange({ rerenderGui: true });
+    });
+    card.querySelectorAll("[data-ropt]").forEach((el) => {
+      el.addEventListener("change", () => {
         const r = getRule();
-        if (e.target.value) r.scale = e.target.value; else delete r.scale;
-        commitCfgGuiChange({ rerenderGui: true });
-      });
-      card.querySelector('[data-rf="algorithm"]').addEventListener("change", (e) => {
-        const r = getRule();
-        if (e.target.value) r.algorithm = e.target.value; else delete r.algorithm;
-        commitCfgGuiChange({ rerenderGui: true });
-      });
-      card.querySelectorAll("[data-ropt]").forEach((el) => {
-        el.addEventListener("change", () => {
-          const r = getRule();
-          const key = el.dataset.ropt;
-          const rtype = el.dataset.rtype;
-          const specs = fmtOpts[r.policy] || [];
-          const sp = specs.find((x) => x.key === key);
-          if (!r.options || typeof r.options !== "object") r.options = {};
-          if (rtype === "bool") {
-            if (sp && el.checked === Boolean(sp.default)) delete r.options[key];
-            else r.options[key] = el.checked;
-            if (r.policy === "nvfp4" && key === "scale_sweep" && !el.checked && r.options.four_over_six === true) {
-              delete r.options.four_over_six;
-            }
-          } else if (rtype === "input_scale") {
-            if (el.value === "false") delete r.options[key];
-            else if (el.value === "true" || el.value === "max") r.options[key] = true;
-            else {
-              const parsed = parseFloat(el.value);
-              if (Number.isFinite(parsed) && parsed > 0) r.options[key] = parsed;
-              else delete r.options[key];
-            }
-          } else if (rtype === "enum") {
-            const v = el.value.trim();
-            if (!v || (sp && v === String(sp.default))) delete r.options[key];
-            else r.options[key] = v;
-          } else {
-            const v = el.value.trim();
-            if (!v || (sp && parseInt(v, 10) === Number(sp.default))) delete r.options[key];
-            else r.options[key] = parseInt(v, 10);
+        const key = el.dataset.ropt;
+        const rtype = el.dataset.rtype;
+        const specs = fmtOpts[r.policy] || [];
+        const sp = specs.find((x) => x.key === key);
+        if (!r.options || typeof r.options !== "object") r.options = {};
+        if (rtype === "bool") {
+          if (sp && el.checked === Boolean(sp.default)) delete r.options[key];
+          else r.options[key] = el.checked;
+          if (r.policy === "nvfp4" && key === "scale_sweep" && !el.checked && r.options.four_over_six === true) {
+            delete r.options.four_over_six;
           }
-          if (!Object.keys(r.options).length) delete r.options;
-          commitCfgGuiChange({
-            rerenderGui: ["awq", "input_scale", "convrot", "per_channel", "scale_sweep", "group_size"].includes(key),
-          });
+        } else if (rtype === "input_scale") {
+          if (el.value === "false") delete r.options[key];
+          else if (el.value === "true" || el.value === "max") r.options[key] = true;
+          else {
+            const parsed = parseFloat(el.value);
+            if (Number.isFinite(parsed) && parsed > 0) r.options[key] = parsed;
+            else delete r.options[key];
+          }
+        } else if (rtype === "enum") {
+          const v = el.value.trim();
+          if (!v || (sp && v === String(sp.default))) delete r.options[key];
+          else r.options[key] = v;
+        } else {
+          const v = el.value.trim();
+          if (!v || (sp && parseInt(v, 10) === Number(sp.default))) delete r.options[key];
+          else r.options[key] = parseInt(v, 10);
+        }
+        if (!Object.keys(r.options).length) delete r.options;
+        commitCfgGuiChange({
+          rerenderGui: ["awq", "input_scale", "convrot", "per_channel", "scale_sweep", "group_size"].includes(key),
         });
       });
-      card.querySelectorAll("[data-rmove]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const delta = Number(btn.dataset.rmove);
-          const target = idx + delta;
-          if (target < 0 || target >= state.cfgObj.rules.length) return;
-          const tmp = state.cfgObj.rules[idx];
-          state.cfgObj.rules[idx] = state.cfgObj.rules[target];
-          state.cfgObj.rules[target] = tmp;
-          commitCfgGuiChange({ rerenderGui: true });
-        });
-      });
-      card.querySelector("[data-rdel]").addEventListener("click", () => {
-        state.cfgObj.rules.splice(idx, 1);
+    });
+    card.querySelectorAll("[data-rmove]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const delta = Number(btn.dataset.rmove);
+        const target = idx + delta;
+        if (target < 0 || target >= state.cfgObj.rules.length) return;
+        const tmp = state.cfgObj.rules[idx];
+        state.cfgObj.rules[idx] = state.cfgObj.rules[target];
+        state.cfgObj.rules[target] = tmp;
         commitCfgGuiChange({ rerenderGui: true });
       });
     });
-  }
+    card.querySelector("[data-rdel]").addEventListener("click", () => {
+      state.cfgObj.rules.splice(idx, 1);
+      commitCfgGuiChange({ rerenderGui: true });
+    });
+  });
+  return rules;
+}
 
-  const calCard = $("qCfgCalibCard");
-  calCard.classList.toggle("hidden", !s.needsCal);
+function renderCalibrationGui(raw, s, rules) {
+  const schema = state.schema || {};
+  $("qCfgCalibCard").classList.toggle("hidden", !s.needsCal);
   // Always sync calibration DOM controls (even while hidden for RTN presets) so
-  // stale CLIP/VAE/sampling values from a previously loaded preset cannot linger
-  // in the hidden form and leak when switching to a PTQ algorithm or refreshing models.
+  // stale CLIP/VAE/sampling values from a previously loaded preset cannot linger.
   const cal = (raw.calibration && typeof raw.calibration === "object") ? raw.calibration : {};
 
   fillNamedFileSelect($("cfgClipPath"), state.clips, cal.clip && cal.clip.path ? cal.clip.path : "", "(none)");
   fillNamedFileSelect($("cfgClipType"), (schema.clip_types || []), (cal.clip && cal.clip.type) || "", "(auto / default)");
   fillNamedFileSelect($("cfgVaePath"), state.vaes, cal.vae && cal.vae.path ? cal.vae.path : "", "(none)");
+  syncQuantizeAssetMemory({ updateSelects: true });
 
   $("cfgCalMode").value = s.effMode;
   $("cfgComputeDtype").value = s.effCal.compute_dtype || "auto";
@@ -1164,9 +901,8 @@ export function renderConfigGui() {
   $("cfgDamp").value = s.effCal.damp ?? "";
   if ($("cfgShrinkage")) {
     const rawSh = s.effCal.hessian_shrinkage;
-    if (rawSh === "auto") {
-      $("cfgShrinkage").value = "auto";
-    } else {
+    if (rawSh === "auto") $("cfgShrinkage").value = "auto";
+    else {
       const shVal = Number(rawSh || 0);
       $("cfgShrinkage").value = shVal > 0 ? String(shVal) : "";
     }
@@ -1191,19 +927,54 @@ export function renderConfigGui() {
   $("cfgMaxRamGb").value = s.effCal.max_ram_gb ?? "";
   $("cfgNegative").value = s.effCal.negative ?? "";
 
-  if (s.needsCal) {
-    updatePromptCountDisplays();
-    renderRatioChipsAndPreview(s);
+  if (!s.needsCal) return;
+  updatePromptCountDisplays();
+  renderRatioChipsAndPreview(s);
 
-    $("cfgGlobalFields").classList.toggle("hidden", s.effMode !== "global");
-    $("cfgSeqFields").classList.toggle("hidden", s.effMode !== "sequential");
-    $("cfgPtqFields").classList.toggle("hidden", !s.isPtq);
-    const hasBlockAlgo = s.effAlgo === "gptq" || s.effAlgo === "gptaq"
-      || rules.some((r) => r && (r.algorithm === "gptq" || r.algorithm === "gptaq"));
-    $("cfgBlockCarryWrap").classList.toggle("hidden", !hasBlockAlgo);
-    $("cfgGptaqFields").classList.toggle("hidden", !s.isGptaq);
-    $("cfgAwqFields").classList.toggle("hidden", !s.usesAwq);
+  $("cfgHessianBlockWrap")?.classList.toggle("hidden", s.effMode !== "global" || !s.isPtq);
+  $("cfgPerBlockWrap")?.classList.toggle("hidden", s.effMode !== "sequential");
+  $("cfgShrinkageWrap")?.classList.toggle("hidden", !s.isPtq);
+  $("cfgActorderWrap")?.classList.toggle("hidden", !s.isPtq);
+
+  $("cfgGlobalFields").classList.toggle("hidden", s.effMode !== "global");
+  $("cfgDampWrap")?.classList.toggle("hidden", !s.isPtq);
+  $("cfgRefitWrap")?.classList.toggle("hidden", !s.isPtq);
+  const hasBlockAlgo = s.effAlgo === "gptq" || s.effAlgo === "gptaq"
+    || rules.some((r) => r && (r.algorithm === "gptq" || r.algorithm === "gptaq"));
+  $("cfgBlockCarryWrap").classList.toggle("hidden", !hasBlockAlgo);
+  $("cfgGptaqFields").classList.toggle("hidden", !s.isGptaq);
+  $("cfgAwqFields").classList.toggle("hidden", !s.usesAwq);
+  renderAdvPtqSummary(s);
+  renderCalPresetBar(s);
+}
+
+export function renderConfigGui() {
+  const raw = state.cfgObj;
+  if (!raw) {
+    $("qCfgRules").innerHTML = `<div class="muted">Fix syntax errors in Raw mode to edit visually.</div>`;
+    return;
   }
+  const s = effectiveQuantizeState();
+
+  $("cfgAlgorithm").value = s.effAlgo;
+  $("cfgScale").value = s.effScale;
+  const defSel = $("cfgDefault");
+  const wantDef = String(raw.default || "keep");
+  if (defSel && wantDef && ![...defSel.options].some((o) => o.value === wantDef)) {
+    const o = document.createElement("option");
+    o.value = wantDef;
+    o.textContent = `${wantDef} (unknown!)`;
+    defSel.appendChild(o);
+  }
+  if (defSel) defSel.value = wantDef;
+  $("cfgDowncast").value = String(raw.downcast_fp32 || "");
+  $("cfgContainer").value = String(raw.container || "comfy_quant");
+  $("cfgScope").value = Array.isArray(raw.scope) ? raw.scope.join(", ") : "";
+  $("cfgRegex").checked = Boolean(raw.regex);
+  $("effectiveAlgoPill").textContent = s.effAlgo + (s.needsCal ? ` · ${s.effMode}` : "");
+
+  const rules = renderRuleCards(raw, s);
+  renderCalibrationGui(raw, s, rules);
   renderConfigFallbacks(s);
   renderLayerTree();
 }
@@ -1250,16 +1021,18 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
     if (!raw.calibration || typeof raw.calibration !== "object") raw.calibration = {};
     const cal = raw.calibration;
 
-    const cp = $("cfgClipPath").value.trim();
-    const ct = $("cfgClipType").value.trim();
-    if (cp) {
-      cal.clip = { path: cp };
-      if (ct) cal.clip.type = ct;
-    } else {
-      delete cal.clip;
+    if (!state.qRuntimeAssets) {
+      const cp = $("cfgClipPath").value.trim();
+      const ct = $("cfgClipType").value.trim();
+      if (cp) {
+        cal.clip = { path: cp };
+        if (ct) cal.clip.type = ct;
+      } else {
+        delete cal.clip;
+      }
+      const vp = $("cfgVaePath").value.trim();
+      if (vp) cal.vae = { path: vp }; else delete cal.vae;
     }
-    const vp = $("cfgVaePath").value.trim();
-    if (vp) cal.vae = { path: vp }; else delete cal.vae;
 
     const sbMap = (state.schema && state.schema.subblock_keys) || {};
     for (const keys of Object.values(sbMap)) {
@@ -1377,7 +1150,10 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
     if (negVal === negDef) delete cal.negative;
     else cal.negative = negVal;
     updatePromptCountDisplays();
-    renderRatioChipsAndPreview(effectiveQuantizeState());
+    const nextS = effectiveQuantizeState();
+    renderRatioChipsAndPreview(nextS);
+    renderAdvPtqSummary(nextS);
+    renderCalPresetBar(nextS);
     if (!Object.keys(cal).length) delete raw.calibration;
   }
 
@@ -1401,7 +1177,7 @@ function normalizeDstInput(raw, fallback) {
 }
 
 function buildQuantizeFlags() {
-  return {
+  const flags = {
     metrics: $("metrics").value,
     fail_under: $("failUnder").value.trim(),
     calibrate_only: $("calibrateOnly").checked,
@@ -1412,6 +1188,14 @@ function buildQuantizeFlags() {
     quiet: $("quiet").checked,
     verbose: $("verbose").checked,
   };
+  const raw = state.cfgObj || (state.cfgInfo && state.cfgInfo.raw) || {};
+  const yamlClip = raw.calibration && raw.calibration.clip && raw.calibration.clip.path;
+  if (!yamlClip && state.qRuntimeAssets) {
+    if (state.qRuntimeAssets.clip) flags.clip = state.qRuntimeAssets.clip;
+    if (state.qRuntimeAssets.clip_type) flags.clip_type = state.qRuntimeAssets.clip_type;
+    if (state.qRuntimeAssets.vae) flags.vae = state.qRuntimeAssets.vae;
+  }
+  return flags;
 }
 
 function quantizePayload() {
@@ -1598,6 +1382,8 @@ function renderHessianHitBox(res) {
   if (box) box.classList.remove("loading-soft");
   const prevStatus = state.qHessianStatus;
   state.qHessianStatus = (res && res.status && res.status !== "none") ? res.status : null;
+  state.qBestCached = (res && res.best_cached) ? res.best_cached : null;
+  renderCalPresetBar(effectiveQuantizeState());
   if (state.qHessianStatus !== prevStatus) scheduleQuantizePreview();
   if (!box || !res || res.status === "none") {
     if (box) box.classList.add("hidden");
@@ -1615,6 +1401,15 @@ function renderHessianHitBox(res) {
     box.className = "hess-hit-box hit";
     box.innerHTML =
       `<div class="hess-hit-head"><span class="text-ok">✓ Hessian Cache Hit (${kind} · ${res.covered_prompts}/${res.total_prompts}p)</span>${manageBtn}</div>` +
+      `<div class="hess-hit-sub">${esc(res.matched_file)}${layerNote}${ovNote}</div>`;
+  } else if (res.status === "projected") {
+    const layerNote = res.partial_layers
+      ? ` · <span class="text-warn">${res.bundle_layers}/${res.base_layers}L (partial)</span>`
+      : ` · ${res.bundle_layers}L`;
+    const ovNote = res.overlay_layers ? ` · +${res.overlay_layers}L overlay (${esc(res.overlay_status || "hit")})` : "";
+    box.className = "hess-hit-box hit";
+    box.innerHTML =
+      `<div class="hess-hit-head"><span class="text-ok">✓ Projected from ${esc(res.projected_from || "full")} Cache (0s cal · ${res.covered_prompts}/${res.total_prompts}p → ${esc(res.projected_to || "")})</span>${manageBtn}</div>` +
       `<div class="hess-hit-sub">${esc(res.matched_file)}${layerNote}${ovNote}</div>`;
   } else if (res.status === "hashing") {
     box.className = "hess-hit-box partial";
@@ -1634,13 +1429,21 @@ function renderHessianHitBox(res) {
       `<div class="hess-hit-sub">${subTxt}</div>`;
   } else {
     const closest = res.closest;
+    const applyBtn = closest && closest.apply_settings
+      ? `<button class="xs primary" type="button" data-apply-cached title="Apply cached bundle settings (${esc(closest.apply_settings.label || "")}) for 0s calibration">Apply Cached</button>`
+      : "";
     const diffLine = closest
       ? `Nearest (${esc(closest.file)}): ${esc((closest.diffs || []).join(" · "))}`
       : (res.same_model_count ? `${res.same_model_count} other bundle(s) for this model` : "No cached bundle for this model yet");
     box.className = "hess-hit-box miss";
     box.innerHTML =
-      `<div class="hess-hit-head"><span>○ Cache Miss (0/${res.total_prompts}p · key ${esc(res.settings_key || "")})</span>${manageBtn}</div>` +
+      `<div class="hess-hit-head"><span>○ Cache Miss (0/${res.total_prompts}p · key ${esc(res.settings_key || "")})</span><span class="hess-hit-actions">${applyBtn}${manageBtn}</span></div>` +
       `<div class="hess-hit-sub">${diffLine}</div>`;
+    if (closest && closest.apply_settings) {
+      box.querySelector("[data-apply-cached]")?.addEventListener("click", () => {
+        applyCachedSettings(closest.apply_settings);
+      });
+    }
   }
   box.querySelector("[data-open-hess-mgr]")?.addEventListener("click", openHessianModal);
 }
@@ -1878,23 +1681,38 @@ async function handleRunQuantize() {
 }
 
 // ---------------------------------------------------------------------------
-// Event Wiring
+// Event Wiring (split by responsibility)
 // ---------------------------------------------------------------------------
-export function initQuantize({ onHandoffToCompare }) {
-  hooks.checkHessianCache = scheduleHessianHitCheck;
-  initLayerTree({
-    onAddRule: (prefix) => {
-      if (!state.cfgObj) state.cfgObj = { default: "keep", scale: "amax", algorithm: "rtn", rules: [] };
-      if (!Array.isArray(state.cfgObj.rules)) state.cfgObj.rules = [];
-      const catchAllIdx = state.cfgObj.rules.findIndex((r) => Array.isArray(r.match) && r.match.includes(""));
-      const newRule = { match: [prefix], policy: "keep" };
-      if (catchAllIdx >= 0) state.cfgObj.rules.splice(catchAllIdx, 0, newRule);
-      else state.cfgObj.rules.push(newRule);
-      commitCfgGuiChange({ rerenderGui: true });
-    },
-  });
+async function persistConfigFile(targetName, btn, { defaultBtnLabel = null, title = "Save config failed" } = {}) {
+  state.qSaving = true;
+  btn.disabled = true;
+  btn.textContent = "Saving…";
+  updateQuantizeUI();
+  try {
+    await flushConfigDump();
+    const res = await api.saveConfig(targetName, $("configText").value);
+    state.cfgDirty = false;
+    $("cfgDirtyHint").textContent = "saved";
+    state.configs = await api.listFiles("config");
+    renderConfigSelect({ selectName: res.name });
+    appendLog("quantize", `saved ${res.path}`, "ok");
+    if (res.folders_changed) await hooks.loadModels();
+    await inspectConfigText(res.name, $("configText").value, { syncGui: true });
+  } catch (err) {
+    showErrorModal({ title, errors: [err.message] });
+  } finally {
+    state.qSaving = false;
+    btn.disabled = false;
+    if (defaultBtnLabel) btn.textContent = defaultBtnLabel;
+    updateQuantizeUI();
+  }
+}
 
+function initConfigCrudEvents() {
   $("cfgFilter")?.addEventListener("input", () => renderConfigSelect({ preserveValue: true }));
+  $("newCfgBtn")?.addEventListener("click", () => {
+    openConfigInQuantize(NEW_EMPTY_CONFIG_YAML, "new-config", { draftLabel: "new" });
+  });
   $("config").addEventListener("change", async () => {
     await loadConfig($("config").value);
     if (state.cfgObj?.calibration?.folders) await hooks.loadModels();
@@ -1905,66 +1723,24 @@ export function initQuantize({ onHandoffToCompare }) {
     scheduleInspect();
   });
   $("reloadCfg").addEventListener("click", () => loadConfig($("config").value));
-  $("saveCfg").addEventListener("click", async () => {
-    const saveBtn = $("saveCfg");
-    state.qSaving = true;
-    saveBtn.disabled = true;
-    saveBtn.textContent = "Saving…";
-    updateQuantizeUI();
-    try {
-      await flushConfigDump();
-      const res = await api.saveConfig($("config").value, $("configText").value);
-      state.cfgDirty = false;
-      $("cfgDirtyHint").textContent = "saved";
-      state.configs = await api.listFiles("config");
-      renderConfigSelect({ selectName: res.name });
-      appendLog("quantize", `saved ${res.path}`, "ok");
-      if (res.folders_changed) await hooks.loadModels();
-      await inspectConfigText(res.name, $("configText").value, { syncGui: true });
-    } catch (err) {
-      showErrorModal({ title: "Save config failed", errors: [err.message] });
-    } finally {
-      state.qSaving = false;
-      saveBtn.disabled = false;
-      updateQuantizeUI();
-    }
-  });
+  $("saveCfg").addEventListener("click", () => persistConfigFile($("config").value, $("saveCfg")));
   $("saveAsCfg").addEventListener("click", async () => {
     await flushConfigDump();
     const suggested = stripUserPrefix($("config").value || "custom.yaml");
     const name = window.prompt("Save config under user/configs/ as (.yaml / .json):", suggested);
     if (!name) return;
-    const btn = $("saveAsCfg");
-    state.qSaving = true;
-    btn.disabled = true;
-    btn.textContent = "Saving…";
-    updateQuantizeUI();
-    try {
-      const res = await api.saveConfig(name.trim(), $("configText").value);
-      state.cfgDirty = false;
-      $("cfgDirtyHint").textContent = "saved";
-      state.configs = await api.listFiles("config");
-      renderConfigSelect({ selectName: res.name });
-      appendLog("quantize", `saved ${res.path}`, "ok");
-      if (res.folders_changed) await hooks.loadModels();
-      await inspectConfigText(res.name, $("configText").value, { syncGui: true });
-    } catch (err) {
-      showErrorModal({ title: "Save As failed", errors: [err.message] });
-    } finally {
-      state.qSaving = false;
-      btn.disabled = false;
-      btn.textContent = "Save As";
-      updateQuantizeUI();
-    }
+    await persistConfigFile(name.trim(), $("saveAsCfg"), {
+      defaultBtnLabel: "Save As",
+      title: "Save As failed",
+    });
   });
   $("renameCfg").addEventListener("click", async () => {
     const cur = $("config").value;
     if (!isUserAsset(cur)) return;
     const next = window.prompt("Rename user config to (.yaml / .json):", stripUserPrefix(cur));
     if (!next || next.trim() === stripUserPrefix(cur)) return;
-    const btn = $("renameCfg");
     state.qSaving = true;
-    btn.disabled = true;
+    $("renameCfg").disabled = true;
     updateQuantizeUI();
     try {
       const res = await api.renameUserFile("config", cur, next.trim());
@@ -1983,9 +1759,8 @@ export function initQuantize({ onHandoffToCompare }) {
     const cur = $("config").value;
     if (!isUserAsset(cur)) return;
     if (!window.confirm(`Delete user config '${cur}'?`)) return;
-    const btn = $("deleteCfg");
     state.qSaving = true;
-    btn.disabled = true;
+    $("deleteCfg").disabled = true;
     updateQuantizeUI();
     try {
       await api.deleteUserFile("config", cur);
@@ -2002,7 +1777,9 @@ export function initQuantize({ onHandoffToCompare }) {
       updateQuantizeUI();
     }
   });
+}
 
+function initCalibrationEvents() {
   $("cfgAddRule").addEventListener("click", () => {
     if (!state.cfgObj) state.cfgObj = { default: "keep", scale: "amax", algorithm: "rtn", rules: [] };
     if (!Array.isArray(state.cfgObj.rules)) state.cfgObj.rules = [];
@@ -2011,17 +1788,51 @@ export function initQuantize({ onHandoffToCompare }) {
   });
   $("openHessiansBtn").addEventListener("click", openHessianModal);
   $("cfgClipRecipeTip").addEventListener("click", () => $("cfgRecipeBox").classList.toggle("hidden"));
+  $("cfgAssetMemApply")?.addEventListener("click", () => {
+    const mem = state.qSelectedModel ? lookupModelAssets(state.qSelectedModel) : null;
+    if (!mem) return;
+    state.qRuntimeAssets = null;
+    state.qRuntimeAssetsDismissed = false;
+    applyAssetSelects({
+      clipEl: $("cfgClipPath"),
+      clipTypeEl: $("cfgClipType"),
+      vaeEl: $("cfgVaePath"),
+      mem,
+      force: true,
+    });
+    applyCfgGuiToObj({ rerenderGui: false });
+    syncQuantizeAssetMemory({ updateSelects: false });
+    renderConfigBadges();
+    updateQuantizeUI();
+  });
+  document.querySelectorAll("#cfgCalPresetBar [data-cal-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => applyCalPreset(btn.dataset.calPreset));
+  });
+  $("cfgCalPresetCached")?.addEventListener("click", () => {
+    if (state.qBestCached && state.qBestCached.apply_settings) {
+      applyCachedSettings(state.qBestCached.apply_settings);
+    }
+  });
 
   for (const id of ["cfgAlgorithm", "cfgScale", "cfgCalMode", "cfgDefault"]) {
     $(id).addEventListener("change", () => applyCfgGuiToObj({ rerenderGui: true }));
   }
-  $("cfgClipPath").addEventListener("change", () => {
-    if (!$("cfgClipPath").value.trim()) $("cfgClipType").value = "";
+  const onAssetSelectChange = (clearTypeIfEmpty) => {
+    state.qRuntimeAssets = null;
+    const clipEmpty = !$("cfgClipPath").value.trim();
+    state.qRuntimeAssetsDismissed = clipEmpty;
+    if (clearTypeIfEmpty && clipEmpty) $("cfgClipType").value = "";
     applyCfgGuiToObj({ rerenderGui: false });
-  });
+    syncQuantizeAssetMemory({ updateSelects: false });
+    renderConfigBadges();
+  };
+  $("cfgClipPath").addEventListener("change", () => onAssetSelectChange(true));
+  $("cfgClipType").addEventListener("change", () => onAssetSelectChange(false));
+  $("cfgVaePath").addEventListener("change", () => onAssetSelectChange(false));
+
   for (const id of [
     "cfgDowncast", "cfgContainer", "cfgScope", "cfgRegex",
-    "cfgClipType", "cfgVaePath", "cfgComputeDtype",
+    "cfgComputeDtype",
     "cfgHessianDir", "cfgHessianDtype", "cfgGroups", "cfgPerBlock",
     "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",
     "cfgAlpha", "cfgTrust", "cfgAwqStep", "cfgAwqTokens", "cfgAwqCalls",
@@ -2030,17 +1841,15 @@ export function initQuantize({ onHandoffToCompare }) {
   ]) {
     $(id).addEventListener("change", () => applyCfgGuiToObj({ rerenderGui: false }));
   }
-  $("cfgHessianBlock")?.addEventListener("change", () => {
+  const onFallbackFieldChange = () => {
     applyCfgGuiToObj({ rerenderGui: false });
-    renderConfigFallbacks(getEditorCfgSummary());
-  });
-  $("cfgShrinkage")?.addEventListener("change", () => {
-    applyCfgGuiToObj({ rerenderGui: false });
-    renderConfigFallbacks(getEditorCfgSummary());
-  });
+    renderConfigFallbacks(effectiveQuantizeState());
+  };
+  $("cfgHessianBlock")?.addEventListener("change", onFallbackFieldChange);
+  $("cfgShrinkage")?.addEventListener("change", onFallbackFieldChange);
   $("cfgShrinkageDropBtn")?.addEventListener("click", (e) => {
     e.stopPropagation();
-    renderShrinkageMenu();
+    renderShrinkageMenu(onFallbackFieldChange);
     $("cfgShrinkageMenu")?.classList.toggle("hidden");
   });
   document.addEventListener("click", (e) => {
@@ -2050,160 +1859,31 @@ export function initQuantize({ onHandoffToCompare }) {
     if (e.key === "Escape") $("cfgShrinkageMenu")?.classList.add("hidden");
   });
 
-  // Calibration Set preset picker + Calibration Prompts Editor
-  $("qPromptPreset").addEventListener("change", async () => {
-    const picked = $("qPromptPreset").value;
-    if (state.cfgObj) {
-      if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") {
-        state.cfgObj.calibration = {};
-      }
-      if (picked === "default-64.txt" || !picked) {
-        delete state.cfgObj.calibration.prompts;
-      } else {
-        const found = state.prompts.find((p) => p.name === picked);
-        state.cfgObj.calibration.prompts = found ? found.path : picked;
-      }
-      commitCfgGuiChange({ rerenderGui: false });
-    }
-    renderPromptPresetSelect();
-    await loadPromptPreset(picked);
-    updateQuantizeUI();
-  });
-  $("promptText").addEventListener("input", () => {
-    state.promptDirty = true;
-    $("promptDirtyHint").textContent = "• unsaved";
-    $("promptCountPill").textContent = String(countPromptLines($("promptText").value));
-    updateQuantizeUI();
-  });
-  $("reloadPrompt").addEventListener("click", async () => {
-    await loadPromptPreset(state.activePromptFile);
-    updateQuantizeUI();
-  });
-  $("savePrompt").addEventListener("click", async () => {
-    const target = state.activePromptFile || "default-64.txt";
-    const btn = $("savePrompt");
-    btn.disabled = true;
-    btn.textContent = "Saving…";
-    try {
-      const res = await api.savePrompt(target, $("promptText").value);
-      state.promptDirty = false;
-      $("promptDirtyHint").textContent = "saved";
-      state.prompts = await api.listFiles("prompts");
-      state.activePromptFile = res.name;
-      $("promptFilePill").textContent = res.name;
-      if (state.cfgObj) {
-        if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") state.cfgObj.calibration = {};
-        state.cfgObj.calibration.prompts = res.path;
-        commitCfgGuiChange({ rerenderGui: false });
-      }
-      renderPromptPresetSelect();
-      appendLog("quantize", `saved ${res.path} (${res.count} prompts)`, "ok");
-      await inspectConfigText($("config").value, $("configText").value, { syncGui: false });
-    } catch (err) {
-      showErrorModal({ title: "Save prompt preset failed", errors: [err.message] });
-    } finally {
-      btn.disabled = false;
-      updateQuantizeUI();
-    }
-  });
-  $("saveAsPrompt").addEventListener("click", async () => {
-    const suggested = stripUserPrefix(state.activePromptFile || "custom-64.txt");
-    const name = window.prompt("Save calibration prompt preset under user/prompts/ as (.txt):", suggested);
-    if (!name) return;
-    const btn = $("saveAsPrompt");
-    btn.disabled = true;
-    btn.textContent = "Saving…";
-    try {
-      const res = await api.savePrompt(name.trim(), $("promptText").value);
-      state.promptDirty = false;
-      $("promptDirtyHint").textContent = "saved";
-      state.prompts = await api.listFiles("prompts");
-      state.activePromptFile = res.name;
-      $("promptFilePill").textContent = res.name;
-      if (state.cfgObj) {
-        if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") state.cfgObj.calibration = {};
-        state.cfgObj.calibration.prompts = res.path;
-        commitCfgGuiChange({ rerenderGui: false });
-      }
-      renderPromptPresetSelect();
-      appendLog("quantize", `saved ${res.path} (${res.count} prompts)`, "ok");
-    } catch (err) {
-      showErrorModal({ title: "Save As prompt preset failed", errors: [err.message] });
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Save As";
-      updateQuantizeUI();
-    }
-  });
-  $("renamePrompt").addEventListener("click", async () => {
-    const cur = state.activePromptFile || "";
-    if (!isUserAsset(cur)) return;
-    const next = window.prompt("Rename user prompt file to (.txt):", stripUserPrefix(cur));
-    if (!next || next.trim() === stripUserPrefix(cur)) return;
-    const btn = $("renamePrompt");
-    btn.disabled = true;
-    try {
-      const res = await api.renameUserFile("prompts", cur, next.trim());
-      state.prompts = await api.listFiles("prompts");
-      state.activePromptFile = res.name;
-      $("promptFilePill").textContent = res.name;
-      if (state.cfgObj && state.cfgObj.calibration) {
-        state.cfgObj.calibration.prompts = res.path;
-        commitCfgGuiChange({ rerenderGui: false });
-      }
-      renderPromptPresetSelect();
-      appendLog("quantize", `renamed ${res.old_name} -> ${res.name}`, "ok");
-    } catch (err) {
-      showErrorModal({ title: "Rename prompt failed", errors: [err.message] });
-    } finally {
-      updateQuantizeUI();
-    }
-  });
-  $("deletePrompt").addEventListener("click", async () => {
-    const cur = state.activePromptFile || "";
-    if (!isUserAsset(cur)) return;
-    if (!window.confirm(`Delete user prompt file '${cur}'?`)) return;
-    const btn = $("deletePrompt");
-    btn.disabled = true;
-    try {
-      await api.deleteUserFile("prompts", cur);
-      state.prompts = await api.listFiles("prompts");
-      const fallback = stripUserPrefix(cur);
-      const nextName = state.prompts.some((p) => p.name === fallback)
-        ? fallback
-        : (state.prompts.find((p) => p.name === "default-64.txt")?.name || state.prompts[0]?.name || "");
-      if (state.cfgObj && state.cfgObj.calibration) {
-        if (!nextName || nextName === "default-64.txt") delete state.cfgObj.calibration.prompts;
-        else {
-          const item = state.prompts.find((p) => p.name === nextName);
-          state.cfgObj.calibration.prompts = item ? item.path : nextName;
-        }
-        commitCfgGuiChange({ rerenderGui: false });
-      }
-      renderPromptPresetSelect();
-      await loadPromptPreset(nextName);
-      appendLog("quantize", `deleted ${cur}`, "ok");
-    } catch (err) {
-      showErrorModal({ title: "Delete prompt failed", errors: [err.message] });
-    } finally {
-      updateQuantizeUI();
-    }
+  bindPersistentDrawer($("cfgSamplingDrawer"), SAMPLING_DRAWER_KEY, true);
+  bindPersistentDrawer($("cfgAdvPtqDrawer"), ADV_PTQ_DRAWER_KEY, false);
+}
+
+export function initQuantize({ onHandoffToCompare }) {
+  hooks.checkHessianCache = scheduleHessianHitCheck;
+  initLayerTree({
+    onAddRule: (prefix) => {
+      if (!state.cfgObj) state.cfgObj = { default: "keep", scale: "amax", algorithm: "rtn", rules: [] };
+      if (!Array.isArray(state.cfgObj.rules)) state.cfgObj.rules = [];
+      const catchAllIdx = state.cfgObj.rules.findIndex((r) => Array.isArray(r.match) && r.match.includes(""));
+      const newRule = { match: [prefix], policy: "keep" };
+      if (catchAllIdx >= 0) state.cfgObj.rules.splice(catchAllIdx, 0, newRule);
+      else state.cfgObj.rules.push(newRule);
+      commitCfgGuiChange({ rerenderGui: true });
+    },
   });
 
-  const samplingDrawer = $("cfgSamplingDrawer");
-  if (samplingDrawer) {
-    try {
-      const saved = localStorage.getItem(SAMPLING_DRAWER_KEY);
-      samplingDrawer.open = saved === null ? true : saved === "1";
-    } catch (_) {
-      samplingDrawer.open = true;
-    }
-    samplingDrawer.addEventListener("toggle", () => {
-      try {
-        localStorage.setItem(SAMPLING_DRAWER_KEY, samplingDrawer.open ? "1" : "0");
-      } catch (_) {}
-    });
-  }
+  initConfigCrudEvents();
+  initCalibrationEvents();
+  initPromptEvents({
+    onCommitCfg: commitCfgGuiChange,
+    onUpdateUI: updateQuantizeUI,
+    onAfterSavePrompt: () => inspectConfigText($("config").value, $("configText").value, { syncGui: false }),
+  });
 
   $("modelFilter").addEventListener("input", renderQuantizeModelList);
   $("refreshModels").addEventListener("click", () => hooks.loadModels({ refresh: true }));

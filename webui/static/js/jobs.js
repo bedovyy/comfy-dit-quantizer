@@ -199,6 +199,7 @@ function makeQuantizeHandlers(kpis, { srcPath = "", dstInfo = null, dstNorm = ""
         await Promise.all([
           hooks.loadModels({ refresh: true }),
           hooks.refreshHessiansBadge(),
+          hooks.refreshModelAssets(),
           hooks.checkHessianCache({ immediate: true }),
         ]);
         const shownDst = (dstInfo && dstInfo.normalized) || dstNorm || dst || "";
@@ -256,6 +257,7 @@ function makeCompareHandlers() {
         await Promise.all([
           hooks.loadCompareRuns({ clearCache: true }),
           hooks.refreshCompareCacheBadge(),
+          hooks.refreshModelAssets(),
         ]);
         if (runName) {
           state.cmpLastFinishedRun = runName;
@@ -565,7 +567,10 @@ function makePlanHandlers({ modelPath = "" } = {}) {
         if ($("planProgLabel")) $("planProgLabel").textContent = "Auto-Plan complete";
         if ($("planPct")) $("planPct").textContent = "100%";
         if ($("planProgFill")) $("planProgFill").style.width = "100%";
-        await hooks.onPlanJobDone({ ok: true, resultId: rid, modelPath: mPath });
+        await Promise.all([
+          hooks.refreshModelAssets(),
+          hooks.onPlanJobDone({ ok: true, resultId: rid, modelPath: mPath }),
+        ]);
       } else {
         if ($("planPhasePill")) { $("planPhasePill").textContent = "error"; $("planPhasePill").className = "pill err"; }
         if ($("planProgLabel")) $("planProgLabel").textContent = `Exited with status ${exit_code}`;

@@ -5,14 +5,40 @@
  */
 import { api } from "../api.js";
 import {
-  $, appendLog, computeClientBuckets, esc, fillGroupedAssetSelect, fillNamedFileSelect,
-  fillSelectOptions, hooks, isUserAsset, normalizeRatiosClient, parseResolutionInput,
-  renderPreflight, renderRatioChipsControl, renderTimeEstBox, state, stripUserPrefix,
+  $, appendLog, applyAssetSelects, computeClientBuckets, esc, fillGroupedAssetSelect,
+  fillNamedFileSelect, fillSelectOptions, hooks, isUserAsset, lookupModelAssets,
+  normalizeRatiosClient, parseResolutionInput, renderPreflight, renderRatioChipsControl,
+  renderTimeEstBox, state, stripUserPrefix,
 } from "./state.js";
 import { confirmUnsavedAction, showErrorModal } from "./modals.js";
 import { handleCancel, runCompareJob } from "./jobs.js";
 
 const RUNTIME_STORAGE_KEY = "dq_cmp_runtime";
+let _cmpLastRefModel = "";
+
+export function applyRememberedCompareAssets(refPath, { force = false } = {}) {
+  if (refPath) _cmpLastRefModel = refPath;
+  const mem = refPath ? lookupModelAssets(refPath) : null;
+  if (!mem || (!mem.clip && !mem.vae)) return false;
+  const applied = applyAssetSelects({
+    clipEl: $("cmpClipPath"),
+    clipTypeEl: $("cmpClipType"),
+    vaeEl: $("cmpVaePath"),
+    mem,
+    force,
+    emptyClip: "(from spec / metadata)",
+    emptyClipType: "(auto / from metadata)",
+    emptyVae: "(from spec / metadata)",
+  });
+  if (applied) {
+    const badge = $("cmpHintsBadge");
+    if (badge && !badge.textContent) {
+      badge.textContent = mem.matchKind === "exact" ? "remembered" : `matched: ${mem.from_model}`;
+    }
+    saveRuntimeSelection();
+  }
+  return applied;
+}
 
 function readSavedRuntime() {
   try {
@@ -697,16 +723,21 @@ export function handoffFromQuantize(build = null) {
   }
   if (!build) {
     const cal = (state.cfgObj && state.cfgObj.calibration) || {};
-    if (cal.clip && cal.clip.path) {
-      fillNamedFileSelect($("cmpClipPath"), state.clips, cal.clip.path, "(from spec / metadata)");
+    const rt = state.qRuntimeAssets || {};
+    const hClip = (cal.clip && cal.clip.path) || rt.clip || "";
+    const hType = (cal.clip && cal.clip.type) || rt.clip_type || "";
+    const hVae = (cal.vae && cal.vae.path) || rt.vae || "";
+    if (hClip) {
+      fillNamedFileSelect($("cmpClipPath"), state.clips, hClip, "(from spec / metadata)");
     }
-    if (cal.clip && cal.clip.type) {
-      fillNamedFileSelect($("cmpClipType"), (state.schema && state.schema.clip_types) || [], cal.clip.type, "(auto / from metadata)");
+    if (hType) {
+      fillNamedFileSelect($("cmpClipType"), (state.schema && state.schema.clip_types) || [], hType, "(auto / from metadata)");
     }
-    if (cal.vae && cal.vae.path) {
-      fillNamedFileSelect($("cmpVaePath"), state.vaes, cal.vae.path, "(from spec / metadata)");
+    if (hVae) {
+      fillNamedFileSelect($("cmpVaePath"), state.vaes, hVae, "(from spec / metadata)");
     }
   }
+  _cmpLastRefModel = $("cmpRef").value || "";
   saveRuntimeSelection();
   renderCompareModelControls();
   refreshCompareModelHints();
@@ -1108,7 +1139,13 @@ export function initCompare() {
 
   $("cmpModelFilter").addEventListener("input", renderCompareModelControls);
   $("cmpRef").addEventListener("change", () => {
-    state.cmpCandidates = state.cmpCandidates.filter((p) => p !== $("cmpRef").value);
+    const refVal = $("cmpRef").value;
+    state.cmpCandidates = state.cmpCandidates.filter((p) => p !== refVal);
+    if (refVal && refVal !== _cmpLastRefModel) {
+      _cmpLastRefModel = refVal;
+      $("cmpHintsBadge").textContent = "";
+      applyRememberedCompareAssets(refVal, { force: true });
+    }
     renderCompareModelControls();
     refreshCompareModelHints();
     updateCompareUI();

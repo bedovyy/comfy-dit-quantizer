@@ -184,6 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="text encoder checkpoint for calibration (overrides calibration.clip.path)")
     p.add_argument("--clip-type", metavar="TYPE",
                    help="ComfyUI CLIP type for calibration, e.g. qwen_image, flux2 (overrides calibration.clip.type)")
+    p.add_argument("--vae", metavar="FILE",
+                   help="VAE checkpoint recorded in provenance metadata for Compare reuse (overrides calibration.vae.path)")
     p.add_argument("--calib-steps", type=int, metavar="N",
                    help="calibration sampling steps")
     p.add_argument("--calib-resolution", type=str, metavar="N[,N...]",
@@ -279,6 +281,10 @@ def _calibration_overrides(cfg, args):
         if args.clip_type:
             clip["type"] = args.clip_type
         cal["clip"] = clip
+    if getattr(args, "vae", None):
+        vae = dict(cal.get("vae") or {})
+        vae["path"] = args.vae
+        cal["vae"] = vae
     if args.mode:
         cal["mode"] = args.mode
     if args.per_block is not None:

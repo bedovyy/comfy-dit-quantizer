@@ -10,13 +10,17 @@ import {
 import { initModals, openCompareCacheModal, openHessianModal, showErrorModal } from "./modals.js";
 import { reconnectActiveJob } from "./jobs.js";
 import {
-  initQuantize, loadConfig, loadPromptPreset, openConfigInQuantize, renderConfigSelect,
-  renderPromptPresetSelect, renderQuantizeModelList, resolveSelectedPromptName,
-  showConfigEditorMode, updateQuantizeUI,
+  initQuantize, loadConfig, openConfigInQuantize, renderConfigBadges,
+  renderConfigSelect, renderQuantizeModelList, showConfigEditorMode,
+  syncQuantizeAssetMemory, updateQuantizeUI,
 } from "./quantize.js";
 import {
-  handoffFromQuantize, initCompare, loadSampleSpec, refreshCompareLoaderDetection,
-  renderCompareModelControls, restoreSavedCompareRuntime, showSpecEditorMode, updateCompareUI,
+  loadPromptPreset, renderPromptPresetSelect, resolveSelectedPromptName,
+} from "./quantize_prompts.js";
+import {
+  applyRememberedCompareAssets, handoffFromQuantize, initCompare, loadSampleSpec,
+  refreshCompareLoaderDetection, renderCompareModelControls, restoreSavedCompareRuntime,
+  showSpecEditorMode, updateCompareUI,
 } from "./compare.js";
 import { initResults, loadCompareRuns, selectCompareRun } from "./results.js";
 import { initInspector, refreshInspector, renderInspectorModels } from "./inspector.js";
@@ -185,7 +189,6 @@ function initNav() {
   $("qTabEditor").addEventListener("click", () => showQuantizeRightTab("editor"));
   $("qTabPrompts").addEventListener("click", () => showQuantizeRightTab("prompts"));
   $("qTabOutput").addEventListener("click", () => showQuantizeRightTab("output"));
-  $("openCfgEditorBtn").addEventListener("click", () => showQuantizeRightTab("editor"));
   $("openPromptsEditorBtn").addEventListener("click", () => showQuantizeRightTab("prompts"));
   $("cfgModeGui").addEventListener("click", () => showConfigEditorMode("gui"));
   $("cfgModeRaw").addEventListener("click", () => showConfigEditorMode("raw"));
@@ -255,6 +258,18 @@ async function refreshHessiansBadge(knownData = null) {
     updateHessianPillText({ count: data.count || 0, total_bytes: data.total_bytes || 0 });
     hooks.refreshPatchBundles(data);
     hooks.refreshPlanBundles(data);
+  } catch (_) {}
+}
+
+async function refreshModelAssets() {
+  try {
+    const data = await api.getModelAssets();
+    if (data && typeof data === "object") {
+      state.modelAssets = data;
+      syncQuantizeAssetMemory({ updateSelects: true });
+      renderConfigBadges();
+      updateQuantizeUI();
+    }
   } catch (_) {}
 }
 
@@ -379,8 +394,11 @@ async function loadModels({ refresh = false } = {}) {
     const cfgVae = (cfgCal.vae && cfgCal.vae.path) || "";
     fillNamedFileSelect($("cfgClipPath"), state.clips, cfgClip, "(none)");
     fillNamedFileSelect($("cfgVaePath"), state.vaes, cfgVae, "(none)");
+    syncQuantizeAssetMemory({ updateSelects: true });
+    renderConfigBadges();
     renderQuantizeModelList();
     renderCompareModelControls();
+    applyRememberedCompareAssets($("cmpRef")?.value || "", { force: false });
     refreshCompareLoaderDetection();
     renderInspectorModels();
     refreshInspector();
@@ -413,6 +431,7 @@ async function loadEnv() {
     state.schema = env.schema;
     state.configs = env.configs || [];
     state.prompts = env.prompts || [];
+    state.modelAssets = env.model_assets || { exact: {}, families: {} };
     populateFromSchema(env.schema);
     renderEnvStrip(env);
     renderConfigSelect({ preserveValue: true });
@@ -448,6 +467,7 @@ hooks.loadModels = loadModels;
 hooks.loadCompareRuns = loadCompareRuns;
 hooks.selectCompareRun = selectCompareRun;
 hooks.refreshHessiansBadge = refreshHessiansBadge;
+hooks.refreshModelAssets = refreshModelAssets;
 hooks.openHessianModal = openHessianModal;
 hooks.refreshCompareCacheBadge = refreshCompareCacheBadge;
 hooks.openCompareCacheModal = openCompareCacheModal;

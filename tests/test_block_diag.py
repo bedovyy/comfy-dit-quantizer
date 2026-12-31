@@ -1068,3 +1068,196 @@ def test_auto_oas_shrinkage_dual_scope_nvfp4_and_timing(monkeypatch):
     t_b256 = estimate_quantize_time(**common, hessian_block=256).mid_s
     t_diag = estimate_quantize_time(**common, hessian_block="diag").mid_s
     assert t_diag < t_b256 < t_full
+
+
+def test_projected_bundle_and_find_projectable_bundle(tmp_path):
+    """Idea B: Full / wider-B cached bundles project cleanly to narrower B or diag with 0s calibration."""
+    from ditquant.ptq.block_diag import project_dense_to_block_diag, project_hessian
+    from ditquant.ptq.calibration import find_projectable_bundle
+    from ditquant.ptq.cumulative import prompt_hash
+    from ditquant.ptq.hessian import Bundle, PackedTriangle, ProjectedBundle, pack, save_bundle
+    from ditquant.safetensors_meta import hashes_hash16
+
+    gen = torch.Generator().manual_seed(404)
+    K = 320  # non-multiple of 128 -> 2 full blocks (128) + tail (64)
+    X = torch.randn((512, K), generator=gen)
+    H_full = (X.T @ X).float()
+    H_full = 0.5 * (H_full + H_full.T)
+
+    # 1. Pure tensor projections
+    bd128 = project_dense_to_block_diag(H_full, 128)
+    assert isinstance(bd128, BlockDiagHessian)
+    assert bd128.block_size == 128 and bd128.k == K
+    assert torch.allclose(bd128.blocks[0], H_full[:128, :128])
+    assert torch.allclose(bd128.blocks[1], H_full[128:256, 128:256])
+    assert bd128.tail is not None and torch.allclose(bd128.tail, H_full[256:, 256:])
+
+    diag_from_full = project_hessian(H_full, "diag")
+    assert isinstance(diag_from_full, DiagHessian)
+    assert torch.allclose(diag_from_full.diag, H_full.diagonal().clamp_min(0.0))
+
+    bd64_from_128 = project_hessian(bd128, 64)
+    assert isinstance(bd64_from_128, BlockDiagHessian)
+    assert torch.allclose(bd64_from_128.to_dense(), project_dense_to_block_diag(H_full, 64).to_dense())
+
+    diag_from_128 = project_hessian(bd128, "diag")
+    assert isinstance(diag_from_128, DiagHessian)
+    assert torch.allclose(diag_from_128.diag, H_full.diagonal().clamp_min(0.0))
+
+    with pytest.raises(ValueError):
+        project_hessian(bd128, 96)  # 128 % 96 != 0
+
+    # 2. ProjectedBundle over saved Full fp32 and corr16 bundles (sync + async raw prefetch paths)
+    prompts = ["p0", "p1", "p2", "p3"]
+    phashes = [prompt_hash(p) for p in prompts]
+    base_meta = {
+        "source": {"name": "model.safetensors", "bytes": 1234, "sha256_16": "a" * 16},
+        "arch": "b" * 16,
+        "clip": None,
+        "steps": 8,
+        "resolution": 1024,
+        "aspect_ratios": ["1:1"],
+        "cfg": 1.0,
+        "seed": 39,
+        "sampler": "euler",
+        "scheduler": "simple",
+        "negative": "",
+        "compute_dtype": "auto",
+        "prompts": hashes_hash16(phashes),
+        "n_prompts": len(prompts),
+        "prompt_hashes": phashes,
+        "extras": None,
+        "layers": ["blocks.0.attn.q", "blocks.0.attn.k"],
+    }
+
+    p_fp32 = tmp_path / "full_fp32.safetensors"
+    pt_shared = PackedTriangle(pack(H_full), None, k=K)
+    save_bundle(
+        p_fp32,
+        {"blocks.0.attn.q": pt_shared, "blocks.0.attn.k": pt_shared},
+        {**base_meta, "dtype": "fp32", "hessian_block": None},
+        dtype="fp32",
+    )
+    p_c16 = tmp_path / "full_corr16.safetensors"
+    pt_shared2 = PackedTriangle(pack(H_full), None, k=K)
+    save_bundle(
+        p_c16,
+        {"blocks.0.attn.q": pt_shared2, "blocks.0.attn.k": pt_shared2},
+        {**base_meta, "dtype": "corr16", "hessian_block": None},
+        dtype="corr16",
+    )
+
+    with Bundle(p_fp32) as bf:
+        pb128 = ProjectedBundle(bf, 128)
+        assert pb128.canonical("blocks.0.attn.k") == pb128.canonical("blocks.0.attn.q")
+        got_sync = pb128.get("blocks.0.attn.q")
+        got_async = pb128.unpack_raw_to_device(pb128.read_raw_host("blocks.0.attn.q"), torch.device("cpu"))
+        assert isinstance(got_sync, BlockDiagHessian) and isinstance(got_async, BlockDiagHessian)
+        assert torch.allclose(got_sync.to_dense(), bd128.to_dense(), atol=1e-5)
+        assert torch.allclose(got_async.to_dense(), bd128.to_dense(), atol=1e-5)
+
+        pb_diag = ProjectedBundle(bf, "diag")
+        d_async = pb_diag.unpack_raw_to_device(pb_diag.read_raw_host("blocks.0.attn.q"), torch.device("cpu"))
+        assert isinstance(d_async, DiagHessian)
+        assert torch.allclose(d_async.diag, diag_from_full.diag, atol=1e-5)
+
+    # corr16 -> diag fast path reads ONLY the 1D H_diag tensor (no int16 tril unpack)
+    with Bundle(p_c16) as bc:
+        pb_c16_diag = ProjectedBundle(bc, "diag")
+        raw_fast = pb_c16_diag.read_raw_host("blocks.0.attn.q")
+        assert len(raw_fast) == 4 and raw_fast[2] is False and raw_fast[3] == "diag"
+        d_fast = pb_c16_diag.unpack_raw_to_device(raw_fast, torch.device("cpu"))
+        assert isinstance(d_fast, DiagHessian)
+        assert torch.allclose(d_fast.diag, H_full.diagonal().clamp_min(0.0), atol=1e-4, rtol=1e-4)
+
+    # 3. find_projectable_bundle matches exact prompt coverage and rejects mismatched prompts/steps
+    hdir = tmp_path / "hcache"
+    hdir.mkdir()
+    p4_file = tmp_path / "p4.txt"
+    p4_file.write_text("\n".join(prompts) + "\n", encoding="utf-8")
+    p5_file = tmp_path / "p5.txt"
+    p5_file.write_text("\n".join([*prompts, "p_unseen"]) + "\n", encoding="utf-8")
+    from ditquant.safetensors_meta import (
+        hessian_exact_key,
+        hessian_settings_key,
+        hessian_settings_parts,
+    )
+
+    def _make_ident(hb, *, steps=8, phs=phashes):
+        pts = hessian_settings_parts(
+            "a" * 16, "b" * 16, None, steps, 1024, 1.0, 39, "euler", "simple", "", "auto",
+            aspect_ratios=["1:1"], hessian_block=hb,
+        )
+        sk = hessian_settings_key(pts)
+        ph = hashes_hash16(phs)
+        return {
+            **base_meta,
+            "steps": steps,
+            "hessian_block": hb,
+            "prompts": ph,
+            "n_prompts": len(phs),
+            "prompt_hashes": phs,
+            "shapes": {"blocks.0.attn.q": [K, K], "blocks.0.attn.k": [K, K]},
+            "settings_key": sk,
+            "key": hessian_exact_key(pts, ph),
+        }
+
+    full_ident = _make_ident(None)
+    cum_full = hdir / f"{'a' * 16}-{full_ident['settings_key']}-cum.safetensors"
+    pt_cum = PackedTriangle(pack(H_full), None, k=K)
+    save_bundle(
+        cum_full,
+        {"blocks.0.attn.q": pt_cum, "blocks.0.attn.k": pt_cum},
+        {**base_meta, "dtype": "corr16", "hessian_block": None},
+        dtype="corr16",
+    )
+
+    cfg_b256 = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+        "calibration": {
+            "prompts": str(p4_file),
+            "global": {"hessian_block": 256, "hessian_dtype": "corr16"},
+        },
+    })
+    cfg_b256_f32 = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+        "calibration": {
+            "prompts": str(p4_file),
+            "global": {"hessian_block": 256, "hessian_dtype": "fp32"},
+        },
+    })
+    cfg_diag = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+        "calibration": {
+            "prompts": str(p4_file),
+            "global": {"hessian_block": "diag", "hessian_dtype": "fp32"},
+        },
+    })
+    cfg_diag_5p = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+        "calibration": {
+            "prompts": str(p5_file),
+            "global": {"hessian_block": "diag", "hessian_dtype": "fp32"},
+        },
+    })
+
+    want_b256 = _make_ident(256)
+    hit_b256 = find_projectable_bundle(cfg_b256, "model.safetensors", want_b256, hdir, dtype="corr16")
+    assert hit_b256 is not None and hit_b256[0] == cum_full and hit_b256[1] is None
+
+    # Full corr16 cannot satisfy dtype="fp32" for B=256, but CAN project to diag (H_diag is exact FP32!)
+    assert find_projectable_bundle(cfg_b256_f32, "model.safetensors", want_b256, hdir, dtype="fp32") is None
+    want_diag = _make_ident("diag")
+    hit_diag = find_projectable_bundle(cfg_diag, "model.safetensors", want_diag, hdir, dtype="fp32")
+    assert hit_diag is not None and hit_diag[0] == cum_full
+
+    # Different prompts or steps -> returns None (does NOT silently project an unrelated bundle)
+    want_diff_steps = _make_ident("diag", steps=4)
+    assert find_projectable_bundle(cfg_diag, "model.safetensors", want_diff_steps, hdir, dtype="fp32") is None
+    want_extra_prompt = _make_ident("diag", phs=[*phashes, prompt_hash("p_unseen")])
+    assert find_projectable_bundle(cfg_diag_5p, "model.safetensors", want_extra_prompt, hdir, dtype="fp32") is None
+

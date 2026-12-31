@@ -70,7 +70,7 @@
             <h2>1 · Config</h2>
             <div class="flex-row row-tight">
               <button class="xs accent-btn" id="openAutoPlanBtn" type="button" title="Auto-plan mixed-precision Quality &amp; Speed YAML configs for this GPU">✦ Auto-Plan…</button>
-              <button class="xs" id="openCfgEditorBtn" type="button">Edit Config →</button>
+              <button class="xs" id="newCfgBtn" type="button" title="Create a minimal new config draft (rtn, int8_tensorwise)">+ New</button>
             </div>
           </div>
           <input id="cfgFilter" class="filter-input" placeholder="filter configs…" spellcheck="false">
@@ -257,15 +257,25 @@
             </section>
 
             <section class="card card-cyan hidden" id="qCfgCalibCard">
-              <div class="card-head">
+              <div class="card-head cal-card-head">
                 <h2>Calibration</h2>
+                <div class="cal-preset-bar" id="cfgCalPresetBar" role="group" aria-label="Calibration speed/quality presets">
+                  <button class="xs cal-preset-chip" type="button" data-cal-preset="ultrafast" title="Ultra-Fast (1D diag · 4 prompts × 4 steps · 0 SYRK · &lt;3 MiB)">Ultra-Fast</button>
+                  <button class="xs cal-preset-chip" type="button" data-cal-preset="fast" title="Fast Sweet Spot (Block-256 · corr16 · 8 prompts × 8 steps · OAS shrinkage auto)">Fast (B=256)</button>
+                  <button class="xs cal-preset-chip" type="button" data-cal-preset="release" title="Release Full (Full K×K · corr16 · all prompts × 8 steps · shrinkage 0.0)">Release (Full)</button>
+                  <button class="xs cal-preset-chip cached hidden" type="button" id="cfgCalPresetCached" title="Apply exact settings from the best cached Hessian bundle for this model"></button>
+                </div>
               </div>
 
               <div class="grid3">
                 <div>
                   <div class="field-lbl">
                     <label for="cfgClipPath">CLIP / Text encoder</label>
-                    <button class="tip-btn" id="cfgClipRecipeTip" type="button" title="Common model CLIP / VAE recipes">?</button>
+                    <span class="flex-row row-tight">
+                      <span class="pill ok asset-mem-pill hidden" id="cfgAssetMemBadge" title="Remembered for the selected model (passed via --clip/--vae without modifying this preset)">✓ remembered</span>
+                      <button class="xs asset-mem-apply hidden" id="cfgAssetMemApply" type="button" title="Apply remembered CLIP / CLIP type / VAE for the selected model">✦ Use remembered</button>
+                      <button class="tip-btn" id="cfgClipRecipeTip" type="button" title="Common model CLIP / VAE recipes">?</button>
+                    </span>
                   </div>
                   <select id="cfgClipPath" autocomplete="off"></select>
                 </div>
@@ -280,100 +290,46 @@
               </div>
               <pre class="recipe-pop hidden" id="cfgRecipeBox"></pre>
 
-              <div class="grid2 mt-sm">
-                <div><label class="field-lbl"><span>Calibration mode</span></label><select id="cfgCalMode"></select></div>
-                <div><label class="field-lbl"><span>Compute dtype</span></label><select id="cfgComputeDtype"></select></div>
-              </div>
-
-              <div id="cfgGlobalFields" class="mt-sm">
-                <div class="grid4">
-                  <div>
-                    <div class="field-lbl">
-                      <label for="cfgHessianDir">Hessian cache dir</label>
-                      <button class="xs" id="openHessiansBtn" type="button" title="Inspect or delete cached Hessian bundles">Manage…</button>
-                    </div>
-                    <input id="cfgHessianDir" placeholder="(default: output/hessians)" spellcheck="false">
-                  </div>
-                  <div><label class="field-lbl"><span>Hessian dtype</span></label><select id="cfgHessianDtype"></select></div>
-                  <div><label class="field-lbl"><span>Hessian block</span></label><select id="cfgHessianBlock" title="Full (exact K×K), block-diagonal width (256 recommended for fast low-VRAM calibration), or diag (1D channel energy only, 0 SYRK, &lt;3 MiB VRAM/disk)"></select></div>
-                  <div><label class="field-lbl"><span>Pass groups</span></label><input id="cfgGroups" type="number" min="1" placeholder="auto" title="Leave blank for auto VRAM splitting; set 1 to force a single pass"></div>
+              <div class="grid4 mt-sm" id="cfgCalCoreRow">
+                <div>
+                  <label class="field-lbl"><span>Calibration mode</span></label>
+                  <select id="cfgCalMode"></select>
                 </div>
-              </div>
-
-              <div id="cfgSeqFields" class="hidden mt-sm">
-                <div class="grid2">
-                  <div>
-                    <label class="field-lbl"><span>Prompts per block</span><span class="hint">sequential</span></label>
-                    <input id="cfgPerBlock" type="number" min="1" placeholder="4">
-                  </div>
+                <div id="cfgHessianBlockWrap">
+                  <label class="field-lbl"><span>Hessian block</span></label>
+                  <select id="cfgHessianBlock" title="Full (exact K×K), block-diagonal width (256 recommended for fast low-VRAM calibration), or diag (1D channel energy only, 0 SYRK, &lt;3 MiB VRAM/disk)"></select>
                 </div>
-              </div>
-
-              <div id="cfgPtqFields" class="subblock">
-                <div class="grid5">
-                  <div>
-                    <label class="field-lbl"><span>Actorder</span><span class="hint">ptq</span></label>
-                    <select id="cfgActorder">
-                      <option value="false">false (sequential)</option>
-                      <option value="true">true (global Hessian-ordered)</option>
-                      <option value="group">group (group-preserving + fit)</option>
-                    </select>
-                    <div class="field-fb hidden" id="cfgActorderFb"></div>
-                  </div>
-                  <div><label class="field-lbl"><span>Damp</span></label><input id="cfgDamp" type="number" min="0" step="0.005" placeholder="0.01"></div>
-                  <div>
-                    <label class="field-lbl" title="Off-diagonal Hessian correlation shrinkage in [0, 1] or 'auto' (analytic per-block OAS). Blank = 0.0 (off, Full LDLQ default).">
-                      <span>Shrinkage</span>
-                      <span class="hint">blank = 0.0</span>
-                    </label>
-                    <div class="combo-wrap" id="cfgShrinkageCombo">
-                      <input id="cfgShrinkage" type="text" placeholder="0.0" spellcheck="false">
-                      <button class="xs combo-btn" id="cfgShrinkageDropBtn" type="button" title="Choose preset (0.0, 0.05, 0.1, 0.15, 0.2, auto)">▾</button>
-                      <div class="combo-menu hidden" id="cfgShrinkageMenu" role="listbox"></div>
-                    </div>
-                    <div class="field-fb hidden" id="cfgShrinkageFb"></div>
-                  </div>
-                  <div>
-                    <label class="field-lbl"><span>Refit channel</span></label>
-                    <select id="cfgRefit">
-                      <option value="false">off</option>
-                      <option value="ls">ls</option>
-                      <option value="energy">energy</option>
-                      <option value="unit_gain">unit_gain</option>
-                    </select>
-                    <div class="field-fb hidden" id="cfgRefitFb"></div>
-                  </div>
-                  <div id="cfgBlockCarryWrap">
-                    <label class="field-lbl"><span>Block / Carry</span></label>
-                    <div class="flex-row">
-                      <input id="cfgBlock" class="num-sm" type="number" min="1" placeholder="128">
-                      <label class="inline-chk mono"><input type="checkbox" id="cfgCarry" checked> carry</label>
-                    </div>
-                    <div class="field-fb hidden" id="cfgBlockCarryFb"></div>
-                  </div>
+                <div id="cfgPerBlockWrap" class="hidden">
+                  <label class="field-lbl"><span>Prompts per block</span><span class="hint">sequential</span></label>
+                  <input id="cfgPerBlock" type="number" min="1" placeholder="4">
                 </div>
-              </div>
-
-              <div id="cfgGptaqFields" class="subblock hidden">
-                <div class="grid2 grid-end">
-                  <div><label class="field-lbl"><span>GPTAQ alpha</span></label><input id="cfgAlpha" type="number" min="0" step="0.05" placeholder="0.25"></div>
-                  <div><label class="inline-chk"><input type="checkbox" id="cfgTrust" checked> trust region</label></div>
+                <div id="cfgShrinkageWrap">
+                  <label class="field-lbl" title="Off-diagonal Hessian correlation shrinkage in [0, 1] or 'auto' (analytic per-block OAS). Blank = 0.0 (off, Full LDLQ default).">
+                    <span>Shrinkage</span>
+                    <span class="hint">blank = 0.0</span>
+                  </label>
+                  <div class="combo-wrap" id="cfgShrinkageCombo">
+                    <input id="cfgShrinkage" type="text" placeholder="0.0" spellcheck="false">
+                    <button class="xs combo-btn" id="cfgShrinkageDropBtn" type="button" title="Choose preset (0.0, 0.05, 0.1, 0.15, 0.2, auto)">▾</button>
+                    <div class="combo-menu hidden" id="cfgShrinkageMenu" role="listbox"></div>
+                  </div>
+                  <div class="field-fb hidden" id="cfgShrinkageFb"></div>
                 </div>
-                <div class="field-fb hidden" id="cfgGptaqFb"></div>
-              </div>
-
-              <div id="cfgAwqFields" class="subblock hidden">
-                <div class="grid3">
-                  <div><label class="field-lbl"><span>AWQ alpha_step</span></label><input id="cfgAwqStep" type="number" min="0.01" max="1" step="0.05" placeholder="0.1"></div>
-                  <div><label class="field-lbl"><span>AWQ tokens/step</span></label><input id="cfgAwqTokens" type="number" min="1" placeholder="128"></div>
-                  <div><label class="field-lbl"><span>AWQ max_calls</span></label><input id="cfgAwqCalls" type="number" min="1" placeholder="16"></div>
+                <div id="cfgActorderWrap">
+                  <label class="field-lbl"><span>Actorder</span><span class="hint">ptq</span></label>
+                  <select id="cfgActorder">
+                    <option value="false">false (sequential)</option>
+                    <option value="true">true (global Hessian-ordered)</option>
+                    <option value="group">group (group-preserving + fit)</option>
+                  </select>
+                  <div class="field-fb hidden" id="cfgActorderFb"></div>
                 </div>
               </div>
 
               <div class="fallback-banner hidden" id="qCfgFallbackBox"></div>
 
-              <details class="drawer" id="cfgSamplingDrawer" open>
-                <summary>Sampling &amp; Prompts <span class="hint" id="cfgSamplingSummary"></span></summary>
+              <details class="drawer drawer-centered" id="cfgSamplingDrawer" open>
+                <summary><span class="drawer-title">Sampling &amp; Prompts</span><span class="hint drawer-summary" id="cfgSamplingSummary"></span></summary>
                 <div class="drawer-body">
                   <div class="grid5">
                     <div><label class="field-lbl"><span>Steps</span></label><input id="cfgSteps" type="number" min="1" placeholder="8"></div>
@@ -397,6 +353,62 @@
                   </div>
                   <label class="field-lbl"><span>Negative prompt</span></label>
                   <input id="cfgNegative" placeholder="worst quality, blurry, jittery, artifacts, distorted" spellcheck="false">
+                </div>
+              </details>
+
+              <details class="drawer drawer-centered" id="cfgAdvPtqDrawer">
+                <summary><span class="drawer-title">Advanced Calibration &amp; PTQ</span><span class="hint drawer-summary" id="cfgAdvPtqSummary">defaults</span></summary>
+                <div class="drawer-body stack">
+                  <div id="cfgGlobalFields" class="grid3">
+                    <div>
+                      <div class="field-lbl">
+                        <label for="cfgHessianDir">Hessian cache dir</label>
+                        <button class="xs" id="openHessiansBtn" type="button" title="Inspect or delete cached Hessian bundles">Manage…</button>
+                      </div>
+                      <input id="cfgHessianDir" placeholder="(default: output/hessians)" spellcheck="false">
+                    </div>
+                    <div><label class="field-lbl"><span>Hessian dtype</span></label><select id="cfgHessianDtype"></select></div>
+                    <div><label class="field-lbl"><span>Pass groups</span></label><input id="cfgGroups" type="number" min="1" placeholder="auto" title="Leave blank for auto VRAM splitting; set 1 to force a single pass"></div>
+                  </div>
+
+                  <div id="cfgPtqAdvRow" class="grid4">
+                    <div><label class="field-lbl"><span>Compute dtype</span></label><select id="cfgComputeDtype"></select></div>
+                    <div id="cfgDampWrap"><label class="field-lbl"><span>Damp</span></label><input id="cfgDamp" type="number" min="0" step="0.005" placeholder="0.01"></div>
+                    <div id="cfgRefitWrap">
+                      <label class="field-lbl"><span>Refit channel</span></label>
+                      <select id="cfgRefit">
+                        <option value="false">off</option>
+                        <option value="ls">ls</option>
+                        <option value="energy">energy</option>
+                        <option value="unit_gain">unit_gain</option>
+                      </select>
+                      <div class="field-fb hidden" id="cfgRefitFb"></div>
+                    </div>
+                    <div id="cfgBlockCarryWrap">
+                      <label class="field-lbl"><span>Block / Carry</span></label>
+                      <div class="flex-row">
+                        <input id="cfgBlock" class="num-sm" type="number" min="1" placeholder="128">
+                        <label class="inline-chk mono"><input type="checkbox" id="cfgCarry" checked> carry</label>
+                      </div>
+                      <div class="field-fb hidden" id="cfgBlockCarryFb"></div>
+                    </div>
+                  </div>
+
+                  <div id="cfgGptaqFields" class="hidden">
+                    <div class="grid2 grid-end">
+                      <div><label class="field-lbl"><span>GPTAQ alpha</span></label><input id="cfgAlpha" type="number" min="0" step="0.05" placeholder="0.25"></div>
+                      <div><label class="inline-chk"><input type="checkbox" id="cfgTrust" checked> trust region</label></div>
+                    </div>
+                    <div class="field-fb hidden" id="cfgGptaqFb"></div>
+                  </div>
+
+                  <div id="cfgAwqFields" class="hidden">
+                    <div class="grid3">
+                      <div><label class="field-lbl"><span>AWQ alpha_step</span></label><input id="cfgAwqStep" type="number" min="0.01" max="1" step="0.05" placeholder="0.1"></div>
+                      <div><label class="field-lbl"><span>AWQ tokens/step</span></label><input id="cfgAwqTokens" type="number" min="1" placeholder="128"></div>
+                      <div><label class="field-lbl"><span>AWQ max_calls</span></label><input id="cfgAwqCalls" type="number" min="1" placeholder="16"></div>
+                    </div>
+                  </div>
                 </div>
               </details>
             </section>
@@ -1371,7 +1383,10 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
           <div>
             <div class="field-lbl">
               <label for="planClip">CLIP / Text encoder</label>
-              <button class="tip-btn" id="planClipRecipeTip" type="button" title="Common model CLIP / VAE recipes">?</button>
+              <span class="flex-row row-tight">
+                <span class="pill ok asset-mem-pill hidden" id="planAssetMemBadge">✓ remembered</span>
+                <button class="tip-btn" id="planClipRecipeTip" type="button" title="Common model CLIP / VAE recipes">?</button>
+              </span>
             </div>
             <select id="planClip" autocomplete="off"></select>
           </div>

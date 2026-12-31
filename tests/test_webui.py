@@ -1383,10 +1383,17 @@ def test_webui_js_imports_api_methods_and_dom_ids_integrity():
     html = (REPO / "webui" / "index.html").read_text(encoding="utf-8")
     html_ids = set(re.findall(r'\bid="([^"]+)"', html))
 
-    exports_by_file = {
-        p.name: set(re.findall(r"export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)", p.read_text(encoding="utf-8")))
-        for p in sorted(js_dir.glob("*.js"))
-    }
+    exports_by_file = {}
+    for p in sorted(js_dir.glob("*.js")):
+        txt = p.read_text(encoding="utf-8")
+        exps = set(re.findall(r"export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)", txt))
+        for m in re.finditer(r"export\s*\{([^}]*)\}", txt, re.S):
+            for tok in m.group(1).split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                exps.add(tok.split()[-1])
+        exports_by_file[p.name] = exps
     state_exports = exports_by_file["state.js"]
 
     api_txt = (REPO / "webui" / "static" / "api.js").read_text(encoding="utf-8")
@@ -2924,13 +2931,14 @@ def test_webui_quantize_clears_stale_clip_vae_on_rtn_and_algo_switch():
     quant_js = (REPO / "webui" / "static" / "js" / "quantize.js").read_text(encoding="utf-8")
     main_js = (REPO / "webui" / "static" / "js" / "main.js").read_text(encoding="utf-8")
 
-    # 1. renderConfigGui() must reset cfgClipPath/cfgClipType/cfgVaePath unconditionally
-    #    (before entering `if (s.needsCal)`), so hidden DOM inputs never keep a prior preset's values.
-    rg_start = quant_js.index("export function renderConfigGui()")
-    rg_end = quant_js.index("function applyCfgGuiToObj(", rg_start)
+    # 1. renderCalibrationGui() (called by renderConfigGui) must reset cfgClipPath/cfgClipType/cfgVaePath
+    #    unconditionally (before returning on `!s.needsCal`), so hidden DOM inputs never keep a prior preset's values.
+    assert "renderCalibrationGui(raw, s, rules);" in quant_js
+    rg_start = quant_js.index("function renderCalibrationGui(")
+    rg_end = quant_js.index("export function renderConfigGui()", rg_start)
     rg_body = quant_js[rg_start:rg_end]
-    cal_toggle_idx = rg_body.index('calCard.classList.toggle("hidden", !s.needsCal)')
-    if_cal_idx = rg_body.index("if (s.needsCal)", cal_toggle_idx)
+    cal_toggle_idx = rg_body.index('$("qCfgCalibCard").classList.toggle("hidden", !s.needsCal)')
+    if_cal_idx = rg_body.index("if (!s.needsCal) return;", cal_toggle_idx)
     clip_fill_idx = rg_body.index('fillNamedFileSelect($("cfgClipPath")', cal_toggle_idx)
     type_fill_idx = rg_body.index('fillNamedFileSelect($("cfgClipType")', cal_toggle_idx)
     vae_fill_idx = rg_body.index('fillNamedFileSelect($("cfgVaePath")', cal_toggle_idx)
@@ -3506,6 +3514,265 @@ def test_convrot_w4a4_linear_dtype_option_schema_and_webui_inspect():
     qjs = (REPO / "webui" / "static" / "js" / "quantize.js").read_text(encoding="utf-8")
     assert 'sp.type === "enum"' in qjs
     assert 'rtype === "enum"' in qjs
+
+
+def test_cli_vae_flag_and_webui_runtime_asset_flags():
+    from ditquant import config as cfgmod
+    from ditquant.cli import _overrides, build_parser
+
+    args = build_parser().parse_args([
+        "--policy", "int8_tensorwise",
+        "--clip", "qwen_3_4b.safetensors",
+        "--clip-type", "qwen_image",
+        "--vae", "qwen_image_vae.safetensors",
+        "src.safetensors", "dst.safetensors",
+    ])
+    cfg = _overrides(cfgmod.single_policy("int8_tensorwise", "amax", "ldlq"), args)
+    assert cfg.calibration["clip"] == {"path": "qwen_3_4b.safetensors", "type": "qwen_image"}
+    assert cfg.calibration["vae"] == {"path": "qwen_image_vae.safetensors"}
+
+    br = _bridge()
+    argv = br.build_flag_args({
+        "clip": "qwen_3_4b.safetensors",
+        "clip_type": "qwen_image",
+        "vae": "qwen_image_vae.safetensors",
+    })
+    assert argv[argv.index("--clip") + 1] == "qwen_3_4b.safetensors"
+    assert argv[argv.index("--clip-type") + 1] == "qwen_image"
+    assert argv[argv.index("--vae") + 1] == "qwen_image_vae.safetensors"
+
+
+def test_model_assets_store_family_backfill_and_endpoint(tmp_path):
+    br = _bridge()
+    srv_mod = _server()
+    user_dir = tmp_path / "user"
+    res_dir = tmp_path / "results"
+    hess_dir = tmp_path / "hessians"
+    res_dir.mkdir()
+    hess_dir.mkdir()
+
+    cfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=res_dir,
+        user_dir=user_dir,
+        hessians_dir=hess_dir,
+        comfyui=None,
+    )
+
+    # 1. Family key normalization avoids Flux 1 / Flux 2 collision while matching quant/version siblings
+    assert br.model_family_keys("anima-turbo-v1.2b.safetensors") == ["anima-turbo", "anima"]
+    assert br.model_family_keys("MossYume_v02-int8-ldlq64g-mse.safetensors") == ["mossyume"]
+    assert br.model_family_keys("flux-2-klein-4b-bf16.safetensors") == ["flux-2-klein-4b", "flux-2-klein"]
+    assert "flux" not in br.model_family_keys("flux-2-klein-4b-bf16.safetensors")
+
+    # 2. Historical Compare result & Hessian manifest read-only backfill
+    (res_dir / "old-run.json").write_text(json.dumps({
+        "models": [{"name": "orig", "path": "/models/MossTard_v1_bf16.safetensors"}],
+        "clip": {"path": "qwen3.5_9b_bf16.safetensors", "type": "moss_image"},
+        "vae": {"path": "flux2-vae.safetensors"},
+    }), encoding="utf-8")
+    _write_tiny_safetensors(
+        hess_dir / "aaaa-bbbb-cum.safetensors",
+        {"blocks.0.attn.q": ("F32", [4], b"\x00" * 16)},
+        metadata={
+            "ditquant": json.dumps({
+                "source": {"name": "anima-preview3.safetensors"},
+                "clip": {"name": "qwen_3_4b.safetensors", "type": "qwen_image"},
+            })
+        },
+    )
+
+    # 3. Record + partial update preserves VAE; changing CLIP clears stale clip_type
+    assert br.record_model_assets(
+        cfg, "/some/dir/anima-turbo-v1.2b.safetensors",
+        clip="qwen_3_4b.safetensors", clip_type="qwen_image", vae="qwen_image_vae.safetensors",
+        source="compare",
+    )
+    assert br.record_model_assets(
+        cfg, "anima-turbo-v1.2b.safetensors",
+        clip="qwen_3_4b.safetensors", clip_type="qwen_image",
+        source="quantize",
+    )
+    listed = br.list_model_assets(cfg)
+    assert listed["exact"]["anima-turbo-v1.2b.safetensors"]["vae"] == "qwen_image_vae.safetensors"
+    assert listed["exact"]["MossTard_v1_bf16.safetensors"]["clip"] == "qwen3.5_9b_bf16.safetensors"
+    assert listed["exact"]["MossTard_v1_bf16.safetensors"]["vae"] == "flux2-vae.safetensors"
+    assert listed["exact"]["anima-preview3.safetensors"]["clip"] == "qwen_3_4b.safetensors"
+    assert listed["families"]["anima"]["clip"] == "qwen_3_4b.safetensors"
+    assert listed["families"]["anima"]["vae"] == "qwen_image_vae.safetensors"
+
+    # Changing CLIP without passing clip_type resets old clip_type rather than leaking it
+    br.record_model_assets(cfg, "anima-turbo-v1.2b.safetensors", clip="other_clip.safetensors", source="quantize")
+    listed2 = br.list_model_assets(cfg)
+    assert listed2["exact"]["anima-turbo-v1.2b.safetensors"]["clip"] == "other_clip.safetensors"
+    assert listed2["exact"]["anima-turbo-v1.2b.safetensors"]["clip_type"] == ""
+    assert listed2["exact"]["anima-turbo-v1.2b.safetensors"]["vae"] == "qwen_image_vae.safetensors"
+
+    # 5. Asset recorder callbacks record only when job.status == "done"
+    rec_q = br.make_quantize_asset_recorder(cfg, {
+        "src": ["/m/fresh_model_v1.safetensors"],
+        "config": "all-int8-convrot-ldlq.yaml",
+        "flags": {"clip": "qwen_3_4b.safetensors", "clip_type": "qwen_image", "vae": "qwen_image_vae.safetensors"},
+    })
+    assert rec_q is not None
+    rec_q(argparse.Namespace(status="error"))
+    assert "fresh_model_v1.safetensors" not in br.list_model_assets(cfg)["exact"]
+    rec_q(argparse.Namespace(status="done"))
+    got_q = br.list_model_assets(cfg)["exact"]["fresh_model_v1.safetensors"]
+    assert got_q["clip"] == "qwen_3_4b.safetensors" and got_q["vae"] == "qwen_image_vae.safetensors"
+
+    # 4. GET /api/model-assets & /api/env expose model_assets
+    srv_mod.CFG = argparse.Namespace(
+        repo_root=REPO, models_dir=tmp_path, results_dir=res_dir, user_dir=user_dir,
+        hessians_dir=hess_dir, comfyui=None, _bridge=cfg,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        with urlopen(base + "/api/model-assets") as r:
+            ma = json.loads(r.read().decode("utf-8"))
+        assert "anima-turbo-v1.2b.safetensors" in ma["exact"]
+        assert "mosstard" in ma["families"]
+        with urlopen(base + "/api/env") as r:
+            env_obj = json.loads(r.read().decode("utf-8"))
+        assert "model_assets" in env_obj
+        assert "MossTard_v1_bf16.safetensors" in env_obj["model_assets"]["exact"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_check_hessian_cache_projected_best_cached_and_runtime_clip(tmp_path):
+    """Idea A+B: WebUI check_hessian_cache reports projected hit, best_cached, apply_settings, and runtime flags.clip."""
+    import hashlib
+    import struct
+
+    from ditquant.safetensors_meta import (
+        arch_hash16,
+        hashes_hash16,
+        hessian_settings_key,
+        hessian_settings_parts,
+        prompt_hash16,
+    )
+
+    def sha16_file(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+
+    br = _bridge()
+    models_dir = tmp_path / "diffusion_models"
+    clips_dir = tmp_path / "text_encoders"
+    hess_dir = tmp_path / "hessians"
+    user_dir = tmp_path / "user"
+    cmp_cache = tmp_path / "compare_cache"
+    for d in (models_dir, clips_dir, hess_dir, user_dir / "prompts", cmp_cache):
+        d.mkdir(parents=True)
+
+    # Tiny unquantized checkpoint + CLIP (256x256 passes selection.rejected & convrot shape check)
+    w_bytes = struct.pack(f"<{256 * 256}H", *([0x3F80] * (256 * 256)))
+    src_p = _write_tiny_safetensors(models_dir / "tiny_dit.safetensors", {
+        "blocks.0.attn.q.weight": ("BF16", [256, 256], w_bytes),
+    })
+    clip_p = _write_tiny_safetensors(clips_dir / "tiny_clip.safetensors", {
+        "enc.weight": ("BF16", [4, 4], struct.pack("<16H", *([0x3F80] * 16))),
+    })
+    (user_dir / "prompts" / "p4.txt").write_text("alpha\nbeta\ngamma\ndelta\n", encoding="utf-8")
+
+    src_sha = sha16_file(src_p)
+    clip_sha = sha16_file(clip_p)
+    clip_rec = {"name": clip_p.name, "bytes": clip_p.stat().st_size, "sha256_16": clip_sha, "type": "qwen_image"}
+    arch = arch_hash16({"blocks.0.attn.q": (256, 256)})
+    phashes = [prompt_hash16(p) for p in ("alpha", "beta", "gamma", "delta")]
+    full_parts = hessian_settings_parts(
+        src_sha, arch, clip_rec, 8, 1024, 1.0, 39, "euler", "simple",
+        "worst quality, blurry, jittery, artifacts, distorted", "auto",
+        aspect_ratios=["1:1"], hessian_block=None,
+    )
+    full_sk = hessian_settings_key(full_parts)
+    full_manifest = {
+        "source": {"name": src_p.name, "bytes": src_p.stat().st_size, "sha256_16": src_sha},
+        "arch": arch,
+        "clip": clip_rec,
+        "steps": 8,
+        "resolution": 1024,
+        "aspect_ratios": ["1:1"],
+        "cfg": 1.0,
+        "seed": 39,
+        "sampler": "euler",
+        "scheduler": "simple",
+        "negative": "worst quality, blurry, jittery, artifacts, distorted",
+        "compute_dtype": "auto",
+        "dtype": "corr16",
+        "hessian_block": None,
+        "prompts": hashes_hash16(phashes),
+        "n_prompts": 4,
+        "prompt_hashes": phashes,
+        "extras": None,
+        "layers": ["blocks.0.attn.q"],
+    }
+    _write_tiny_safetensors(
+        hess_dir / f"{src_sha}-{full_sk}-cum.safetensors",
+        {"blocks.0.attn.q": ("I16", [16], b"\x00" * 32)},
+        metadata={"ditquant": json.dumps(full_manifest)},
+    )
+
+    cfg = br.BridgeConfig(
+        repo_root=REPO,
+        models_dir=tmp_path,
+        results_dir=tmp_path / "results",
+        user_dir=user_dir,
+        hessians_dir=hess_dir,
+        compare_cache_dir=cmp_cache,
+        comfyui=None,
+    )
+
+    # 1. Requesting B=256 + corr16 with runtime flags.clip (template YAML has NO clip!) -> status="projected"
+    yaml_b256 = (
+        "algorithm: ldlq\n"
+        "rules: [{match: [''], policy: int8_tensorwise}]\n"
+        "calibration:\n"
+        "  prompts: user/prompts/p4.txt\n"
+        "  cfg: 1.0\n"
+        "  steps: 8\n"
+        "  global:\n"
+        "    hessian_block: 256\n"
+        "    hessian_dtype: corr16\n"
+    )
+    res_proj = br.check_hessian_cache(cfg, {
+        "config": "all-int8-convrot-ldlq.yaml",
+        "config_text": yaml_b256,
+        "src": [str(src_p)],
+        "flags": {"clip": str(clip_p), "clip_type": "qwen_image"},
+    })
+    assert res_proj["status"] == "projected"
+    assert res_proj["projected_from"] == "full" and res_proj["projected_to"] == "B=256"
+    assert res_proj["best_cached"] is not None
+    assert res_proj["best_cached"]["apply_settings"]["label"] == "Full 4p×8s"
+
+    # 2. Requesting diag 4p×4s (steps differ!) -> status="miss" with closest.apply_settings & best_cached
+    yaml_diag_4s = (
+        "algorithm: ldlq\n"
+        "rules: [{match: [''], policy: int8_tensorwise}]\n"
+        "calibration:\n"
+        "  prompts: user/prompts/p4.txt\n"
+        "  cfg: 1.0\n"
+        "  steps: 4\n"
+        "  global:\n"
+        "    hessian_block: diag\n"
+    )
+    res_miss = br.check_hessian_cache(cfg, {
+        "config": "all-int8-convrot-ldlq.yaml",
+        "config_text": yaml_diag_4s,
+        "src": [str(src_p)],
+        "flags": {"clip": str(clip_p), "clip_type": "qwen_image"},
+    })
+    assert res_miss["status"] == "miss"
+    assert res_miss["closest"] is not None
+    apply_s = res_miss["closest"]["apply_settings"]
+    assert apply_s["steps"] == 8 and apply_s["hessian_block"] is None and apply_s["max_prompts"] == 4
+    assert res_miss["best_cached"]["apply_settings"]["steps"] == 8
+
 
 
 

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ class JobRecord:
     meta: dict[str, Any]
     proc: subprocess.Popen[str]
     cleanup: tempfile.TemporaryDirectory | None = None
+    on_complete: Callable[[JobRecord], None] | None = None
     status: str = "running"  # "running" | "done" | "cancelled" | "error"
     started_at: float = field(default_factory=time.time)
     started_mono: float = field(default_factory=time.monotonic)
@@ -96,6 +98,7 @@ class JobManager:
         *,
         meta: dict[str, Any] | None = None,
         cleanup: tempfile.TemporaryDirectory | None = None,
+        on_complete: Callable[[JobRecord], None] | None = None,
     ) -> JobRecord:
         with self._lock:
             if self._current is not None and self._current.status == "running":
@@ -131,6 +134,7 @@ class JobManager:
                 meta=dict(meta or {}),
                 proc=proc,
                 cleanup=cleanup,
+                on_complete=on_complete,
             )
             self._emit_locked(job, "cmd", json.dumps({"argv": job.argv, "kind": job.kind, "id": job.id}))
             if job.meta:
@@ -257,6 +261,14 @@ class JobManager:
                     job.status = "done"
                 else:
                     job.status = "error"
+                cb = job.on_complete
+                job.on_complete = None
+            if cb is not None:
+                try:
+                    cb(job)
+                except Exception:
+                    pass
+            with self._lock:
                 done_payload = json.dumps({
                     "exit_code": exit_code,
                     "status": job.status,

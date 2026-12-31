@@ -390,6 +390,11 @@ def _cache_status(
                 ):
                     hess_hit = True
                     matched_meta = meta
+        if not hess_hit and identity.get("hessian_block") is not None:
+            proj = calmod.find_projectable_bundle(cfg, src, identity, hessian_dir)
+            if proj is not None:
+                hess_hit = True
+                matched_meta = read_manifest(proj[0])
 
         awq_hit = False
         if awq_targets:

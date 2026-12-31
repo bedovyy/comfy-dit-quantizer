@@ -256,7 +256,10 @@ class Handler(BaseHTTPRequestHandler):
                 "prompts": bridge.list_prompts(b),
                 "samples": bridge.list_samples(b),
                 "configs": bridge.list_configs(b),
+                "model_assets": bridge.list_model_assets(b),
             })
+        if url.path == "/api/model-assets":
+            return self._json(bridge.list_model_assets(b))
         if url.path == "/api/schema":
             return self._json(bridge.get_schema(b.repo_root, b.comfyui))
         if url.path == "/api/job/status":
@@ -842,7 +845,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(verr or {"error": "invalid request"}, 400)
         dst_norm = bridge.normalize_dst(str(payload.get("dst") or ""))
         meta = {"dst": dst_norm} if dst_norm else {}
-        return self._start_job("quantize", argv, meta=meta, cleanup=td)
+        return self._start_job(
+            "quantize",
+            argv,
+            meta=meta,
+            cleanup=td,
+            on_complete=bridge.make_quantize_asset_recorder(b, payload, cfg_p),
+        )
 
     def _api_plan(self) -> None:
         payload, err = self._read_json_body()
@@ -873,7 +882,12 @@ class Handler(BaseHTTPRequestHandler):
             "algorithm": str(payload.get("algorithm") or "ldlq"),
         }
         return self._start_job(
-            "plan", argv, meta=meta, extra={"result_id": result_id}, cleanup=td
+            "plan",
+            argv,
+            meta=meta,
+            extra={"result_id": result_id},
+            cleanup=td,
+            on_complete=bridge.make_plan_asset_recorder(b, payload),
         )
 
     def _api_plan_result(self, q: dict) -> None:
@@ -933,7 +947,13 @@ class Handler(BaseHTTPRequestHandler):
             if td is not None:
                 td.cleanup()
             return self._json(verr or {"error": "invalid request"}, 400)
-        return self._start_job("compare", argv, meta={"run": run_name}, cleanup=td)
+        return self._start_job(
+            "compare",
+            argv,
+            meta={"run": run_name},
+            cleanup=td,
+            on_complete=bridge.make_compare_asset_recorder(b, payload, run_name),
+        )
 
     def _api_patch_inspect(self) -> None:
         payload, err = self._read_json_body()
@@ -983,16 +1003,19 @@ class Handler(BaseHTTPRequestHandler):
         meta: dict[str, Any] | None = None,
         cleanup: tempfile.TemporaryDirectory | None = None,
         extra: dict[str, Any] | None = None,
+        on_complete=None,
     ) -> None:
         b = _bridge_cfg()
         try:
+            start_kw: dict[str, Any] = {"meta": meta, "cleanup": cleanup}
+            if on_complete is not None:
+                start_kw["on_complete"] = on_complete
             job = JOBS.start(
                 kind,
                 argv,
                 b.repo_root,
                 bridge.subprocess_env(b),
-                meta=meta,
-                cleanup=cleanup,
+                **start_kw,
             )
         except JobConflictError as exc:
             return self._json({"error": str(exc)}, 409)
