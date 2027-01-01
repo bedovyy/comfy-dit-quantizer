@@ -31,6 +31,7 @@ NVFP4_DIV = 448.0 * 6.0  # F8_E4M3_MAX * F4_E2M1_MAX = 2688.0
 AWQ_MANIFEST_KEY = "ditquant"
 AWQ_INT8_MAX = 127.0
 AWQ_FP8_MAX = 448.0
+AWQ_DEFAULT_MIN_REL_GAIN = 0.03  # require >=3% RTN W4A4 MSE drop to accept alpha > 0
 
 
 @dataclass
@@ -142,12 +143,15 @@ def search_awq_pre_quant_scale(
     input_scale_mult: float | None = None,
     max_rows: int = 1024,
     two_stage: bool = True,
+    min_rel_gain: float = AWQ_DEFAULT_MIN_REL_GAIN,
 ) -> tuple[torch.Tensor, float]:
     """Find best BF16 `pre_quant_scale` (`[K]`) minimizing true W4A4 NVFP4 output MSE.
 
     Returns `(pqs_bf16, best_alpha)`. When `best_alpha == 0.0`, smoothing did
-    not improve output MSE over baseline (`pqs_bf16` is all-ones) and callers
-    should omit `.pre_quant_scale` from the checkpoint.
+    not improve output MSE over baseline by at least `min_rel_gain` (default
+    3%, pruning marginal RTN-only gains that can conflict with downstream LDLQ
+    on fused QKV/MLP projections) so `pqs_bf16` is all-ones and callers omit
+    `.pre_quant_scale` from the checkpoint.
 
     When `max_rows > 0` and `w.shape[0] > max_rows`, evaluates candidate output
     MSE on `max_rows` evenly strided output channels while still computing the
@@ -245,6 +249,10 @@ def search_awq_pre_quant_scale(
     ordered = sorted(losses_by_i)
     best_i = _pick_min_loss(ordered, losses_by_i)
     if best_i is not None:
+        if best_i != 0 and float(min_rel_gain) > 0.0 and 0 in losses_by_i:
+            l0, lb = torch.stack([losses_by_i[0], losses_by_i[best_i]]).tolist()
+            if math.isfinite(l0) and l0 > 0.0 and (l0 - lb) / l0 < float(min_rel_gain):
+                return ones, 0.0
         return cands_by_i[best_i], alphas[best_i]
     return ones, 0.0
 

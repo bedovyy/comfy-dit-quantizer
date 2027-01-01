@@ -749,6 +749,42 @@ def test_search_awq_subsampled_two_stage_cpu():
     assert abs(a_fast - a_full) <= 0.2
 
 
+def test_search_awq_min_rel_gain_gate_prunes_marginal_layers():
+    """Marginal (<min_rel_gain MSE drop) isotropic layers return alpha=0 and all-ones pqs."""
+    torch.manual_seed(77)
+    n, k = 64, 64
+    x = torch.randn(64, k, dtype=torch.bfloat16)
+    w = (torch.randn(n, k) * 0.05).to(torch.bfloat16)
+    stats = AWQStats(
+        act_scale=x.abs().mean(dim=0, dtype=torch.float32),
+        act_amax_ch=x.abs().amax(dim=0).float(),
+        x_sub=x,
+    )
+    nv = get_type("nvfp4")
+    ctx = QuantContext(scale="amax", algorithm="ldlq", options={"awq": True, "input_scale": 1.25})
+
+    # Isotropic channels without true outliers stay at alpha=0 under the gate
+    pqs_gated, a_gated = search_awq_pre_quant_scale(
+        w, stats, nv, ctx, alpha_step=0.1, input_scale_mult=1.25, max_rows=0, two_stage=False, min_rel_gain=0.10
+    )
+    assert a_gated == 0.0
+    assert torch.equal(pqs_gated, torch.ones(k, dtype=torch.bfloat16))
+
+    # Strong outliers (>>3% MSE drop) pass the default 3% gate cleanly
+    x_out = x.clone()
+    x_out[:, :4] *= 30.0
+    stats_out = AWQStats(
+        act_scale=x_out.abs().mean(dim=0, dtype=torch.float32),
+        act_amax_ch=x_out.abs().amax(dim=0).float(),
+        x_sub=x_out,
+    )
+    pqs_out, a_out = search_awq_pre_quant_scale(
+        w, stats_out, nv, ctx, alpha_step=0.1, input_scale_mult=1.25, max_rows=0, two_stage=False
+    )
+    assert a_out > 0.0
+    assert not torch.equal(pqs_out, torch.ones(k, dtype=torch.bfloat16))
+
+
 def test_awq_and_amax_cache_paths_ignore_hessian_block(tmp_path):
     """AWQ and input_amax cache filenames must be shared across full, B=256, and diag."""
     from safetensors.torch import save_file

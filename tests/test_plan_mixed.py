@@ -768,7 +768,47 @@ def test_recommend_calibration_recipe_vram_tiers_and_formats() -> None:
     assert r_cfg["hessian_block"] == 256
     assert r_cfg["calib_steps"] == 8
 
-    # 7. Cached bundle reuse inherits exact layout/dtype/prompts
+    # 7. Low-step + multi-bucket floor: CFG speed profile (4s) across 6 buckets bumps 8p -> 12p
+    r_cfg_mb = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc_nvfp4,
+        model_bytes=int(3.9 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=32 * gib,
+        steps=20,
+        cfg_scale=5.0,
+        n_buckets=6,
+    )
+    assert r_cfg_mb["hessian_block"] == 256
+    assert (r_cfg_mb["max_prompts"], r_cfg_mb["calib_steps"]) == (12, 4)
+
+    # 8-step turbo across 6 buckets already runs 64 forward passes at 8p x 8s -> stays 8p
+    r_turbo_mb = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc_nvfp4,
+        model_bytes=int(3.9 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=32 * gib,
+        steps=8,
+        cfg_scale=1.0,
+        n_buckets=6,
+    )
+    assert (r_turbo_mb["max_prompts"], r_turbo_mb["calib_steps"]) == (8, 8)
+
+    # Native INT4 W4A4 saturates at 8p x 4s even across 6 buckets
+    r_i4_mb = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc_w4a4,
+        model_bytes=int(3.9 * gib),
+        layer_shapes=shapes_small,
+        vram_total_bytes=24 * gib,
+        steps=8,
+        convrot_w4a4_int4_act=True,
+        n_buckets=6,
+    )
+    assert (r_i4_mb["max_prompts"], r_i4_mb["calib_steps"]) == (8, 4)
+
+    # 8. Cached bundle reuse inherits exact layout/dtype/prompts
     r_bun = recommend_calibration_recipe(
         profile="quality",
         alloc=alloc_int8,
@@ -828,7 +868,12 @@ def test_build_yaml_config_with_auto_calibration_recipe() -> None:
     assert raw["calibration"]["global"]["hessian_dtype"] == "corr16"
     assert raw["calibration"]["ptq"]["hessian_shrinkage"] == "auto"
     assert raw["calibration"]["ptq"]["actorder"] == "group"
-    assert any(r.get("policy") == "nvfp4" and (r.get("options") or {}).get("awq") is True for r in raw["rules"])
+    assert any(
+        r.get("policy") == "nvfp4"
+        and (r.get("options") or {}).get("awq") is True
+        and (r.get("options") or {}).get("input_scale") == 1.25
+        for r in raw["rules"]
+    )
     assert "# Auto-calibration:" in text
     parsed = parse_config(raw)
     assert parsed.algorithm == "ldlq"

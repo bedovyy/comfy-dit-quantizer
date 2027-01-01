@@ -121,6 +121,17 @@ Ultra-fast, minimum-VRAM PTQ mode collecting only per-channel input energy `d_j 
 
 *Recipe note (updated post-`ac49477`; full 3-GPU Pareto tables in [ptq-efficiency-guide.md](ptq-efficiency-guide.md))*: After commit `345933b` fixed `diag + ConvRot + scale: mse` to weight by `H_rot.diagonal()` instead of collapsed Schur `D_jj`, `scale: mse` no longer regresses and is strongly preferred on 4-bit `convrot_w4a4` (`LPIPS 0.3985` vs `0.4426` `amax` on W4A8, `0.5017` vs `0.5525` on native W4A4), while `scale: amax` remains slightly faster with tighter `p90` tail on `int8_tensorwise`. On `nvfp4` under `diag`, keep `awq: false` (`6.37 dB`, `13.5 s` vs `6.22 dB`, `17.1 s` with AWQ). For maximum 4-bit / tail quality across domains, use `hessian_block: 256` with `hessian_shrinkage: auto` (`8p×8s` or `16p×8s`).
 
+### 2.6 AWQ Cache 7.9× Size Reduction, Cross-Layout Key Sharing & Cold Streaming (`db61b1b`, 2027-01-01)
+
+`*-awq.safetensors` previously accounted for `2.12 GiB` on Anima 1.2B (`15.7×` larger than a `B=256 corr16` Hessian bundle) and `4–6 GiB` on Flux/Krea-class models because `99.8%` of the file was BF16 `x_sub` (`max_calls=16 × tokens_per_step=128 = 2048` rows) and every `hessian_block` layout hashed a separate cache file.
+
+| Optimization (`ditquant/ptq/awq.py`, `calibration.py`, `pipeline.py`) | Before | After | Fidelity / Compatibility |
+|---|---:|---:|---|
+| `activation_key` excludes `hessian_block` (`full`/`256`/`diag` share 1 AWQ & `input_amax` cache) | Up to `3×` duplicate files (`>6.3 GiB`) | **1 shared cache** | 100% lossless (`AWQStats` is layout-independent) |
+| Channel-normalized `int8` `x_sub` reusing `act_amax_ch` (`meta dtype="awq_int8"`, 0 extra scale bytes) | `2 B/elem` (BF16) | **`1 B/elem` (`2.0×`)** | Legacy BF16/FP8 caches remain readable; sibling alias dedup preserved in multi-GPU merge |
+| Default `tokens_per_step: 128 → 32` (`512` rows) + per-call spatial phase rotation | `2.12 GiB` (Anima) | **`~270 MiB` (`7.9×` smaller)**, AWQ search `>2×` faster | `95%` `±0.1` `alpha` agreement on Anima (`0.00 dB` E2E parity) |
+| Cold-streaming `AWQBundle` (1-owner LRU + zero-`x_sub` `get_amax()`) in Phase 1 | `2–4 GiB` host RAM | **`8–16 MiB` host RAM** | Identical Phase 1 results |
+
 ---
 
 ## 3. Format & Solver Quality Ablations
@@ -143,6 +154,7 @@ Full tables & root-cause proofs: [history/17-next-gen-ptq-opt.md](history/17-nex
 - **NVFP4 Four-Over-Six + 126-candidate FP8 sweep + AWQ-Lite (2026-12-22)**: adopted as default `scale_sweep: true, four_over_six: true`; AWQ-Lite (`options.awq: true`) improves Anima NVFP4 without hurting inference speed.
 - **MXFP8 direct FP32 RCEIL packing + `ldlq` + `actorder: true` (2026-12-23)**: eliminates BF16/FP16 intermediate round-trip; `mxfp8` + `ldlq` wins `24–25/32` prompts over RTN (`+1.42 dB` SNR, `-0.042` LPIPS).
 - **Auto-chained block-to-block sequential propagation (2026-12-24)**: eliminates O(blocks) full-model re-runs in `sequential` / `gptaq` mode via `BlockChainProbe` while keeping exact output parity.
+- **Cross-architecture NVFP4 `input_scale` headroom, AWQ-Lite gate & compact formats (2027-01-01, `edd4d46`+)**: Across 6 Blackwell NVFP4 architectures, static `input_scale: 1.25–1.5` beats `1.0×` (`+0.08` to `+0.19 dB` mean, 0% speed cost) while `off (dynamic)` adds `+9.1%` latency; Auto-Plan now emits `input_scale: 1.25` by default and enforces a `≥2` prompts/bucket floor when `calib_steps ≤ 4` across `≥4` buckets. AWQ-Lite now applies a conservative `min_rel_gain = 3%` RTN MSE acceptance gate (retaining `78%` of Anima and `64%` of Krea2 outlier layers while pruning `50%` of marginal `<3%` layers on fused MossTard/Flux blocks). Full tables in [ptq-efficiency-guide.md §5](ptq-efficiency-guide.md#5-cross-architecture-generalization--compact-weight-ladder-edd4d46-2027-01-01) and [mixed-precision-benchmarks.md §4.3](mixed-precision-benchmarks.md#43-cross-architecture-auto-plan-stability-nvfp4-awq-lite-split--compact-candidates-edd4d46-2027-01-01).
 
 ---
 

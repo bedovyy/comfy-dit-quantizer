@@ -646,7 +646,7 @@ def _fmt_specs(*, use_nvfp4_input_scale: bool) -> dict[str, tuple[str, dict[str,
         "bf16": ("bf16", {}),
         "int8_tensorwise": ("int8_tensorwise", {"convrot": True, "convrot_groupsize": 256}),
         "convrot_w4a4": ("convrot_w4a4", {"convrot_groupsize": 256}),
-        "nvfp4": ("nvfp4", {"input_scale": True} if use_nvfp4_input_scale else {}),
+        "nvfp4": ("nvfp4", {"input_scale": 1.25} if use_nvfp4_input_scale else {}),
     }
 
 
@@ -1349,6 +1349,7 @@ def recommend_calibration_recipe(
     convrot_w4a4_int4_act: bool = False,
     step_sec: float | None = None,
     bundle_meta: dict[str, Any] | None = None,
+    n_buckets: int = 1,
 ) -> dict[str, Any]:
     """Select a concrete Pareto-optimal PTQ calibration recipe from hardware and model facts.
 
@@ -1524,6 +1525,21 @@ def recommend_calibration_recipe(
         tier = "sweet_spot_b256"
         reason = f"B=256 + OAS auto standard knee ({acc_g:.2f} GiB acc, {disk_m:.0f} MiB disk)"
 
+    # Multi-bucket low-step floor: when calib_steps <= 4 across >=4 resolution/AR buckets
+    # (e.g. CFG speed profile at 6 buckets), keep >=2 prompts/bucket (capped at 16) so
+    # static input_scale / AWQ / block statistics are not under-sampled (e.g. Anima Aes +0.51 dB).
+    eff_buckets = max(1, int(n_buckets))
+    if (
+        n_s <= 4
+        and eff_buckets >= 4
+        and not uses_w4a4_i4
+        and (uses_nvfp4 or (vram_gib > 13.0 and not is_offload))
+    ):
+        min_p = min(16, 2 * eff_buckets)
+        if min_p > n_p:
+            n_p = min_p
+            reason = f"{reason}; >=2 prompts/bucket floor ({eff_buckets} buckets)"
+
     return {
         "algorithm": "ldlq",
         "hessian_block": hb,
@@ -1592,7 +1608,7 @@ def build_yaml_config(
             if top_scale != "amax":
                 entry["scale"] = "amax"
             if eff_algo != "rtn":
-                opts: dict[str, Any] = {"input_scale": True}
+                opts: dict[str, Any] = {"input_scale": 1.25}
                 if calibration_recipe and calibration_recipe.get("nvfp4_awq"):
                     opts["awq"] = True
                 entry["options"] = opts
@@ -2641,6 +2657,7 @@ def _run_plan(args: argparse.Namespace) -> int:
                 convrot_w4a4_int4_act=convrot_w4a4_int4_act,
                 step_sec=step_sec,
                 bundle_meta=bundle_meta_snap,
+                n_buckets=len(buckets),
             )
             summary["calibration_recipe"] = cal_rec
         _, yaml_text = build_yaml_config(

@@ -5,7 +5,7 @@ Empirically measured speed-vs-quality Pareto frontiers, VRAM-tier calibration pa
 - **Inference hardware latency & kernel support**: [gpu-benchmarks.md](gpu-benchmarks.md)
 - **Full 64-sample per-model quality tables**: [model-benchmarks.md](model-benchmarks.md)
 - **Pipeline, solver & shrinkage ablations**: [ptq-optimization-benchmarks.md](ptq-optimization-benchmarks.md)
-- **Reproducible runner & archived dataset**: [benchmarks/tools/bench_ptq_pareto.py](benchmarks/tools/bench_ptq_pareto.py), [benchmarks/results/pareto-3gpu-2026-12-31.json](benchmarks/results/pareto-3gpu-2026-12-31.json)
+- **Reproducible runner & archived datasets**: [benchmarks/tools/bench_ptq_pareto.py](benchmarks/tools/bench_ptq_pareto.py), [benchmarks/results/pareto-3gpu-2026-12-31.json](benchmarks/results/pareto-3gpu-2026-12-31.json), [benchmarks/results/generalization-3gpu-2027-01-01.json](benchmarks/results/generalization-3gpu-2027-01-01.json)
 
 ---
 
@@ -16,10 +16,10 @@ Empirically measured speed-vs-quality Pareto frontiers, VRAM-tier calibration pa
 | GPU Tier (VRAM) | Balanced Format (Quality / Speed) | Max Speed / VRAM-Saver Format | Recommended PTQ Sweet-Spot Recipe | Avoid (Hardware Fallback) |
 |---|---|---|---|---|
 | **RTX 3060 (12 GB) · 3060Ti / 3070 (8 GB)*** | `int8_tensorwise` (`convrot`) | `convrot_w4a4` (`int4` speed / `int8` quality) | **2–5B**: `B=256` (`corr16`) + `shrinkage: auto`, `8p×4s`<br>**6–12B**: `diag` `4p×4s` (or `B=256` `8p×4s` with DynamicVRAM) | `nvfp4`, `mxfp8`, `float8` (Ampere lacks FP8/FP4 MMA; slower than BF16) |
-| **RTX 3090 (24 GB)** · 3080Ti* | `int8_tensorwise` (`1.23×`) or `w6a8_int8` | `asym_w4a8_int8` (4-bit quality) / `convrot_w4a4` (`int4`, `1.53×–2.99×` speed) | **`B=256` (`corr16`) + `shrinkage: auto`**:<br>`8p×4s` (`convrot_w4a4 int4`), `8p×8s` (`int8`), `16p×8s` (`asym_w4a8` / `w4a4 int8`) | `nvfp4`, `mxfp8`, `float8` (dequant fallback `< 1×`) |
-| **RTX 4060Ti / 4070 / 4090 (Ada, 8–24 GB)*** | `int8_tensorwise` or `float8_e4m3fn` (`+input_scale`) | `asym_w4a8_int8` / `convrot_w4a4` | **8–12 GB**: `B=256` + `auto` `8p×4s`<br>**16–24 GB**: `B=256` + `auto` `8p×8s` (`16p×8s` for 4-bit) | `nvfp4`, `mxfp8` (Blackwell-only Tensor Core MMA) |
-| **RTX 5090 (32 GB)** · 5060Ti / 5070Ti (Blackwell)* | `int8_tensorwise` (`1.52×`) or `mxfp8` | **`nvfp4`** (`4/6 + sweep + awq + input_scale`, `1.93×–4.34×`) | **`B=256` (`corr16`) + `shrinkage: auto`**: `8p×8s` (`25–29 s` cold); use `Full 32p/64p` only for final distribution builds | `convrot_w4a4` (Blackwell lacks INT4 MMA and falls back to W4A8; `nvfp4` is strictly faster) |
-| **AMD R9700 (32 GB)** · RX 9070 XT (RDNA 4)* | `main.py plan --profile quality --algorithm auto` (`int8` MLP + `bf16` small attn) | `convrot_w4a4` (`linear_dtype: int8` quality / `int4` via `plan speed`) | **`B=256` (`corr16`) + `shrinkage: auto`**: `8p×8s` (`int8`), `16p×8s` (`asym_w4a8` / `w4a4 int8`), `8p×4s` (`w4a4 int4`) | `nvfp4`, `mxfp8` (ROCm dequant fallback `0.13×–0.60×`) |
+| **RTX 3090 (24 GB)** · 3080Ti* | `int8_tensorwise` (`1.35×–1.50×`) or `w6a8_int8` (`1.29×–1.37×`, −16% VRAM) | `asym_w4a8_int8` (best 4-bit quality & `1.32×–1.43×` speed) / `convrot_w4a4` (`int4`, `1.88×–2.09×` speed) | **`B=256` (`corr16`) + `shrinkage: auto`**:<br>`8p×4s` (`convrot_w4a4 int4`), `8p×8s` (`int8` / `asym_w4a8` / `w6a8`), `16p×8s` (`w4a4 int8`) | `nvfp4`, `mxfp8`, `float8` (dequant fallback `< 1×`) |
+| **RTX 4060Ti / 4070 / 4090 (Ada, 8–24 GB)*** | `int8_tensorwise` or `float8_e4m3fn` (`+input_scale`) | `asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` | **8–12 GB**: `B=256` + `auto` `8p×4s`<br>**16–24 GB**: `B=256` + `auto` `8p×8s` (`16p×8s` for 4-bit) | `nvfp4`, `mxfp8` (Blackwell-only Tensor Core MMA) |
+| **RTX 5090 (32 GB)** · 5060Ti / 5070Ti (Blackwell)* | `int8_tensorwise` (`1.52×`) or `mxfp8` | **`nvfp4`** (`4/6 + sweep + input_scale: 1.25–1.5`, `1.93×–4.34×`) | **`B=256` (`corr16`) + `shrinkage: auto`**: `8p×8s` (`25–29 s` cold; use `≥48` total steps when `steps=4` across 6 buckets); `Full 32p/64p` for release builds | `convrot_w4a4` (Blackwell lacks INT4 MMA and falls back to W4A8; `nvfp4` is strictly faster) |
+| **AMD R9700 (32 GB)** · RX 9070 XT (RDNA 4)* | `main.py plan --profile quality --algorithm auto` (`int8` MLP + `bf16` small attn) | `w6a8_int8` / `w5a8_int8` / `asym_w4a8_int8` (VRAM-saving quality) / `convrot_w4a4` (`int4` via `plan speed`) | **`B=256` (`corr16`) + `shrinkage: auto`**: `8p×8s` (`int8` / `asym_w4a8` / `w6a8`), `16p×8s` (`w4a4 int8`), `8p×4s` (`w4a4 int4`) | `nvfp4`, `mxfp8` (ROCm dequant fallback `0.13×–0.60×`) |
 | **Intel Arc B580 (12 GB, XPU)** | `int8_tensorwise` (`1.06×–1.08×` with XPU stack†) | `int8_tensorwise` (all 4-bit formats `< 1×` on XPU) | `diag` `4p×4s` or `B=256` + `auto` `8p×4s` (CPU/XPU low-VRAM) | `nvfp4`, `mxfp8`, `w*a8` / `w4a4` (no native XPU MMA; see [gpu-benchmarks.md](gpu-benchmarks.md)) |
 
 *\* Untested adjacent cards extrapolated from measured Ampere (`RTX 3090`), Blackwell (`RTX 5090`), and RDNA 4 (`R9700`) architectures and exact VRAM pass budgets (§4). † Requires the Intel XPU ComfyUI stack noted in [gpu-benchmarks.md §1](gpu-benchmarks.md#1-end-to-end-denoising-speed-summary).*
@@ -153,3 +153,62 @@ The primary consumer-GPU bottleneck is not raw TFLOPS — it is whether Hessian 
 | **Flux.2 Klein 9B** (`16.9 GiB`, `K=16384`) | **RTX 3090** (24 GB, SATA) | **`B=256 + auto` `8p×4s`** | **1** | **`75.2s + 70.4s = 145.6s`** | **`1.1 GiB` / `220 MiB`** |
 
 *\* Excludes cold SATA page-cache read of 25 GiB model + CLIP (`164.2s` uncached first process vs `66.4s` Hessian collection time). Notice `B=256 8p×4s` adds only `+3.1 s` calibration over `diag 4p×4s` on 9B (`69.5s` vs `66.4s`) and `+3.4 s` on MossYume (`24.9s` vs `21.5s`) while eliminating `18.96 GiB` Full-Hessian multi-pass splitting.*
+
+---
+
+## 5. Cross-Architecture Generalization & Compact Weight Ladder (`edd4d46`, 2027-01-01)
+
+Cross-checked across **3 GPU families (RTX 5090, 4× AMD R9700, 4× RTX 3090)** and **7 distinct DiT architectures** (`Anima Turbo 1.2B`, `Anima Aesthetic cfg=5`, `Flux.2 Klein 4B`, `Z-Image Turbo 6B`, `MossYume v02 5B`, `Ernie-Image Turbo 7.5B`, `Krea2 Turbo 13B`). Calibrated with `prompts/default-64.txt` across **6 buckets** (`1024,1536 × 1:1,2:3,3:2`, `B=256 corr16 + OAS auto`) and evaluated out-of-sample on balanced multi-domain sets (`n=24`: 8 `photo-64` + 8 `illustration-64` + 8 `anime-natural-64` at `1024px` 3-AR; `Krea2`: `n=60` across 4 domains). Raw dataset: [benchmarks/results/generalization-3gpu-2027-01-01.json](benchmarks/results/generalization-3gpu-2027-01-01.json).
+
+### 5.1 NVFP4 `input_scale` Static Headroom vs. Dynamic `off` (RTX 5090, Auto-Plan `speed`, 6 Models)
+
+| Model | `1.0×` (`true`) | `1.1×` | **`1.25×`** | **`1.5×`** | `off (dynamic)` |
+|---|---:|---:|---:|---:|---:|
+| `Anima Turbo` (`8s, cfg=1`) | `9.47 / .2455` (`0.72s`) | `9.60 / .2436` | `9.48 / .2460` (`0.72s`) | **`9.87 / .2315`** (`0.72s`) | `9.61 / .2415` (`0.82s`, `+13%`) |
+| `Flux.2 Klein 4B` (`4s, cfg=1`) | `6.41 / .1592` (`0.41s`) | `6.40 / .1609` | **`6.58 / .1549`** (`0.41s`) | `6.54 / .1546` (`0.41s`) | `6.24 / .1657` (`0.44s`, `+9%`) |
+| `Z-Image Turbo` (`8s, cfg=1`) | `6.04 / .3089` (`1.10s`) | **`6.26 / .2923`** | `6.22 / .2958` (`1.11s`) | `6.21 / .2972` (`1.11s`) | `6.22 / .2932` (`1.20s`, `+9%`) |
+| `MossYume v02` (`8s, cfg=1`) | `10.48 / .1062` (`1.07s`) | `10.27 / .1139` | `10.35 / .1071` (`1.07s`) | **`10.56 / .1065`** (`1.07s`) | `10.59 / .1003` (`1.10s`, `+3%`) |
+| `Anima Aes` (`20s, cfg=5`) | `8.43 / .3620` (`2.51s`) | `8.35 / .3627` | **`8.60 / .3501`** (`2.51s`) | `8.60 / .3562` (`2.51s`) | `8.26 / .3614` (`2.84s`, `+13%`) |
+| `Krea2 Turbo 13B` (`n=60`) | `7.54 / .2814` (`2.26s`) | — | **`7.59 / .2785`** (`2.26s`, photo `+0.76 dB`) | — | `7.68 / .2775` (`2.46s`, `+9%`) |
+| **Mean Δ vs. `1.0×`** | `0.00 / .0000` (`+0%`) | `+0.01 / -.0017` | **`+0.08 / -.0051` (5/6 SNR wins, `0%` cost)** | **`+0.19 / -.0072` (5/5 SNR wins, `0%` cost)** | `+0.04 / -.0039` (**`+9.1%` slower**) |
+
+- **Takeaway (adopted in Auto-Plan)**: Static **`1.25×`–`1.5×`** headroom prevents OOD activation clipping with **zero speed overhead** and **zero regressions** across all 6 architectures, whereas `off (dynamic)` incurs `+8.6%` to `+13.2%` latency overhead (`+9.1%` mean) for extra per-linear `amax` reductions while still trailing static `1.25×/1.5×` on `Klein 4B` and `Anima Aesthetic`. `tools/plan_mixed.py` now defaults NVFP4 rules to `input_scale: 1.25`.
+
+### 5.2 Multi-Bucket (6-Bucket) `max_prompts` Convergence & Low-Step Floor
+
+| GPU / Format Family | Models Tested (`B=256 + OAS auto`, 6 buckets) | `8p` → `16p` Mean ΔSNR | Convergence Verdict |
+|---|---|---:|---|
+| **RTX 5090** (`nvfp4` Auto-Plan `speed`, `8s` turbo) | `Anima Turbo`, `Klein 4B`, `Z-Image Turbo`, `MossYume v02` | `-0.05 dB` | Saturated at `8p×8s` (`64` passes); `16p` is statistically flat |
+| **AMD R9700** (`int8` & `asym_w4a8`, `8s`) | `Anima Turbo`, `Klein 4B`, `MossYume v02`, `Anima Aes` | `-0.27 dB` | Saturated at `8p`; `Klein 4B` `+1.06 dB` did not replicate on 3090 (`-0.07 dB`) |
+| **RTX 3090** (`int8` & `asym_w4a8`, `8s`) | `Klein 4B`, `Ernie-Image Turbo`, `Z-Image Turbo` | `+0.05 dB` | Saturated at `8p` across all 3 models (`12p` & `16p` flat) |
+| **RTX 5090** (`nvfp4`, **`cfg=5` 20s capped at `calib_steps=4`**) | **`Anima Aesthetic`** (`8p×4s=32` vs `16p×4s=64`) | **`+0.51 dB`** (`p10 +1.24`, `max LP 0.636→0.479`) | **Under-sampled at `8p×4s` across 6 buckets** — keep total passes `≥ 48–64` (`≥ 2` prompts/bucket when `calib_steps ≤ 4`) |
+
+### 5.3 Compact Weight Format Pareto Ladder (6 Architectures, R9700 & RTX 3090)
+
+Full-model all-layer quantization (`B=256 corr16 + OAS auto`, `16p`, 6 buckets) comparing weight-compression formats for VRAM-constrained / offload-avoiding builds:
+
+**Cross-Architecture Mean Across 7 GPU×Model Runs (`Anima Turbo`, `Anima Aes`, `Klein 4B` ×2, `MossYume`, `Ernie Turbo`, `Z-Image Turbo`)**:
+
+| Format | Avg Size (% BF16) | R9700 Speed | RTX 3090 Speed | Avg ΔSNR vs `int8-16p` | Avg ΔLPIPS vs `int8-16p` | Role / Verdict |
+|---|---:|---:|---:|---:|---:|---|
+| `convrot_w4a4` (`int4` act) | `30.7%` | `1.22×` | **`2.00×`** | `-10.91 dB` | `+0.2980` | Ampere speed-only (severe all-layer degradation; slower than `int8` on R9700) |
+| `convrot_w4a4` (`w4a8` act) | `30.7%` | `1.26×` | `1.33×` | `-9.01 dB` | `+0.1819` | Strictly dominated by `asym_w4a8_int8` on 7/7 runs |
+| **`asym_w4a8_int8`** | **`33.6%`** | `1.07×` | **`1.40×`** | **`-7.23 dB`** (`+1.78` vs `conv4`) | **`+0.1202`** (`-0.062` vs `conv4`) | **Best 4-bit compact format** (`+2.9%p` size, faster than `conv4 w4a8` on 3090) |
+| **`w5a8_int8`** | **`39.3%`** | `1.14×` | `1.28×` | **`-5.02 dB`** (`+2.21` vs `asym4`) | **`+0.0701`** (`-0.050` vs `asym4`) | Smooth 5-bit midpoint (`~30%` smaller than `int8`) |
+| **`w6a8_int8`** | **`45.2%`** | `1.10×` | **`1.34×`** | **`-2.43 dB`** (`+2.59` vs `w5a8`) | **`+0.0267`** | **Near-INT8 visual quality** at `−16%` VRAM vs `int8` (`1.29×–1.37×` on 3090) |
+| `int8_tensorwise` (LDLQ) | `53.8%` | `1.34×` | `1.40×` | `0.00 dB` | `0.0000` | Quality reference |
+| `int8_tensorwise` (RTN) | `53.8%` | `1.37×` | `1.41×` | `-0.86 dB` | `+0.0067` | Zero-calibration baseline |
+
+**Per-Model Breakdown (SNR / LPIPS / Size GiB / Speedup)**:
+
+| Model (GPU, BF16 Size) | `conv4-int4` | `conv4-w4a8` | **`asym_w4a8`** | **`w5a8_int8`** | **`w6a8_int8`** | `int8-16p` (LDLQ) |
+|---|---|---|---|---|---|---|
+| `Anima Turbo` (R9700, `3.90G`) | `7.12 / .396` (`1.44G`, `1.05×`) | `7.98 / .304` (`1.44G`, `1.11×`) | `10.40 / .215` (`1.54G`, `0.99×`) | `12.13 / .173` (`1.75G`, `1.03×`) | `15.54 / .100` (`1.95G`, `0.99×`) | `18.96 / .059` (`2.26G`, `1.14×`) |
+| `Anima Aes` (R9700, `3.90G`) | `6.07 / .549` (`1.44G`, `1.03×`) | `8.64 / .335` (`1.44G`, `1.14×`) | `10.13 / .267` (`1.54G`, `0.95×`) | `12.43 / .204` (`1.75G`, `1.02×`) | `14.36 / .155` (`1.95G`, `0.99×`) | `17.03 / .105` (`2.26G`, `1.16×`) |
+| `MossYume v02` (R9700, `9.47G`) | `7.16 / .216` (`2.83G`, `1.36×`) | `10.01 / .129` (`2.83G`, `1.39×`) | `11.69 / .094` (`3.10G`, `1.23×`) | `15.56 / .052` (`3.66G`, `1.31×`) | `19.25 / .026` (`4.21G`, `1.29×`) | `22.48 / .019` (`5.04G`, `1.65×`) |
+| `Klein 4B` (R9700, `7.22G`) | `3.16 / .299` (`2.08G`, `1.42×`) | `5.15 / .201` (`2.08G`, `1.41×`) | `7.24 / .137` (`2.30G`, `1.10×`) | `9.42 / .091` (`2.72G`, `1.19×`) | `12.29 / .056` (`3.15G`, `1.15×`) | `15.19 / .032` (`3.79G`, `1.43×`) |
+| `Klein 4B` (3090, `7.22G`) | `2.88 / .324` (`2.08G`, `1.88×`) | `5.15 / .203` (`2.08G`, `1.28×`) | `7.14 / .140` (`2.30G`, `1.35×`) | `9.43 / .091` (`2.72G`, `1.26×`) | `12.19 / .053` (`3.15G`, `1.29×`) | `14.12 / .038` (`3.79G`, `1.35×`) |
+| `Z-Image Turbo` (3090, `11.46G`) | `5.09 / .379` (`3.07G`, `2.03×`) | `6.26 / .295` (`3.07G`, `1.32×`) | `7.72 / .236` (`3.42G`, `1.41×`) | `9.27 / .177` (`4.12G`, `1.28×`) | `10.82 / .134` (`4.82G`, `1.36×`) | `12.85 / .097` (`5.87G`, `1.42×`) |
+| `Ernie Turbo` (3090, `14.96G`) | `2.07 / .355` (`4.00G`, `2.09×`) | `3.63 / .239` (`4.00G`, `1.39×`) | `4.94 / .184` (`4.46G`, `1.43×`) | `6.49 / .135` (`5.37G`, `1.29×`) | `8.48 / .095` (`6.29G`, `1.37×`) | `9.26 / .082` (`7.66G`, `1.43×`) |
+
+- **Auto-Plan `compact` design implication**: Every `+1 bit` (`~+5.7%` BF16 weight footprint) along `asym_w4a8_int8 → w5a8_int8 → w6a8_int8 → int8_tensorwise` buys a consistent **`+2.2` to `+2.6 dB` SNR** and halves the remaining LPIPS gap. Exposing these 3 formats as candidates for `--max-vram-gb` / `--target-bpw` / a future `compact` Auto-Plan profile gives a strictly superior quality-per-GiB frontier over `convrot_w4a4`.

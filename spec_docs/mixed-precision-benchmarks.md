@@ -118,3 +118,33 @@ Measured on `anima-base-v1.0` (`30 steps`, `cfg=5.0`, `1024×1024`, RTX 5090 400
 - **Key conclusions**:
   - Auto-planned `quality` beats both hand-tuned `anima-int8` (`+0.47 dB` SNR / `+3.50 dB` `snr_min` on RTX 5090 at matched speed) and uniform `all-int8-rtn` (`+1.47 dB` on RTX 5090, `+1.84 dB` / `+2.00 dB PSNR` on R9700 while slightly faster than `all-int8`).
   - Pipelined wall-clock profiling adapts automatically to resolution & GPU architecture: RTX 5090 keeps 1024px small attention in `int8` and switches to `nvfp4` at 1536px (`1.91×` with `--attention ck`), while R9700 promotes all 224 small attention layers to lossless BF16 for free and reaches `1.29×` (`1.67 s`) on 1024px CK-attn.
+
+### 4.3 Cross-Architecture Auto-Plan Stability, NVFP4 AWQ-Lite Split & Compact Candidates (`edd4d46`, 2027-01-01)
+
+Evaluated across **6 NVFP4 architectures on RTX 5090** (`6 buckets: 1024,1536 × 1:1,2:3,3:2`, `--profile speed --algorithm auto`, `B=256 corr16 + OAS auto`, `n=24` balanced 3-domain eval / `n=60` on Krea2; raw dataset in [benchmarks/results/generalization-3gpu-2027-01-01.json](benchmarks/results/generalization-3gpu-2027-01-01.json)):
+
+#### A. 3-Domain Plan Allocation Stability (`default-64` / `illustration-64` / `photo-64`, `num_prompts` `2` vs `4`)
+
+| Model (Total Layers) | `np=2` Plan Time | `np=2` Mean Diffs / Upcast Jaccard | `np=4` Plan Time | `np=4` Mean Diffs / Upcast Jaccard | Default Histogram (`speed`) |
+|---|---:|---|---:|---|---|
+| `Anima Turbo` (280L) | `16.8 s` | `20.0` / **`0.837`** | `18.8 s` | `36.7` / `0.709` | `162 nvfp4, 62 int8, 56 bf16` |
+| `Flux.2 Klein 4B` (80L) | `30.0 s` | `6.7` / **`0.893`** | `31.0 s` | `7.3` / `0.873` | `51 nvfp4, 17 int8, 12 bf16` |
+| `Z-Image Turbo` (170L) | `42.8 s` | `4.0` / `0.821` | `44.6 s` | `2.7` / **`0.879`** | `150 nvfp4, 10 int8, 10 bf16` |
+| `MossYume v02` (168L) | `38.0 s` | `29.3` / `0.633` | `38.3 s` | `24.0` / **`0.701`** | `105 nvfp4, 63 int8` |
+| **4-Model Mean** | **`31.9 s`** | **`0.796`** | `33.2 s` | `0.791` | `np=2` default stays optimal |
+
+#### B. Auto-Plan `speed` vs. Uniform `all-nvfp4-rtn` & AWQ-Lite Architecture Split (`input_scale: 1.25`, `8p`)
+
+| Model (Projection Style) | `all-nvfp4-rtn` | Auto-Plan `speed` (`+AWQ`, `1.25×`) | Auto-Plan `speed` (`noAWQ`, `1.25×`) | `noAWQ − AWQ` (Quality & Cal+Quant Time) |
+|---|---|---|---|---|
+| `Krea2 Turbo 13B` *(separate)* | `7.11 / .2943` (`2.30s`) | **`7.68 / .2775`** *(dynIn; `1.25×` `7.59/.2785`)* | `7.40 / .2865` *(dynIn)* | `-0.28 dB / +0.0090` (**AWQ wins**) |
+| `Anima Aes` *(separate, cfg=5)* | `7.09 / .4288` (`2.55s`) | **`8.60 / .3501`** (`2.51s`, `33.1s` cal+q) | `8.44 / .3559` (`2.48s`, `12.3s`) | `-0.16 dB / +0.0058` (**AWQ wins**, `2.7×` slower) |
+| `Anima Turbo` *(separate)* | `7.42 / .3401` (`0.88s`) | **`9.48 / .2460`** (`0.72s`, `31.8s` cal+q) | `9.44 / .2561` (`0.70s`, `10.3s`) | `-0.04 dB / +0.0100` (**AWQ wins**, `3.1×` slower) |
+| `Z-Image Turbo` *(SwiGLU)* | `5.53 / .3249` (`1.11s`) | `6.22 / .2958` (`1.11s`, `66.4s` cal+q) | `6.20 / .2954` (`1.09s`, `17.1s`) | Tied at `8p` (`16p` `noAWQ` `6.36/.2823` > `6.15/.3025`, `3.9×` faster) |
+| `Flux.2 Klein 4B` *(fused `qkv_mlp`)* | `4.43 / .2330` (`0.41s`) | `6.58 / .1549` (`0.41s`, `32.6s` cal+q) | **`6.70 / .1508`** (`0.41s`, `12.7s`) | **`+0.12 dB / -0.0041`** (**noAWQ wins**, `2.6×` faster) |
+| `MossYume v02` *(fused `qkv`/`linear1`)* | `7.10 / .1901` (`1.20s`) | `10.35 / .1071` (`1.07s`, `72.3s` cal+q) | **`10.55 / .1013`** (`1.06s`, `25.4s`) | **`+0.20 dB / -0.0059`** (**noAWQ wins**, `2.8×` faster) |
+
+- **Takeaways**:
+  1. Auto-Plan `speed` significantly beats uniform `all-nvfp4-rtn` on **all 6 architectures** (`+0.48` to `+3.37 dB` SNR, paired `t = 2.07..9.57`) at equal or faster inference speed (`Anima Turbo` `0.72s` vs `0.88s`, `MossYume` `1.07s` vs `1.20s`).
+  2. **AWQ-Lite splits cleanly by projection fusion**: separate-projection DiTs (`Krea2`, `Anima`) consistently benefit from AWQ, whereas fused QKV+MLP blocks (`Flux.2 Klein 4B`, `MossYume`) force one `pre_quant_scale` across heterogeneous heads and run faster (`2.6×–3.9×` build, `1–2%` inference) and cleaner without AWQ.
+  3. **NVFP4 `input_scale` headroom & compact format candidates**: full 6-model `input_scale` sweep (`1.25×` / `1.5×` beating `1.0×` at 0% speed cost) and 6-architecture compact format ladder (`asym_w4a8_int8` / `w5a8_int8` / `w6a8_int8` dominating `convrot_w4a4` for future `--max-vram-gb` / `compact` Auto-Plan support) are recorded in [ptq-efficiency-guide.md §5](ptq-efficiency-guide.md#5-cross-architecture-generalization--compact-weight-ladder-edd4d46-2027-01-01).
