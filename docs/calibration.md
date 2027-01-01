@@ -29,7 +29,7 @@ Most users should stay in **`mode: global`** with **`algorithm: ldlq`** and pick
 
 **Format-specific tips:**
 - **`int8_tensorwise` (`convrot`)**: `actorder: true`; under `diag`, `scale: amax` is slightly faster with tighter tails, while under `B=256`/`Full`, `scale: mse` is strongly preferred.
-- **`nvfp4` / `asym_w4a8_int8`**: `actorder: group` keeps on-the-fly `fit_group` active. Under `diag`, keep `nvfp4` `awq: false`; under `B=256` / `Full`, `awq: true` + `input_scale: true` delivers full quality.
+- **`nvfp4` / `asym_w4a8_int8`**: `actorder: group` keeps on-the-fly `fit_group` active. Under `diag`, keep `nvfp4` `awq: false`; under `B=256` / `Full`, `input_scale: 1.25` prevents out-of-distribution clipping at zero speed cost (`awq: true` helps models with separate Q/K/V and MLP projections, while `Auto-Plan` skips AWQ automatically on fused-QKV/MLP architectures where plain `input_scale` matches or beats it).
 - **`convrot_w4a4`**: always pair with `scale: mse` (even under `diag`, where `mse` adds +21 pp LPIPS capture over `amax`). Native `linear_dtype: int4` saturates by `B=256 8p×4s`; `linear_dtype: int8` benefits up to `B=256 16p×8s`.
 - **High-step CFG models (`steps: 20–50`, `cfg > 1`)**: keep native `cfg`, shorten calibration `steps` to **`4–8`** (fast) or **`8–15`** (release). Never lower `cfg` to `1.0` just to save time — cutting `steps` at native `cfg` beats `cfg=1.0` at the same wall-clock budget.
 

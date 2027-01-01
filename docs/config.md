@@ -244,7 +244,7 @@ rules:
       four_over_six: true
       scale_sweep: true
       awq: true
-      input_scale: true
+      input_scale: 1.25
 
 calibration:
   mode: global
@@ -256,7 +256,7 @@ calibration:
     hessian_dir: /srv/hessians
   awq:
     alpha_step: 0.1
-    tokens_per_step: 128
+    tokens_per_step: 32
     max_calls: 16
 ```
 

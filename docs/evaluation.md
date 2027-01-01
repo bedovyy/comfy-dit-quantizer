@@ -19,7 +19,7 @@ python main.py compare \
     --json output/results/eval_res.json
 ```
 
-Sample presets under `samples/` are model-agnostic (no `clip`/`vae`). Pass `--clip`, `--clip-type`, and `--vae` on the command line — or omit them when comparing checkpoints built by this tool, whose metadata provides them automatically. Use `--steps`, `--cfg`, `--width`, `--height` (or `--size`), or multi-bucket `--resolution 1024,1536 --aspect-ratios 1:1,2:3,3:2` (assigned by each sample's original spec index so extending `--max-samples` keeps existing cache hits), plus `--sampler` and `--scheduler` to retune sampling parameters for any model or resolution without editing or duplicating `samples/*.json` (cache keys hash the resolved settings automatically). JSON output also records file sizes (`size_bytes`) and GPU-synchronized steady-state timings (`s/img`, `it/s`).
+Sample presets under `samples/` are model-agnostic (no `clip`/`vae`). Repeat `--input FILE` to evaluate across multiple sample specs in one run (`--max-samples` distributes evenly across specs and outputs per-domain subtotals); checkpoints with identical basenames in different directories are automatically disambiguated as `<parent>/<filename>`. Pass `--clip`, `--clip-type`, and `--vae` on the command line — or omit them when comparing checkpoints built by this tool, whose metadata provides them automatically. Use `--steps`, `--cfg`, `--width`, `--height` (or `--size`), or multi-bucket `--resolution 1024,1536 --aspect-ratios 1:1,2:3,3:2` (assigned by each sample's original spec index so extending `--max-samples` keeps existing cache hits), plus `--sampler` and `--scheduler` to retune sampling parameters for any model or resolution without editing or duplicating `samples/*.json` (cache keys hash the resolved settings automatically). JSON output also records file sizes (`size_bytes`) and GPU-synchronized steady-state timings (`s/img`, `it/s`).
 
 Always prefer `--pixels final` over `--pixels none`: final-step decoded images are what actually matter, whereas trajectory means mix in early 60+ dB steps. Full pixel/perceptual metrics (`ms_ssim`, `lpips`, `patch_lp`, `dists`) use optional `torchmetrics` + `torchvision` (automatically degrading to PSNR / cosine if absent).
 
@@ -53,7 +53,7 @@ When `--loader` and `DITQUANT_LOADERS` are not set, no `custom_nodes` are import
    - `patch_lp` (↓): worst local `1/4 × 1/4` patch from AlexNet features — catches face, hand, eye, and text collapse hidden by global averages.
    - `ms_ssim` (↑): multi-scale structural fidelity.
 2. **Tail / worst-case metrics (`snr_p10`, `snr_min`, `lpips_max`, `dists_max`, `ms_min`)** — catches single-prompt collapses even when means look healthy.
-3. **Paired win-rates (`wins/n` vs RTN)** — verifies whether gains hold consistently across prompts rather than one or two outliers (`≥ 12/16` is a clear win).
+3. **Paired win-rates (`wins/n` + `mean Δ ± SE`, `* |t|≥2` vs RTN)** — verifies whether gains hold consistently across prompts rather than one or two outliers (`≥ 12/16` or `* |t|≥2` is a clear win).
 4. **Latent metrics (`snr_db`, `cos`, `var_ratio`)** — secondary check in latent space. Keep `var_ratio` near `1.00` (`0.99–1.01`).
 5. **Build-time weight metrics (`main.py quantize --metrics summary`)** — fast sanity check only. Use `mean_w_err` / `max_w_err` (Hessian-weighted output error) rather than unweighted `mean_sqnr` when comparing calibrated runs against RTN.
 
