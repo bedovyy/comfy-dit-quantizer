@@ -694,3 +694,125 @@ def test_inspect_model_extracts_ditquant_config_metadata(tmp_path):
     assert summary["ditquant_meta"]["settings"]["algorithm"] == "ldlq"
 
 
+def test_inspect_fitq_logical_shape_granularity_flags_and_no_shape_mismatch(tmp_path):
+    """FITQ packed I32 tiles expand to logical [N, K], per-channel scale, and zero shape_mismatch."""
+    # Logical (32, 32) -> N/16=2 rows, K/16=2 tiles * W(t4)=32 -> packed I32 shape [2, 64]
+    ref = _write(tmp_path / "ref.safetensors", {
+        "blocks.0.attn.wq.weight": ("BF16", [32, 32], _bf16([0.1] * 1024)),
+        "blocks.0.norm.weight": ("BF16", [32], _bf16([1.0] * 32)),
+    })
+    fitq = _write(tmp_path / "cand_fitq.safetensors", {
+        "blocks.0.attn.wq.weight": ("I32", [2, 64], b"\x00" * (2 * 64 * 4)),
+        "blocks.0.attn.wq.weight_scale": ("F16", [32], _f16([0.25] * 32)),
+        "blocks.0.attn.wq.weight_sign_in": ("I32", [1], b"\x00" * 4),
+        "blocks.0.attn.wq.comfy_quant": _cq({
+            "format": "fitq", "code": "t4", "unit": 0.1202, "rot_in": 32, "rot_out": 1,
+        }),
+        "blocks.0.norm.weight": ("BF16", [32], _bf16([1.0] * 32)),
+    })
+    res = insp.compare_checkpoints(str(ref), [str(fitq)])
+    m_fitq = res["models"][1]
+    assert m_fitq["anomaly_count"] == 0
+    assert m_fitq["patchable"] is False
+    assert m_fitq["format_counts"]["fitq"]["params"] == 32 * 32
+
+    wq_row = next(L for L in res["layers"] if L["name"] == "blocks.0.attn.wq")
+    e = wq_row["per_model"][1]
+    assert e["format"] == "fitq"
+    assert e["shape"] == [2, 64]
+    assert e["logical_shape"] == [32, 32]
+    assert e["granularity"] == "per-channel"
+    assert e["flags"]["fitq_code"] == "t4"
+    assert e["flags"]["rot_in"] == 32
+    assert "rot_out" not in e["flags"]
+    assert "weight_sign_in" in e["scales"]
+    assert e["anomalies"] == []
+    assert "fitq(t4)" in insp._entry_label(e)
+
+
+def test_inspect_unknown_packed_comfy_quant_avoids_shape_mismatch_false_positive(tmp_path):
+    """Unknown external packed comfy_quant format without orig_shape does not spam shape_mismatch."""
+    ref = _write(tmp_path / "ref.safetensors", {
+        "blocks.0.mlp.w.weight": ("BF16", [16, 32], _bf16([0.1] * 512)),
+    })
+    ext = _write(tmp_path / "ext_packed.safetensors", {
+        "blocks.0.mlp.w.weight": ("I32", [4, 12], b"\x00" * (4 * 12 * 4)),
+        "blocks.0.mlp.w.weight_scale": ("F32", [16], _f32([0.5] * 16)),
+        "blocks.0.mlp.w.comfy_quant": _cq({"format": "custom_vendor_q3"}),
+    })
+    res = insp.compare_checkpoints(str(ref), [str(ext)])
+    row = res["layers"][0]
+    e = row["per_model"][1]
+    assert e["format"] == "custom_vendor_q3"
+    assert e["flags"].get("packed_shape_unverified") is True
+    assert "shape_mismatch" not in e["anomalies"]
+    assert res["models"][1]["anomaly_count"] == 0
+
+
+def test_inspect_vector_input_scale_and_opaque_container_generic_handling(tmp_path):
+    """1D vector input_scale is classified per-channel (not scalar static) and opaque blobs get a note."""
+    vec_ckpt = _write(tmp_path / "vec_scale.safetensors", {
+        "blocks.0.mlp.w.weight": ("U8", [8, 16], _u8([0] * 128)),
+        "blocks.0.mlp.w.weight_scale": ("F8_E4M3", [8, 2], _e4m3(*([0x38] * 16))),
+        "blocks.0.mlp.w.weight_scale_2": ("F32", [1], _f32([0.5])),
+        "blocks.0.mlp.w.input_scale": ("F32", [32], _f32([0.0] + [1.0, -1.0] * 15 + [1.0])),
+    })
+    _, entries = insp.inspect_model(vec_ckpt)
+    e = entries["blocks.0.mlp.w"]
+    assert e["act_quant"] == "per-channel"
+    assert e["flags"].get("vector_input_scale") is True
+    assert "zero_scale" not in e["anomalies"]
+
+    opaque = _write(tmp_path / "opaque.safetensors", {
+        "__custom_blob__": ("U8", [64], b"\x00" * 64),
+    })
+    summary, o_entries = insp.inspect_model(opaque)
+    assert summary["weight_count"] == 0
+    assert summary["opaque_container"] is True
+    assert summary["patchable"] is False
+    assert "No .weight tensors" in summary["container_note"]
+    assert o_entries == {}
+
+
+def test_inspect_user_loader_plugin_inspect_header_hook(tmp_path):
+    """Optional `inspect_header` in `<user_dir>/loaders/*.py` customizes Phase 1 without core edits."""
+    loaders_dir = tmp_path / "user" / "loaders"
+    loaders_dir.mkdir(parents=True)
+    plugin = loaders_dir / "custom_ext.py"
+    plugin.write_text(
+        "def inspect_header(path, header, meta, comfyui_path=None):\n"
+        "    if meta.get('custom_ext_tag') != '1':\n"
+        "        return None\n"
+        "    return {\n"
+        "        'format_label': 'custom_ext_nvfp4',\n"
+        "        'source_label': 'plugin:custom_ext',\n"
+        "        'suppress_anomalies': ['missing_comfy_quant'],\n"
+        "        'patchable': False,\n"
+        "        'weight_compare_supported': False,\n"
+        "        'weight_compare_reason': 'opaque runtime engine',\n"
+        "        'note': 'Custom external checkpoint detected',\n"
+        "    }\n",
+        encoding="utf-8",
+    )
+    ckpt = _write(
+        tmp_path / "ext.safetensors",
+        {
+            "blocks.0.mlp.w.weight": ("U8", [8, 16], _u8([0] * 128)),
+            "blocks.0.mlp.w.weight_scale": ("F8_E4M3", [8, 2], _e4m3(*([0x38] * 16))),
+            "blocks.0.mlp.w.weight_scale_2": ("F32", [1], _f32([0.5])),
+        },
+        metadata={"custom_ext_tag": "1"},
+    )
+    summary, entries = insp.inspect_model(ckpt, user_dir=tmp_path / "user")
+    assert summary["anomaly_count"] == 0
+    assert summary["patchable"] is False
+    assert summary["container_note"] == "Custom external checkpoint detected"
+    assert summary["weight_compare_supported"] is False
+    assert summary["weight_compare_reason"] == "opaque runtime engine"
+    e = entries["blocks.0.mlp.w"]
+    assert e["format"] == "custom_ext_nvfp4"
+    assert e["format_source"] == "plugin:custom_ext"
+    assert e["anomalies"] == []
+
+
+

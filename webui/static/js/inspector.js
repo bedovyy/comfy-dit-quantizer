@@ -53,6 +53,12 @@ function formatColor(fmt) {
   }
   if (fmt === "tensor") return "var(--lt-excluded)";
   if (fmt === "unknown" || fmt === "absent") return "var(--lt-error)";
+  const low = String(fmt || "").toLowerCase();
+  if (low.endsWith("_nvfp4") || low.endsWith("_fp4")) return "var(--lt-nvfp4)";
+  if (low.endsWith("_fp8")) return "var(--lt-fp8-e4m3)";
+  if (low.endsWith("_int8")) return "var(--lt-int8)";
+  if (low.endsWith("_int4")) return "var(--lt-w4a4)";
+  if (low.endsWith("_sealed") || low.endsWith("_opaque")) return "var(--lt-excluded)";
   return policyColor(fmt);
 }
 
@@ -139,15 +145,80 @@ function _selectionKey() {
   return JSON.stringify([ins.ref, ins.candidates, Boolean(ins.allTensors)]);
 }
 
-function _hasGgufSelection() {
+let _insDetectSeq = 0;
+
+function _insLoaderMode() {
+  const el = $("insLoaderMode");
+  return (el && el.value) || "auto";
+}
+
+function renderInspectorDetectedLoaders() {
+  const box = $("insLoaderDetected");
+  const useBtn = $("insUseDetectedLoaders");
+  const wrap = $("insLoaderCustomWrap");
+  if (!box || !wrap) return;
+  const mode = _insLoaderMode();
+  wrap.classList.toggle("hidden", mode !== "custom");
+
+  const det = state.inspector.detectedLoaders;
+  const customItems = (det && Array.isArray(det.items))
+    ? det.items.filter((it) => it.detected)
+    : [];
+  const copyable = customItems.filter((it) => it.scoped_spec);
+  if (useBtn) useBtn.classList.toggle("hidden", mode !== "custom" || !copyable.length);
+
+  if (!customItems.length || mode === "native") {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = customItems.map((it) => {
+    if (it.error) {
+      return `<div class="text-err" title="${esc(it.error)}">✗ ${esc(it.name)}: ${esc(it.reason || it.format)} (${esc(it.installed === false ? "not installed" : "manual spec needed")})</div>`;
+    }
+    return `<div class="text-ok" title="${esc(it.reason || "")}">✓ ${esc(it.name)} → <code>${esc(it.spec)}</code></div>`;
+  }).join("");
+}
+
+async function refreshInspectorLoaderDetection() {
   const ins = state.inspector;
-  const all = ins.ref ? [ins.ref, ...ins.candidates] : [...ins.candidates];
-  return all.some((p) => String(p || "").toLowerCase().endsWith(".gguf"));
+  const paths = [...ins.candidates].filter(Boolean);
+  const seq = ++_insDetectSeq;
+  if (!paths.length) {
+    ins.detectedLoaders = null;
+    renderInspectorDetectedLoaders();
+    updateWeightHint();
+    return;
+  }
+  try {
+    const res = await api.detectLoaders(paths);
+    if (seq !== _insDetectSeq) return;
+    ins.detectedLoaders = res && res.ok ? res : null;
+  } catch (_) {
+    if (seq !== _insDetectSeq) return;
+    ins.detectedLoaders = null;
+  }
+  renderInspectorDetectedLoaders();
+  updateWeightHint();
+}
+
+function _refIsGguf() {
+  return String(state.inspector.ref || "").toLowerCase().endsWith(".gguf");
+}
+
+function _hasGgufCandidate() {
+  return (state.inspector.candidates || []).some((p) => String(p || "").toLowerCase().endsWith(".gguf"));
 }
 
 function _canRunWeights() {
   const ins = state.inspector;
-  return Boolean(ins.ref && ins.candidates.length && ins.result && !_hasGgufSelection());
+  if (!ins.ref || !ins.candidates.length || !ins.result) return false;
+  if (_refIsGguf()) return false;
+  const mode = _insLoaderMode();
+  if (mode === "native" && _hasGgufCandidate()) return false;
+  if (mode === "custom" && _hasGgufCandidate() && !($("insLoaders")?.value || "").trim()) return false;
+  return true;
 }
 
 function updateWeightHint() {
@@ -155,10 +226,16 @@ function updateWeightHint() {
   const hint = $("insWeightHint");
   const btn = $("insRunWeights");
   if (!hint || !btn) return;
+  const mode = _insLoaderMode();
   let msg = "";
   if (!ins.ref) msg = "Requires a reference model — pick one in Card 1 (optional for Phase 1 inspection, required here).";
+  else if (_refIsGguf()) msg = "Reference model (--orig) must be a .safetensors checkpoint.";
   else if (!ins.candidates.length) msg = "Select at least one candidate checkpoint in Card 1.";
-  else if (_hasGgufSelection()) msg = "Deep weight analysis requires .safetensors checkpoints (.gguf is supported in Phase 1 inspection only).";
+  else if (mode === "native" && _hasGgufCandidate()) msg = "GGUF checkpoints require Model Loader set to Auto or Custom (not Native only).";
+  else if (mode === "custom" && _hasGgufCandidate() && !($("insLoaders")?.value || "").trim()) msg = "Enter a custom --loader spec for GGUF checkpoints or switch Model Loader to Auto.";
+  else if (ins.result && (ins.result.models || []).some((m) => m && !m.is_ref && m.weight_compare_supported === false)) {
+    msg = "Some selected external checkpoints do not expose per-layer weights and will be skipped automatically; remaining models will be scored normally.";
+  }
   hint.textContent = msg || "Compares each candidate's dequantized weights against the reference: SQNR, Rel L2, Max Abs, Cosine (+ Hessian NMSE with a bundle).";
   btn.disabled = !_canRunWeights() || Boolean(state.running || state.refreshingModels);
 }
@@ -198,6 +275,8 @@ export async function loadWeightMetrics() {
       mean_rel_l2: summary.mean_rel_l2, mean_cos_sim: summary.mean_cos_sim,
       mean_nmse: summary.mean_nmse, mean_w_err: summary.mean_w_err,
       scored: summary.scored, kept: summary.kept, layers: summary.layers,
+      unsupported_reason: summary.unsupported_reason || null,
+      loader: summary.loader || null,
     };
     for (const row of summary.per_layer || []) {
       if (!row || !row.layer) continue;
@@ -294,6 +373,7 @@ export function renderInspectorModels() {
 }
 
 export function refreshInspector() {
+  refreshInspectorLoaderDetection();
   clearTimeout(_refreshTimer);
   _refreshTimer = setTimeout(() => { _inspectPromise = _runInspect(); }, 220);
 }
@@ -432,7 +512,8 @@ function _summaryCard(m, idx, res) {
     if (e && e.present !== false) actCounts[e.act_quant || "?"] = (actCounts[e.act_quant || "?"] || 0) + 1;
   }
   const actBits = [];
-  if (actCounts.static) actBits.push(`<span class="pill cyan" title="static activation scaling (input_scale)">static ×${actCounts.static}</span>`);
+  if (actCounts.static) actBits.push(`<span class="pill cyan" title="static scalar activation scaling (input_scale)">static ×${actCounts.static}</span>`);
+  if (actCounts["per-channel"]) actBits.push(`<span class="pill cyan" title="per-channel input scale vector">ch-scale ×${actCounts["per-channel"]}</span>`);
   if (actCounts.dynamic) actBits.push(`<span class="pill violet" title="runtime dynamic activation scaling">dynamic ×${actCounts.dynamic}</span>`);
 
   let provPill = "";
@@ -444,24 +525,39 @@ function _summaryCard(m, idx, res) {
       provPill = `<span class="pill" title="${esc(JSON.stringify(prov).slice(0, 400))}">ditquant ${esc(bits.join(" · "))}</span>`;
     }
   }
+  const ggufArch = m.gguf_meta && m.gguf_meta["general.architecture"]
+    ? `<span class="pill" title="GGUF architecture metadata">gguf: ${esc(m.gguf_meta["general.architecture"])}</span>`
+    : "";
 
   const met = state.inspector.metrics && state.inspector.metrics.byModel ? state.inspector.metrics.byModel[idx] : null;
   const metBits = [];
   if (met) {
-    if (met.mean_sqnr_db !== undefined && met.mean_sqnr_db !== null) metBits.push(`<span class="pill ok" title="mean SQNR">mean SQNR ${esc(Number(met.mean_sqnr_db).toFixed(2))} dB</span>`);
-    if (met.min_sqnr_db !== undefined && met.min_sqnr_db !== null) metBits.push(`<span class="pill warn" title="worst layer SQNR">min SQNR ${esc(Number(met.min_sqnr_db).toFixed(2))} dB</span>`);
-    if (met.mean_rel_l2 !== undefined && met.mean_rel_l2 !== null) metBits.push(`<span class="pill">mean Rel L2 ${esc(Number(met.mean_rel_l2).toPrecision(3))}</span>`);
-    if (met.mean_nmse !== undefined && met.mean_nmse !== null) metBits.push(`<span class="pill">mean H-NMSE ${esc(Number(met.mean_nmse).toPrecision(3))}</span>`);
+    if (met.unsupported_reason) {
+      metBits.push(`<span class="pill warn" title="${esc(met.unsupported_reason)}">weight analysis skipped</span>`);
+    } else {
+      if (met.mean_sqnr_db !== undefined && met.mean_sqnr_db !== null) metBits.push(`<span class="pill ok" title="mean SQNR">mean SQNR ${esc(Number(met.mean_sqnr_db).toFixed(2))} dB</span>`);
+      if (met.min_sqnr_db !== undefined && met.min_sqnr_db !== null) metBits.push(`<span class="pill warn" title="worst layer SQNR">min SQNR ${esc(Number(met.min_sqnr_db).toFixed(2))} dB</span>`);
+      if (met.mean_rel_l2 !== undefined && met.mean_rel_l2 !== null) metBits.push(`<span class="pill">mean Rel L2 ${esc(Number(met.mean_rel_l2).toPrecision(3))}</span>`);
+      if (met.mean_nmse !== undefined && met.mean_nmse !== null) metBits.push(`<span class="pill">mean H-NMSE ${esc(Number(met.mean_nmse).toPrecision(3))}</span>`);
+    }
+    if (met.loader) metBits.push(`<span class="pill" title="Custom loader used for weight analysis">${esc(met.loader)}</span>`);
   }
 
   const prefPill = m.stripped_prefix
     ? `<span class="pill cyan" title="Wrapper prefix stripped to align layers across checkpoints">prefix: ${esc(m.stripped_prefix)}</span>`
     : "";
 
-  const canPatch = Boolean(m.path && !String(m.name || "").toLowerCase().endsWith(".gguf"));
+  const canPatch = Boolean(
+    m.path && m.patchable !== false && !String(m.name || "").toLowerCase().endsWith(".gguf")
+  );
   const patchBtn = canPatch
     ? `<button class="xs" type="button" data-ins-patch="${esc(m.path)}" title="Open in Model Patch (zero-requant edits)">Model Patch →</button>`
     : "";
+
+  const noteLines = [];
+  if (m.container_note) noteLines.push(`<div class="muted-sm mt-sm">${esc(m.container_note)}</div>`);
+  if (met && met.unsupported_reason) noteLines.push(`<div class="muted-sm mt-sm text-warn">Weight analysis skipped: ${esc(met.unsupported_reason)}</div>`);
+  const noteHtml = noteLines.join("");
 
   let metaDrawer = "";
   const dqCfg = typeof m.ditquant_config === "string" && m.ditquant_config.trim() ? m.ditquant_config.trim() : "";
@@ -501,8 +597,9 @@ function _summaryCard(m, idx, res) {
       <span class="pill">${m.kept_count} kept</span>
       ${actBits.join("")}
       ${m.anomaly_count ? `<span class="pill err" title="layers with anomalies">⚠ ${m.anomaly_count}</span>` : `<span class="pill ok">✓ no anomalies</span>`}
-      ${prefPill}${provPill}${metBits.join("")}
+      ${prefPill}${ggufArch}${provPill}${metBits.join("")}
     </div>
+    ${noteHtml}
     ${metaDrawer}
   </div>`;
 }
@@ -511,13 +608,16 @@ function _summaryCard(m, idx, res) {
 // Layer comparison tree
 // ---------------------------------------------------------------------------
 function _shortEntry(e) {
-  const parts = [_shortFmt(e.format || "?")];
+  const f = e.flags || {};
+  const baseFmt = (e.format === "fitq" && f.fitq_code) ? `fitq(${f.fitq_code})` : _shortFmt(e.format || "?");
+  const parts = [baseFmt];
   const g = e.granularity;
   if (g === "blockwise") parts.push(e.group_size ? `blk${e.group_size}` : "blk");
   else if (g === "per-tensor") parts.push("tensor");
   else if (g === "per-channel") parts.push("chan");
-  const ism = e.flags && e.flags.input_scale_mult;
+  const ism = f.input_scale_mult;
   if (e.act_quant === "static") parts.push(ism ? `static ${ism}×` : "static");
+  else if (e.act_quant === "per-channel") parts.push("ch-scale");
   else if (e.act_quant === "dynamic") parts.push("dyn");
   if (e.format === "keep" && e.dtype) parts.push(String(e.dtype).toLowerCase());
   return parts.join(" · ");
@@ -528,7 +628,11 @@ function _cellTip(e) {
   if (e.granularity) bits.push(`${e.granularity}${e.group_size ? ` ${e.group_size}` : ""}`);
   if (e.act_quant && e.act_quant !== "none") bits.push(`act:${e.act_quant}`);
   const f = e.flags || {};
+  if (f.fitq_code) bits.push(`code=${f.fitq_code}`);
+  if (f.rot_in) bits.push(`rot_in=${f.rot_in}`);
+  if (f.rot_out) bits.push(`rot_out=${f.rot_out}`);
   if (f.awq_lite) bits.push("awq_lite");
+  if (f.vector_input_scale) bits.push("vector_input_scale");
   if (f.full_precision_mm) bits.push("full_precision_mm");
   if (f.linear_dtype) bits.push(`linear_dtype=${f.linear_dtype}`);
   if (f.input_scale_mult) bits.push(`input_scale=${f.input_scale_mult}×`);
@@ -544,7 +648,8 @@ function _entrySig(e) {
   const f = e.flags || {};
   return [
     e.format, e.dtype, e.granularity || "", e.group_size || "", e.act_quant || "",
-    Boolean(f.awq_lite), Boolean(f.full_precision_mm), f.linear_dtype || "", f.input_scale_mult || "",
+    Boolean(f.awq_lite), Boolean(f.full_precision_mm), f.linear_dtype || "",
+    f.fitq_code || "", f.rot_in || "", f.rot_out || "", f.input_scale_mult || "",
   ].join("|");
 }
 
@@ -793,7 +898,11 @@ function _detailModel(m, i, L) {
   rows.push(`<div class="ins-kv"><span>act quant</span><span>${esc(e.act_quant || "–")}</span></div>`);
   const flags = e.flags || {};
   const flagBits = [];
+  if (flags.fitq_code) flagBits.push(`code=${flags.fitq_code}`);
+  if (flags.rot_in) flagBits.push(`rot_in=${flags.rot_in}`);
+  if (flags.rot_out) flagBits.push(`rot_out=${flags.rot_out}`);
   if (flags.awq_lite) flagBits.push("awq_lite");
+  if (flags.vector_input_scale) flagBits.push("vector_input_scale");
   if (flags.full_precision_mm) flagBits.push("full_precision_mm");
   if (flags.linear_dtype) flagBits.push(`linear_dtype=${flags.linear_dtype}`);
   if (flags.input_scale_mult) flagBits.push(`input_scale=${flags.input_scale_mult}×`);
@@ -936,17 +1045,43 @@ export function initInspector() {
       }
     });
   }
+  on("insLoaderMode", "change", () => {
+    renderInspectorDetectedLoaders();
+    updateWeightHint();
+  });
+  on("insLoaders", "input", updateWeightHint);
+  on("insLoadersTip", "click", () => $("insLoadersHelp")?.classList.toggle("hidden"));
+  on("insUseDetectedLoaders", "click", () => {
+    const det = state.inspector.detectedLoaders;
+    const specs = ((det && det.items) || []).filter((it) => it.detected && it.scoped_spec).map((it) => it.scoped_spec);
+    if (specs.length && $("insLoaders")) {
+      $("insLoaders").value = specs.join("; ");
+      updateWeightHint();
+    }
+  });
   on("insRunWeights", "click", () => {
     const ins = state.inspector;
-    if (!ins.ref || !ins.candidates.length) {
+    if (!_canRunWeights()) {
       updateWeightHint();
       return;
     }
-    runWeightCompareJob({ orig: ins.ref, ckpts: [...ins.candidates], bundle: $("insBundle").value || null });
+    const loaderMode = _insLoaderMode();
+    const payload = {
+      orig: ins.ref,
+      ckpts: [...ins.candidates],
+      bundle: $("insBundle").value || null,
+      loader_mode: loaderMode,
+    };
+    if (loaderMode === "custom") {
+      const lv = ($("insLoaders")?.value || "").trim();
+      if (lv) payload.loaders = lv;
+    }
+    runWeightCompareJob(payload);
   });
   on("insCancel", "click", () => handleCancel());
   loadInspectorBundles();
   renderInspectorModels();
+  renderInspectorDetectedLoaders();
   updateWeightHint();
 }
 

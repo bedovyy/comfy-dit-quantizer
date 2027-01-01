@@ -664,15 +664,60 @@ class Handler(BaseHTTPRequestHandler):
         if orig is None or not orig.is_file():
             return self._json({"error": f"reference model not found: {orig_val}"}, 404)
         if orig.suffix.lower() == ".gguf":
-            return self._json({"error": "compare-weights only supports .safetensors checkpoints"}, 400)
+            return self._json({"error": "compare-weights reference model (--orig) must be a .safetensors checkpoint"}, 400)
+        loader_mode = str(payload.get("loader_mode") or "auto").strip().lower()
+        if loader_mode not in ("auto", "native", "custom"):
+            return self._json({"error": f"invalid loader_mode: {loader_mode!r}"}, 400)
+        raw_loaders = payload.get("loaders")
         ckpt_paths: list[str] = []
         for val in ckpts:
             p = bridge.resolve_model_path(b, val)
             if p is None or not p.is_file():
                 return self._json({"error": f"model file not found: {val}"}, 404)
-            if p.suffix.lower() == ".gguf":
-                return self._json({"error": f"compare-weights only supports .safetensors checkpoints: {p.name}"}, 400)
+            if loader_mode == "native" and p.suffix.lower() == ".gguf":
+                return self._json(
+                    {"error": f"GGUF checkpoint requires Model Loader set to Auto or Custom: {p.name}"},
+                    400,
+                )
             ckpt_paths.append(str(p))
+
+        auto_loader_needed = False
+        if loader_mode == "auto":
+            det = bridge.detect_compare_loaders(b, ckpt_paths)
+            auto_loader_needed = bool(det.get("needs_auto"))
+            if auto_loader_needed and b.comfyui is None:
+                return self._json(
+                    {"error": "start the server with --comfyui to analyze custom-loader checkpoints"},
+                    400,
+                )
+        elif loader_mode == "custom":
+            root_str = str(b.repo_root)
+            if root_str not in sys.path:
+                sys.path.insert(0, root_str)
+            from tools.custom_loaders import parse_loader_spec, split_loader_specs
+
+            spec_list: list[str] = []
+            if isinstance(raw_loaders, list):
+                for item in raw_loaders:
+                    spec_list.extend(split_loader_specs(str(item)))
+            elif isinstance(raw_loaders, str):
+                spec_list.extend(split_loader_specs(raw_loaders))
+            for raw_spec in spec_list:
+                try:
+                    parse_loader_spec(raw_spec)
+                except ValueError as exc:
+                    return self._json({"error": str(exc)}, 400)
+            if spec_list and b.comfyui is None:
+                return self._json(
+                    {"error": "start the server with --comfyui to analyze custom-loader checkpoints"},
+                    400,
+                )
+            if not spec_list and any(Path(cp).suffix.lower() == ".gguf" for cp in ckpt_paths):
+                return self._json(
+                    {"error": "GGUF checkpoints require a custom --loader spec or Auto loader mode"},
+                    400,
+                )
+
         bundle_arg = str(payload.get("bundle") or "").strip()
         bundle_path: str | None = None
         if bundle_arg:
@@ -688,7 +733,14 @@ class Handler(BaseHTTPRequestHandler):
         result_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
         json_out = cache_dir / f"{result_id}.json"
         argv = bridge.build_weight_compare_argv(
-            b, str(orig), ckpt_paths, bundle=bundle_path, json_out=json_out
+            b,
+            str(orig),
+            ckpt_paths,
+            bundle=bundle_path,
+            json_out=json_out,
+            loader_mode=loader_mode,
+            loaders=raw_loaders,
+            auto_loader_needed=auto_loader_needed,
         )
         meta = {
             "result_id": result_id,

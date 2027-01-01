@@ -235,3 +235,183 @@ def test_compare_weights_aligns_mismatched_wrapper_prefixes(tmp_path):
     assert res["layers"] == 4 and res["scored"] == 4 and res["kept"] == 0
     assert {r["layer"] for r in res["per_layer"]} == {f"blocks.{i}.attn" for i in range(4)}
     assert res["mean_sqnr_db"] is not None and res["mean_sqnr_db"] > 10.0
+
+
+def test_extract_module_weight_supports_quantized_tensor_get_weight_cast_and_plain():
+    """Generic extractor handles QuantizedTensor-like .dequantize(), get_weight(), cast_bias_weight(), and plain FP."""
+    torch.manual_seed(8)
+    dev = torch.device("cpu")
+    target = torch.randn(4, 8)
+
+    # 1. Tensor subclass overriding .dequantize() + optional pre_quant_scale
+    class _FakeQTensor(torch.Tensor):
+        layout_cls = object
+
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+        def dequantize(self):
+            return self.as_subclass(torch.Tensor).float() * 0.5
+
+    class _ModQ(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(_FakeQTensor(target * 2.0), requires_grad=False)
+            self.pre_quant_scale = torch.full((8,), 2.0)
+
+    wq, err, kept = cw._extract_module_weight(_ModQ(), dev)
+    assert err is None and kept is False
+    assert torch.allclose(wq, target * 2.0, atol=1e-5)
+
+    # 2. Custom ops module with tensor_type + get_weight()
+    class _FakeGGMLTensor(torch.Tensor):
+        tensor_type = 13
+
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+    class _ModGGML(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(_FakeGGMLTensor(target), requires_grad=False)
+
+        def is_ggml_quantized(self, weight=None):
+            return True
+
+        def get_weight(self, t, dtype):
+            return t.as_subclass(torch.Tensor).to(dtype)
+
+    wq2, err2, kept2 = cw._extract_module_weight(_ModGGML(), dev)
+    assert err2 is None and kept2 is False
+    assert torch.allclose(wq2, target, atol=1e-5)
+
+    # 3. Custom ops module with cast_bias_weight()
+    class _ModCast(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(4, 8, dtype=torch.int8), requires_grad=False)
+
+        def cast_bias_weight(self, dtype=None, device=None):
+            return target.to(device=device, dtype=dtype), None
+
+    wq3, err3, kept3 = cw._extract_module_weight(_ModCast(), dev)
+    assert err3 is None and kept3 is False
+    assert torch.allclose(wq3, target, atol=1e-5)
+
+    # 4. Plain BF16 Linear -> kept=True
+    lin = torch.nn.Linear(8, 4, bias=False).to(torch.bfloat16)
+    wq4, err4, kept4 = cw._extract_module_weight(lin, dev)
+    assert err4 is None and kept4 is True
+    assert torch.allclose(wq4, lin.weight.float())
+
+
+def test_compare_weights_plugin_skip_and_custom_patcher_flow(tmp_path, monkeypatch):
+    """Plugins declaring SUPPORTS_WEIGHT_COMPARE=False skip cleanly; custom patchers score accurately."""
+    torch.manual_seed(9)
+    w1 = _bf16(torch.randn(8, 16) * 0.1)
+    w2 = _bf16(torch.randn(8, 16) * 0.1)
+    orig = _save(tmp_path / "orig.safetensors", {
+        "blocks.0.a.weight": w1,
+        "blocks.0.b.weight": w2,
+    })
+    native = _save(tmp_path / "native.safetensors", {
+        "blocks.0.a.weight": w1,
+        "blocks.0.b.weight": w2,
+    })
+    ext_skip = _save(tmp_path / "ext_skip.safetensors", {
+        "blocks.0.a.weight": torch.zeros(8, 8, dtype=torch.uint8),
+    })
+    ext_ok = _save(tmp_path / "ext_ok.safetensors", {
+        "blocks.0.a.weight": torch.zeros(8, 8, dtype=torch.uint8),
+        "blocks.0.b.weight": w2,
+    })
+
+    skip_plugin = tmp_path / "skip_loader.py"
+    skip_plugin.write_text(
+        "SUPPORTS_WEIGHT_COMPARE = False\n"
+        "WEIGHT_COMPARE_REASON = 'closed engine; use Compare tab'\n"
+        "def load(env, path):\n"
+        "    raise AssertionError('should not be loaded')\n",
+        encoding="utf-8",
+    )
+
+    # Mock ComfyEnv + custom_loaders.load_model for ext_ok
+    wq_a = (w1.float() + 0.005).to(torch.float32)
+
+    class _FakeQTensor(torch.Tensor):
+        layout_cls = object
+
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+        def dequantize(self):
+            return self.as_subclass(torch.Tensor).float()
+
+    class _FakeDiffModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            blk = torch.nn.Module()
+            ma = torch.nn.Module()
+            ma.weight = torch.nn.Parameter(_FakeQTensor(wq_a), requires_grad=False)
+            mb = torch.nn.Linear(16, 8, bias=False)
+            mb.weight = torch.nn.Parameter(w2.clone(), requires_grad=False)
+            blk.a = ma
+            blk.b = mb
+            self.blocks = torch.nn.ModuleList([blk])
+
+    class _FakePatcher:
+        def __init__(self):
+            self.model = type("_M", (), {"diffusion_model": _FakeDiffModel()})()
+
+    class _FakeEnv:
+        def __init__(self, path, dynamic=False):
+            self.path = Path(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def unload(self):
+            pass
+
+    monkeypatch.setattr("ditquant.ptq.comfy_env.ComfyEnv", _FakeEnv)
+    monkeypatch.setattr(cw.custom_loaders, "load_model", lambda env, path, reg, **kw: _FakePatcher())
+
+    fake_comfy = tmp_path / "ComfyUI"
+    fake_comfy.mkdir()
+    out = tmp_path / "mixed_ext.json"
+    rc = cw.main([
+        "--orig", str(orig),
+        "--ckpts", str(native), str(ext_skip), str(ext_ok),
+        "--comfyui", str(fake_comfy),
+        "--loader", f"*ext_skip*={skip_plugin}",
+        "--loader", "*ext_ok*=FakeCustomNode",
+        "--json", str(out),
+        "--worst", "0",
+    ])
+    assert rc == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload[str(native)]["scored"] == 2 and payload[str(native)]["kept"] == 2
+    assert payload[str(ext_skip)]["unsupported_reason"] == "closed engine; use Compare tab"
+    assert payload[str(ext_skip)]["scored"] == 0
+    assert payload[str(ext_ok)]["scored"] == 2 and payload[str(ext_ok)]["kept"] == 1
+    assert payload[str(ext_ok)]["loader"] == "node:FakeCustomNode"
+    assert payload[str(ext_ok)]["mean_sqnr_db"] is not None
+
+
+def test_compare_weights_gguf_without_loader_skips_cleanly(tmp_path):
+    w = _bf16(torch.randn(8, 16) * 0.1)
+    orig = _save(tmp_path / "orig.safetensors", {"blocks.0.a.weight": w})
+    gguf = tmp_path / "cand-Q5_K_M.gguf"
+    gguf.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 32)
+    out = tmp_path / "gguf_noloader.json"
+    assert cw.main(["--orig", str(orig), "--ckpts", str(gguf), "--json", str(out), "--worst", "0"]) == 0
+    res = json.loads(out.read_text(encoding="utf-8"))[str(gguf)]
+    assert res["scored"] == 0
+    assert "GGUF" in res["unsupported_reason"] and "--loader" in res["unsupported_reason"]
+

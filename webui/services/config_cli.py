@@ -741,27 +741,13 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
     attn = str(payload.get("attention") or "").strip().lower()
     if attn in ("sdpa", "flash", "ck", "sage"):
         argv += ["--attention", attn]
-    loader_mode = str(payload.get("loader_mode") or "").strip().lower()
-    raw_loaders = payload.get("loaders")
-    if loader_mode == "native":
-        pass
-    elif loader_mode == "auto":
-        if payload.get("auto_loader_needed", True):
-            argv += ["--loader", "auto"]
-    elif raw_loaders:
-        root_str = str(cfg.repo_root)
-        if root_str not in sys.path:
-            sys.path.insert(0, root_str)
-        from tools.custom_loaders import split_loader_specs
-
-        specs: list[str] = []
-        if isinstance(raw_loaders, list):
-            for item in raw_loaders:
-                specs.extend(split_loader_specs(str(item)))
-        elif isinstance(raw_loaders, str):
-            specs.extend(split_loader_specs(raw_loaders))
-        for spec in specs:
-            argv += ["--loader", spec]
+    _append_loader_args(
+        cfg,
+        argv,
+        payload.get("loader_mode"),
+        payload.get("loaders"),
+        auto_loader_needed=bool(payload.get("auto_loader_needed", True)),
+    )
     gpus_val = payload.get("gpus")
     if _is_set(gpus_val):
         argv += ["--gpus", str(gpus_val)]
@@ -882,6 +868,41 @@ def build_compare_argv(
     return _assemble_compare_argv(cfg, paths, spec_paths, dest, payload), run, None
 
 
+def _append_loader_args(
+    cfg: BridgeConfig,
+    argv: list[str],
+    loader_mode_raw: Any,
+    raw_loaders: Any,
+    *,
+    auto_loader_needed: bool = True,
+) -> bool:
+    """Append `--loader` flags to *argv*; returns True if any loader flag was added."""
+    loader_mode = str(loader_mode_raw or "").strip().lower()
+    if loader_mode == "native":
+        return False
+    if loader_mode == "auto":
+        if auto_loader_needed:
+            argv += ["--loader", "auto"]
+            return True
+        return False
+    if raw_loaders:
+        root_str = str(cfg.repo_root)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        from tools.custom_loaders import split_loader_specs
+
+        specs: list[str] = []
+        if isinstance(raw_loaders, list):
+            for item in raw_loaders:
+                specs.extend(split_loader_specs(str(item)))
+        elif isinstance(raw_loaders, str):
+            specs.extend(split_loader_specs(raw_loaders))
+        for spec in specs:
+            argv += ["--loader", spec]
+        return bool(specs)
+    return False
+
+
 def build_weight_compare_argv(
     cfg: BridgeConfig,
     orig: str,
@@ -889,6 +910,9 @@ def build_weight_compare_argv(
     *,
     bundle: str | None = None,
     json_out: Path,
+    loader_mode: str | None = None,
+    loaders: Any = None,
+    auto_loader_needed: bool = False,
 ) -> list[str]:
     """CLI argv for `compare-weights --orig ORIG [--bundle BUNDLE] --ckpts ... --json OUT`."""
     argv = [
@@ -901,6 +925,18 @@ def build_weight_compare_argv(
     if bundle:
         argv += ["--bundle", str(bundle)]
     argv += ["--ckpts", *[str(c) for c in ckpts], "--json", str(json_out)]
+    loader_argv: list[str] = []
+    used_loader = _append_loader_args(
+        cfg,
+        loader_argv,
+        loader_mode,
+        loaders,
+        auto_loader_needed=auto_loader_needed,
+    )
+    if used_loader:
+        if cfg.comfyui is not None:
+            argv += ["--comfyui", str(cfg.comfyui)]
+        argv += loader_argv
     return argv
 
 

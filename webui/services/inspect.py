@@ -140,7 +140,13 @@ def compare_model_metadata(
     from tools import inspect_models
 
     try:
-        return inspect_models.compare_checkpoints(ref_path, paths, all_tensors=bool(all_tensors))
+        return inspect_models.compare_checkpoints(
+            ref_path,
+            paths,
+            all_tensors=bool(all_tensors),
+            comfyui_path=cfg.comfyui,
+            user_dir=effective_user_dir(cfg),
+        )
     except (OSError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
 

@@ -801,6 +801,30 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
             <div class="hint" id="insWeightHint">Select a reference model and at least one candidate to run weight-space error analysis.</div>
             <label class="field-lbl"><span>Hessian bundle (calibration cache, optional)</span></label>
             <select id="insBundle"></select>
+            <div class="subblock mt-sm">
+              <div class="flex-row row-between">
+                <span class="subblock-title">Model Loader</span>
+                <div class="flex-row row-tight">
+                  <button class="xs hidden" id="insUseDetectedLoaders" type="button" title="Copy auto-detected specs into custom input">Use detected</button>
+                  <button class="tip-btn" id="insLoadersTip" type="button" title="Show custom loader syntax examples">?</button>
+                </div>
+              </div>
+              <select id="insLoaderMode" class="mt-sm">
+                <option value="auto" selected>Auto (detect from header)</option>
+                <option value="native">Native only (safetensors direct)</option>
+                <option value="custom">Custom (--loader specs)</option>
+              </select>
+              <div id="insLoaderDetected" class="muted-sm mt-sm hidden"></div>
+              <div id="insLoaderCustomWrap" class="hidden mt-sm">
+                <input id="insLoaders" placeholder="e.g. ComfyUI-FITQ; *.gguf=ComfyUI-GGUF:UnetLoaderGGUF" spellcheck="false">
+              </div>
+              <pre class="recipe-pop hidden" id="insLoadersHelp">Optional third-party model loaders for weight dequantization (never imported for native models):
+• Auto mode:            --loader auto (GGUF, FITQ, user/loaders/*.py)
+• Type A (core hook):   ComfyUI-FITQ
+• Type B (node class):  *.gguf=ComfyUI-GGUF:UnetLoaderGGUF
+• Type C (plugin):      *custom*=my_loader.py  (under user/loaders/)
+Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
+            </div>
             <div class="btnbar mt-sm">
               <button id="insRunWeights" class="primary" type="button" disabled>Run Weight Analysis</button>
               <button id="insCancel" class="danger" type="button" disabled>Cancel</button>

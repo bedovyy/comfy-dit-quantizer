@@ -50,6 +50,35 @@ _SCALE_ANOMALY_SUFFIXES = frozenset({
 })
 _QUANT_DTYPES = frozenset({"F8_E4M3", "F8_E5M2", "I8", "U8"})
 _FP_DTYPES = frozenset({"BF16", "F16", "F32", "F64"})
+#: Formats whose logical weight shape and scale layout are known precisely.
+_KNOWN_FORMATS = frozenset({
+    "keep",
+    "unknown",
+    "fp8_legacy",
+    "int8_legacy",
+    "float8_e4m3fn",
+    "float8_e5m2",
+    "int8_tensorwise",
+    "mxfp8",
+    "nvfp4",
+    "mxfp4",
+    "convrot_w4a4",
+    "asym_w4a8_int8",
+    "w3a8_int8",
+    "w5a8_int8",
+    "w6a8_int8",
+    "fitq",
+})
+#: FITQ 1.0 stream words per 16x16 tile (`streams.shape == [N/16, K/16 * W]`, dtype I32).
+_FITQ_CODE_WORDS: dict[str, int] = {
+    "t2": 16,
+    "t2p5": 20,
+    "t3": 24,
+    "t3p5": 28,
+    "t4": 32,
+    "t5": 40,
+    "t6": 48,
+}
 
 # GGML quantization type IDs from the GGUF v2/v3 spec (zero-dependency stdlib map).
 _GGML_TYPES: dict[int, str] = {
@@ -58,11 +87,11 @@ _GGML_TYPES: dict[int, str] = {
     14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS",
     19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
     24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M",
-    30: "BF16", 34: "TQ1_0", 35: "TQ2_0",
+    30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4",
 }
 _GGML_BLOCK_SIZE: dict[str, int] = {
     "Q4_0": 32, "Q4_1": 32, "Q5_0": 32, "Q5_1": 32, "Q8_0": 32, "Q8_1": 32,
-    "IQ4_NL": 32,
+    "IQ4_NL": 32, "MXFP4": 32,
     "Q2_K": 256, "Q3_K": 256, "Q4_K": 256, "Q5_K": 256, "Q6_K": 256, "Q8_K": 256,
     "IQ2_XXS": 256, "IQ2_XS": 256, "IQ3_XXS": 256, "IQ1_S": 256, "IQ3_S": 256,
     "IQ2_S": 256, "IQ4_XS": 256, "IQ1_M": 256, "TQ1_0": 256, "TQ2_0": 256,
@@ -477,19 +506,33 @@ def _logical_k(shape: list[int], fmt: str, dtype: str) -> int:
     return k
 
 
+def _valid_2d_shape(val) -> list[int] | None:
+    if (
+        isinstance(val, (list, tuple))
+        and len(val) == 2
+        and all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in val)
+    ):
+        return [int(val[0]), int(val[1])]
+    return None
+
+
 def _logical_shape(
     shape: list[int], fmt: str, dtype: str, conf: dict | None = None
 ) -> list[int]:
-    """Layer shape with packed int weights expanded and padded `ditquant.orig_shape` restored."""
-    dq = conf.get("ditquant") if isinstance(conf, dict) else None
-    if isinstance(dq, dict):
-        orig = dq.get("orig_shape")
-        if (
-            isinstance(orig, (list, tuple))
-            and len(orig) == 2
-            and all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in orig)
-        ):
-            return [int(orig[0]), int(orig[1])]
+    """Layer shape with packed weights expanded and padded `orig_shape` restored."""
+    if isinstance(conf, dict):
+        dq = conf.get("ditquant")
+        if isinstance(dq, dict):
+            orig = _valid_2d_shape(dq.get("orig_shape"))
+            if orig is not None:
+                return orig
+        orig_top = _valid_2d_shape(conf.get("orig_shape"))
+        if orig_top is not None:
+            return orig_top
+    if fmt == "fitq" and dtype == "I32" and len(shape) == 2 and isinstance(conf, dict):
+        w_words = _FITQ_CODE_WORDS.get(str(conf.get("code") or ""))
+        if w_words and shape[0] > 0 and shape[1] > 0 and shape[1] % w_words == 0:
+            return [shape[0] * 16, (shape[1] // w_words) * 16]
     if len(shape) == 2:
         k = _logical_k(shape, fmt, dtype)
         if k != shape[-1]:
@@ -498,14 +541,20 @@ def _logical_shape(
 
 
 def _granularity(
-    shape: list[int], sshape: list[int], fmt: str, conf: dict | None, dtype: str = ""
+    shape: list[int],
+    sshape: list[int],
+    fmt: str,
+    conf: dict | None,
+    dtype: str = "",
+    logical_shape: list[int] | None = None,
 ) -> tuple[str | None, int | None]:
-    """(granularity, group_size) from the weight-scale shape vs the weight shape."""
+    """(granularity, group_size) from the weight-scale shape vs the logical weight shape."""
     if not sshape:
         return "per-tensor", None
     if sshape == [1]:
         return "per-tensor", None
-    out = shape[0] if shape else 0
+    eff = logical_shape if logical_shape else shape
+    out = eff[0] if eff else 0
     if len(sshape) == 1:
         return ("per-channel", None) if sshape[0] == out else ("blockwise", None)
     if len(sshape) == 2 and sshape[1] == 1 and sshape[0] == out:
@@ -517,13 +566,20 @@ def _granularity(
             cand = conf["params"].get("group_size")
         if isinstance(cand, (int, float)) and int(cand) > 0:
             group = int(cand)
-    k = _logical_k(shape, fmt, dtype)
+    k = eff[-1] if (logical_shape and len(logical_shape) == 2) else _logical_k(shape, fmt, dtype)
     cols = sshape[-1]
     if group is None and cols > 0 and k and k % cols == 0 and 1 < cols <= k:
         group = k // cols
     if group is None:
         group = _FORMAT_GROUP_SIZE.get(fmt)
     return "blockwise", group
+
+
+def _shape_numel(shape: list[int]) -> int:
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n
 
 
 def _classify_layer(
@@ -541,7 +597,6 @@ def _classify_layer(
     winfo = tensors[wkey]
     dtype = str(winfo.get("dtype") or "")
     shape = [int(v) for v in (winfo.get("shape") or ())]
-    shape_t = tuple(shape)
 
     conf = None
     format_source = "inferred"
@@ -576,23 +631,45 @@ def _classify_layer(
     if not fmt:
         fmt = _infer_format(dtype, has) if conf is None else "unknown"
 
+    lshape = _logical_shape(shape, fmt, dtype, conf)
+    lshape_t = tuple(lshape)
+
     granularity = None
     group_size = None
     wscale = next((n for n in _WEIGHT_SCALE_PRIORITY if n in has), None)
     if wscale is not None:
-        granularity, group_size = _granularity(shape, scales[wscale]["shape"], fmt, conf, dtype)
+        granularity, group_size = _granularity(
+            shape, scales[wscale]["shape"], fmt, conf, dtype, logical_shape=lshape
+        )
 
-    if "input_scale" in has or "scale_input" in has:
-        act_quant = "static"
+    in_scale_key = "input_scale" if "input_scale" in has else ("scale_input" if "scale_input" in has else None)
+    vector_input_scale = False
+    if in_scale_key is not None:
+        in_numel = _shape_numel(scales[in_scale_key]["shape"])
+        if in_numel <= 1:
+            act_quant = "static"
+        else:
+            act_quant = "per-channel"
+            vector_input_scale = True
     elif fmt == "keep":
         act_quant = "none"
     else:
         act_quant = "dynamic"
 
-    rej = selection.rejected(layer, shape_t)
+    rej = selection.rejected(layer, lshape_t)
     flags: dict = {"structural_reject": rej}
     if "pre_quant_scale" in has:
         flags["awq_lite"] = True
+    if vector_input_scale:
+        flags["vector_input_scale"] = True
+    if (
+        format_source in ("comfy_quant", "metadata")
+        and fmt not in _KNOWN_FORMATS
+        and dtype not in _FP_DTYPES
+        and lshape == shape
+    ):
+        # Unknown external packed format without orig_shape: avoid spurious shape_mismatch flags.
+        flags["packed_shape_unverified"] = True
     if isinstance(conf, dict):
         if conf.get("full_precision_matrix_mult"):
             flags["full_precision_mm"] = True
@@ -601,6 +678,16 @@ def _classify_layer(
             ldt = str(conf.get("linear_dtype", pconf.get("linear_dtype", "int4")))
             if ldt != "int4":
                 flags["linear_dtype"] = ldt
+        if fmt == "fitq":
+            code = str(conf.get("code") or "").strip()
+            if code:
+                flags["fitq_code"] = code
+            rot_in = conf.get("rot_in")
+            if isinstance(rot_in, (int, float)) and not isinstance(rot_in, bool) and int(rot_in) > 1:
+                flags["rot_in"] = int(rot_in)
+            rot_out = conf.get("rot_out")
+            if isinstance(rot_out, (int, float)) and not isinstance(rot_out, bool) and int(rot_out) > 1:
+                flags["rot_out"] = int(rot_out)
         dq_sub = conf.get("ditquant") if isinstance(conf.get("ditquant"), dict) else {}
         raw_ism = dq_sub.get("input_scale")
         if raw_ism is None:
@@ -624,6 +711,9 @@ def _classify_layer(
             continue
         st = s.get("stats") or {}
         shp = s.get("shape") or []
+        if suf in ("input_scale", "scale_input") and _shape_numel(shp) > 1:
+            # Per-channel pre-scale / transform vectors are not scalar activation scales.
+            continue
         # A zero block scale in a 2-D blockwise tensor can be a legitimate zero /
         # padding block; the scalar and per-channel scales have no such excuse.
         is_vector = len(shp) <= 1 or (len(shp) == 2 and shp[1] == 1)
@@ -646,7 +736,7 @@ def _classify_layer(
         "is_weight": True,
         "dtype": dtype,
         "shape": shape,
-        "logical_shape": _logical_shape(shape, fmt, dtype, conf),
+        "logical_shape": lshape,
         "format": fmt,
         "format_source": format_source,
         "granularity": granularity,
@@ -743,47 +833,140 @@ def _inspect_gguf_model(
         "kept_count": kept,
         "quantized_count": len(weight_entries) - kept,
         "anomaly_count": sum(1 for e in entries.values() if e["anomalies"]),
+        "patchable": False,
     }
     if gguf_meta:
         summary["gguf_meta"] = gguf_meta
     return summary, entries
 
 
+def _plugin_cache_sig(user_dir: str | Path | None) -> tuple[tuple[str, int], ...]:
+    try:
+        from tools.custom_loaders import user_loaders_signature
+
+        return user_loaders_signature(user_dir)
+    except Exception:
+        return ()
+
+
 @lru_cache(maxsize=32)
 def _inspect_model_cached(
-    realpath: str, size: int, mtime_ns: int, all_tensors: bool
+    realpath: str,
+    size: int,
+    mtime_ns: int,
+    all_tensors: bool,
+    comfyui_key: str,
+    user_dir_key: str,
+    plugin_sig: tuple[tuple[str, int], ...],
 ) -> tuple[dict, dict[str, dict]]:
+    del plugin_sig  # participates in LRU cache key
     p = Path(realpath)
     if p.suffix.lower() == ".gguf" or _is_gguf_file(p):
         return _inspect_gguf_model(p, all_tensors=all_tensors, model_id=0, is_ref=False)
-    return _inspect_safetensors_model(p, all_tensors=all_tensors)
+    return _inspect_safetensors_model(
+        p,
+        all_tensors=all_tensors,
+        comfyui_path=comfyui_key or None,
+        user_dir=user_dir_key or None,
+    )
 
 
 def inspect_model(
-    path: str | Path, *, all_tensors: bool = False, model_id: int = 0, is_ref: bool = False
+    path: str | Path,
+    *,
+    all_tensors: bool = False,
+    model_id: int = 0,
+    is_ref: bool = False,
+    comfyui_path: str | Path | None = None,
+    user_dir: str | Path | None = None,
 ) -> tuple[dict, dict[str, dict]]:
     """Classify every layer of one checkpoint from its header; returns (summary, entries)."""
     p = Path(path)
+    comfy_key = str(Path(comfyui_path).expanduser().resolve()) if comfyui_path else ""
+    udir_key = str(Path(user_dir).expanduser().resolve()) if user_dir else ""
+    psig = _plugin_cache_sig(user_dir)
     try:
         st = p.stat()
         base_summary, base_entries = _inspect_model_cached(
-            os.path.realpath(p), st.st_size, st.st_mtime_ns, bool(all_tensors)
+            os.path.realpath(p), st.st_size, st.st_mtime_ns, bool(all_tensors),
+            comfy_key, udir_key, psig,
         )
     except OSError:
         if p.suffix.lower() == ".gguf" or _is_gguf_file(p):
             return _inspect_gguf_model(p, all_tensors=all_tensors, model_id=model_id, is_ref=is_ref)
-        base_summary, base_entries = _inspect_safetensors_model(p, all_tensors=all_tensors)
+        base_summary, base_entries = _inspect_safetensors_model(
+            p, all_tensors=all_tensors, comfyui_path=comfyui_path, user_dir=user_dir
+        )
     summary = {**base_summary, "id": model_id, "name": p.name, "path": str(p), "is_ref": bool(is_ref)}
-    entries = {k: {**v, "anomalies": list(v["anomalies"])} for k, v in base_entries.items()}
+    entries = {k: {**v, "anomalies": list(v["anomalies"]), "flags": dict(v.get("flags") or {})} for k, v in base_entries.items()}
     return summary, entries
 
 
+def _apply_plugin_layer_hint(
+    layer: str,
+    entry: dict,
+    plugin_hint: dict,
+) -> dict:
+    """Apply generic Phase 1 overrides returned by a `user/loaders/*.py` `inspect_header` hook."""
+    suppress = set(plugin_hint.get("suppress_anomalies") or ())
+    override = None
+    clf = plugin_hint.get("classify_layer")
+    if callable(clf):
+        try:
+            override = clf(layer, entry)
+        except Exception:
+            override = None
+    elif isinstance(plugin_hint.get("layer_overrides"), dict):
+        override = plugin_hint["layer_overrides"].get(layer)
+
+    if isinstance(override, dict):
+        out = {**entry, "flags": dict(entry.get("flags") or {}), "anomalies": list(entry.get("anomalies") or ())}
+        for key in ("format", "format_source", "granularity", "group_size", "act_quant", "logical_shape"):
+            if key in override and override[key] is not None:
+                out[key] = override[key]
+        if isinstance(override.get("flags"), dict):
+            out["flags"].update(override["flags"])
+        extra_sup = set(override.get("suppress_anomalies") or ()) | suppress
+        if extra_sup:
+            out["anomalies"] = [a for a in out["anomalies"] if a not in extra_sup]
+        return out
+
+    if entry.get("format") != "keep":
+        out = {**entry, "flags": dict(entry.get("flags") or {}), "anomalies": list(entry.get("anomalies") or ())}
+        fmt_lbl = plugin_hint.get("format_label")
+        if isinstance(fmt_lbl, str) and fmt_lbl.strip():
+            out["format"] = fmt_lbl.strip()
+        src_lbl = plugin_hint.get("source_label") or (
+            f"plugin:{plugin_hint['plugin_name']}" if plugin_hint.get("plugin_name") else "plugin"
+        )
+        if out.get("format_source") == "inferred":
+            out["format_source"] = str(src_lbl)
+        if suppress:
+            out["anomalies"] = [a for a in out["anomalies"] if a not in suppress]
+        return out
+    return entry
+
+
 def _inspect_safetensors_model(
-    p: Path, *, all_tensors: bool = False
+    p: Path,
+    *,
+    all_tensors: bool = False,
+    comfyui_path: str | Path | None = None,
+    user_dir: str | Path | None = None,
 ) -> tuple[dict, dict[str, dict]]:
     """Classify every layer of a safetensors checkpoint from its header."""
     header, data_start = read_header(p)
     meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
+
+    plugin_hint = None
+    try:
+        from tools.custom_loaders import inspect_header_via_user_plugins
+
+        plugin_hint = inspect_header_via_user_plugins(
+            p, header, meta, comfyui_path=comfyui_path, user_dir=user_dir
+        )
+    except Exception:
+        plugin_hint = None
 
     conf_layers: dict = {}
     raw_qm = meta.get("_quantization_metadata")
@@ -825,12 +1008,16 @@ def _inspect_safetensors_model(
                 break
 
     entries: dict[str, dict] = {}
+    opaque_container = bool(plugin_hint and plugin_hint.get("opaque_container"))
     with p.open("rb") as fh:
         for layer, wkey in weights.items():
-            entries[layer] = _classify_layer(
+            entry = _classify_layer(
                 layer, wkey, tensors, sidecars.get(layer, []), cq_tensors.get(layer),
                 conf_layers, p, data_start, fh=fh,
             )
+            if isinstance(plugin_hint, dict):
+                entry = _apply_plugin_layer_hint(layer, entry, plugin_hint)
+            entries[layer] = entry
 
     if all_tensors:
         for key in tensors:
@@ -868,7 +1055,27 @@ def _inspect_safetensors_model(
     for c in format_counts.values():
         c["pct"] = round(100.0 * c["params"] / total_params, 2) if total_params else 0.0
     kept = sum(1 for e in weight_entries if e["format"] == "keep")
-    summary = {
+
+    container_note = None
+    if isinstance(plugin_hint, dict) and isinstance(plugin_hint.get("note"), str) and plugin_hint["note"].strip():
+        container_note = plugin_hint["note"].strip()
+    elif len(tensors) > 0 and len(weights) == 0:
+        opaque_container = True
+        container_note = (
+            f"No .weight tensors found ({len(tensors)} non-weight tensor(s)) — "
+            "packed/opaque external checkpoint format."
+        )
+
+    patchable = not opaque_container
+    if isinstance(plugin_hint, dict):
+        if "patchable" in plugin_hint:
+            patchable = bool(plugin_hint["patchable"])
+        else:
+            patchable = False
+    elif any(fmt == "fitq" or fmt.startswith("gguf_") for fmt in format_counts):
+        patchable = False
+
+    summary: dict = {
         "id": 0,
         "name": p.name,
         "path": str(p),
@@ -882,7 +1089,19 @@ def _inspect_safetensors_model(
         "kept_count": kept,
         "quantized_count": len(weight_entries) - kept,
         "anomaly_count": sum(1 for e in entries.values() if e["anomalies"]),
+        "patchable": patchable,
     }
+    if opaque_container:
+        summary["opaque_container"] = True
+    if container_note:
+        summary["container_note"] = container_note
+    if isinstance(plugin_hint, dict):
+        if plugin_hint.get("external_format"):
+            summary["external_format"] = str(plugin_hint["external_format"])
+        if plugin_hint.get("weight_compare_supported") is False:
+            summary["weight_compare_supported"] = False
+            if plugin_hint.get("weight_compare_reason"):
+                summary["weight_compare_reason"] = str(plugin_hint["weight_compare_reason"])
     return summary, entries
 
 
@@ -954,7 +1173,12 @@ def align_wrapper_prefixes(key_sets: list[set[str]]) -> list[str]:
 
 
 def compare_checkpoints(
-    ref_path: str | None, ckpt_paths: list[str], *, all_tensors: bool = False
+    ref_path: str | None,
+    ckpt_paths: list[str],
+    *,
+    all_tensors: bool = False,
+    comfyui_path: str | Path | None = None,
+    user_dir: str | Path | None = None,
 ) -> dict:
     """Inspect + diff one reference (optional) and one or more candidate checkpoints."""
     specs: list[tuple[str, bool]] = []
@@ -965,7 +1189,14 @@ def compare_checkpoints(
     models: list[dict] = []
     per_model: list[dict[str, dict]] = []
     for i, (path, is_ref) in enumerate(specs):
-        summary, entries = inspect_model(path, all_tensors=all_tensors, model_id=i, is_ref=is_ref)
+        summary, entries = inspect_model(
+            path,
+            all_tensors=all_tensors,
+            model_id=i,
+            is_ref=is_ref,
+            comfyui_path=comfyui_path,
+            user_dir=user_dir,
+        )
         models.append(summary)
         per_model.append(entries)
 
@@ -1007,7 +1238,8 @@ def compare_checkpoints(
             e["dtype"], tuple(e.get("logical_shape") or e["shape"]), e["format"], e.get("granularity"),
             e.get("group_size"), e.get("act_quant"),
             bool(f.get("awq_lite")), bool(f.get("full_precision_mm")), f.get("linear_dtype"),
-            f.get("input_scale_mult"),
+            f.get("fitq_code"), f.get("rot_in"), f.get("rot_out"),
+            f.get("input_scale_mult"), bool(f.get("vector_input_scale")),
             bool(f.get("has_zeros")), bool(f.get("has_correction")), f.get("structural_reject"),
         )
 
@@ -1026,6 +1258,7 @@ def compare_checkpoints(
             elif (
                 ref_shape is not None
                 and (e.get("logical_shape") or e["shape"]) != ref_shape
+                and not (e.get("flags") or {}).get("packed_shape_unverified")
                 and "shape_mismatch" not in e["anomalies"]
             ):
                 fixed.append({**e, "anomalies": [*e["anomalies"], "shape_mismatch"]})
@@ -1080,7 +1313,11 @@ def _entry_label(e: dict) -> str:
     if not e.get("present", True):
         return "—"
     fmt = str(e.get("format") or "?")
-    parts = [fmt]
+    flags = e.get("flags") or {}
+    if fmt == "fitq" and flags.get("fitq_code"):
+        parts = [f"fitq({flags['fitq_code']})"]
+    else:
+        parts = [fmt]
     g = e.get("granularity")
     if g:
         if g == "blockwise" and e.get("group_size"):
@@ -1092,9 +1329,12 @@ def _entry_label(e: dict) -> str:
         parts.append("static")
     elif act == "dynamic":
         parts.append("dyn")
+    elif act == "per-channel":
+        parts.append("ch-scale")
     if fmt == "keep" and e.get("dtype"):
         parts.append(str(e["dtype"]).lower())
-    flags = e.get("flags") or {}
+    if flags.get("rot_in"):
+        parts.append(f"rot{flags['rot_in']}")
     if flags.get("awq_lite"):
         parts.append("awq")
     if flags.get("has_zeros"):
@@ -1136,6 +1376,8 @@ def _print_report(result: dict, *, diff_only: bool, anomalies_only: bool, patter
             f"{m['total_tensors']:>7} {m['weight_count']:>7} {m['quantized_count']:>6} "
             f"{m['kept_count']:>5} {m['anomaly_count']:>4}  {fmt_str}{ref_mark}"
         )
+        if m.get("container_note"):
+            print(f"      note: {m['container_note']}")
     aligned_notes = [
         f"{'ref' if m['is_ref'] else '#' + str(m['id'])} stripped '{m['stripped_prefix']}'"
         for m in models if m.get("stripped_prefix")

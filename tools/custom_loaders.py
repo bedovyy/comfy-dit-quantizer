@@ -195,6 +195,113 @@ def _user_loaders_dir(user_dir: str | Path | None = None) -> Path:
     return default_user_dir() / "loaders"
 
 
+def user_loaders_signature(user_dir: str | Path | None = None) -> tuple[tuple[str, int], ...]:
+    """Return sorted `(filename, mtime_ns)` for `<user_dir>/loaders/*.py` (cache invalidation)."""
+    loaders_dir = _user_loaders_dir(user_dir)
+    if not loaders_dir.is_dir():
+        return ()
+    sig: list[tuple[str, int]] = []
+    for script in sorted(loaders_dir.glob("*.py")):
+        if script.name.startswith("_") or not script.is_file():
+            continue
+        try:
+            sig.append((script.name, int(script.stat().st_mtime_ns)))
+        except OSError:
+            continue
+    return tuple(sig)
+
+
+def inspect_header_via_user_plugins(
+    path: Path,
+    header: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    comfyui_path: str | Path | None = None,
+    user_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Ask optional `<user_dir>/loaders/*.py` plugins defining `inspect_header(...)`.
+
+    Pure-header, zero-torch inspection hook so local loader plugins can classify
+    external checkpoints cleanly in Phase 1 (`inspect-models`) without putting
+    third-party format details in core code.
+    """
+    loaders_dir = _user_loaders_dir(user_dir)
+    if not loaders_dir.is_dir():
+        return None
+    for script in sorted(loaders_dir.glob("*.py")):
+        if script.name.startswith("_") or not script.is_file():
+            continue
+        try:
+            mod = _load_plugin_module(script)
+        except Exception:
+            continue
+        hook = getattr(mod, "inspect_header", None)
+        if not callable(hook):
+            continue
+        try:
+            sig = inspect.signature(hook)
+            accepts_comfy = (
+                "comfyui_path" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+            res = (
+                hook(path, header, meta, comfyui_path=comfyui_path)
+                if accepts_comfy
+                else hook(path, header, meta)
+            )
+        except Exception:
+            continue
+        if isinstance(res, dict):
+            out = dict(res)
+            out.setdefault("plugin_name", script.stem)
+            return out
+    return None
+
+
+def weight_compare_skip_reason(
+    spec: LoaderSpec | None,
+    path: str | Path,
+    *,
+    comfyui_path: str | Path | None = None,
+) -> str | None:
+    """Return a human-readable skip reason if a plugin declares weight comparison unsupported."""
+    if spec is None or spec.kind != "plugin":
+        return None
+    try:
+        script = _resolve_plugin_path(spec.target)
+        mod = _load_plugin_module(script)
+    except Exception:
+        return None
+
+    checker = getattr(mod, "check_weight_compare", None)
+    if callable(checker):
+        try:
+            sig = inspect.signature(checker)
+            accepts_comfy = (
+                "comfyui_path" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+            res = (
+                checker(Path(path), comfyui_path=comfyui_path)
+                if accepts_comfy
+                else checker(Path(path))
+            )
+            if isinstance(res, str) and res.strip():
+                return res.strip()
+        except Exception:
+            pass
+
+    if getattr(mod, "SUPPORTS_WEIGHT_COMPARE", True) is False:
+        reason = getattr(mod, "WEIGHT_COMPARE_REASON", None)
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()
+        return (
+            f"loader plugin {script.name} does not expose per-layer dequantizable weights; "
+            "use Compare for inference evaluation"
+        )
+    return None
+
+
 def _detect_via_user_plugins(
     path: Path,
     *,

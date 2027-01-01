@@ -44,6 +44,8 @@ QUANT_SIDECAR_SUFFIXES: tuple[str, ...] = (
     "weight_codebook",
     "weight_correction",
     "weight_zeros",
+    "weight_sign_in",
+    "weight_sign_out",
     "input_scale",
     "pre_quant_scale",
     "comfy_quant",

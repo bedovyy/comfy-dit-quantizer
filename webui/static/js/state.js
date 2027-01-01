@@ -56,6 +56,7 @@ export const state = {
     metrics: null,    // Phase 2: {byLayer, byModel} merged weight-analysis results
     resultId: null,   // Phase 2: last compare-weights result id
     allTensors: false,
+    detectedLoaders: null,
   },
   patch: {
     src: "",
