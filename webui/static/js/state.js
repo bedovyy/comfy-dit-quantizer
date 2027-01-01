@@ -112,6 +112,11 @@ export const state = {
     modelB: "",
     step: null,
     frame: null,
+    mediaMode: "video", // "video" | "frames"
+    playing: false,
+    playSpeed: 1.0,
+    audioSource: "a",   // "a" | "b" | "mute"
+    lastAudioSide: "a",
     dragging: false,
   },
 };
@@ -151,6 +156,7 @@ export const hooks = {
   refreshPatchBundles: async () => {},
   handoffToCompare: () => {},
   loadResultIntoCompare: async () => {},
+  pauseABPlayback: () => {},
 };
 
 // ---------------------------------------------------------------------------
@@ -762,4 +768,218 @@ export function renderRatioChipsControl(box, previewEl, {
       previewEl.textContent = `${buckets.length} buckets: ${buckets.map(([w, h]) => `${w}×${h}`).join(", ")}`;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Autocomplete Combobox (plain <input> when options empty; dropdown +
+// live substring autocomplete when ComfyUI options are available)
+// ---------------------------------------------------------------------------
+export function attachAutocompleteCombo(inputEl, getOptions, { title = "Show ComfyUI options" } = {}) {
+  if (!inputEl) return null;
+  if (inputEl._acCombo) {
+    inputEl._acCombo.setProvider(getOptions);
+    inputEl._acCombo.sync();
+    return inputEl._acCombo;
+  }
+
+  let provider = getOptions;
+  const wrap = document.createElement("div");
+  wrap.className = "combo-wrap combo-plain";
+  inputEl.parentNode.insertBefore(wrap, inputEl);
+  wrap.appendChild(inputEl);
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "xs combo-btn hidden";
+  btn.tabIndex = -1;
+  btn.title = title;
+  btn.setAttribute("aria-label", title);
+  btn.textContent = "▾";
+  wrap.appendChild(btn);
+
+  const menu = document.createElement("div");
+  menu.className = "combo-menu combo-menu-ac hidden";
+  menu.setAttribute("role", "listbox");
+  menu.addEventListener("mousedown", (e) => {
+    // Keep input focused when dragging the scrollbar or clicking inside the menu.
+    e.preventDefault();
+  });
+  wrap.appendChild(menu);
+
+  let visibleItems = [];
+  let focusIdx = -1;
+
+  const getList = () => {
+    const raw = typeof provider === "function" ? provider() : provider;
+    return Array.isArray(raw) ? raw.map((x) => String(x)).filter(Boolean) : [];
+  };
+
+  const close = () => {
+    menu.classList.add("hidden");
+    focusIdx = -1;
+  };
+
+  const sync = () => {
+    const opts = getList();
+    const hasOpts = opts.length > 0;
+    btn.classList.toggle("hidden", !hasOpts);
+    wrap.classList.toggle("combo-plain", !hasOpts);
+    if (hasOpts) inputEl.setAttribute("autocomplete", "off");
+    if (!hasOpts) close();
+  };
+
+  const selectValue = (val) => {
+    inputEl.value = val;
+    close();
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+
+  const updateKbHighlight = () => {
+    const btns = menu.querySelectorAll(".combo-opt");
+    btns.forEach((b, i) => {
+      const on = i === focusIdx;
+      b.classList.toggle("kb-focus", on);
+      if (on) b.scrollIntoView({ block: "nearest" });
+    });
+  };
+
+  const positionMenu = () => {
+    const rect = wrap.getBoundingClientRect();
+    const spaceRight = window.innerWidth - rect.left;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    menu.classList.toggle("align-right", spaceRight < 260 && rect.right > 260);
+    menu.classList.toggle("open-up", spaceBelow < 230 && rect.top > 240);
+  };
+
+  const renderMenu = ({ filter = false } = {}) => {
+    const opts = getList();
+    if (!opts.length) {
+      close();
+      return;
+    }
+    const cur = inputEl.value.trim();
+    const q = cur.toLowerCase();
+    let list = opts;
+    if (filter && q) {
+      const pref = [];
+      const sub = [];
+      for (const item of opts) {
+        const lo = item.toLowerCase();
+        if (lo.startsWith(q)) pref.push(item);
+        else if (lo.includes(q)) sub.push(item);
+      }
+      list = [...pref, ...sub];
+    }
+    visibleItems = list;
+    if (!list.length) {
+      focusIdx = -1;
+      menu.innerHTML = `<div class="combo-empty">No matching ComfyUI option (custom value allowed)</div>`;
+    } else {
+      focusIdx = filter && q ? 0 : -1;
+      menu.innerHTML = list.map((item, idx) => {
+        const act = item === cur ? " active" : "";
+        const kb = idx === focusIdx ? " kb-focus" : "";
+        return `<button type="button" class="combo-opt${act}${kb}" role="option" data-ac-idx="${idx}">${esc(item)}</button>`;
+      }).join("");
+      menu.querySelectorAll(".combo-opt").forEach((optBtn) => {
+        optBtn.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          const idx = Number(optBtn.dataset.acIdx);
+          if (Number.isInteger(idx) && visibleItems[idx] !== undefined) {
+            selectValue(visibleItems[idx]);
+          }
+        });
+      });
+    }
+    positionMenu();
+    menu.classList.remove("hidden");
+    const activeEl = menu.querySelector(".combo-opt.active");
+    if (activeEl && !filter) activeEl.scrollIntoView({ block: "nearest" });
+  };
+
+  btn.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    if (inputEl.disabled) return;
+    if (!menu.classList.contains("hidden")) {
+      close();
+    } else {
+      inputEl.focus();
+      renderMenu({ filter: false });
+    }
+  });
+
+  inputEl.addEventListener("focus", () => {
+    const opts = getList();
+    if (!opts.length || inputEl.disabled) return;
+    const cur = inputEl.value.trim();
+    // If empty or already a known option, show full list so switching is 1 click;
+    // otherwise filter to matching suggestions.
+    renderMenu({ filter: Boolean(cur) && !opts.includes(cur) });
+  });
+
+  inputEl.addEventListener("input", () => {
+    if (!getList().length || inputEl.disabled) return;
+    if (document.activeElement === inputEl) {
+      renderMenu({ filter: true });
+    }
+  });
+
+  inputEl.addEventListener("keydown", (e) => {
+    const isOpen = !menu.classList.contains("hidden");
+    if (e.key === "ArrowDown") {
+      if (!getList().length) return;
+      e.preventDefault();
+      if (!isOpen) {
+        renderMenu({ filter: false });
+        focusIdx = visibleItems.length ? 0 : -1;
+      } else if (visibleItems.length) {
+        focusIdx = (focusIdx + 1) % visibleItems.length;
+      }
+      updateKbHighlight();
+    } else if (e.key === "ArrowUp") {
+      if (!getList().length) return;
+      e.preventDefault();
+      if (!isOpen) {
+        renderMenu({ filter: false });
+        focusIdx = visibleItems.length ? visibleItems.length - 1 : -1;
+      } else if (visibleItems.length) {
+        focusIdx = (focusIdx - 1 + visibleItems.length) % visibleItems.length;
+      }
+      updateKbHighlight();
+    } else if (e.key === "Enter" && isOpen) {
+      const pick = focusIdx >= 0 ? visibleItems[focusIdx] : (visibleItems.length === 1 ? visibleItems[0] : null);
+      if (pick != null) {
+        e.preventDefault();
+        selectValue(pick);
+      } else {
+        close();
+      }
+    } else if (e.key === "Escape" && isOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    } else if (e.key === "Tab" && isOpen) {
+      close();
+    }
+  });
+
+  inputEl.addEventListener("blur", () => {
+    setTimeout(() => {
+      if (!wrap.contains(document.activeElement)) close();
+    }, 0);
+  });
+
+  document.addEventListener("pointerdown", (e) => {
+    if (!menu.classList.contains("hidden") && !wrap.contains(e.target)) close();
+  });
+
+  const ctrl = {
+    sync,
+    close,
+    setProvider(next) { provider = next; },
+  };
+  inputEl._acCombo = ctrl;
+  sync();
+  return ctrl;
 }

@@ -58,6 +58,9 @@ _MIME = {
     ".json": "application/json; charset=utf-8",
     ".png": "image/png",
     ".webp": "image/webp",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".wav": "audio/wav",
 }
 
 # Re-exported thin shims so callers/tests importing server.py stay valid.
@@ -360,12 +363,72 @@ class Handler(BaseHTTPRequestHandler):
             if p is None:
                 return self._json({"error": "image not found"}, 404)
             ctype = _MIME.get(p.suffix.lower(), "image/png")
-            return self._bytes(p.read_bytes(), ctype, cache="max-age=3600")
+            return self._serve_media_file(p, ctype, cache="max-age=3600")
         if url.path == "/api/model-compare/weights/result":
             return self._api_weight_compare_result(q)
         if url.path == "/api/plan/result":
             return self._api_plan_result(q)
         return self._json({"error": "not found"}, 404)
+
+    def _serve_media_file(self, path: Path, ctype: str, *, cache: str = "max-age=3600") -> None:
+        """Serve images and MP4 video clips with HTTP byte-range (`206 Partial Content`) support."""
+        try:
+            total = int(path.stat().st_size)
+        except OSError:
+            return self._json({"error": "media unreadable"}, 500)
+        range_hdr = (self.headers.get("Range") or "").strip()
+        start = 0
+        end = max(0, total - 1)
+        status = 200
+        if range_hdr and range_hdr.lower().startswith("bytes=") and total > 0:
+            spec = range_hdr[6:].split(",", 1)[0].strip()
+            parts = spec.split("-", 1)
+            if len(parts) == 2:
+                try:
+                    if parts[0] == "":
+                        suffix_len = int(parts[1])
+                        if suffix_len <= 0:
+                            raise ValueError("empty suffix")
+                        start = max(0, total - suffix_len)
+                        end = total - 1
+                    else:
+                        start = int(parts[0])
+                        end = int(parts[1]) if parts[1] else (total - 1)
+                    if start < 0 or start >= total or end < start:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{total}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    end = min(end, total - 1)
+                    status = 206
+                except ValueError:
+                    start, end, status = 0, max(0, total - 1), 200
+
+        length = (end - start + 1) if total > 0 else 0
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        if length <= 0:
+            return
+        try:
+            with path.open("rb") as f:
+                if start:
+                    f.seek(start)
+                rem = length
+                while rem > 0:
+                    chunk = f.read(min(262144, rem))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _serve_file(self, path: Path) -> None:
         if not path.is_file():

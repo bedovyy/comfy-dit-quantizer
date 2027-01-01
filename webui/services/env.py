@@ -527,6 +527,111 @@ def discover_comfyui_clip_info(comfyui: Path | None) -> tuple[list[str], str]:
     return types, recipes
 
 
+def _ast_eval_str_list(node: ast.AST, env: dict[str, list[str]]) -> list[str] | None:
+    """Evaluate simple AST expressions for ComfyUI sampler/scheduler string lists (zero import)."""
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out: list[str] = []
+        for el in node.elts:
+            if isinstance(el, ast.Starred):
+                sub = _ast_eval_str_list(el.value, env)
+                if sub is None:
+                    return None
+                out.extend(sub)
+            elif isinstance(el, ast.Constant) and isinstance(el.value, str):
+                out.append(el.value)
+        return out
+    if isinstance(node, ast.Dict):
+        keys = [k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+        return keys if keys else None
+    if isinstance(node, ast.Name):
+        val = env.get(node.id)
+        return list(val) if val is not None else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _ast_eval_str_list(node.left, env)
+        right = _ast_eval_str_list(node.right, env)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id in ("list", "tuple") and len(node.args) == 1:
+            return _ast_eval_str_list(node.args[0], env)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "keys" and not node.args:
+            return _ast_eval_str_list(node.func.value, env)
+    return None
+
+
+def _dedup_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        s = str(item).strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def discover_comfyui_samplers(comfyui: Path | None) -> tuple[list[str], list[str]]:
+    """Read ComfyUI's live `KSampler.SAMPLERS` & `KSampler.SCHEDULERS` via AST (zero torch import)."""
+    if comfyui is None:
+        return [], []
+    samplers_py = comfyui / "comfy" / "samplers.py"
+    if not samplers_py.is_file():
+        return [], []
+    try:
+        tree = ast.parse(samplers_py.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return [], []
+
+    env: dict[str, list[str]] = {}
+    cls_env: dict[str, list[str]] = {}
+
+    def _collect(
+        stmts: list[ast.stmt],
+        target_env: dict[str, list[str]],
+        lookup_env: dict[str, list[str]],
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                val = _ast_eval_str_list(stmt.value, lookup_env)
+                if val is not None:
+                    target_env[stmt.targets[0].id] = val
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                val = _ast_eval_str_list(stmt.value, lookup_env)
+                if val is not None:
+                    target_env[stmt.target.id] = val
+            elif (
+                isinstance(stmt, ast.AugAssign)
+                and isinstance(stmt.op, ast.Add)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id in target_env
+            ):
+                extra = _ast_eval_str_list(stmt.value, lookup_env)
+                if extra is not None:
+                    target_env[stmt.target.id] = target_env[stmt.target.id] + extra
+
+    _collect(tree.body, env, env)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "KSampler":
+            merged = dict(env)
+            _collect(node.body, cls_env, merged)
+            break
+
+    samplers = (
+        cls_env.get("SAMPLERS")
+        or env.get("SAMPLER_NAMES")
+        or env.get("KSAMPLER_NAMES")
+        or []
+    )
+    schedulers = (
+        cls_env.get("SCHEDULERS")
+        or env.get("SCHEDULER_NAMES")
+        or env.get("SCHEDULER_HANDLERS")
+        or []
+    )
+    return _dedup_preserve_order(samplers), _dedup_preserve_order(schedulers)
+
+
 def read_model_hints(cfg: BridgeConfig, model_values: list[str]) -> dict[str, Any]:
     """Read embedded `ditquant` calibration CLIP/VAE hints from checkpoint safetensors headers."""
     root_str = str(cfg.repo_root)
@@ -637,6 +742,7 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
     cal_defaults["awq"] = awq_defaults
 
     clip_types, clip_recipes = discover_comfyui_clip_info(comfyui)
+    samplers, schedulers = discover_comfyui_samplers(comfyui)
     algos = list(cat_public["algorithms"])
     base_defaults = list(lits.get("DEFAULT") or ("keep", "error"))
     all_defaults = list(base_defaults)
@@ -653,6 +759,8 @@ def get_schema(repo_root: Path, comfyui: Path | None = None) -> dict[str, Any]:
         "format_capabilities": {p: dict(fmt_cap_map.get(p, {})) for p in cat_public.get("policies", [])},
         "clip_types": clip_types,
         "clip_recipes": clip_recipes,
+        "samplers": samplers,
+        "schedulers": schedulers,
         "calibrated_algorithms": [a for a in algos if a != "rtn"],
         "sequential_only_algorithms": ["gptaq"] if "gptaq" in algos else [],
         "calibration_modes": list(lits.get("CALIBRATION_MODES") or ("global", "sequential")),

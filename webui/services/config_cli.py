@@ -723,6 +723,7 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
         ("clip", "--clip"),
         ("clip_type", "--clip-type"),
         ("vae", "--vae"),
+        ("audio_vae", "--audio-vae"),
         ("max_samples", "--max-samples"),
         ("sample_order", "--sample-order"),
         ("steps", "--steps"),

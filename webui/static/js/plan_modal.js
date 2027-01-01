@@ -239,6 +239,11 @@ export function updatePlanUI() {
   if (framesRaw && (!Number.isInteger(framesVal) || framesVal < 2)) {
     errs.push("Frames must be blank (image) or an integer >= 2.");
   }
+  if ($("planProbeFrames")) {
+    $("planProbeFrames").placeholder = (framesVal && Number.isInteger(framesVal) && framesVal >= 2)
+      ? `default: ${Math.min(framesVal, 21)}`
+      : "auto";
+  }
   const pFramesRaw = ($("planProbeFrames")?.value || "").trim();
   const pFramesVal = pFramesRaw ? Number(pFramesRaw) : null;
   if (pFramesRaw && (!Number.isInteger(pFramesVal) || pFramesVal < 2)) {

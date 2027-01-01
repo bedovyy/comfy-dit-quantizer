@@ -104,6 +104,7 @@ export function renderQuantizeModelList() {
 let loadConfigSeq = 0;
 let inspectTimer = null;
 let dumpTimer = null;
+let dumpInFlight = null;
 
 export async function openConfigInQuantize(
   yamlText,
@@ -266,25 +267,42 @@ function preserveLeadingYamlComments(prevText, nextText, fmt) {
 
 export async function flushConfigDump() {
   clearTimeout(dumpTimer);
-  if (!state.cfgDumpPending || !state.cfgObj) return;
-  state.cfgDumpPending = false;
-  const seq = loadConfigSeq;
-  const name = $("config").value || "config.yaml";
-  const fmt = name.toLowerCase().endsWith(".json") ? "json" : "yaml";
-  try {
-    const res = await api.dumpConfig(state.cfgObj, fmt, { inspect: true, name });
-    if (seq !== loadConfigSeq) return;
-    $("configText").value = preserveLeadingYamlComments($("configText").value, res.text, fmt);
-    if (res.info) {
-      state.cfgInfo = res.info;
-      updatePromptCountDisplays();
-      renderConfigBadges();
-      updateQuantizeUI();
-    } else {
-      await inspectConfigText(name, res.text, { syncGui: false });
+  while (state.cfgDumpPending || dumpInFlight) {
+    if (dumpInFlight) {
+      await dumpInFlight;
+      if (!state.cfgDumpPending) return;
     }
-  } catch (err) {
-    appendLog("quantize", `config serialize error: ${err.message}`, "err");
+    if (!state.cfgObj) {
+      state.cfgDumpPending = false;
+      return;
+    }
+    state.cfgDumpPending = false;
+    const seq = loadConfigSeq;
+    const name = $("config").value || "config.yaml";
+    const fmt = name.toLowerCase().endsWith(".json") ? "json" : "yaml";
+    const p = (async () => {
+      try {
+        const res = await api.dumpConfig(state.cfgObj, fmt, { inspect: true, name });
+        if (seq !== loadConfigSeq) return;
+        $("configText").value = preserveLeadingYamlComments($("configText").value, res.text, fmt);
+        if (res.info) {
+          state.cfgInfo = res.info;
+          updatePromptCountDisplays();
+          renderConfigBadges();
+          updateQuantizeUI();
+        } else {
+          await inspectConfigText(name, res.text, { syncGui: false });
+        }
+      } catch (err) {
+        appendLog("quantize", `config serialize error: ${err.message}`, "err");
+      }
+    })();
+    dumpInFlight = p;
+    try {
+      await p;
+    } finally {
+      if (dumpInFlight === p) dumpInFlight = null;
+    }
   }
 }
 
@@ -644,8 +662,11 @@ async function applyCachedSettings(settings) {
   setCalOrDel("sampler", settings.sampler, defs.sampler || "euler");
   setCalOrDel("scheduler", settings.scheduler, defs.scheduler || "simple");
   setCalOrDel("compute_dtype", settings.compute_dtype, defs.compute_dtype || "auto");
-  if (settings.negative != null) {
-    setCalOrDel("negative", settings.negative, defs.negative ?? "");
+  if (settings.negative !== undefined && settings.negative !== null) {
+    const defNeg = String(defs.negative ?? "");
+    const nextNeg = String(settings.negative);
+    if (nextNeg === defNeg) delete cal.negative;
+    else cal.negative = nextNeg;
   }
   if (np > 0) cal.max_prompts = np;
   else delete cal.max_prompts;

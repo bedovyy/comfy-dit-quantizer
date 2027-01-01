@@ -72,7 +72,18 @@ METRICS = ("mse", "mae", "max", "rel_rmse", "snr_db", "cos", "var_ratio", "outli
 # dropped cleanly on offline boxes -- see build_engine_with_fallback().
 PIXEL_METRICS = ALL_PIXEL_METRICS
 # Focused stdout columns (px_ssim & px_cos remain in the JSON, omitted from stdout to avoid clutter).
-STDOUT_PIXEL_METRICS = ("px_psnr", "px_ms_ssim", "px_lpips", "px_dists", "px_lpips_patch")
+STDOUT_PIXEL_METRICS = (
+    "px_psnr",
+    "px_ms_ssim",
+    "px_lpips",
+    "px_dists",
+    "px_lpips_patch",
+    "px_temp_psnr",
+    "px_temp_err",
+    "aud_snr_db",
+    "aud_stft_l1",
+)
+EXTRA_MEDIA_METRICS = ("px_temp_psnr", "px_temp_err", "aud_snr_db", "aud_stft_l1", "aud_cos")
 
 
 def checkpoint_metadata(path: str | Path) -> dict:
@@ -668,18 +679,27 @@ def aggregate_latents(rows: list[dict], names: list[str]) -> list[dict]:
         row["snr_min"] = float("nan") if any(math.isnan(v) for v in snr_pool) else min(snr_pool)
         if nonfinite_bad:
             row["nonfinite_samples"] = nonfinite_bad
+        for aux_k in ("audio_snr_db", "audio_rel_rmse"):
+            aux_vals = [float(r[aux_k]) for r in mine if aux_k in r and r[aux_k] is not None]
+            if aux_vals:
+                fin_aux = [v for v in aux_vals if math.isfinite(v)]
+                row[aux_k] = (sum(fin_aux) / len(fin_aux)) if fin_aux else aux_vals[0]
         out.append(row)
     return out
 
 
 def aggregate_pixels(rows: list[dict], names: list[str], keys: list[str]) -> list[dict]:
     out = []
+    all_keys = list(keys)
+    for ek in EXTRA_MEDIA_METRICS:
+        if ek not in all_keys and any(ek in r for r in rows):
+            all_keys.append(ek)
     for name in names[1:]:
         mine = [r for r in rows if r["model"] == name]
         if not mine:
             continue
         row: dict[str, float | str] = {"model": name}
-        for k in keys:
+        for k in all_keys:
             values = [float(r[k]) for r in mine if k in r]
             if values:
                 fin = [v for v in values if math.isfinite(v)]
@@ -688,13 +708,13 @@ def aggregate_pixels(rows: list[dict], names: list[str], keys: list[str]) -> lis
                     se = _std_err(fin)
                     if se is not None:
                         row[f"{k}_se"] = se
-        if "px_lpips" in keys and all("px_lpips" in r for r in mine):
+        if "px_lpips" in all_keys and all("px_lpips" in r for r in mine):
             row["px_lpips_max"] = max(float(r["px_lpips"]) for r in mine)
-        if "px_dists" in keys and all("px_dists" in r for r in mine):
+        if "px_dists" in all_keys and all("px_dists" in r for r in mine):
             row["px_dists_max"] = max(float(r["px_dists"]) for r in mine)
-        if "px_ms_ssim" in keys and all("px_ms_ssim" in r for r in mine):
+        if "px_ms_ssim" in all_keys and all("px_ms_ssim" in r for r in mine):
             row["px_ms_ssim_min"] = min(float(r["px_ms_ssim"]) for r in mine)
-        if "px_lpips_patch" in keys and all("px_lpips_patch" in r for r in mine):
+        if "px_lpips_patch" in all_keys and all("px_lpips_patch" in r for r in mine):
             row["px_lpips_patch_max"] = max(float(r["px_lpips_patch"]) for r in mine)
         out.append(row)
     return out
@@ -708,6 +728,11 @@ _PIXEL_LABELS = {
     "px_dists": "dists",
     "px_lpips_patch": "patch_lp",
     "px_cos": "cos",
+    "px_temp_psnr": "t_psnr",
+    "px_temp_err": "t_err",
+    "aud_snr_db": "aud_snr",
+    "aud_stft_l1": "aud_stft",
+    "aud_cos": "aud_cos",
 }
 
 
@@ -715,7 +740,7 @@ def print_pixel_table(summary: list[dict], keys: list[str], ref: str) -> None:
     if not summary or not keys:
         return
     # Keep stdout focused on distinct visual dimensions; px_ssim/px_cos remain in JSON.
-    shown = [k for k in STDOUT_PIXEL_METRICS if k in keys and k in summary[0]]
+    shown = [k for k in STDOUT_PIXEL_METRICS if k in summary[0]]
     if not shown:
         shown = [k for k in keys if k in summary[0]]
     extra_cols = []
@@ -735,7 +760,8 @@ def print_pixel_table(summary: list[dict], keys: list[str], ref: str) -> None:
     print("-" * len(head))
     for row in summary:
         cells = "".join(
-            f"{row[k]:>11.2f}" if k == "px_psnr" else f"{row[k]:>11.4f}" for k in shown
+            f"{row[k]:>11.2f}" if k in ("px_psnr", "px_temp_psnr", "aud_snr_db") else f"{row[k]:>11.4f}"
+            for k in shown
         ) + "".join(f"{row[k]:>11.4f}" for k, _ in extra_cols)
         print(f"{row['model']:<24}{cells}")
 
@@ -896,6 +922,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--clip", metavar="FILE", help="override CLIP / text encoder filename or path")
     ap.add_argument("--clip-type", metavar="TYPE", help="override ComfyUI CLIP type (e.g. qwen_image, flux2)")
     ap.add_argument("--vae", metavar="FILE", help="override VAE filename or path")
+    ap.add_argument(
+        "--audio-vae",
+        metavar="FILE",
+        help="override audio VAE filename or path for audio-video models (auto-detected when omitted)",
+    )
     ap.add_argument("--json", metavar="FILE", help="also write the result table to this file")
     ap.add_argument("--force", action="store_true", help="overwrite an existing result file")
     ap.add_argument(
@@ -1011,6 +1042,14 @@ def _resolve_run_inputs(args):
     vae_spec = dict(spec.get("vae") or inherited_vae or {})
     if args.vae:
         vae_spec["path"] = args.vae
+    raw_avae = spec.get("audio_vae")
+    audio_vae_spec: dict[str, Any] = (
+        dict(raw_avae)
+        if isinstance(raw_avae, dict)
+        else ({"path": str(raw_avae)} if isinstance(raw_avae, str) and raw_avae.strip() else {})
+    )
+    if getattr(args, "audio_vae", None):
+        audio_vae_spec["path"] = args.audio_vae
     if (args.images or args.pixels != "none") and not vae_spec.get("path"):
         flag = "--images" if args.images else "--pixels"
         raise SystemExit(
@@ -1029,7 +1068,10 @@ def _resolve_run_inputs(args):
         else args.images_steps
     )
     need_all_steps = args.pixels == "all" or (bool(args.images) and images_steps == "all")
-    return samples, models, names, clip_spec, vae_spec, cache_dir, use_cache_read, images_in_cache, images_steps, need_all_steps
+    return (
+        samples, models, names, clip_spec, vae_spec, audio_vae_spec,
+        cache_dir, use_cache_read, images_in_cache, images_steps, need_all_steps,
+    )
 
 
 def _write_and_print_results(
@@ -1061,6 +1103,8 @@ def _write_and_print_results(
     cache_refs: set[str],
     log,
     attention_backend: str | None = None,
+    videos: dict[str, dict[str, dict[str, Any]]] | None = None,
+    audio_vae_spec: dict[str, Any] | None = None,
 ) -> None:
     result = {
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -1090,6 +1134,8 @@ def _write_and_print_results(
         result["clip"] = {"path": cname, "type": ctype}
     if vae_spec.get("path"):
         result["vae"] = {"path": Path(str(vae_spec["path"])).name, "id": vae_id}
+    if audio_vae_spec and audio_vae_spec.get("path"):
+        result["audio_vae"] = {"path": Path(str(audio_vae_spec["path"])).name}
     if sampling_sec:
         result["sampling_sec_per_img"] = sampling_sec
     if timing:
@@ -1145,6 +1191,8 @@ def _write_and_print_results(
         cmp_cfg["seed"] = int(args.seed)
     if getattr(args, "frames", None) is not None:
         cmp_cfg["frames"] = int(args.frames)
+    if audio_vae_spec and audio_vae_spec.get("path"):
+        cmp_cfg["audio_vae"] = Path(str(audio_vae_spec["path"])).name
     if getattr(args, "images", None) and getattr(args, "images_steps", None):
         cmp_cfg["images_steps"] = str(args.images_steps)
     raw_loaders = getattr(args, "loader", None) or []
@@ -1186,6 +1234,12 @@ def _write_and_print_results(
         result["images_dir"] = str(cache_dir) if images_in_cache else str(args.images)
         if images_in_cache:
             result["images_storage"] = "cache"
+    if videos:
+        result["videos"] = videos
+        if "images_dir" not in result:
+            result["images_dir"] = str(cache_dir) if images_in_cache else str(args.images)
+            if images_in_cache:
+                result["images_storage"] = "cache"
     if cache_dir is not None and cache_refs:
         result["cache_refs"] = sorted(cache_refs)
     if dest is not None:
@@ -1249,7 +1303,7 @@ def main(argv=None) -> int:
         raise SystemExit(f"error: {exc}") from exc
 
     (
-        samples, models, names, clip_spec, vae_spec, cache_dir,
+        samples, models, names, clip_spec, vae_spec, audio_vae_spec, cache_dir,
         use_cache_read, images_in_cache, images_steps, need_all_steps,
     ) = _resolve_run_inputs(args)
     log = (lambda *a: None) if args.quiet else progress.write
@@ -1701,6 +1755,7 @@ def main(argv=None) -> int:
                                 steps=int(s0.get("steps") or 8),
                                 width=rec_w,
                                 height=rec_h,
+                                frames=s0.get("frames"),
                                 cfg=float(s0.get("cfg") if s0.get("cfg") is not None else 1.0),
                                 model_sha=model_ids.get(name),
                                 offload=off,
@@ -1757,6 +1812,7 @@ def main(argv=None) -> int:
         if images_out is not None:
             images_out.mkdir(parents=True, exist_ok=True)
 
+        sample_by_name: dict[str, dict] = {s["name"]: s for s in samples}
         sample_is_video: dict[str, bool] = {
             s["name"]: bool(s.get("frames") is not None and int(s["frames"]) >= 2)
             for s in samples
@@ -1764,6 +1820,30 @@ def main(argv=None) -> int:
         sample_final_step: dict[str, int] = {
             s["name"]: int(s["steps"]) for s in samples
         }
+        has_any_video = any(sample_is_video.values())
+        has_any_av = False
+        if has_any_video:
+            from ditquant.ptq import latents as _latmod
+
+            for _smap in captured.values():
+                for _lat in _smap.values():
+                    if len(_latmod.streams(_lat)) >= 2:
+                        has_any_av = True
+                        break
+                if has_any_av:
+                    break
+        if has_any_av and not audio_vae_spec.get("path") and args.comfyui:
+            from tools import video_media as _vmed
+
+            _auto_avae = _vmed.auto_detect_audio_vae(args.comfyui, vae_spec.get("path"))
+            if _auto_avae:
+                audio_vae_spec["path"] = _auto_avae
+                log(f"[audio_vae] auto-detected {Path(_auto_avae).name}")
+        vid_vae_id = (
+            cc.vae_cache_id({"path": f"{vae_spec.get('path', '')}+{audio_vae_spec['path']}"})
+            if audio_vae_spec.get("path")
+            else vae_id
+        )
 
         def _is_multi_frame_step(sample_name: str, step: int) -> bool:
             return bool(sample_is_video.get(sample_name) and int(step) == sample_final_step.get(sample_name))
@@ -1777,6 +1857,29 @@ def main(argv=None) -> int:
                 model_ids[model_name], vae_id, sample_keys[sample_name], step, frame_idx=frame_idx
             )
             return work_cache_dir / rel, rel
+
+        def _target_cache_video(
+            model_name: str, sample_name: str, step: int
+        ) -> tuple[Path | None, str | None]:
+            if work_cache_dir is None:
+                return None, None
+            rel = cc.video_rel_path(
+                model_ids[model_name], vid_vae_id, sample_keys[sample_name], step
+            )
+            return work_cache_dir / rel, rel
+
+        def _find_cached_video(
+            model_name: str, sample_name: str, step: int
+        ) -> tuple[str | None, Path | None]:
+            if work_cache_dir is None or not use_cache_read:
+                return None, None
+            return cc.find_cached_video_rel(
+                work_cache_dir, model_ids[model_name], vid_vae_id, sample_keys[sample_name], step
+            )
+
+        def _has_cached_video(model_name: str, sample_name: str, step: int) -> bool:
+            rel, path = _find_cached_video(model_name, sample_name, step)
+            return bool(rel and path)
 
         def _find_cached_imgs(
             model_name: str, sample_name: str, step: int
@@ -1793,6 +1896,15 @@ def main(argv=None) -> int:
             )
             return ([cpath], [rel]) if (cpath is not None and rel is not None) else ([], [])
 
+        def _expected_min_cached_frames(sample_name: str) -> int:
+            from ditquant.ptq import latents as _latmod
+
+            s_obj = sample_by_name.get(sample_name) or {}
+            fr = s_obj.get("frames")
+            if fr is not None and int(fr) >= 16:
+                return _latmod.DEFAULT_COMPARE_FRAMES
+            return 1
+
         def _has_cached_img(model_name: str, sample_name: str, step: int) -> bool:
             if work_cache_dir is None:
                 return False
@@ -1800,7 +1912,11 @@ def main(argv=None) -> int:
             if not use_cache_read and not from_worker:
                 return False
             cpaths, _ = _find_cached_imgs(model_name, sample_name, step)
-            return bool(cpaths)
+            if not cpaths:
+                return False
+            if not from_worker and _is_multi_frame_step(sample_name, step):
+                return len(cpaths) >= _expected_min_cached_frames(sample_name)
+            return True
 
         # Plan pixel pairs & image exports first so we can skip loading the VAE
         # entirely when every required image is already present in compare_cache.
@@ -1840,11 +1956,23 @@ def main(argv=None) -> int:
                         export_image_triples.append((name, sname, step))
                         needed_image_triples.add((name, sname, step))
 
+        def _triple_needs_decode(triple: tuple[str, str, int]) -> bool:
+            m_n, s_n, st_n = triple
+            if not _has_cached_img(m_n, s_n, st_n):
+                return True
+            if _is_multi_frame_step(s_n, st_n):
+                # Video final step needs decoded full frames/audio for MP4 export or temporal/audio metrics.
+                if args.images and not _has_cached_video(m_n, s_n, st_n):
+                    return True
+                if args.pixels != "none":
+                    return True
+            return False
+
         # Prune every latent tensor that will not be decoded (intermediate steps
         # already scored above, plus steps whose decoded image is already cached)
         # before loading the VAE and perceptual metric backbones.
         decode_needed_triples = {
-            triple for triple in needed_image_triples if not _has_cached_img(*triple)
+            triple for triple in needed_image_triples if _triple_needs_decode(triple)
         }
         for (m_name, s_name), step_map in list(captured.items()):
             keep_map = {
@@ -1859,6 +1987,8 @@ def main(argv=None) -> int:
         release_host_memory()
 
         vae_box: list[object | None] = [None]
+        audio_vae_box: list[object | None] = [None]
+        audio_vae_failed = False
         # Decode where the weights are. `env.device()` answers for ComfyUI's
         # model management, which can report cpu while everything it loaded sits
         # on the GPU -- decoding through that path quietly ran the whole pixel
@@ -1879,22 +2009,39 @@ def main(argv=None) -> int:
                 vae_box[0] = loaded_vae
             return vae_box[0]
 
+        def ensure_audio_vae():
+            nonlocal audio_vae_failed
+            if audio_vae_box[0] is not None:
+                return audio_vae_box[0]
+            if audio_vae_failed or not audio_vae_spec.get("path"):
+                return None
+            try:
+                env = ensure_env()
+                loaded = env.load_vae(audio_vae_spec["path"])
+                audio_vae_box[0] = loaded
+                return loaded
+            except Exception as exc:
+                audio_vae_failed = True
+                log(f"[audio_vae] warning: could not load {audio_vae_spec['path']}: {exc}")
+                return None
+
         if args.pixels != "none" or args.images:
             cached_img_hits = sum(
                 1 for (m, sn, st) in needed_image_triples if _has_cached_img(m, sn, st)
             )
-            missing_imgs = len(needed_image_triples) - cached_img_hits
+            missing_decodes = len(decode_needed_triples)
             if cc.use_webp_images() and needed_image_triples:
                 log(f"[images] encoding new images as lossless WebP ({cc.WEBP_ENV}=1)")
             if cached_img_hits:
                 log(f"[images] image cache hit: {cached_img_hits}/{len(needed_image_triples)}")
-            if missing_imgs > 0:
+            if missing_decodes > 0:
                 ensure_vae()
             elif needed_image_triples:
                 log("[vae] all required images cached — skipping VAE load")
 
         saved_cache_rels: dict[tuple[str, str, int], list[str]] = {}
         saved_out_names: dict[tuple[str, str, int], list[str]] = {}
+        saved_video_meta: dict[tuple[str, str, int], dict[str, Any]] = {}
         img_writer = AsyncPngWriter() if (images_out is not None or cache_dir is not None) else None
 
         def _out_frame_name(
@@ -1952,6 +2099,173 @@ def main(argv=None) -> int:
                 shutil.copy2(cp, images_out / fn)
                 fns.append(fn)
             return fns
+
+        def _save_video_mp4(
+            model_name: str,
+            sample_name: str,
+            step: int,
+            all_frames: torch.Tensor,
+            *,
+            fps: float,
+            audio_wav: torch.Tensor | None,
+            audio_sr: int,
+            save_to_out: bool,
+        ) -> dict[str, Any] | None:
+            from tools import video_media as _vmed
+
+            key = (model_name, sample_name, step)
+            if key in saved_video_meta:
+                return saved_video_meta[key]
+            n_frames, _, vh, vw = (int(d) for d in all_frames.shape)
+            has_aud = bool(audio_wav is not None and audio_wav.numel() > 0)
+            base_meta: dict[str, Any] = {
+                "fps": round(float(fps), 3),
+                "frames": n_frames,
+                "width": vw,
+                "height": vh,
+                "duration": round(n_frames / max(1e-3, float(fps)), 3),
+                "has_audio": has_aud,
+            }
+            crel, cpath = _find_cached_video(model_name, sample_name, step)
+            if crel and cpath is not None:
+                if cache_dir is not None:
+                    cache_refs.add(crel)
+                out_ref = crel
+                if save_to_out and images_out is not None:
+                    fn = _out_frame_name(model_name, sample_name, step, None, ".mp4")
+                    shutil.copy2(cpath, images_out / fn)
+                    out_ref = fn
+                meta = {"file": out_ref, **base_meta}
+                saved_video_meta[key] = meta
+                return meta
+
+            target_path: Path | None = None
+            target_ref: str | None = None
+            if cache_dir is not None and work_cache_dir is not None:
+                target_path, target_ref = _target_cache_video(model_name, sample_name, step)
+            elif save_to_out and images_out is not None:
+                target_ref = _out_frame_name(model_name, sample_name, step, None, ".mp4")
+                target_path = images_out / target_ref
+            if target_path is None or target_ref is None:
+                return None
+            try:
+                enc_meta = _vmed.encode_video_mp4(
+                    all_frames,
+                    target_path,
+                    fps=fps,
+                    audio_wav=audio_wav,
+                    audio_sr=audio_sr,
+                )
+            except Exception as exc:
+                log(f"[video] warning: MP4 encode failed for {model_name}/{sample_name}: {exc}")
+                return None
+            if cache_dir is not None and work_cache_dir is not None:
+                cache_refs.add(target_ref)
+                if save_to_out and images_out is not None:
+                    fn = _out_frame_name(model_name, sample_name, step, None, ".mp4")
+                    shutil.copy2(target_path, images_out / fn)
+                    target_ref = fn
+            meta = {"file": target_ref, **enc_meta}
+            saved_video_meta[key] = meta
+            return meta
+
+        def _obtain_video_bundle(
+            model_name: str,
+            sample_name: str,
+            step: int,
+            latent: Any,
+            *,
+            save_to_out: bool,
+            want_video: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            """Decode full video frames (+ optional audio), save PNGs/MP4, and return `(pix_k, all_cpu_fp16, wav_cpu)`."""
+            from ditquant.ptq import latents as _latmod
+            from tools import video_media as _vmed
+
+            key = (model_name, sample_name, step)
+            if latent is None and work_cache_dir is not None:
+                reloaded = cc.load_cached_latents(
+                    work_cache_dir,
+                    model_ids[model_name],
+                    sample_keys[sample_name],
+                    need_all_steps=False,
+                )
+                if reloaded is not None:
+                    latent = reloaded.get(step)
+            assert latent is not None, f"missing latent for {model_name}/{sample_name} step {step}"
+
+            vae = ensure_vae()
+            raw_pixels = _decode(vae, latent, pixel_device)
+            all_frames = _vmed.all_decoded_frames_nchw(raw_pixels)
+            del raw_pixels
+            pix, frame_indices = _latmod.extract_decoded_frames(
+                all_frames, max_frames=_latmod.DEFAULT_COMPARE_FRAMES, skip_first=True
+            )
+            pix = pix.to(device=pixel_device, dtype=torch.float32, non_blocking=True).clamp_(0, 1)
+
+            # Reuse already-cached extracted PNGs only when cached indices match the
+            # target `frame_indices` (e.g. seamlessly upgrading 4-frame caches to 8 frames).
+            can_read_img = use_cache_read or key in worker_decoded_pngs
+            hits = (
+                cc.find_cached_image_frames(
+                    work_cache_dir, model_ids[model_name], vae_id, sample_keys[sample_name], step
+                )
+                if (can_read_img and work_cache_dir is not None)
+                else []
+            )
+            cached_indices = [f for f, _, _ in hits]
+            if hits and cached_indices == frame_indices:
+                cpaths = [p for _, _, p in hits]
+                crels = [rel for _, rel, _ in hits]
+                if cache_dir is not None:
+                    cache_refs.update(crels)
+                saved_cache_rels[key] = crels
+                if save_to_out and images_out is not None and key not in saved_out_names:
+                    saved_out_names[key] = _copy_cached_to_out(model_name, sample_name, step, cpaths)
+            else:
+                wanted_set = set(frame_indices)
+                for fidx, _rel, cp in hits:
+                    if fidx not in wanted_set:
+                        try:
+                            cp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                _save_decoded_stack(
+                    model_name, sample_name, step, pix, frame_indices, save_to_out=save_to_out
+                )
+
+            audio_wav: torch.Tensor | None = None
+            audio_sr = 32000
+            lat_streams = _latmod.streams(latent)
+            if len(lat_streams) >= 2:
+                avae = ensure_audio_vae()
+                if avae is not None:
+                    try:
+                        audio_wav, audio_sr = _vmed.decode_audio_waveform(
+                            avae, lat_streams[1], pixel_device
+                        )
+                    except Exception as exc:
+                        log(f"[audio_vae] warning: decode failed for {model_name}/{sample_name}: {exc}")
+                        audio_wav = None
+
+            if want_video:
+                fps = _vmed.infer_video_fps(
+                    vae, sample_by_name.get(sample_name), has_audio=(audio_wav is not None)
+                )
+                _save_video_mp4(
+                    model_name,
+                    sample_name,
+                    step,
+                    all_frames,
+                    fps=fps,
+                    audio_wav=audio_wav,
+                    audio_sr=audio_sr,
+                    save_to_out=save_to_out,
+                )
+
+            all_cpu_fp16 = all_frames.to(device="cpu", dtype=torch.float16)
+            del all_frames
+            return pix, all_cpu_fp16, audio_wav
 
         def _obtain_pixels(
             model_name: str,
@@ -2021,7 +2335,20 @@ def main(argv=None) -> int:
                             save_this_step = images_out is not None and (
                                 images_steps == "all" or step == last_step
                             )
-                            a = _obtain_pixels(ref, sname, step, ref_steps.get(step), save_this_step)
+                            is_vid_step = _is_multi_frame_step(sname, step)
+                            ref_all_vid: torch.Tensor | None = None
+                            ref_wav: torch.Tensor | None = None
+                            if is_vid_step:
+                                a, ref_all_vid, ref_wav = _obtain_video_bundle(
+                                    ref,
+                                    sname,
+                                    step,
+                                    ref_steps.get(step),
+                                    save_to_out=save_this_step,
+                                    want_video=bool(args.images),
+                                )
+                            else:
+                                a = _obtain_pixels(ref, sname, step, ref_steps.get(step), save_this_step)
                             if (not args.images) or (ref, sname, step) in saved_cache_rels or (ref, sname, step) in saved_out_names:
                                 ref_steps.pop(step, None)
                             ref_feats = (
@@ -2030,92 +2357,136 @@ def main(argv=None) -> int:
                             for name in model_names:
                                 pbar.set_desc(f"{name}/{sname} s{step}")
                                 cand_steps = captured.get((name, sname))
-                                b = _obtain_pixels(
-                                    name,
-                                    sname,
-                                    step,
-                                    cand_steps.get(step) if cand_steps else None,
-                                    save_this_step,
-                                )
+                                cand_all_vid: torch.Tensor | None = None
+                                cand_wav: torch.Tensor | None = None
+                                if is_vid_step:
+                                    b, cand_all_vid, cand_wav = _obtain_video_bundle(
+                                        name,
+                                        sname,
+                                        step,
+                                        cand_steps.get(step) if cand_steps else None,
+                                        save_to_out=save_this_step,
+                                        want_video=bool(args.images),
+                                    )
+                                else:
+                                    b = _obtain_pixels(
+                                        name,
+                                        sname,
+                                        step,
+                                        cand_steps.get(step) if cand_steps else None,
+                                        save_this_step,
+                                    )
                                 if cand_steps is not None and (
                                     (not args.images)
                                     or (name, sname, step) in saved_cache_rels
                                     or (name, sname, step) in saved_out_names
                                 ):
                                     cand_steps.pop(step, None)
-                                if torch.equal(a, b):
-                                    del b
+                                if torch.equal(a, b) and (
+                                    ref_wav is None or cand_wav is None or torch.equal(ref_wav, cand_wav)
+                                ):
+                                    del b, cand_all_vid, cand_wav
                                     pbar.step()
                                     continue
                                 row = pixel_metrics(a, b, fns, ref_feats=ref_feats)
+                                if is_vid_step and ref_all_vid is not None and cand_all_vid is not None:
+                                    from tools import video_media as _vmed
+
+                                    row.update(_vmed.temporal_video_metrics(ref_all_vid, cand_all_vid))
+                                if ref_wav is not None and cand_wav is not None:
+                                    from tools import video_media as _vmed
+
+                                    row.update(
+                                        _vmed.audio_waveform_metrics(
+                                            ref_wav, cand_wav, device=pixel_device
+                                        )
+                                    )
                                 pixel_rows.append(
                                     {"model": name, "sample": sname, "step": step, **row}
                                 )
-                                del b
+                                del b, cand_all_vid, cand_wav
                                 if not pbar.enabled and not pbar.json_progress:
                                     print("PIXELS " + json.dumps({
                                         "done": len(pixel_rows), "sample": sname, "model": name,
                                     }), flush=True)
                                 pbar.step()
-                            del a, ref_feats
+                            del a, ref_feats, ref_all_vid, ref_wav
                 finally:
                     pbar.close()
                     del fns
+                for ek in EXTRA_MEDIA_METRICS:
+                    if ek not in pixel_keys and any(ek in r for r in pixel_rows):
+                        pixel_keys.append(ek)
                 pixel_summary = aggregate_pixels(pixel_rows, names, pixel_keys)
 
             images: dict[str, dict[str, list[str]]] = {}
+            videos: dict[str, dict[str, dict[str, Any]]] = {}
             if args.images:
                 img_plan: list[tuple[str, str, int, Any]] = []
                 for name, sname, step in export_image_triples:
                     key = (name, sname, step)
                     files = images.setdefault(name, {}).setdefault(sname, [])
+                    is_vid_step = _is_multi_frame_step(sname, step)
+                    need_vid = is_vid_step and key not in saved_video_meta and not _has_cached_video(name, sname, step)
                     if images_in_cache and work_cache_dir is not None:
                         existing_rels = saved_cache_rels.get(key)
-                        if existing_rels:
+                        if existing_rels and not need_vid:
                             files.extend(existing_rels)
                             cache_refs.update(existing_rels)
                             continue
-                        can_read_img = use_cache_read or key in worker_decoded_pngs
+                        can_read_img = _has_cached_img(name, sname, step)
                         hit_paths, hit_rels = _find_cached_imgs(name, sname, step) if can_read_img else ([], [])
-                        if hit_paths and hit_rels:
+                        if hit_paths and hit_rels and not need_vid:
                             files.extend(hit_rels)
                             cache_refs.update(hit_rels)
                             saved_cache_rels[key] = hit_rels
                         else:
-                            img_plan.append((name, sname, step, captured[(name, sname)][step]))
+                            lat_opt = (captured.get((name, sname)) or {}).get(step)
+                            img_plan.append((name, sname, step, lat_opt))
                     elif images_out is not None:
                         existing_fns = saved_out_names.get(key)
-                        if existing_fns:
+                        if existing_fns and not need_vid:
                             files.extend(existing_fns)
                             continue
-                        can_copy = use_cache_read or key in worker_decoded_pngs
+                        can_copy = _has_cached_img(name, sname, step)
                         hit_paths, hit_rels = _find_cached_imgs(name, sname, step) if can_copy else ([], [])
-                        if hit_paths:
+                        if hit_paths and not need_vid:
                             fns = _copy_cached_to_out(name, sname, step, hit_paths)
                             saved_out_names[key] = fns
                             files.extend(fns)
                             if cache_dir is not None and hit_rels:
                                 cache_refs.update(hit_rels)
                         else:
-                            img_plan.append((name, sname, step, captured[(name, sname)][step]))
+                            lat_opt = (captured.get((name, sname)) or {}).get(step)
+                            img_plan.append((name, sname, step, lat_opt))
                 if img_plan:
                     ibar = Bar(len(img_plan), desc="images")
                     try:
                         for name, sname, step, lat in img_plan:
                             key = (name, sname, step)
                             ibar.set_desc(f"{name}/{sname} s{step}")
-                            is_multi = _is_multi_frame_step(sname, step)
-                            pix, frame_indices = decode_pixel_frames(
-                                ensure_vae(), lat, pixel_device, max_frames=None if is_multi else 1
-                            )
-                            _save_decoded_stack(
-                                name,
-                                sname,
-                                step,
-                                pix,
-                                frame_indices,
-                                save_to_out=images_out is not None,
-                            )
+                            if _is_multi_frame_step(sname, step):
+                                _pix, _all_v, _wav = _obtain_video_bundle(
+                                    name,
+                                    sname,
+                                    step,
+                                    lat,
+                                    save_to_out=images_out is not None,
+                                    want_video=True,
+                                )
+                                del _pix, _all_v, _wav
+                            else:
+                                pix, frame_indices = decode_pixel_frames(
+                                    ensure_vae(), lat, pixel_device, max_frames=1
+                                )
+                                _save_decoded_stack(
+                                    name,
+                                    sname,
+                                    step,
+                                    pix,
+                                    frame_indices,
+                                    save_to_out=images_out is not None,
+                                )
                             files = images.setdefault(name, {}).setdefault(sname, [])
                             if images_in_cache and key in saved_cache_rels:
                                 files.extend(saved_cache_rels[key])
@@ -2124,19 +2495,52 @@ def main(argv=None) -> int:
                             ibar.step()
                     finally:
                         ibar.close()
+
+                # Populate `videos` map for all video final steps (including cached hits when pixels==none).
+                for name, sname, step in export_image_triples:
+                    if not _is_multi_frame_step(sname, step):
+                        continue
+                    key = (name, sname, step)
+                    vmeta = saved_video_meta.get(key)
+                    if vmeta is None:
+                        crel, cpath = _find_cached_video(name, sname, step)
+                        if crel and cpath is not None:
+                            if cache_dir is not None:
+                                cache_refs.add(crel)
+                            out_ref = crel
+                            if images_out is not None:
+                                fn = _out_frame_name(name, sname, step, None, ".mp4")
+                                shutil.copy2(cpath, images_out / fn)
+                                out_ref = fn
+                            s_obj = sample_by_name.get(sname) or {}
+                            fps_est = float(s_obj.get("fps") or (24.0 if has_any_av else 16.0))
+                            fr_est = int(s_obj.get("frames") or 22)
+                            vmeta = {
+                                "file": out_ref,
+                                "fps": fps_est,
+                                "frames": fr_est,
+                                "width": int(s_obj.get("width") or 0),
+                                "height": int(s_obj.get("height") or 0),
+                                "duration": round(fr_est / max(1e-3, fps_est), 3),
+                                "has_audio": bool(has_any_av and audio_vae_spec.get("path")),
+                            }
+                            saved_video_meta[key] = vmeta
+                    if vmeta is not None:
+                        videos.setdefault(name, {})[sname] = vmeta
         finally:
             if img_writer is not None:
                 img_writer.close()
-        if vae_box[0] is not None:
-            vae_obj = vae_box[0]
-            vae_box[0] = None
-            if _env_box[0] is not None:
-                if hasattr(_env_box[0], "discard_model"):
-                    _env_box[0].discard_model(getattr(vae_obj, "patcher", None))
-                del vae_obj
-                _env_box[0].unload()
-            else:
-                del vae_obj
+        for _vbox in (audio_vae_box, vae_box):
+            if _vbox[0] is not None:
+                vae_obj = _vbox[0]
+                _vbox[0] = None
+                if _env_box[0] is not None:
+                    if hasattr(_env_box[0], "discard_model"):
+                        _env_box[0].discard_model(getattr(vae_obj, "patcher", None))
+                    del vae_obj
+                    _env_box[0].unload()
+                else:
+                    del vae_obj
         captured.clear()
         release_host_memory()
 
@@ -2167,6 +2571,8 @@ def main(argv=None) -> int:
         pixel_keys, pixel_rows, pixel_summary, images, images_in_cache, cache_dir,
         cache_refs, log,
         attention_backend=active_attention,
+        videos=videos,
+        audio_vae_spec=audio_vae_spec,
     )
     return 0
 

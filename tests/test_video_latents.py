@@ -326,6 +326,21 @@ def test_select_video_frame_indices_skips_frame_zero(t, expected):
         assert got[-1] == t - 1
 
 
+def test_default_compare_frames_is_8_and_superset_of_4():
+    assert latmod.DEFAULT_COMPARE_FRAMES == 8
+    assert latmod.select_video_frame_indices(5) == [1, 2, 3, 4]
+    assert latmod.select_video_frame_indices(9) == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert latmod.select_video_frame_indices(22) == [3, 5, 8, 10, 13, 16, 18, 21]
+    assert latmod.select_video_frame_indices(96) == [12, 24, 36, 48, 59, 71, 83, 95]
+    # Upgrading from 4 frames to 8 frames preserves every old index for all clip lengths
+    for t in (17, 21, 22, 39, 81, 96, 124):
+        f4 = set(latmod.select_video_frame_indices(t, max_frames=4, skip_first=True))
+        f8 = set(latmod.select_video_frame_indices(t))
+        assert len(f8) == 8
+        assert 0 not in f8
+        assert f4.issubset(f8)
+
+
 def test_multiframe_cache_and_batched_pixel_metrics(tmp_path: Path):
     from tools._pixel_metrics import PixelMetricEngine, save_png_atomic, tensor_to_uint8_hwc
 
@@ -463,13 +478,22 @@ def test_webui_frames_validation_and_argv(tmp_path: Path):
     )
     assert bad_err is not None and "frames" in bad_err["error"]
 
-    # Apply Cached label includes `22f`
+    # Apply Cached label includes `22f` and preserves `negative` even when cfg == 1.0
     applied = winspect._build_apply_settings(
-        {"dtype": "corr16", "hessian_block": 256, "n_prompts": 8, "steps": 8, "frames": 22},
+        {
+            "dtype": "corr16",
+            "hessian_block": 256,
+            "n_prompts": 8,
+            "steps": 8,
+            "frames": 22,
+            "cfg": 1.0,
+            "negative": "worst quality",
+        },
         [],
     )
     assert applied is not None
     assert applied["frames"] == 22
+    assert applied["negative"] == "worst quality"
     assert "22f" in applied["label"]
 
 
@@ -500,9 +524,9 @@ def test_builtin_video_prompts_and_samples():
 
     h3_spec, h3_samps = compare_latents.load_spec("samples/minimax-h3-default-32.json")
     vid_spec, vid_samps = compare_latents.load_spec("samples/video-default-32.json")
-    assert h3_spec["frames"] == 124 and len(h3_samps) == 32
+    assert h3_spec["frames"] == 96 and len(h3_samps) == 32
     assert vid_spec["frames"] == 81 and len(vid_samps) == 32
-    assert all(s["frames"] == 124 for s in h3_samps)
+    assert all(s["frames"] == 96 for s in h3_samps)
     assert all(s["frames"] == 81 for s in vid_samps)
 
     # Sample #1 in both specs is Hatsune Miku anime V-sign 5s prompt
@@ -523,3 +547,175 @@ def test_builtin_video_prompts_and_samples():
     # Disjoint between calibration prompts/ and evaluation samples/
     assert set(h3_cal).isdisjoint({s["prompt"] for s in h3_samps})
     assert set(vid_cal).isdisjoint({s["prompt"] for s in vid_samps})
+
+
+def test_plan_mixed_sample_calls_pass_seed():
+    """Every direct `cs.sample(...)` in `tools/plan_mixed.py` must pass `seed=` (MiniMax H3 requires int seed)."""
+    import ast
+
+    repo = Path(__file__).resolve().parents[1]
+    src = (repo / "tools" / "plan_mixed.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    sample_calls = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "sample"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "cs"
+        ):
+            sample_calls.append(node)
+    assert len(sample_calls) >= 2
+    for call in sample_calls:
+        kw_names = {kw.arg for kw in call.keywords}
+        assert "seed" in kw_names, f"cs.sample call at line {call.lineno} missing seed="
+
+
+def test_webui_error_modal_stacks_above_feature_modals():
+    """`#errorModal` and confirm dialogs must sit above `.modal-backdrop` (`#autoPlanModal`) and fullscreen A/B."""
+    import re
+
+    repo = Path(__file__).resolve().parents[1]
+    css = (repo / "webui" / "static" / "style.css").read_text(encoding="utf-8")
+
+    def _z(selector_pat: str) -> int:
+        m = re.search(selector_pat + r"[^{]*\{[^}]*z-index:\s*(\d+)\s*;", css, re.S)
+        assert m is not None, f"z-index rule not found for {selector_pat}"
+        return int(m.group(1))
+
+    z_ab_fs = _z(r"#abSection\.ab-fullscreen")
+    z_modal = _z(r"\.modal-backdrop\b")
+    z_confirm = _z(r"#overwriteModal")
+    z_err = _z(r"#errorModal\b")
+    assert z_ab_fs < z_modal < z_confirm < z_err
+
+    modals_js = (repo / "webui" / "static" / "js" / "modals.js").read_text(encoding="utf-8")
+    assert '"autoPlanModal"' in modals_js
+
+
+# ---------------------------------------------------------------------------
+# 7. Stages 2 & 3: Video MP4, audio metrics, timing frames, and HTTP Range
+# ---------------------------------------------------------------------------
+def test_video_media_metrics_and_mp4_roundtrip(tmp_path: Path):
+    import shutil
+    from tools import compare_cache as cc
+    from tools import video_media as vmed
+
+    # Temporal consistency metrics
+    torch.manual_seed(0)
+    ref_v = torch.linspace(0.1, 0.9, 10).view(10, 1, 1, 1).expand(10, 3, 32, 32).clone()
+    cand_same = ref_v.clone()
+    m_same = vmed.temporal_video_metrics(ref_v, cand_same)
+    assert m_same["px_temp_err"] == 0.0
+    assert m_same["px_temp_psnr"] == 99.0
+
+    # Add flicker on alternating frames -> temporal error rises, tPSNR drops
+    cand_flicker = ref_v.clone()
+    cand_flicker[1::2] = (cand_flicker[1::2] + 0.15).clamp(0, 1)
+    m_fl = vmed.temporal_video_metrics(ref_v, cand_flicker)
+    assert m_fl["px_temp_err"] > 0.1
+    assert m_fl["px_temp_psnr"] < 20.0
+
+    # Audio waveform + multi-res STFT metrics
+    t = torch.linspace(0.0, 0.5, 16000)
+    wav_ref = torch.stack([0.5 * torch.sin(2 * 3.14159 * 440.0 * t), 0.4 * torch.sin(2 * 3.14159 * 660.0 * t)])
+    m_aud_id = vmed.audio_waveform_metrics(wav_ref, wav_ref.clone())
+    assert m_aud_id["aud_snr_db"] == 99.0
+    assert m_aud_id["aud_stft_l1"] < 1e-5
+    assert m_aud_id["aud_cos"] > 0.9999
+
+    wav_noisy = (wav_ref + 0.05 * torch.randn_like(wav_ref)).clamp(-1, 1)
+    m_aud_n = vmed.audio_waveform_metrics(wav_ref, wav_noisy)
+    assert 5.0 < m_aud_n["aud_snr_db"] < 35.0
+    assert m_aud_n["aud_stft_l1"] > 0.05
+    assert 0.5 < m_aud_n["aud_cos"] < 1.0
+
+    # MP4 encode + audio mux + compare_cache video ref extraction
+    if shutil.which("ffmpeg"):
+        mp4_path = tmp_path / "abc1234567890def" / "images" / "vae1__skey__s020.mp4"
+        meta = vmed.encode_video_mp4(ref_v, mp4_path, fps=24.0, audio_wav=wav_ref, audio_sr=32000)
+        assert meta["frames"] == 10 and meta["fps"] == 24.0 and meta["has_audio"] is True
+        assert cc.is_valid_mp4_file(mp4_path)
+        rel = "abc1234567890def/images/vae1__skey__s020.mp4"
+        refs = cc.extract_result_cache_refs({
+            "images_storage": "cache",
+            "videos": {"orig": {"s0": {"file": rel, "fps": 24.0, "frames": 10, "has_audio": True}}},
+        })
+        assert rel in refs
+
+
+def test_video_timing_scales_with_frames_and_matches_cache(tmp_path: Path):
+    from ditquant import timing as tmod
+
+    rf_img = tmod.resolution_factor(832, 480, frames=None)
+    rf_22 = tmod.resolution_factor(832, 480, frames=22)
+    rf_120 = tmod.resolution_factor(1024, 1024, frames=120)
+    assert rf_22 > 5.0 * rf_img
+    # 1024px*120f vs 832x480*22f should be ~25-40x (RTX 5090 measured ~31x)
+    ratio = rf_120 / rf_22
+    assert 20.0 < ratio < 45.0
+
+    est_img = tmod.estimate_compare_time(
+        models=[{"name": "m", "size_bytes": 4 << 30, "uncached_samples": 4, "cached_samples": 0, "steps": 20, "width": 832, "height": 480, "cfg": 1.0}],
+        gpu_name="RTX 5090",
+        history_path=tmp_path / "hist.json",
+    )
+    est_vid = tmod.estimate_compare_time(
+        models=[{"name": "m", "size_bytes": 4 << 30, "uncached_samples": 4, "cached_samples": 0, "steps": 20, "width": 832, "height": 480, "frames": 96, "cfg": 1.0}],
+        gpu_name="RTX 5090",
+        history_path=tmp_path / "hist.json",
+    )
+    assert est_vid.mid_s > 10.0 * est_img.mid_s
+
+
+def test_compare_audio_vae_argv_and_http_range_serving(tmp_path: Path):
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+    from webui import server as wserver
+
+    repo = Path(__file__).resolve().parents[1]
+    bcfg = wenv.BridgeConfig(
+        repo_root=repo,
+        models_dir=tmp_path,
+        results_dir=tmp_path / "results",
+        compare_cache_dir=tmp_path / "cache",
+        comfyui=tmp_path / "comfy",
+    )
+    (tmp_path / "results").mkdir()
+    (tmp_path / "cache" / "0123456789abcdef" / "images").mkdir(parents=True)
+    (tmp_path / "comfy").mkdir()
+    argv = config_cli._compare_option_args(bcfg, {"vae": "v.safetensors", "audio_vae": "a.safetensors", "frames": 96}, None)
+    assert "--audio-vae" in argv and "a.safetensors" in argv
+    assert "--frames" in argv and "96" in argv
+
+    # Verify HTTP Range 206 Partial Content for cached MP4 files
+    sample_bytes = b"\x00\x00\x00\x18ftypisom" + bytes(range(256))
+    mp4 = tmp_path / "cache" / "0123456789abcdef" / "images" / "v__s__s020.mp4"
+    mp4.write_bytes(sample_bytes)
+
+    prev_bridge = getattr(wserver.CFG, "_bridge", None)
+    wserver.CFG._bridge = bcfg
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), wserver.Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        rel = "0123456789abcdef/images/v__s__s020.mp4"
+        conn.request("GET", f"/api/compare/image?run=r&file={rel}", headers={"Range": "bytes=4-19"})
+        resp = conn.getresponse()
+        body = resp.read()
+        assert resp.status == 206
+        assert resp.getheader("Accept-Ranges") == "bytes"
+        assert resp.getheader("Content-Type") == "video/mp4"
+        assert resp.getheader("Content-Range") == f"bytes 4-19/{len(sample_bytes)}"
+        assert body == sample_bytes[4:20]
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        wserver.CFG._bridge = prev_bridge
+
+

@@ -155,6 +155,7 @@ function saveRuntimeSelection() {
       clip: $("cmpClipPath").value.trim(),
       clip_type: $("cmpClipType").value.trim(),
       vae: $("cmpVaePath").value.trim(),
+      audio_vae: ($("cmpAudioVaePath")?.value || "").trim(),
       steps: $("cmpSteps").value.trim(),
       cfg: $("cmpCfg").value.trim(),
       frames: ($("cmpFrames")?.value || "").trim(),
@@ -189,6 +190,9 @@ export function restoreSavedCompareRuntime() {
   }
   if (!$("cmpVaePath").value && saved.vae && vaeNames.has(saved.vae)) {
     $("cmpVaePath").value = saved.vae;
+  }
+  if ($("cmpAudioVaePath") && !$("cmpAudioVaePath").value && saved.audio_vae && vaeNames.has(saved.audio_vae)) {
+    $("cmpAudioVaePath").value = saved.audio_vae;
   }
   if (saved.attention && ["default", "sdpa", "ck", "flash", "sage"].includes(saved.attention)) {
     $("cmpAttention").value = saved.attention === "sdpa" ? "default" : saved.attention;
@@ -1392,9 +1396,13 @@ export async function loadResultIntoCompare(res, runName = "") {
   const clipPath = (res.clip && res.clip.path) || "";
   const clipType = (res.clip && res.clip.type) || "";
   const vaePath = (res.vae && res.vae.path) || "";
+  const audioVaePath = (res.audio_vae && res.audio_vae.path) || cmpCfg.audio_vae || "";
   fillNamedFileSelect($("cmpClipPath"), state.clips, clipPath, "(from spec / metadata)");
   fillNamedFileSelect($("cmpClipType"), (state.schema && state.schema.clip_types) || [], clipType, "(auto / from metadata)");
   fillNamedFileSelect($("cmpVaePath"), state.vaes, vaePath, "(from spec / metadata)");
+  if ($("cmpAudioVaePath")) {
+    fillNamedFileSelect($("cmpAudioVaePath"), state.vaes, audioVaePath, "(auto / none)");
+  }
 
   // 4. Sampling overrides & resolution/buckets
   const steps = cmpCfg.steps ?? _uniformSampleField(runSamples, "steps");
@@ -1491,6 +1499,7 @@ function renderSpecGui() {
   $("spDefW").value = sp.width ?? "";
   $("spDefH").value = sp.height ?? "";
   $("spDefCfg").value = sp.cfg ?? "";
+  if ($("spDefFrames")) $("spDefFrames").value = sp.frames ?? "";
   $("spDefSampler").value = sp.sampler ?? "";
   $("spDefNeg").value = sp.negative ?? "";
 
@@ -1639,6 +1648,12 @@ function applySpecDefaultsFromGui() {
   setOptInt("width", "spDefW");
   setOptInt("height", "spDefH");
   setOptFloat("cfg", "spDefCfg");
+  if ($("spDefFrames")) {
+    const fv = $("spDefFrames").value.trim();
+    const fn = parseInt(fv, 10);
+    if (!fv || !Number.isFinite(fn) || fn < 2) delete sp.frames;
+    else sp.frames = fn;
+  }
   const samp = $("spDefSampler").value.trim();
   if (samp) sp.sampler = samp; else delete sp.sampler;
   const neg = $("spDefNeg").value;
@@ -1668,9 +1683,11 @@ function comparePayload() {
   const clipP = $("cmpClipPath").value.trim();
   const clipT = $("cmpClipType").value.trim();
   const vaeP = $("cmpVaePath").value.trim();
+  const audioVaeP = ($("cmpAudioVaePath")?.value || "").trim();
   if (clipP) p.clip = clipP;
   if (clipT) p.clip_type = clipT;
   if (vaeP) p.vae = vaeP;
+  if (audioVaeP) p.audio_vae = audioVaeP;
   if (isCustom && state.cmpCustomSelected instanceof Set) {
     const multi = state.cmpInputs.length >= 2;
     const labels = _sourceLabelsClient(state.cmpInputs);
@@ -1804,6 +1821,28 @@ export function updateCompareUI() {
   updateSampleActionButtons();
   updateSampleCounters();
   renderCompareRatioChips();
+
+  // Dynamic `default: N` placeholder on #cmpFrames based on selected sample spec(s).
+  const frEl = $("cmpFrames");
+  if (frEl) {
+    const specFrames = [];
+    for (const sn of state.cmpInputs) {
+      const ent = state.cmpSpecCache.get(sn);
+      const fr = ent && ent.obj && ent.obj.frames != null ? Number(ent.obj.frames) : null;
+      if (fr && Number.isFinite(fr) && fr >= 2) specFrames.push(fr);
+    }
+    if (!specFrames.length && state.sampleSpec && state.sampleSpec.frames >= 2) {
+      specFrames.push(Number(state.sampleSpec.frames));
+    }
+    const uniqFr = [...new Set(specFrames)];
+    if (uniqFr.length === 1) {
+      frEl.placeholder = `default: ${uniqFr[0]}`;
+    } else if (uniqFr.length > 1) {
+      frEl.placeholder = `default: ${uniqFr.join("/")}`;
+    } else {
+      frEl.placeholder = "default: image";
+    }
+  }
 
   const errs = [];
   const warns = [];
@@ -2025,8 +2064,8 @@ export function initCompare() {
     renderSpecGui();
     updateCompareUI();
   });
-  for (const id of ["spDefSteps", "spDefW", "spDefH", "spDefCfg", "spDefSampler", "spDefNeg"]) {
-    $(id).addEventListener("change", applySpecDefaultsFromGui);
+  for (const id of ["spDefSteps", "spDefW", "spDefH", "spDefCfg", "spDefFrames", "spDefSampler", "spDefNeg"]) {
+    $(id)?.addEventListener("change", applySpecDefaultsFromGui);
   }
   $("cmpSampleText").addEventListener("input", () => {
     state.sampleDirty = true;
@@ -2240,7 +2279,7 @@ export function initCompare() {
 
   // Persist user's manual CLIP/VAE, sampling overrides, and custom loaders to localStorage
   for (const id of [
-    "cmpClipPath", "cmpClipType", "cmpVaePath",
+    "cmpClipPath", "cmpClipType", "cmpVaePath", "cmpAudioVaePath",
     "cmpSteps", "cmpWidth", "cmpHeight", "cmpResolution", "cmpCfg", "cmpFrames", "cmpSampler", "cmpScheduler",
     "cmpAttention", "cmpLoaderMode", "cmpLoaders",
   ]) {

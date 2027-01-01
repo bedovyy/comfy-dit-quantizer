@@ -496,6 +496,10 @@ function buildRunMarkdown(name, res) {
       ["px_dists", "DISTS ↓", 4],
       ["px_lpips_patch", "Patch LP ↓", 4],
       ["px_lpips_max", "LPIPS max ↓", 4],
+      ["px_temp_psnr", "tPSNR ↑", 2],
+      ["px_temp_err", "tErr ↓", 4],
+      ["aud_snr_db", "Aud SNR ↑", 2],
+      ["aud_stft_l1", "Aud STFT ↓", 4],
     ].filter(([k]) => pxSum.some((r) => !isNil(r[k])));
     const hdr = ["Model", ...cols.map(([, l]) => l), ...(hasSpeed ? ["Speed"] : []), ...(hasSize ? ["Size"] : [])];
     lines.push("#### Pixel Perceptual Quality (final step)", "");
@@ -526,6 +530,7 @@ function buildRunMarkdown(name, res) {
       ["snr_db", "SNR dB ↑", (v) => fix(v, 2)],
       ["snr_p10", "SNR p10 ↑", (v) => fix(v, 2)],
       ["snr_min", "SNR min ↑", (v) => fix(v, 2)],
+      ["audio_snr_db", "Aud Lat SNR ↑", (v) => fix(v, 2)],
       ["cos", "Cos ↑", (v) => fix(v, 5)],
       ["var_ratio", "VarRatio", (v) => fix(v, 3)],
       ["rel_rmse", "RelRMSE ↓", sci],
@@ -664,6 +669,20 @@ function renderResultsDashboard(name, res) {
   if (res.attention && !["default", "sdpa", "pytorch"].includes(res.attention)) {
     pills.push(`<span class="pill cyan" title="ComfyUI attention backend used during sampling">attn: ${esc(res.attention)}</span>`);
   }
+  if (res.videos && Object.keys(res.videos).length) {
+    let sampleVid = null;
+    for (const byS of Object.values(res.videos)) {
+      const first = Object.values(byS || {})[0];
+      if (first) { sampleVid = first; break; }
+    }
+    if (sampleVid) {
+      const vParts = [`video`];
+      if (sampleVid.frames) vParts.push(`${sampleVid.frames}f`);
+      if (sampleVid.fps) vParts.push(`${sampleVid.fps}fps`);
+      if (sampleVid.has_audio) vParts.push("audio");
+      pills.push(`<span class="pill ok">${esc(vParts.join(" · "))}</span>`);
+    }
+  }
   if (res.created) pills.push(`<span class="pill">${esc(res.created)}</span>`);
   if (refSec) {
     const itsStr = refIts ? ` · ${fix(refIts, 1)} it/s` : "";
@@ -707,6 +726,11 @@ function renderResultsDashboard(name, res) {
       { k: "px_lpips_max", lbl: "lpips_max ↓", d: 4, hi: false },
       { k: "px_dists_max", lbl: "dists_max ↓", d: 4, hi: false },
       { k: "px_ms_ssim_min", lbl: "ms_min ↑", d: 4, hi: true },
+      { k: "px_temp_psnr", lbl: "t_psnr ↑", d: 2, hi: true, tip: "Temporal frame-diff PSNR (higher = less flicker / motion drift)" },
+      { k: "px_temp_err", lbl: "t_err ↓", d: 4, hi: false, tip: "Temporal frame-diff MAE (lower = steadier motion)" },
+      { k: "aud_snr_db", lbl: "aud_snr ↑", d: 2, hi: true, tip: "Decoded audio waveform SNR (dB)" },
+      { k: "aud_stft_l1", lbl: "aud_stft ↓", d: 4, hi: false, tip: "Multi-resolution log-STFT spectral L1 distance (lower = closer timbre/speech)" },
+      { k: "aud_cos", lbl: "aud_cos ↑", d: 4, hi: true, tip: "Log-STFT spectral cosine similarity" },
     ].filter((c) => pxSum.some((r) => !isNil(r[c.k])));
 
     const best = {};
@@ -717,7 +741,7 @@ function renderResultsDashboard(name, res) {
 
     h += `<div class="section-title"><span>1 · Pixel Perceptual Quality (final step)</span><span class="hint">green = best · click header to sort · speed = steady excl. 1st</span></div>`;
     h += `<div class="tbl-wrap"><table class="tbl"><thead><tr><th class="sortable" data-sort-type="str" data-sort-def="asc">model</th>` +
-      pxCols.map((c) => `<th class="sortable" data-sort-type="num" data-sort-def="${c.hi ? "desc" : "asc"}">${c.lbl}</th>`).join("") +
+      pxCols.map((c) => `<th class="sortable" data-sort-type="num" data-sort-def="${c.hi ? "desc" : "asc"}"${c.tip ? ` title="${esc(c.tip)}"` : ""}>${c.lbl}</th>`).join("") +
       (hasSpeed ? `<th class="sortable" data-sort-type="num" data-sort-def="asc" title="Steady-state s/img (excl. 1st warmup sample, includes latent capture)">speed</th>` : "") +
       (hasSize ? `<th class="sortable" data-sort-type="num" data-sort-def="asc">size</th>` : "") +
       `</tr></thead><tbody>`;
@@ -768,6 +792,7 @@ function renderResultsDashboard(name, res) {
       { k: "snr_db", lbl: "snr_db ↑", fmt: (v) => fix(v, 2), hi: true },
       { k: "snr_p10", lbl: "snr_p10 ↑", fmt: (v) => fix(v, 2), hi: true },
       { k: "snr_min", lbl: "snr_min ↑", fmt: (v) => fix(v, 2), hi: true },
+      { k: "audio_snr_db", lbl: "aud_lat_snr ↑", fmt: (v) => fix(v, 2), hi: true },
       { k: "cos", lbl: "cos ↑", fmt: (v) => fix(v, 5), hi: true },
       { k: "var_ratio", lbl: "var_ratio →1", fmt: (v) => fix(v, 3), hi: null },
       { k: "rel_rmse", lbl: "rel_rmse ↓", fmt: sci, hi: false },

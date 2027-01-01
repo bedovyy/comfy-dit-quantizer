@@ -2,7 +2,7 @@
   "steps": 20,
   "width": 1344,
   "height": 768,
-  "frames": 124,
+  "frames": 96,
   "cfg": 1.0,
   "sampler": "euler",
   "samples": [

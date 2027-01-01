@@ -459,8 +459,8 @@ export function closeMarkdownFallbackModal() {
 export function isAnyModalOpen() {
   return [
     "errorModal", "overwriteModal", "patchConfirmModal", "deleteRunModal",
-    "unsavedModal", "hessianModal", "compareCacheModal", "mdCopyModal",
-  ].some((id) => $(id).classList.contains("open"));
+    "unsavedModal", "hessianModal", "compareCacheModal", "autoPlanModal", "mdCopyModal",
+  ].some((id) => $(id)?.classList.contains("open"));
 }
 
 // ---------------------------------------------------------------------------
@@ -642,17 +642,30 @@ export function initModals() {
   $("mdCopyOk").addEventListener("click", closeMarkdownFallbackModal);
   bindBackdropClose($("mdCopyModal"), closeMarkdownFallbackModal);
 
-  // Global Escape dismissal
+  // Global Escape dismissal — dismiss topmost modal layer first so closing
+  // an error/confirm dialog does not simultaneously dismiss a feature modal underneath.
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
+    if (e.key !== "Escape") return;
+    if ($("errorModal")?.classList.contains("open")) {
       closeErrorModal();
-      closeOverwriteModal("cancel");
-      closePatchConfirmModal(false);
-      closeDeleteRunModal(false);
-      closeUnsavedModal("cancel");
-      closeHessianModal();
-      closeCompareCacheModal();
-      closeMarkdownFallbackModal();
+      e.stopImmediatePropagation();
+      return;
     }
+    const confirms = [
+      ["overwriteModal", () => closeOverwriteModal("cancel")],
+      ["patchConfirmModal", () => closePatchConfirmModal(false)],
+      ["deleteRunModal", () => closeDeleteRunModal(false)],
+      ["unsavedModal", () => closeUnsavedModal("cancel")],
+    ];
+    for (const [id, closeFn] of confirms) {
+      if ($(id)?.classList.contains("open")) {
+        closeFn();
+        e.stopImmediatePropagation();
+        return;
+      }
+    }
+    closeHessianModal();
+    closeCompareCacheModal();
+    closeMarkdownFallbackModal();
   });
 }

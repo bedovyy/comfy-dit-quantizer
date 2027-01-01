@@ -359,7 +359,7 @@ def _run_worker(spec_path: Path) -> int:
     timings: dict[str, dict[str, dict[str, Any]]] = {}
     cache_refs: set[str] = set()
     decoded_pngs: list[list[Any]] = []
-    to_decode: list[tuple[str, str, str, str, int, torch.Tensor]] = []
+    to_decode: list[tuple[str, str, str, str, int, torch.Tensor, bool, int]] = []
     active_attn: str | None = None
 
     with ComfyEnv(spec["comfyui"], attention=spec.get("attention") or "default") as env:
@@ -430,7 +430,8 @@ def _run_worker(spec_path: Path) -> int:
 
                     steps = sorted(lat_dict)
                     wanted = steps if decode_all_steps else steps[-1:]
-                    is_vid = bool(s.get("frames") is not None and int(s["frames"]) >= 2)
+                    frames_val = int(s.get("frames") or 0)
+                    is_vid = frames_val >= 2
                     final_st = steps[-1]
                     for st in wanted:
                         to_decode.append((
@@ -441,6 +442,7 @@ def _run_worker(spec_path: Path) -> int:
                             int(st),
                             latmod.primary(lat_dict[st]).detach().cpu(),
                             bool(is_vid and int(st) == final_st),
+                            frames_val,
                         ))
                 del lat_dict
                 print(
@@ -462,23 +464,28 @@ def _run_worker(spec_path: Path) -> int:
         negative.clear()
 
         if to_decode and vae_spec.get("path"):
+            from ditquant.ptq import latents as latmod
+
             pixel_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-            pending_dec: list[tuple[str, str, str, str, int, torch.Tensor, bool]] = []
-            for mname, mid, sname, skey, st, lat, is_multi in to_decode:
+            pending_dec: list[tuple[str, str, str, str, int, torch.Tensor, bool, list[tuple[int, str, Path]]]] = []
+            for mname, mid, sname, skey, st, lat, is_multi, frames_val in to_decode:
+                existing_hits: list[tuple[int, str, Path]] = []
                 if use_cache_read:
                     if is_multi:
                         hits = cc.find_cached_image_frames(cache_dir, mid, vae_id, skey, st)
-                        if hits:
+                        min_frames = latmod.DEFAULT_COMPARE_FRAMES if frames_val >= 16 else 1
+                        if len(hits) >= min_frames:
                             cache_refs.update(rel for _, rel, _ in hits)
                             decoded_pngs.append([mname, sname, st])
                             continue
+                        existing_hits = hits
                     else:
                         hit_rel, _hit_path = cc.find_cached_image_rel(cache_dir, mid, vae_id, skey, st)
                         if hit_rel is not None:
                             cache_refs.add(hit_rel)
                             decoded_pngs.append([mname, sname, st])
                             continue
-                pending_dec.append((mname, mid, sname, skey, st, lat, is_multi))
+                pending_dec.append((mname, mid, sname, skey, st, lat, is_multi, existing_hits))
             to_decode.clear()
             if pending_dec:
                 vae = env.load_vae(vae_spec["path"])
@@ -487,12 +494,20 @@ def _run_worker(spec_path: Path) -> int:
                 writer = AsyncPngWriter()
                 try:
                     while pending_dec:
-                        mname, mid, sname, skey, st, lat, is_multi = pending_dec.pop(0)
+                        mname, mid, sname, skey, st, lat, is_multi, existing_hits = pending_dec.pop(0)
                         pix, frame_indices = decode_pixel_frames(
                             vae, lat, pixel_device, max_frames=None if is_multi else 1
                         )
                         del lat
                         use_multi = bool(frame_indices) and is_multi
+                        if use_multi and existing_hits:
+                            wanted_set = set(frame_indices)
+                            for fidx, _rel, cp in existing_hits:
+                                if fidx not in wanted_set:
+                                    try:
+                                        cp.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
                         items = (
                             [(pix[i : i + 1], fidx) for i, fidx in enumerate(frame_indices)]
                             if use_multi

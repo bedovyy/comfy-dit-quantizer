@@ -3992,6 +3992,46 @@ def test_compare_multi_input_argv_and_balanced_selection(tmp_path):
     assert merged_spec["_spec_indices"]["set_b/portrait-24"] == 24
 
 
+def test_discover_comfyui_samplers_and_schema(tmp_path):
+    """AST discovery reads ComfyUI KSampler.SAMPLERS & SCHEDULERS dynamically and returns [] without ComfyUI."""
+    from webui.services import env as wenv
+
+    # Without ComfyUI -> empty lists so inputs render as plain text fields
+    assert wenv.discover_comfyui_samplers(None) == ([], [])
+    schema_no_comfy = wenv.get_schema(REPO, None)
+    assert schema_no_comfy["samplers"] == []
+    assert schema_no_comfy["schedulers"] == []
+
+    # Synthetic ComfyUI samplers.py matching real ComfyUI structure + future additions
+    comfy = tmp_path / "ComfyUI"
+    (comfy / "comfy").mkdir(parents=True)
+    (comfy / "comfy" / "samplers.py").write_text(
+        'KSAMPLER_NAMES = ["euler", "dpmpp_2m", "res_multistep"]\n'
+        'SAMPLER_NAMES = KSAMPLER_NAMES + ["ddim", "uni_pc"]\n'
+        'SAMPLER_NAMES += ["future_sampler_v2", "euler"]\n'
+        'SCHEDULER_HANDLERS = {\n'
+        '    "simple": object(),\n'
+        '    "sgm_uniform": object(),\n'
+        '    "beta": object(),\n'
+        '    "future_sched": object(),\n'
+        '}\n'
+        'SCHEDULER_NAMES = list(SCHEDULER_HANDLERS)\n'
+        'class KSampler:\n'
+        '    SAMPLERS = SAMPLER_NAMES\n'
+        '    SCHEDULERS = SCHEDULER_NAMES\n',
+        encoding="utf-8",
+    )
+
+    samplers, schedulers = wenv.discover_comfyui_samplers(comfy)
+    assert samplers == ["euler", "dpmpp_2m", "res_multistep", "ddim", "uni_pc", "future_sampler_v2"]
+    assert schedulers == ["simple", "sgm_uniform", "beta", "future_sched"]
+
+    schema = wenv.get_schema(REPO, comfy)
+    assert schema["samplers"] == samplers
+    assert schema["schedulers"] == schedulers
+
+
+
 
 
 

@@ -677,7 +677,7 @@ def _build_apply_settings(
         "seed": m.get("seed"),
         "sampler": m.get("sampler"),
         "scheduler": m.get("scheduler"),
-        "negative": m.get("negative") if (cfg_m is not None and float(cfg_m) > 1.0) else None,
+        "negative": m.get("negative") if "negative" in m else None,
         "max_prompts": np_m,
         "prompts": preset_file_m,
         "clip": {"path": mc.get("name"), "type": mc.get("type")} if mc.get("name") else None,

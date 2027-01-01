@@ -91,6 +91,8 @@ _SHA_INDEX_NAME = "_sha_index.json"
 
 WEBP_ENV = "DITQUANT_COMPARE_WEBP"
 IMAGE_EXTS: tuple[str, ...] = (".png", ".webp")
+VIDEO_EXTS: tuple[str, ...] = (".mp4",)
+MEDIA_EXTS: tuple[str, ...] = IMAGE_EXTS + VIDEO_EXTS
 
 
 def use_webp_images() -> bool:
@@ -439,6 +441,47 @@ def find_cached_image_rel(
     return None, None
 
 
+def video_rel_path(
+    model_id: str,
+    vae_id: str,
+    sample_key: str,
+    step: int,
+    *,
+    ext: str = ".mp4",
+) -> str:
+    suffix = ext if ext.startswith(".") else f".{ext}"
+    return f"{model_id}/images/{vae_id}__{sample_key}__s{int(step):03d}{suffix}"
+
+
+def is_valid_mp4_file(path: Path) -> bool:
+    """Fast header check verifying an MP4 file exists and begins with an ISO BMFF `ftyp` box."""
+    try:
+        if not path.is_file() or path.stat().st_size < 64:
+            return False
+        with path.open("rb") as f:
+            head = f.read(16)
+        return len(head) >= 12 and head[4:8] == b"ftyp"
+    except OSError:
+        return False
+
+
+def find_cached_video_rel(
+    cache_dir: Path,
+    model_id: str,
+    vae_id: str,
+    sample_key: str,
+    step: int,
+) -> tuple[str | None, Path | None]:
+    """Return `(rel, path)` for an existing valid cached `.mp4` clip."""
+    base = Path(cache_dir)
+    for ext in VIDEO_EXTS:
+        rel = video_rel_path(model_id, vae_id, sample_key, step, ext=ext)
+        cand = base / rel
+        if is_valid_mp4_file(cand):
+            return rel, cand
+    return None, None
+
+
 def find_cached_image_frames(
     cache_dir: Path,
     model_id: str,
@@ -783,6 +826,16 @@ def extract_result_cache_refs(obj: dict[str, Any]) -> set[str]:
                     norm = normalize_cache_rel(str(fn))
                     if norm:
                         refs.add(norm)
+    if obj.get("images_storage") == "cache" and isinstance(obj.get("videos"), dict):
+        for by_sample in obj["videos"].values():
+            if not isinstance(by_sample, dict):
+                continue
+            for meta in by_sample.values():
+                fn = meta.get("file") if isinstance(meta, dict) else meta
+                if isinstance(fn, str):
+                    norm = normalize_cache_rel(fn)
+                    if norm:
+                        refs.add(norm)
     return refs
 
 
@@ -931,7 +984,7 @@ def list_compare_cache(results_dir: Path, cache_dir: Path) -> dict[str, Any]:
 
             if img_dir.is_dir():
                 for f in img_dir.iterdir():
-                    if not f.is_file() or f.suffix.lower() not in IMAGE_EXTS:
+                    if not f.is_file() or f.suffix.lower() not in MEDIA_EXTS:
                         continue
                     try:
                         st = f.stat()
@@ -1062,7 +1115,7 @@ def delete_compare_cache(
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             model_id = entry.name
-            for sub_name, exts in (("latents", (".safetensors",)), ("images", IMAGE_EXTS)):
+            for sub_name, exts in (("latents", (".safetensors",)), ("images", MEDIA_EXTS)):
                 sub = entry / sub_name
                 if not sub.is_dir():
                     continue

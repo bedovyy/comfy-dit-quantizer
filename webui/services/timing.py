@@ -139,6 +139,7 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
 
     from ditquant.safetensors_meta import (
         effective_resolution_stats,
+        normalize_frames,
         normalize_hessian_block,
         parse_aspect_ratios_arg,
         parse_resolutions_arg,
@@ -149,6 +150,11 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         eff_hb = normalize_hessian_block(raw_hb) if eff_mode == "global" else None
     except ValueError:
         eff_hb = None
+    raw_fr = _pick(flags.get("calib_frames"), eff_cal.get("frames"))
+    try:
+        eff_frames = normalize_frames(raw_fr)
+    except ValueError:
+        eff_frames = None
 
     steps_raw = _pick(flags.get("calib_steps"), eff_cal.get("steps"), default=8)
     try:
@@ -200,6 +206,7 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         cfg_val=cfg_val,
         resolution=res,
         resolution_buckets=res_buckets,
+        frames=eff_frames,
         hessian_cached=hess_cached,
         awq_cached=awq_cached,
         in_amax_cached=hess_cached,
@@ -469,6 +476,13 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
     def_steps = int(payload.get("steps") or spec_obj.get("steps") or 8)
     def_w = int(payload.get("width") or spec_obj.get("width") or 1024)
     def_h = int(payload.get("height") or spec_obj.get("height") or 1024)
+    from ditquant.safetensors_meta import normalize_frames as _norm_frames
+
+    raw_def_fr = payload.get("frames") if payload.get("frames") not in (None, "") else spec_obj.get("frames")
+    try:
+        def_frames = _norm_frames(raw_def_fr)
+    except ValueError:
+        def_frames = None
     def_cfg = float(
         payload["cfg"]
         if payload.get("cfg") not in (None, "")
@@ -580,6 +594,13 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
             "sampler": str(payload.get("sampler") or s.get("sampler") or def_sampler),
             "scheduler": str(payload.get("scheduler") or s.get("scheduler") or def_sched),
         }
+        raw_sfr = payload.get("frames") if payload.get("frames") not in (None, "") else s.get("frames")
+        try:
+            s_fr = _norm_frames(raw_sfr) if raw_sfr not in (None, "") else def_frames
+        except ValueError:
+            s_fr = def_frames
+        if s_fr is not None:
+            ns["frames"] = s_fr
         norm_samples.append(ns)
         sample_keys.append(cc.sample_cache_key(ns, clip_spec, attention=payload.get("attention")))
 
@@ -617,6 +638,8 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
         else:
             mean_area = sum(int(ns["width"]) * int(ns["height"]) for ns in norm_samples) / max(1, len(norm_samples))
             est_w = est_h = max(64, int(round(math.sqrt(mean_area))))
+        fr_vals = [int(ns["frames"]) for ns in norm_samples if ns.get("frames") is not None]
+        est_frames = int(round(sum(fr_vals) / len(fr_vals))) if fr_vals else None
         model_descs.append({
             "name": disp_name,
             "size_bytes": sz,
@@ -626,6 +649,7 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
             "steps": norm_samples[0]["steps"],
             "width": est_w,
             "height": est_h,
+            "frames": est_frames,
             "cfg": norm_samples[0]["cfg"],
             "images_to_decode": unc,
         })

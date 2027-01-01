@@ -4,8 +4,8 @@
  */
 import { api } from "../api.js";
 import {
-  $, appendLog, bindConsoleScroll, esc, fillGroupedAssetSelect, fillNamedFileSelect,
-  fillSelectOptions, fmtBytes, hooks, state,
+  $, appendLog, attachAutocompleteCombo, bindConsoleScroll, esc, fillGroupedAssetSelect,
+  fillNamedFileSelect, fillSelectOptions, fmtBytes, hooks, state,
 } from "./state.js";
 import { initModals, openCompareCacheModal, openHessianModal, showErrorModal } from "./modals.js";
 import { reconnectActiveJob } from "./jobs.js";
@@ -141,6 +141,9 @@ function initSplitters() {
 // Navigation & Tabs
 // ---------------------------------------------------------------------------
 function showView(name) {
+  if (state.view === "results" && name !== "results") {
+    hooks.pauseABPlayback();
+  }
   state.view = name;
   for (const v of ["quantize", "compare", "results", "inspector", "patch"]) {
     const id = "view" + v[0].toUpperCase() + v.slice(1);
@@ -242,6 +245,14 @@ function populateFromSchema(schema) {
   if (schema.compare) {
     fillSelectOptions($("cmpPixels"), schema.compare.pixels_choices || ["final", "none", "all"]);
     fillSelectOptions($("cmpImagesSteps"), schema.compare.images_steps_choices || ["auto", "final", "all"]);
+  }
+  const getSamplers = () => (state.schema && state.schema.samplers) || [];
+  const getSchedulers = () => (state.schema && state.schema.schedulers) || [];
+  for (const id of ["cfgSampler", "cmpSampler", "spDefSampler"]) {
+    attachAutocompleteCombo($(id), getSamplers, { title: "Choose ComfyUI KSampler sampler" });
+  }
+  for (const id of ["cfgScheduler", "cmpScheduler"]) {
+    attachAutocompleteCombo($(id), getSchedulers, { title: "Choose ComfyUI KSampler scheduler" });
   }
 }
 
@@ -394,6 +405,9 @@ async function loadModels({ refresh = false } = {}) {
     if (state.patch.donor && !state.models.some((m) => m.path === state.patch.donor)) state.patch.donor = "";
     fillNamedFileSelect($("cmpClipPath"), state.clips, $("cmpClipPath").value, "(from spec / metadata)");
     fillNamedFileSelect($("cmpVaePath"), state.vaes, $("cmpVaePath").value, "(from spec / metadata)");
+    if ($("cmpAudioVaePath")) {
+      fillNamedFileSelect($("cmpAudioVaePath"), state.vaes, $("cmpAudioVaePath").value, "(auto / none)");
+    }
     restoreSavedCompareRuntime();
     const cfgCal = state.cfgObj && state.cfgObj.calibration ? state.cfgObj.calibration : {};
     const cfgClip = (cfgCal.clip && cfgCal.clip.path) || "";

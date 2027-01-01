@@ -541,8 +541,10 @@
               <div><label class="field-lbl"><span>CLIP file (ComfyUI)</span></label><select id="cmpClipPath"></select></div>
               <div><label class="field-lbl"><span>CLIP type (ComfyUI)</span></label><select id="cmpClipType"></select></div>
             </div>
-            <label class="field-lbl"><span>VAE file (ComfyUI)</span></label>
-            <select id="cmpVaePath"></select>
+            <div class="grid2 mt-sm">
+              <div><label class="field-lbl"><span>VAE file (ComfyUI)</span></label><select id="cmpVaePath"></select></div>
+              <div><label class="field-lbl" title="Audio VAE for 2-stream audio-video models (leave auto to auto-detect matching audio VAE in ComfyUI)"><span>Audio VAE (AV)</span></label><select id="cmpAudioVaePath"></select></div>
+            </div>
 
             <div class="flex-between mt-sm">
               <span class="muted-sm">Sampling overrides (blank = Spec default)</span>
@@ -555,7 +557,7 @@
             <div class="grid3 mt-sm">
               <div><label class="field-lbl"><span>Steps</span></label><input id="cmpSteps" type="number" min="1" placeholder="spec"></div>
               <div><label class="field-lbl"><span>CFG</span></label><input id="cmpCfg" type="number" min="0" step="0.5" placeholder="spec"></div>
-              <div><label class="field-lbl" title="Video frame count (blank = image / spec default; e.g. 21 for Wan, 22 for MiniMax H3)"><span>Frames</span></label><input id="cmpFrames" type="number" min="2" placeholder="image"></div>
+              <div><label class="field-lbl" title="Video frame count (blank = spec default / image; e.g. 81 for Wan 5s, 96 for MiniMax H3 4s)"><span>Frames</span></label><input id="cmpFrames" type="number" min="2" placeholder="default: image"></div>
             </div>
             <div class="flex-between mt-sm">
               <span class="muted-sm">Resolution</span>
@@ -709,11 +711,12 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
               <div class="card-head">
                 <h2>Spec Defaults (fallback for blank fields; CLIP/VAE set at runtime on left)</h2>
               </div>
-              <div class="grid5">
+              <div class="grid6">
                 <div><label class="field-lbl"><span>Default steps</span></label><input id="spDefSteps" type="number" min="1" placeholder="8"></div>
                 <div><label class="field-lbl"><span>Default width</span></label><input id="spDefW" type="number" min="64" step="64" placeholder="512"></div>
                 <div><label class="field-lbl"><span>Default height</span></label><input id="spDefH" type="number" min="64" step="64" placeholder="512"></div>
                 <div><label class="field-lbl"><span>Default CFG</span></label><input id="spDefCfg" type="number" min="0" step="0.5" placeholder="1.0"></div>
+                <div><label class="field-lbl" title="Video frame count (blank = image; e.g. 81 for Wan, 96 for MiniMax H3)"><span>Default frames</span></label><input id="spDefFrames" type="number" min="2" placeholder="image"></div>
                 <div><label class="field-lbl"><span>Default sampler</span></label><input id="spDefSampler" placeholder="euler" spellcheck="false"></div>
               </div>
               <label class="field-lbl"><span>Default negative prompt (fallback)</span></label>
@@ -1103,6 +1106,10 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
                   <span class="pill truncate" id="abRunPill"></span>
                 </div>
                 <div class="ab-head-controls">
+                  <div class="tool-group hidden" id="abMediaModeGroup" role="group" aria-label="Media view">
+                    <button class="xs" id="abMediaFrames" type="button" title="View extracted keyframe images">Frames</button>
+                    <button class="xs active-toggle" id="abMediaVideo" type="button" title="View full decoded MP4 video">Video</button>
+                  </div>
                   <div class="tool-group" role="group" aria-label="View mode">
                     <button class="xs active-toggle" id="abModeSplit">Split A/B</button>
                     <button class="xs" id="abModeSide">Side-by-Side</button>
@@ -1177,6 +1184,33 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
                   <input type="range" id="abRange" min="0" max="100" value="50">
                 </div>
               </div>
+
+              <div class="ab-video-bar hidden" id="abVideoBar">
+                <div class="tool-group" role="group" aria-label="Playback">
+                  <button class="xs ab-play-btn" id="abPlayBtn" type="button" title="Play / Pause (K)">▶ Play</button>
+                  <select id="abPlaySpeed" class="compact" title="Playback speed (applies to Video and Frames playback)">
+                    <option value="0.25">0.25×</option>
+                    <option value="0.5">0.5×</option>
+                    <option value="1" selected>1×</option>
+                    <option value="1.5">1.5×</option>
+                    <option value="2">2×</option>
+                  </select>
+                </div>
+                <div class="ab-scrub-wrap" id="abScrubWrap">
+                  <div class="ab-scrub-preview hidden" id="abScrubPreview">
+                    <img id="abScrubPreviewImg" alt="">
+                    <span id="abScrubPreviewLbl"></span>
+                  </div>
+                  <input type="range" id="abScrubRange" min="0" max="0" step="1" value="0" aria-label="Frame position">
+                  <span class="ab-scrub-label" id="abScrubLabel">f0 / 0</span>
+                </div>
+                <div class="tool-group hidden" id="abAudioGroup" role="group" aria-label="Audio source">
+                  <span class="hint">Audio</span>
+                  <button class="xs ab-audio-btn" id="abAudioA" type="button" title="Play audio from Model A (Left) — press A to toggle A/B">🔊 A</button>
+                  <button class="xs ab-audio-btn" id="abAudioB" type="button" title="Play audio from Model B (Right) — press A to toggle A/B">🔊 B</button>
+                  <button class="xs ab-audio-btn" id="abAudioMute" type="button" title="Mute audio (M)">🔇</button>
+                </div>
+              </div>
             </div>
 
             <div class="ab-stage-wrap">
@@ -1185,6 +1219,8 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
                   <div class="ab-canvas" id="abSplitCanvas">
                     <img id="abImgA" alt="Model A">
                     <img id="abImgB" class="ab-img-b" alt="Model B">
+                    <video id="abVidA" class="hidden" playsinline preload="auto"></video>
+                    <video id="abVidB" class="ab-img-b hidden" playsinline preload="auto"></video>
                     <div class="ab-divider" id="abDivider" style="left:50%">
                       <div class="ab-handle">⇄</div>
                     </div>

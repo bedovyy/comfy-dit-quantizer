@@ -135,7 +135,7 @@ def load_compare_result(cfg: BridgeConfig, name: str) -> tuple[dict | None, str 
         return None, f"unreadable result: {exc}"
 
 
-_COMPARE_IMAGE_EXTS = (".png", ".webp")
+_COMPARE_IMAGE_EXTS = (".png", ".webp", ".mp4")
 
 
 def resolve_compare_image(cfg: BridgeConfig, run: str, file: str) -> Path | None:

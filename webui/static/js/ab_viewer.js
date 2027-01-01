@@ -1,13 +1,379 @@
 /**
  * 2-stage visual comparison viewer (Overview Preview Grid <-> A/B Split,
- * synchronized independent Side-by-Side zoom/pan, 5x Diff heatmap, Fullscreen).
+ * synchronized independent Side-by-Side zoom/pan, 5x Diff heatmap, Fullscreen,
+ * plus dual-stream Video/Audio playback, frame scrub, and extracted-frame playback).
  */
 import { api } from "../api.js";
-import { $, esc, fillSelectOptions, fix, frameOf, isNil, state, stepOf } from "./state.js";
+import { $, esc, fillSelectOptions, fix, frameOf, hooks, isNil, state, stepOf } from "./state.js";
 import { isAnyModalOpen } from "./modals.js";
 import { fill5xDiffRgba, initABExport } from "./ab_export.js";
 
 let abExport = null;
+let abVideoRaf = null;
+let abFrameTimer = null;
+let abScrubbing = false;
+let abActiveVideoMeta = { a: null, b: null, fps: 24, frames: 0, hasAudio: false };
+let abActiveExtractedFrames = []; // [{ frame, urlA, urlB }]
+
+const FRAME_PLAY_BASE_MS = 700;
+
+// ---------------------------------------------------------------------------
+// Video / Media Helpers
+// ---------------------------------------------------------------------------
+function findVideoMeta(res, model, sample) {
+  if (!res || !res.videos || !model || !sample) return null;
+  const bySample = res.videos[model];
+  if (!bySample || typeof bySample !== "object") return null;
+  const meta = bySample[sample];
+  return (meta && typeof meta === "object" && meta.file) ? meta : null;
+}
+
+function hasBothVideos(res, mA, mB, sample) {
+  return Boolean(findVideoMeta(res, mA, sample) && findVideoMeta(res, mB, sample));
+}
+
+function isVideoViewActive() {
+  return Boolean(
+    state.ab.mediaMode === "video"
+    && abActiveVideoMeta.a
+    && abActiveVideoMeta.b
+  );
+}
+
+function fmtSec(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "0.00s";
+  return `${sec.toFixed(2)}s`;
+}
+
+function stopPlaybackTimers() {
+  if (abVideoRaf !== null) {
+    cancelAnimationFrame(abVideoRaf);
+    abVideoRaf = null;
+  }
+  if (abFrameTimer !== null) {
+    clearTimeout(abFrameTimer);
+    abFrameTimer = null;
+  }
+}
+
+function updatePlayButtonUI() {
+  const btn = $("abPlayBtn");
+  if (!btn) return;
+  const playing = Boolean(state.ab.playing);
+  btn.textContent = playing ? "❚❚ Pause" : "▶ Play";
+  btn.classList.toggle("playing", playing);
+  btn.title = playing ? "Pause playback (K)" : "Play (K)";
+}
+
+export function pauseABPlayback() {
+  state.ab.playing = false;
+  stopPlaybackTimers();
+  const vidA = $("abVidA");
+  const vidB = $("abVidB");
+  if (vidA && !vidA.paused) {
+    try { vidA.pause(); } catch (_) {}
+  }
+  if (vidB && !vidB.paused) {
+    try { vidB.pause(); } catch (_) {}
+  }
+  updatePlayButtonUI();
+}
+
+function applyAudioStateUI() {
+  const vidA = $("abVidA");
+  const vidB = $("abVidB");
+  const inVideo = isVideoViewActive();
+  const hasAudio = inVideo && Boolean(abActiveVideoMeta.hasAudio);
+  const src = hasAudio ? state.ab.audioSource : "mute";
+  const mode = state.ab.mode;
+  const isSide = mode === "side";
+
+  if (vidA) vidA.muted = !hasAudio || src !== "a";
+  if (vidB) vidB.muted = !hasAudio || src !== "b";
+
+  const grp = $("abAudioGroup");
+  if (grp) grp.classList.toggle("hidden", !hasAudio);
+  $("abAudioA")?.classList.toggle("audio-active", hasAudio && src === "a");
+  $("abAudioB")?.classList.toggle("audio-active", hasAudio && src === "b");
+  $("abAudioMute")?.classList.toggle("audio-muted", !hasAudio || src === "mute");
+
+  // Non-occluding outer indicator borders matching the active audio button color.
+  $("abSidePaneA")?.classList.toggle("audio-active", hasAudio && isSide && src === "a");
+  $("abSideLayerA")?.classList.toggle("audio-active", hasAudio && isSide && src === "a");
+  $("abSidePaneB")?.classList.toggle("audio-active", hasAudio && isSide && src === "b");
+  $("abSideLayerB")?.classList.toggle("audio-active", hasAudio && isSide && src === "b");
+
+  const splitCanvas = $("abSplitCanvas");
+  if (splitCanvas) {
+    splitCanvas.style.setProperty("--split-pct", `${state.ab.splitPct}%`);
+    splitCanvas.classList.toggle("audio-a", hasAudio && mode === "split" && src === "a");
+    splitCanvas.classList.toggle("audio-b", hasAudio && mode === "split" && src === "b");
+  }
+  $("abDiffWrap")?.classList.toggle(
+    "audio-all",
+    hasAudio && mode === "diff" && (src === "a" || src === "b")
+  );
+
+  const mA = state.ab.modelA || "";
+  const mB = state.ab.modelB || "";
+  const tagA = $("abTagA");
+  const tagB = $("abTagB");
+  if (tagA) {
+    const audPrefixA = (hasAudio && src === "a" && mode !== "diff") ? "🔊 " : "";
+    const diffAud = (hasAudio && mode === "diff" && src !== "mute") ? ` [🔊 ${src.toUpperCase()}]` : "";
+    tagA.textContent = mode === "diff" ? `5× |${mA} − ${mB}|${diffAud}` : `${audPrefixA}A: ${mA}`;
+    tagA.classList.toggle("audio-active", hasAudio && ((mode !== "diff" && src === "a") || (mode === "diff" && src !== "mute")));
+  }
+  if (tagB) {
+    const audPrefixB = (hasAudio && src === "b") ? "🔊 " : "";
+    tagB.textContent = `${audPrefixB}B: ${mB}`;
+    tagB.classList.toggle("audio-active", hasAudio && mode !== "diff" && src === "b");
+  }
+}
+
+function setAudioSource(next) {
+  if (next === "a" || next === "b") {
+    state.ab.audioSource = next;
+    state.ab.lastAudioSide = next;
+  } else {
+    state.ab.audioSource = "mute";
+  }
+  applyAudioStateUI();
+}
+
+function toggleAudioSide() {
+  if (!isVideoViewActive() || !abActiveVideoMeta.hasAudio) return;
+  setAudioSource(state.ab.audioSource === "a" ? "b" : "a");
+}
+
+function toggleAudioMute() {
+  if (!isVideoViewActive() || !abActiveVideoMeta.hasAudio) return;
+  if (state.ab.audioSource === "mute") {
+    setAudioSource(state.ab.lastAudioSide || "a");
+  } else {
+    setAudioSource("mute");
+  }
+}
+
+function mountABMediaElements(showVideo, isSide) {
+  const imgA = $("abImgA");
+  const imgB = $("abImgB");
+  const sideImgA = $("abSideImgA");
+  const sideImgB = $("abSideImgB");
+  const vidA = $("abVidA");
+  const vidB = $("abVidB");
+  const splitCanvas = $("abSplitCanvas");
+  const divider = $("abDivider");
+  const sideLayerA = $("abSideLayerA");
+  const sideLayerB = $("abSideLayerB");
+  if (!vidA || !vidB) return;
+
+  imgA.classList.toggle("hidden", showVideo);
+  imgB.classList.toggle("hidden", showVideo);
+  sideImgA.classList.toggle("hidden", showVideo);
+  sideImgB.classList.toggle("hidden", showVideo);
+
+  if (!showVideo) {
+    vidA.classList.add("hidden");
+    vidB.classList.add("hidden");
+    if (vidA.parentNode !== splitCanvas && splitCanvas) splitCanvas.insertBefore(vidA, divider);
+    if (vidB.parentNode !== splitCanvas && splitCanvas) splitCanvas.insertBefore(vidB, divider);
+    return;
+  }
+
+  const wasPlaying = state.ab.playing && !vidA.paused;
+  const savedTime = Number.isFinite(vidA.currentTime) ? vidA.currentTime : 0;
+  const isDiff = state.ab.mode === "diff";
+  const diffWrap = $("abDiffWrap");
+
+  vidA.classList.remove("hidden", "ab-vid-diff-src");
+  vidB.classList.remove("hidden", "ab-vid-diff-src");
+  if (isSide) {
+    vidB.classList.remove("ab-img-b");
+    vidB.style.clipPath = "";
+    if (vidA.parentNode !== sideLayerA && sideLayerA) sideLayerA.appendChild(vidA);
+    if (vidB.parentNode !== sideLayerB && sideLayerB) sideLayerB.appendChild(vidB);
+  } else if (isDiff && diffWrap) {
+    vidB.classList.remove("ab-img-b");
+    vidB.style.clipPath = "";
+    vidA.classList.add("ab-vid-diff-src");
+    vidB.classList.add("ab-vid-diff-src");
+    if (vidA.parentNode !== diffWrap) diffWrap.appendChild(vidA);
+    if (vidB.parentNode !== diffWrap) diffWrap.appendChild(vidB);
+  } else {
+    vidB.classList.add("ab-img-b");
+    if (vidA.parentNode !== splitCanvas && splitCanvas) splitCanvas.insertBefore(vidA, divider);
+    if (vidB.parentNode !== splitCanvas && splitCanvas) splitCanvas.insertBefore(vidB, divider);
+    vidB.style.clipPath = `inset(0 0 0 ${state.ab.splitPct}%)`;
+  }
+
+  if (savedTime > 0 && Math.abs((vidA.currentTime || 0) - savedTime) > 0.02) {
+    try { vidA.currentTime = savedTime; } catch (_) {}
+    try { vidB.currentTime = savedTime; } catch (_) {}
+  }
+  if (wasPlaying) {
+    vidA.play().catch(() => {});
+    vidB.play().catch(() => {});
+  }
+}
+
+function updateVideoScrubUI() {
+  const range = $("abScrubRange");
+  const lbl = $("abScrubLabel");
+  if (!range || !lbl) return;
+
+  if (isVideoViewActive()) {
+    const vidA = $("abVidA");
+    const fps = abActiveVideoMeta.fps || 24;
+    const dur = (vidA && Number.isFinite(vidA.duration) && vidA.duration > 0)
+      ? vidA.duration
+      : (abActiveVideoMeta.frames / Math.max(1e-3, fps));
+    const totalF = abActiveVideoMeta.frames || Math.max(1, Math.round(dur * fps));
+    const curT = (vidA && Number.isFinite(vidA.currentTime)) ? vidA.currentTime : 0;
+    const curF = Math.max(0, Math.min(totalF - 1, Math.round(curT * fps)));
+    range.min = "0";
+    range.max = String(Math.max(0, totalF - 1));
+    if (!abScrubbing) range.value = String(curF);
+    lbl.textContent = `f${curF}/${totalF} · ${fmtSec(curT)}/${fmtSec(dur)}`;
+  } else if (abActiveExtractedFrames.length > 1) {
+    const idx = Math.max(
+      0,
+      abActiveExtractedFrames.findIndex((it) => it.frame === Number(state.ab.frame))
+    );
+    const total = abActiveExtractedFrames.length;
+    const frNum = abActiveExtractedFrames[idx] ? abActiveExtractedFrames[idx].frame : idx;
+    range.min = "0";
+    range.max = String(Math.max(0, total - 1));
+    if (!abScrubbing) range.value = String(idx);
+    lbl.textContent = `f${frNum} · ${idx + 1}/${total}`;
+  }
+}
+
+function seekBothVideosToFrame(frameIdx) {
+  const vidA = $("abVidA");
+  const vidB = $("abVidB");
+  if (!vidA || !vidB || !isVideoViewActive()) return;
+  const fps = abActiveVideoMeta.fps || 24;
+  const totalF = Math.max(1, abActiveVideoMeta.frames || Math.round((vidA.duration || 1) * fps));
+  const clamped = Math.max(0, Math.min(totalF - 1, Math.round(frameIdx)));
+  const maxT = (Number.isFinite(vidA.duration) && vidA.duration > 0)
+    ? Math.max(0, vidA.duration - 0.005)
+    : (totalF - 1) / fps;
+  const t = Math.max(0, Math.min(maxT, clamped / fps));
+  try { vidA.currentTime = t; } catch (_) {}
+  try { vidB.currentTime = t; } catch (_) {}
+  updateVideoScrubUI();
+  if (state.ab.mode === "diff") {
+    const onSeeked = () => {
+      if (isVideoViewActive() && state.ab.mode === "diff") {
+        render5xDiffCanvas(vidA, vidB);
+      }
+    };
+    vidA.addEventListener("seeked", onSeeked, { once: true });
+    vidB.addEventListener("seeked", onSeeked, { once: true });
+  }
+}
+
+function videoSyncTick() {
+  if (!state.ab.playing || !isVideoViewActive()) {
+    abVideoRaf = null;
+    return;
+  }
+  const vidA = $("abVidA");
+  const vidB = $("abVidB");
+  if (!vidA || !vidB) {
+    pauseABPlayback();
+    return;
+  }
+  if (vidA.ended) {
+    try { vidA.currentTime = 0; } catch (_) {}
+    try { vidB.currentTime = 0; } catch (_) {}
+    vidA.play().catch(() => {});
+    vidB.play().catch(() => {});
+  } else if (Number.isFinite(vidA.currentTime) && Number.isFinite(vidB.currentTime)) {
+    const drift = Math.abs(vidB.currentTime - vidA.currentTime);
+    if (drift > 0.045) {
+      try { vidB.currentTime = vidA.currentTime; } catch (_) {}
+    }
+    if (vidB.paused && !vidA.paused && vidB.readyState >= 2) {
+      vidB.play().catch(() => {});
+    }
+  }
+  updateVideoScrubUI();
+  if (state.ab.mode === "diff" && vidA.videoWidth && vidB.videoWidth) {
+    render5xDiffCanvas(vidA, vidB);
+  }
+  abVideoRaf = requestAnimationFrame(videoSyncTick);
+}
+
+function scheduleNextFrameTick() {
+  if (abFrameTimer !== null) {
+    clearTimeout(abFrameTimer);
+    abFrameTimer = null;
+  }
+  if (!state.ab.playing || isVideoViewActive() || abActiveExtractedFrames.length <= 1) return;
+  const speed = Math.max(0.1, Number(state.ab.playSpeed) || 1.0);
+  const delayMs = Math.max(80, Math.round(FRAME_PLAY_BASE_MS / speed));
+  abFrameTimer = setTimeout(() => {
+    abFrameTimer = null;
+    if (!state.ab.playing || isVideoViewActive() || abActiveExtractedFrames.length <= 1) return;
+    const curIdx = Math.max(
+      0,
+      abActiveExtractedFrames.findIndex((it) => it.frame === Number(state.ab.frame))
+    );
+    const nextIdx = (curIdx + 1) % abActiveExtractedFrames.length;
+    const nextFrame = abActiveExtractedFrames[nextIdx].frame;
+    state.ab.frame = nextFrame;
+    if ($("abFrame")) $("abFrame").value = String(nextFrame);
+    renderABStage({ preservePlayback: true });
+    scheduleNextFrameTick();
+  }, delayMs);
+}
+
+function startABPlayback() {
+  if (isVideoViewActive()) {
+    const vidA = $("abVidA");
+    const vidB = $("abVidB");
+    if (!vidA || !vidB) return;
+    const speed = Math.max(0.1, Number(state.ab.playSpeed) || 1.0);
+    vidA.playbackRate = speed;
+    vidB.playbackRate = speed;
+    if (vidA.ended || (Number.isFinite(vidA.duration) && vidA.currentTime >= vidA.duration - 0.02)) {
+      try { vidA.currentTime = 0; } catch (_) {}
+      try { vidB.currentTime = 0; } catch (_) {}
+    } else if (Number.isFinite(vidA.currentTime)) {
+      try { vidB.currentTime = vidA.currentTime; } catch (_) {}
+    }
+    state.ab.playing = true;
+    applyAudioStateUI();
+    updatePlayButtonUI();
+    vidA.play().catch(() => {});
+    vidB.play().catch(() => {});
+    stopPlaybackTimers();
+    abVideoRaf = requestAnimationFrame(videoSyncTick);
+  } else if (abActiveExtractedFrames.length > 1) {
+    state.ab.playing = true;
+    updatePlayButtonUI();
+    scheduleNextFrameTick();
+  }
+}
+
+function toggleABPlayback() {
+  if (state.ab.playing) pauseABPlayback();
+  else startABPlayback();
+}
+
+function setABPlaySpeed(speedVal) {
+  const sp = Math.max(0.1, Math.min(4.0, Number(speedVal) || 1.0));
+  state.ab.playSpeed = sp;
+  const vidA = $("abVidA");
+  const vidB = $("abVidB");
+  if (vidA) vidA.playbackRate = sp;
+  if (vidB) vidB.playbackRate = sp;
+  if (state.ab.playing && !isVideoViewActive()) {
+    scheduleNextFrameTick();
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 2-Stage Visual Compare (Overview Grid <-> Deep A/B Zoom/Pan Viewer)
@@ -19,6 +385,9 @@ const AB_MAX_SCALE = AB_ZOOM_STOPS[AB_ZOOM_STOPS.length - 1];
 export function showResultsStage(stage) {
   state.ab.view = stage === "compare" ? "compare" : "overview";
   const inCompare = state.ab.view === "compare";
+  if (!inCompare) {
+    pauseABPlayback();
+  }
   if (!inCompare && state.ab.fullscreen) {
     exitABFullscreen();
   }
@@ -80,6 +449,13 @@ function toggleABFullscreen() {
 }
 
 function getABNaturalDims() {
+  if (isVideoViewActive()) {
+    const vidA = $("abVidA");
+    const vidB = $("abVidB");
+    const vw = (vidA && vidA.videoWidth) || (vidB && vidB.videoWidth) || (abActiveVideoMeta.a && abActiveVideoMeta.a.width) || 0;
+    const vh = (vidA && vidA.videoHeight) || (vidB && vidB.videoHeight) || (abActiveVideoMeta.a && abActiveVideoMeta.a.height) || 0;
+    if (vw && vh) return { w: vw, h: vh };
+  }
   const imgA = $("abImgA");
   const sideA = $("abSideImgA");
   const w = (imgA && imgA.naturalWidth) || (sideA && sideA.naturalWidth) || 0;
@@ -92,14 +468,13 @@ function syncABNaturalSizes() {
   if (!w || !h) return false;
   const pxW = `${w}px`;
   const pxH = `${h}px`;
-  $("abImgA").style.width = pxW;
-  $("abImgA").style.height = pxH;
-  $("abSideImgA").style.width = pxW;
-  $("abSideImgA").style.height = pxH;
-  $("abSideImgB").style.width = pxW;
-  $("abSideImgB").style.height = pxH;
-  $("abDiffCanvas").style.width = pxW;
-  $("abDiffCanvas").style.height = pxH;
+  for (const id of ["abImgA", "abSideImgA", "abSideImgB", "abDiffCanvas", "abVidA", "abVidB"]) {
+    const el = $(id);
+    if (el) {
+      el.style.width = pxW;
+      el.style.height = pxH;
+    }
+  }
   return true;
 }
 
@@ -112,8 +487,8 @@ function computeABFitScale() {
     const paneA = $("abSidePaneA");
     const pw = (paneA && paneA.clientWidth) || Math.floor((vp.clientWidth - 2) / 2);
     const ph = (paneA && paneA.clientHeight) || vp.clientHeight;
-    availW = Math.max(64, pw - 12);
-    availH = Math.max(64, ph - 12);
+    availW = Math.max(64, pw - 16);
+    availH = Math.max(64, ph - 16);
   } else {
     availW = Math.max(64, vp.clientWidth - 28);
     availH = Math.max(64, vp.clientHeight - 28);
@@ -206,6 +581,11 @@ export function openABCompare(sampleName, preferredModelB = null, preferredFrame
   if (preferredFrame !== null && preferredFrame !== undefined) {
     state.ab.frame = Number(preferredFrame);
   }
+  // Default to Video view whenever the opened sample has decoded MP4 videos.
+  const mA = $("abModelA").value;
+  const mB = $("abModelB").value;
+  const smp = $("abSample").value;
+  state.ab.mediaMode = hasBothVideos(res, mA, mB, smp) ? "video" : "frames";
   if (state.ab.fitMode) {
     state.ab.panX = 0;
     state.ab.panY = 0;
@@ -225,13 +605,17 @@ function lookupMetrics(res, model, sample, step) {
 
 function sortedSamplesForAB(res, sortBy) {
   const imgs = res.images || {};
+  const vids = res.videos || {};
   const sampleSet = new Set();
   for (const byS of Object.values(imgs)) {
     for (const s of Object.keys(byS || {})) sampleSet.add(s);
   }
+  for (const byS of Object.values(vids)) {
+    for (const s of Object.keys(byS || {})) sampleSet.add(s);
+  }
   const samples = [...sampleSet];
   const ref = res.reference;
-  const cands = Object.keys(imgs).filter((m) => m !== ref);
+  const cands = [...new Set([...Object.keys(imgs), ...Object.keys(vids)])].filter((m) => m !== ref);
   if (sortBy === "name" || !cands.length) return samples.sort();
 
   const spec = {
@@ -287,7 +671,7 @@ function findImageFile(res, model, sample, step, frame = state.ab.frame) {
   return matched[0];
 }
 
-function syncABFrameSelect(res, mA, mB, sample, step) {
+function syncABFrameSelect(res, mA, mB, sample, step, hideInVideo = false) {
   const grp = $("abFrameGroup");
   const sel = $("abFrame");
   const frames = framesForStep(res, sample, step, [mA, mB]);
@@ -309,7 +693,7 @@ function syncABFrameSelect(res, mA, mB, sample, step) {
     { preserveValue: false }
   );
   sel.value = String(nextFrame);
-  grp.classList.remove("hidden");
+  grp.classList.toggle("hidden", hideInVideo);
   return frames;
 }
 
@@ -337,9 +721,12 @@ function renderOverviewPreviewGrid() {
     const sf = filesForStep(res, thumbModel, s, step);
     return (sf.length ? sf : filesForStep(res, imgModels[0], s, step)).length > 1;
   });
-  $("ovPreviewHint").textContent = hasAnyMulti
-    ? `${samples.length} sample(s) · hover thumbnail to scrub frames · click for A/B Compare`
-    : `${samples.length} sample(s) · click any preview for A/B Compare`;
+  const hasAnyVid = Boolean(res.videos && Object.keys(res.videos).length);
+  $("ovPreviewHint").textContent = hasAnyVid
+    ? `${samples.length} sample(s) · hover thumbnail to scrub · click for Video/Audio A/B`
+    : (hasAnyMulti
+      ? `${samples.length} sample(s) · hover thumbnail to scrub frames · click for A/B Compare`
+      : `${samples.length} sample(s) · click any preview for A/B Compare`);
 
   const multiMeta = new Map();
 
@@ -354,6 +741,7 @@ function renderOverviewPreviewGrid() {
     if (isMulti) {
       multiMeta.set(s, { urls, frameNums, restIdx });
     }
+    const vmeta = findVideoMeta(res, thumbModel, s) || findVideoMeta(res, ref, s);
     const inspectModels = (thumbModel !== ref && cands.includes(thumbModel)) ? [thumbModel] : cands;
     let worstLp = null, worstPatch = null, worstDi = null, worstSnr = null;
     for (const m of inspectModels) {
@@ -375,10 +763,11 @@ function renderOverviewPreviewGrid() {
     }
     if (worstDi !== null) metrics.push(`<span>DI ${fix(worstDi, 3)}</span>`);
     if (worstSnr !== null) metrics.push(`<span>SNR ${fix(worstSnr, 1)}</span>`);
+    const vidIcon = vmeta ? (vmeta.has_audio ? "🎬🔊 " : "🎬 ") : "";
     const multiOverlay = isMulti
-      ? `<span class="preview-frame-badge">f${frameNums[restIdx] ?? restIdx} · ${restIdx + 1}/${urls.length}</span>`
+      ? `<span class="preview-frame-badge">${vidIcon}f${frameNums[restIdx] ?? restIdx} · ${restIdx + 1}/${urls.length}</span>`
         + `<div class="preview-scrub-bar">${urls.map((_, i) => `<span class="preview-scrub-seg${i === restIdx ? " active" : ""}"></span>`).join("")}</div>`
-      : "";
+      : (vmeta ? `<span class="preview-frame-badge">${vidIcon}${vmeta.frames || ""}f</span>` : "");
     return `<div class="preview-card" data-open-sample="${esc(s)}">
       <div class="preview-thumb">${url ? `<img src="${url}" loading="lazy" alt="${esc(s)}">` : ""}${multiOverlay}</div>
       <div class="preview-body">
@@ -392,6 +781,8 @@ function renderOverviewPreviewGrid() {
     const s = el.dataset.openSample;
     const mm = multiMeta.get(s);
     let hoveredIdx = mm ? mm.restIdx : 0;
+    const vmeta = findVideoMeta(res, thumbModel, s) || findVideoMeta(res, ref, s);
+    const vidIcon = vmeta ? (vmeta.has_audio ? "🎬🔊 " : "🎬 ") : "";
     if (mm) {
       const thumb = el.querySelector(".preview-thumb");
       const img = thumb && thumb.querySelector("img");
@@ -402,7 +793,7 @@ function renderOverviewPreviewGrid() {
         if (idx === hoveredIdx) return;
         hoveredIdx = idx;
         if (img) img.src = mm.urls[idx];
-        if (badge) badge.textContent = `f${mm.frameNums[idx] ?? idx} · ${idx + 1}/${mm.urls.length}`;
+        if (badge) badge.textContent = `${vidIcon}f${mm.frameNums[idx] ?? idx} · ${idx + 1}/${mm.urls.length}`;
         segs.forEach((sg, i) => sg.classList.toggle("active", i === idx));
       };
       if (thumb) {
@@ -429,17 +820,24 @@ function renderOverviewPreviewGrid() {
 }
 
 export function setupABViewer(runName, res) {
+  pauseABPlayback();
   state.ab.fitMode = true;
   state.ab.panX = 0;
   state.ab.panY = 0;
   state.ab.frame = null;
+  state.ab.audioSource = "a";
+  state.ab.lastAudioSide = "a";
   showResultsStage("overview");
   const summaryRow = state.runs.find((r) => r.name === runName);
   $("abRunPill").textContent = (summaryRow && summaryRow.display_title) || runName;
   $("abRunPill").title = runName;
 
   const imgs = res.images || {};
-  const imgModels = Object.keys(imgs).filter((m) => Object.keys(imgs[m] || {}).length > 0);
+  const vids = res.videos || {};
+  const imgModels = [...new Set([
+    ...Object.keys(imgs).filter((m) => Object.keys(imgs[m] || {}).length > 0),
+    ...Object.keys(vids).filter((m) => Object.keys(vids[m] || {}).length > 0),
+  ])];
   if (imgModels.length < 1) {
     $("resPreviewCard").classList.add("hidden");
     return;
@@ -497,6 +895,11 @@ function applySplitPosition(pct) {
   $("abRange").value = String(Math.round(p));
   $("abSplitPct").textContent = `${Math.round(p)}%`;
   $("abImgB").style.clipPath = `inset(0 0 0 ${p}%)`;
+  const vidB = $("abVidB");
+  if (vidB && state.ab.mode === "split") {
+    vidB.style.clipPath = `inset(0 0 0 ${p}%)`;
+  }
+  $("abSplitCanvas")?.style.setProperty("--split-pct", `${p}%`);
   $("abDivider").style.left = `${p}%`;
 }
 
@@ -516,9 +919,9 @@ function renderABHudAndCard(res, mA, mB, sample, step) {
       const bits = [`<strong>${tag}</strong>`];
       if (info.px) {
         if (!isNil(info.px.px_psnr)) bits.push(`PSNR ${fix(info.px.px_psnr, 1)}`);
-        if (!isNil(info.px.px_ms_ssim)) bits.push(`MS ${fix(info.px.px_ms_ssim, 3)}`);
         if (!isNil(info.px.px_lpips)) bits.push(`LP ${fix(info.px.px_lpips, 3)}`);
-        if (!isNil(info.px.px_dists)) bits.push(`DI ${fix(info.px.px_dists, 3)}`);
+        if (!isNil(info.px.px_temp_psnr)) bits.push(`tPSNR ${fix(info.px.px_temp_psnr, 1)}`);
+        if (!isNil(info.px.aud_stft_l1)) bits.push(`AudSTFT ${fix(info.px.aud_stft_l1, 3)}`);
       }
       if (bits.length === 1 && info.lat && !isNil(info.lat.snr_db)) {
         bits.push(`SNR ${fix(info.lat.snr_db, 1)}`);
@@ -542,7 +945,9 @@ function renderABHudAndCard(res, mA, mB, sample, step) {
         const pv = primary.px.px_lpips_patch;
         hudParts.push(`<span class="${pv >= 0.45 ? "h-warn" : ""}">Patch ${fix(pv, 3)}</span>`);
       }
-      if (!isNil(primary.px.px_dists)) hudParts.push(`<span>DISTS ${fix(primary.px.px_dists, 3)}</span>`);
+      if (!isNil(primary.px.px_temp_psnr)) hudParts.push(`<span>tPSNR ${fix(primary.px.px_temp_psnr, 1)}</span>`);
+      if (!isNil(primary.px.aud_stft_l1)) hudParts.push(`<span>AudSTFT ${fix(primary.px.aud_stft_l1, 3)}</span>`);
+      if (!isNil(primary.px.aud_snr_db)) hudParts.push(`<span>AudSNR ${fix(primary.px.aud_snr_db, 1)}</span>`);
     } else if (primary.lat && !isNil(primary.lat.snr_db)) {
       const snr = primary.lat.snr_db;
       const c = snr >= 15 ? "h-ok" : (snr < 9 ? "h-err" : "");
@@ -557,15 +962,24 @@ function renderABHudAndCard(res, mA, mB, sample, step) {
 
   const rows = [
     ["SNR (dB)", "lat", "snr_db", 2, true],
+    ["Aud Lat SNR ↑", "lat", "audio_snr_db", 2, true],
     ["LPIPS ↓", "px", "px_lpips", 4, false],
     ["Patch LP ↓", "px", "px_lpips_patch", 4, false],
     ["DISTS ↓", "px", "px_dists", 4, false],
     ["MS-SSIM ↑", "px", "px_ms_ssim", 4, true],
     ["PSNR ↑", "px", "px_psnr", 2, true],
+    ["tPSNR ↑", "px", "px_temp_psnr", 2, true],
+    ["tErr ↓", "px", "px_temp_err", 4, false],
+    ["Aud SNR ↑", "px", "aud_snr_db", 2, true],
+    ["Aud STFT ↓", "px", "aud_stft_l1", 4, false],
+    ["Aud Cos ↑", "px", "aud_cos", 4, true],
     ["Cosine ↑", "lat", "cos", 5, true],
     ["Var Ratio", "lat", "var_ratio", 3, null],
   ];
-  const frameTag = state.ab.frame !== null && state.ab.frame !== undefined ? ` · f${esc(state.ab.frame)}` : "";
+  const vidMode = isVideoViewActive();
+  const frameTag = vidMode
+    ? ` · video ${abActiveVideoMeta.frames || ""}f`
+    : (state.ab.frame !== null && state.ab.frame !== undefined ? ` · f${esc(state.ab.frame)}` : "");
   let card = `<div class="ab-card-title">${esc(sample)} · step ${esc(step)}${frameTag}</div>`;
   const promptObj = (res.samples || []).find((s) => s.name === sample);
   if (promptObj && promptObj.prompt) {
@@ -630,22 +1044,28 @@ function renderABHudAndCard(res, mA, mB, sample, step) {
       card += `<div class="ab-metric-row"><span class="mk">Gen time</span><span class="mv">${fix(sP, 2)}s${refBit}</span></div>`;
     }
   }
-  const frameHint = !$("abFrameGroup")?.classList.contains("hidden") ? " · [/]: frame" : "";
-  card += `<div class="ab-controls-hint">Ctrl+Wheel: zoom · Space+Drag: pan<br>Double-click / 0: Fit · ←/→: sample${frameHint} · F: Fullscreen · Esc: Back</div>`;
+  const hasVidBar = !$("abVideoBar")?.classList.contains("hidden");
+  const vidHint = hasVidBar
+    ? (` · K: play/pause · [/]: frame` + (abActiveVideoMeta.hasAudio && vidMode ? " · A: audio A/B · M: mute" : ""))
+    : "";
+  card += `<div class="ab-controls-hint">Ctrl+Wheel: zoom · Space+Drag: pan<br>Double-click / 0: Fit · ←/→: sample${vidHint} · F: Fullscreen · Esc: Back</div>`;
   $("abMetricsCard").innerHTML = card;
 }
 
-function render5xDiffCanvas(imgA, imgB) {
+function render5xDiffCanvas(srcA, srcB) {
   const canvas = $("abDiffCanvas");
-  const w = imgA.naturalWidth;
-  const h = imgA.naturalHeight;
-  if (!w || !h || !imgB.naturalWidth) return;
-  canvas.width = w;
-  canvas.height = h;
+  const w = srcA.videoWidth || srcA.naturalWidth || 0;
+  const h = srcA.videoHeight || srcA.naturalHeight || 0;
+  const wB = srcB.videoWidth || srcB.naturalWidth || 0;
+  if (!w || !h || !wB) return;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(imgA, 0, 0, w, h);
+  ctx.drawImage(srcA, 0, 0, w, h);
   const dA = ctx.getImageData(0, 0, w, h).data;
-  ctx.drawImage(imgB, 0, 0, w, h);
+  ctx.drawImage(srcB, 0, 0, w, h);
   const dB = ctx.getImageData(0, 0, w, h).data;
   const out = ctx.createImageData(w, h);
   fill5xDiffRgba(dA, dB, out.data);
@@ -665,7 +1085,30 @@ function preloadImage(url) {
   });
 }
 
-function renderABStage() {
+function loadVideoElement(videoEl, url) {
+  if (!videoEl || !url) return Promise.resolve(false);
+  if (videoEl.dataset.loadedUrl === url && videoEl.readyState >= 1) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const done = (ok) => {
+      videoEl.removeEventListener("loadeddata", onOk);
+      videoEl.removeEventListener("canplay", onOk);
+      videoEl.removeEventListener("error", onErr);
+      resolve(ok);
+    };
+    const onOk = () => done(true);
+    const onErr = () => done(false);
+    videoEl.addEventListener("loadeddata", onOk, { once: true });
+    videoEl.addEventListener("canplay", onOk, { once: true });
+    videoEl.addEventListener("error", onErr, { once: true });
+    videoEl.dataset.loadedUrl = url;
+    videoEl.src = url;
+    videoEl.load();
+  });
+}
+
+function renderABStage({ preservePlayback = false } = {}) {
   const res = state.selectedResult;
   const run = state.selectedRun;
   if (!res || !run) return;
@@ -674,16 +1117,59 @@ function renderABStage() {
   const mB = $("abModelB").value;
   const sample = $("abSample").value;
   const step = Number($("abStep").value);
+  const changedContent = (
+    mA !== state.ab.modelA
+    || mB !== state.ab.modelB
+    || sample !== state.ab.sample
+    || step !== state.ab.step
+  );
+  if (!preservePlayback && changedContent) {
+    pauseABPlayback();
+  }
   state.ab.modelA = mA;
   state.ab.modelB = mB;
   state.ab.sample = sample;
   state.ab.step = step;
-  syncABFrameSelect(res, mA, mB, sample, step);
 
-  const fA = findImageFile(res, mA, sample, step, state.ab.frame);
-  const fB = findImageFile(res, mB, sample, step, state.ab.frame);
-  const urlA = fA ? api.compareImageUrl(run, fA) : "";
-  const urlB = fB ? api.compareImageUrl(run, fB) : "";
+  const vMetaA = findVideoMeta(res, mA, sample);
+  const vMetaB = findVideoMeta(res, mB, sample);
+  const hasVid = Boolean(vMetaA && vMetaB);
+  abActiveVideoMeta = {
+    a: vMetaA,
+    b: vMetaB,
+    fps: Number((vMetaA && vMetaA.fps) || (vMetaB && vMetaB.fps) || 24),
+    frames: Number((vMetaA && vMetaA.frames) || (vMetaB && vMetaB.frames) || 0),
+    hasAudio: Boolean((vMetaA && vMetaA.has_audio) || (vMetaB && vMetaB.has_audio)),
+  };
+
+  if (!hasVid && state.ab.mediaMode === "video") {
+    state.ab.mediaMode = "frames";
+  }
+  const showVideo = isVideoViewActive();
+
+  // Extracted frames list (used in Frames mode AND for scrub bar hover previews in Video mode)
+  const frames = syncABFrameSelect(res, mA, mB, sample, step, showVideo);
+  abActiveExtractedFrames = frames.map((fr) => {
+    const fnA = findImageFile(res, mA, sample, step, fr);
+    const fnB = findImageFile(res, mB, sample, step, fr);
+    return {
+      frame: fr,
+      urlA: fnA ? api.compareImageUrl(run, fnA) : "",
+      urlB: fnB ? api.compareImageUrl(run, fnB) : "",
+    };
+  });
+
+  // Show/hide Media toggle (Frames | Video) and Video Transport bar (only for video/multi-frame samples!)
+  const hasMediaToggle = hasVid && abActiveExtractedFrames.length > 0;
+  $("abMediaModeGroup")?.classList.toggle("hidden", !hasMediaToggle);
+  $("abMediaFrames")?.classList.toggle("active-toggle", !showVideo);
+  $("abMediaVideo")?.classList.toggle("active-toggle", showVideo);
+
+  const isVideoSample = hasVid || abActiveExtractedFrames.length > 1;
+  $("abVideoBar")?.classList.toggle("hidden", !isVideoSample);
+  if (!isVideoSample && state.ab.playing) {
+    pauseABPlayback();
+  }
 
   const mode = state.ab.mode;
   const isSide = mode === "side";
@@ -697,17 +1183,49 @@ function renderABStage() {
   $("abDiffWrap").classList.toggle("hidden", mode !== "diff");
   $("abSliderControls").classList.toggle("hidden", mode !== "split");
 
-  $("abTagA").textContent = mode === "diff" ? `5× |${mA} − ${mB}|` : `A: ${mA}`;
-  $("abTagB").textContent = `B: ${mB}`;
+  mountABMediaElements(showVideo, isSide);
+  applyAudioStateUI();
   $("abTagB").classList.toggle("hidden", mode === "diff");
 
   renderABHudAndCard(res, mA, mB, sample, step);
+  updateVideoScrubUI();
   if (abExport) abExport.refreshUI();
   if (getABNaturalDims().w > 0) {
     applyABTransform();
   }
 
   const seq = ++state.abLoadSeq;
+  if (showVideo) {
+    const vidA = $("abVidA");
+    const vidB = $("abVidB");
+    const urlA = api.compareImageUrl(run, vMetaA.file);
+    const urlB = api.compareImageUrl(run, vMetaB.file);
+    Promise.all([loadVideoElement(vidA, urlA), loadVideoElement(vidB, urlB)]).then(() => {
+      if (seq !== state.abLoadSeq) return;
+      if (state.ab.fitMode) {
+        state.ab.panX = 0;
+        state.ab.panY = 0;
+      }
+      vidA.playbackRate = state.ab.playSpeed;
+      vidB.playbackRate = state.ab.playSpeed;
+      applyAudioStateUI();
+      requestAnimationFrame(() => {
+        if (seq !== state.abLoadSeq) return;
+        applySplitPosition(state.ab.splitPct);
+        applyABTransform();
+        updateVideoScrubUI();
+        if (state.ab.mode === "diff" && vidA.videoWidth && vidB.videoWidth) {
+          render5xDiffCanvas(vidA, vidB);
+        }
+      });
+    });
+    return;
+  }
+
+  const fA = findImageFile(res, mA, sample, step, state.ab.frame);
+  const fB = findImageFile(res, mB, sample, step, state.ab.frame);
+  const urlA = fA ? api.compareImageUrl(run, fA) : "";
+  const urlB = fB ? api.compareImageUrl(run, fB) : "";
   Promise.all([preloadImage(urlA), preloadImage(urlB)]).then(() => {
     if (seq !== state.abLoadSeq) return;
     const imgA = $("abImgA");
@@ -722,6 +1240,7 @@ function renderABStage() {
       if (seq !== state.abLoadSeq) return;
       applySplitPosition(state.ab.splitPct);
       applyABTransform();
+      updateVideoScrubUI();
       if (state.ab.mode === "diff" && imgA.naturalWidth && imgB.naturalWidth) {
         render5xDiffCanvas(imgA, imgB);
       }
@@ -730,8 +1249,47 @@ function renderABStage() {
   });
 }
 
+function updateScrubHoverPreview(clientX) {
+  const range = $("abScrubRange");
+  const pop = $("abScrubPreview");
+  const img = $("abScrubPreviewImg");
+  const lbl = $("abScrubPreviewLbl");
+  if (!range || !pop || !img || !lbl || !abActiveExtractedFrames.length) return;
+  const rect = range.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+
+  let pick = null;
+  let tag = "";
+  if (isVideoViewActive()) {
+    const totalF = Math.max(1, abActiveVideoMeta.frames || 1);
+    const targetF = Math.round(frac * (totalF - 1));
+    // Pick nearest extracted frame PNG for instant preview thumbnail.
+    pick = abActiveExtractedFrames.reduce((best, cur) => (
+      !best || Math.abs(cur.frame - targetF) < Math.abs(best.frame - targetF) ? cur : best
+    ), null);
+    tag = pick ? `f${targetF} (key f${pick.frame})` : `f${targetF}`;
+  } else {
+    const idx = Math.max(0, Math.min(abActiveExtractedFrames.length - 1, Math.round(frac * (abActiveExtractedFrames.length - 1))));
+    pick = abActiveExtractedFrames[idx];
+    tag = pick ? `f${pick.frame} (${idx + 1}/${abActiveExtractedFrames.length})` : "";
+  }
+  const url = pick && (pick.urlA || pick.urlB);
+  if (!url) {
+    pop.classList.add("hidden");
+    return;
+  }
+  if (img.src !== url) img.src = url;
+  lbl.textContent = tag;
+  const wrapRect = $("abScrubWrap").getBoundingClientRect();
+  const relX = Math.max(76, Math.min(wrapRect.width - 76, clientX - wrapRect.left));
+  pop.style.left = `${relX}px`;
+  pop.classList.remove("hidden");
+}
 
 export function initABViewer() {
+  hooks.pauseABPlayback = pauseABPlayback;
+
   const vp = $("abViewport");
   const canvas = $("abSplitCanvas");
 
@@ -805,12 +1363,20 @@ export function initABViewer() {
   };
 
   const stepFrame = (delta) => {
+    if (isVideoViewActive()) {
+      pauseABPlayback();
+      const vidA = $("abVidA");
+      const fps = abActiveVideoMeta.fps || 24;
+      const curF = Math.round(((vidA && vidA.currentTime) || 0) * fps);
+      seekBothVideosToFrame(curF + delta);
+      return;
+    }
     const sel = $("abFrame");
     if (!sel || sel.options.length <= 1 || $("abFrameGroup")?.classList.contains("hidden")) return;
     const next = (sel.selectedIndex + delta + sel.options.length) % sel.options.length;
     sel.selectedIndex = next;
     state.ab.frame = Number(sel.value);
-    renderABStage();
+    renderABStage({ preservePlayback: true });
   };
 
   document.addEventListener("fullscreenchange", () => {
@@ -855,6 +1421,21 @@ export function initABViewer() {
       stepFrame(-1);
     } else if (e.key === "]") {
       stepFrame(1);
+    } else if (e.key === "k" || e.key === "K") {
+      if (!$("abVideoBar")?.classList.contains("hidden")) {
+        e.preventDefault();
+        toggleABPlayback();
+      }
+    } else if (e.key === "a" || e.key === "A") {
+      if (isVideoViewActive() && abActiveVideoMeta.hasAudio) {
+        e.preventDefault();
+        toggleAudioSide();
+      }
+    } else if (e.key === "m" || e.key === "M") {
+      if (isVideoViewActive() && abActiveVideoMeta.hasAudio) {
+        e.preventDefault();
+        toggleAudioMute();
+      }
     } else if (e.key === "0") {
       setABFitMode();
     } else if (e.key === "f" || e.key === "F") {
@@ -886,6 +1467,47 @@ export function initABViewer() {
     renderABStage();
   });
 
+  // Media mode toggle: Frames (extracted PNGs) <-> Video (MP4)
+  $("abMediaFrames")?.addEventListener("click", () => {
+    if (state.ab.mediaMode === "frames") return;
+    pauseABPlayback();
+    state.ab.mediaMode = "frames";
+    renderABStage();
+  });
+  $("abMediaVideo")?.addEventListener("click", () => {
+    if (state.ab.mediaMode === "video") return;
+    pauseABPlayback();
+    state.ab.mediaMode = "video";
+    renderABStage();
+  });
+
+  // Transport controls (Video & Extracted Frames)
+  $("abPlayBtn")?.addEventListener("click", toggleABPlayback);
+  $("abPlaySpeed")?.addEventListener("change", (e) => setABPlaySpeed(e.target.value));
+  $("abAudioA")?.addEventListener("click", () => setAudioSource("a"));
+  $("abAudioB")?.addEventListener("click", () => setAudioSource("b"));
+  $("abAudioMute")?.addEventListener("click", toggleAudioMute);
+
+  const scrub = $("abScrubRange");
+  if (scrub) {
+    scrub.addEventListener("pointerdown", () => { abScrubbing = true; });
+    const endScrub = () => { abScrubbing = false; };
+    scrub.addEventListener("pointerup", endScrub);
+    scrub.addEventListener("pointercancel", endScrub);
+    scrub.addEventListener("input", (e) => {
+      const idx = Number(e.target.value);
+      if (isVideoViewActive()) {
+        seekBothVideosToFrame(idx);
+      } else if (abActiveExtractedFrames[idx]) {
+        state.ab.frame = abActiveExtractedFrames[idx].frame;
+        if ($("abFrame")) $("abFrame").value = String(state.ab.frame);
+        renderABStage({ preservePlayback: true });
+      }
+    });
+    scrub.addEventListener("mousemove", (e) => updateScrubHoverPreview(e.clientX));
+    scrub.addEventListener("mouseleave", () => $("abScrubPreview")?.classList.add("hidden"));
+  }
+
   // Auto-swap A <-> B if user picks the same model on both sides
   $("abModelA").addEventListener("change", () => {
     const nextA = $("abModelA").value;
@@ -914,16 +1536,16 @@ export function initABViewer() {
   }
   $("abFrame")?.addEventListener("change", () => {
     state.ab.frame = $("abFrame").value !== "" ? Number($("abFrame").value) : null;
-    renderABStage();
+    renderABStage({ preservePlayback: true });
   });
   $("abPrevFrame")?.addEventListener("click", () => stepFrame(-1));
   $("abNextFrame")?.addEventListener("click", () => stepFrame(1));
   $("abPrevSample").addEventListener("click", () => stepSample(-1));
   $("abNextSample").addEventListener("click", () => stepSample(1));
 
-  $("abModeSplit").addEventListener("click", () => { state.ab.mode = "split"; renderABStage(); });
-  $("abModeSide").addEventListener("click", () => { state.ab.mode = "side"; renderABStage(); });
-  $("abModeDiff").addEventListener("click", () => { state.ab.mode = "diff"; renderABStage(); });
+  $("abModeSplit").addEventListener("click", () => { state.ab.mode = "split"; renderABStage({ preservePlayback: true }); });
+  $("abModeSide").addEventListener("click", () => { state.ab.mode = "side"; renderABStage({ preservePlayback: true }); });
+  $("abModeDiff").addEventListener("click", () => { state.ab.mode = "diff"; renderABStage({ preservePlayback: true }); });
   $("abZoomIn").addEventListener("click", () => stepABZoom(1));
   $("abZoomOut").addEventListener("click", () => stepABZoom(-1));
   $("abZoomBadge").addEventListener("click", () => {

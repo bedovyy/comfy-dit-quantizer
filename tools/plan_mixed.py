@@ -2134,10 +2134,11 @@ def _run_plan(args: argparse.Namespace) -> int:
                 try:
                     with _intercept_linear_input_act(comfy_ops, active_fused), torch.no_grad():
                         lat = empty_latent(model, wh, frames=frames)
-                        noise = cs.prepare_noise(lat, int(args.seed) + run_i)
+                        run_seed = int(args.seed) + run_i
+                        noise = cs.prepare_noise(lat, run_seed)
                         cs.sample(
                             model, noise, 1, cfg_scale, args.sampler, args.scheduler,
-                            pos, neg, lat, denoise=1.0, disable_pbar=True,
+                            pos, neg, lat, denoise=1.0, disable_pbar=True, seed=run_seed,
                         )
                 finally:
                     for h in sh_handles:
@@ -2193,10 +2194,11 @@ def _run_plan(args: argparse.Namespace) -> int:
                     try:
                         with torch.no_grad():
                             lat = empty_latent(model, probe_res, frames=probe_frames)
-                            noise = cs.prepare_noise(lat, int(args.seed) + p_idx)
+                            p_seed = int(args.seed) + p_idx
+                            noise = cs.prepare_noise(lat, p_seed)
                             cs.sample(
                                 model, noise, steps, cfg_scale, args.sampler, args.scheduler,
-                                pos, neg, lat, denoise=1.0, disable_pbar=True,
+                                pos, neg, lat, denoise=1.0, disable_pbar=True, seed=p_seed,
                             )
                     finally:
                         h_cap.remove()

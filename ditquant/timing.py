@@ -226,11 +226,35 @@ def _size_bucket(model_bytes: int) -> str:
     return "xl_26g+"
 
 
-def resolution_factor(resolution: int | float, height: int | float | None = None) -> float:
-    """Relative DiT step cost vs 1024x1024 (65% linear token work + 35% quadratic attention)."""
+def video_latent_frames_approx(frames: int | None) -> float:
+    """Approximate temporal latent frame count `T` for video DiT cost scaling (`1.0` for images)."""
+    if frames is None:
+        return 1.0
+    try:
+        nf = int(frames)
+    except (TypeError, ValueError):
+        return 1.0
+    if nf < 2:
+        return 1.0
+    # Tracks both Wan/standard 4x (`(nf-1)/4 + 1`) and MiniMax H3 17k+5 (`~3.4x`) grids closely.
+    return max(1.0, 1.0 + float(nf - 1) / 3.5)
+
+
+def resolution_factor(
+    resolution: int | float,
+    height: int | float | None = None,
+    *,
+    frames: int | None = None,
+) -> float:
+    """Relative DiT step cost vs 1024x1024 1-frame image (linear token work + quadratic attention)."""
     w = max(64.0, float(resolution))
     h = max(64.0, float(height if height is not None else resolution))
-    tok_ratio = (w * h) / (1024.0 * 1024.0)
+    t_lat = video_latent_frames_approx(frames)
+    tok_ratio = ((w * h) / (1024.0 * 1024.0)) * t_lat
+    if t_lat > 1.0:
+        # Video DiTs spend ~95% in O(T*H*W) GEMMs at baseline and ~5% in Flash/SDPA O((T*H*W)^2),
+        # matching RTX 5090 MiniMax H3 480p*22f -> 1024px*120f (~31x measured ratio).
+        return max(0.15, tok_ratio * (0.95 + 0.05 * tok_ratio))
     return max(0.15, tok_ratio * (0.65 + 0.35 * tok_ratio))
 
 
@@ -276,13 +300,14 @@ def record_forward_step(
     source_sha: str | None = None,
     offload: bool = False,
     height: int | None = None,
+    frames: int | None = None,
     phase: str = "calib",
     history_path: str | Path | None = None,
 ) -> None:
     """Record normalized 1024x1024 cfg=1 forward-step time (sec) for future calibration/compare."""
     if not math.isfinite(sec_per_step) or sec_per_step <= 0.005 or sec_per_step > 600.0:
         return
-    rf = resolution_factor(resolution, height)
+    rf = resolution_factor(resolution, height, frames=frames)
     norm_s = sec_per_step / rf
     hist = load_history(history_path)
     off_tag = "offload" if offload else "vram"
@@ -290,9 +315,11 @@ def record_forward_step(
         key = f"{source_sha}:{phase}:{off_tag}"
         rec = _ema_update(hist["forward_by_sha"].get(key), "sec_per_step_1024", norm_s)
         rec["model_bytes"] = int(model_bytes)
+        rec["frames_norm"] = True
         hist["forward_by_sha"][key] = rec
     bkey = f"{_size_bucket(model_bytes)}:{phase}:{off_tag}"
     rec_b = _ema_update(hist["forward_by_bucket"].get(bkey), "sec_per_step_1024", norm_s)
+    rec_b["frames_norm"] = True
     hist["forward_by_bucket"][bkey] = rec_b
     _save_history(hist, history_path)
 
@@ -327,6 +354,7 @@ def record_compare_model(
     steps: int,
     width: int = 1024,
     height: int = 1024,
+    frames: int | None = None,
     cfg: float = 1.0,
     model_sha: str | None = None,
     load_s: float | None = None,
@@ -339,14 +367,18 @@ def record_compare_model(
         return
     cfg_mult = 2.0 if float(cfg) > 1.0 else 1.0
     sec_per_step = float(steady_sec_per_img) / (float(steps) * cfg_mult)
-    rf = resolution_factor(width, height)
+    rf = resolution_factor(width, height, frames=frames)
     norm_s = sec_per_step / rf
 
     hist = load_history(history_path)
     key = model_sha or model_name
-    rec = _ema_update(hist["compare_models"].get(key), "sec_per_step_1024", norm_s)
+    prev_rec = hist["compare_models"].get(key)
+    if isinstance(prev_rec, dict) and not prev_rec.get("frames_norm"):
+        prev_rec = None
+    rec = _ema_update(prev_rec, "sec_per_step_1024", norm_s)
     rec["name"] = model_name
     rec["model_bytes"] = int(model_bytes)
+    rec["frames_norm"] = True
     if load_s is not None and math.isfinite(load_s) and load_s > 0.1:
         rec = _ema_update(rec, "load_s", float(load_s))
     if vae_sec_per_img is not None and math.isfinite(vae_sec_per_img) and vae_sec_per_img > 0.02:
@@ -357,11 +389,20 @@ def record_compare_model(
     off_tag = "offload" if offload else "vram"
     if model_sha:
         fkey = f"{model_sha}:infer:{off_tag}"
-        frec = _ema_update(hist["forward_by_sha"].get(fkey), "sec_per_step_1024", norm_s)
+        prev_f = hist["forward_by_sha"].get(fkey)
+        if isinstance(prev_f, dict) and not prev_f.get("frames_norm"):
+            prev_f = None
+        frec = _ema_update(prev_f, "sec_per_step_1024", norm_s)
         frec["model_bytes"] = int(model_bytes)
+        frec["frames_norm"] = True
         hist["forward_by_sha"][fkey] = frec
     bkey = f"{_size_bucket(model_bytes)}:infer:{off_tag}"
-    hist["forward_by_bucket"][bkey] = _ema_update(hist["forward_by_bucket"].get(bkey), "sec_per_step_1024", norm_s)
+    prev_b = hist["forward_by_bucket"].get(bkey)
+    if isinstance(prev_b, dict) and not prev_b.get("frames_norm"):
+        prev_b = None
+    rec_b = _ema_update(prev_b, "sec_per_step_1024", norm_s)
+    rec_b["frames_norm"] = True
+    hist["forward_by_bucket"][bkey] = rec_b
     _save_history(hist, history_path)
 
 
@@ -409,6 +450,7 @@ def _lookup_forward_speed(
     offload: bool,
     phase: str,
     gpu_factor: float,
+    require_frames_norm: bool = False,
 ) -> tuple[float, float, float, str]:
     """Return `(low_s, mid_s, high_s, source_label)` for one 1024x1024 cfg=1 forward step."""
     off_tag = "offload" if offload else "vram"
@@ -416,11 +458,18 @@ def _lookup_forward_speed(
     # Hessian collection hooks add ~1.55x overhead over plain inference.
     phase_mult = 1.55 if phase == "calib" else (1.25 if phase == "awq" else 1.0)
 
+    def _valid_rec(r: Any) -> bool:
+        if not isinstance(r, dict) or not r.get("sec_per_step_1024"):
+            return False
+        if require_frames_norm and not r.get("frames_norm"):
+            return False
+        return True
+
     by_sha = hist.get("forward_by_sha") or {}
     if source_sha:
         # 1. Exact SHA + exact phase + exact offload state
         exact = by_sha.get(f"{source_sha}:{phase}:{off_tag}")
-        if exact and exact.get("sec_per_step_1024"):
+        if _valid_rec(exact):
             mid = float(exact["sec_per_step_1024"])
             cnt = int(exact.get("count", 1))
             spread = 1.22 if cnt >= 2 else 1.35
@@ -428,7 +477,7 @@ def _lookup_forward_speed(
         # 2. Exact SHA from another phase (e.g. compare `infer` -> `calib`)
         for other_phase, other_mult in (("infer", 1.0), ("calib", 1.55), ("awq", 1.25)):
             alt = by_sha.get(f"{source_sha}:{other_phase}:{off_tag}")
-            if alt and alt.get("sec_per_step_1024"):
+            if _valid_rec(alt):
                 mid = float(alt["sec_per_step_1024"]) * (phase_mult / other_mult)
                 return mid * 0.70, mid, mid * 1.45, f"model {other_phase} history"
 
@@ -436,11 +485,11 @@ def _lookup_forward_speed(
     by_bkt = hist.get("forward_by_bucket") or {}
     bkt = _size_bucket(model_bytes)
     rec_b = by_bkt.get(f"{bkt}:{phase}:{off_tag}")
-    if rec_b and rec_b.get("sec_per_step_1024"):
+    if _valid_rec(rec_b):
         mid = float(rec_b["sec_per_step_1024"])
         return mid * 0.65, mid, mid * 1.60, f"size-class history ({bkt})"
     rec_bi = by_bkt.get(f"{bkt}:infer:{off_tag}")
-    if rec_bi and rec_bi.get("sec_per_step_1024"):
+    if _valid_rec(rec_bi):
         mid = float(rec_bi["sec_per_step_1024"]) * phase_mult
         return mid * 0.60, mid, mid * 1.75, f"size-class infer history ({bkt})"
 
@@ -586,6 +635,7 @@ def estimate_quantize_time(
     cfg_val: float = 5.0,
     resolution: int = 1024,
     resolution_buckets: list[tuple[int, int]] | None = None,
+    frames: int | None = None,
     clip_bytes: int = 0,
     hessian_cached: bool = False,
     awq_cached: bool = False,
@@ -611,9 +661,9 @@ def estimate_quantize_time(
     hist = load_history(history_path)
     gfac = gpu_speed_factor(gpu_name, vram_total_bytes)
     if resolution_buckets:
-        rf = sum(resolution_factor(w, h) for w, h in resolution_buckets) / len(resolution_buckets)
+        rf = sum(resolution_factor(w, h, frames=frames) for w, h in resolution_buckets) / len(resolution_buckets)
     else:
-        rf = resolution_factor(resolution)
+        rf = resolution_factor(resolution, frames=frames)
     cfg_mult = 2.0 if float(cfg_val) > 1.0 else 1.0
     if total_params <= 0 and model_bytes > 0:
         total_params = max(1, model_bytes // 2)
@@ -861,14 +911,22 @@ def _scan_results_timing_fallback(results_dir: Path | None) -> dict[str, dict[st
         steps = max(1, int(samps[0].get("steps") or 8))
         w = int(samps[0].get("width") or 1024)
         h = int(samps[0].get("height") or 1024)
+        fr = samps[0].get("frames")
         cfg = float(samps[0].get("cfg") if samps[0].get("cfg") is not None else 1.0)
         cfg_mult = 2.0 if cfg > 1.0 else 1.0
-        rf = resolution_factor(w, h)
+        rf = resolution_factor(w, h, frames=fr)
         models_meta = {str(m.get("name") or ""): m for m in (data.get("models") or []) if isinstance(m, dict)}
+        sec_fallback = data.get("sampling_sec_per_img") if isinstance(data.get("sampling_sec_per_img"), dict) else {}
         for mname, trec in timing.items():
             if not isinstance(trec, dict):
                 continue
-            sp = trec.get("steady_sec_per_img") or trec.get("mean_sec_per_img")
+            sp = (
+                trec.get("steady_mean_sec")
+                or trec.get("steady_sec_per_img")
+                or trec.get("mean_sec")
+                or trec.get("mean_sec_per_img")
+                or sec_fallback.get(mname)
+            )
             if not sp or not math.isfinite(float(sp)) or float(sp) <= 0.05:
                 continue
             norm_s = float(sp) / (steps * cfg_mult * rf)
@@ -914,6 +972,7 @@ def estimate_compare_time(
     total_cached = 0
     total_pairs = 0
     total_imgs_decode = 0
+    vae_frame_mult = 1.0
     cal_models = 0
     active_models = 0
     notes: list[str] = []
@@ -921,6 +980,10 @@ def estimate_compare_time(
     for m in models:
         unc = max(0, int(m.get("uncached_samples") or 0))
         cac = max(0, int(m.get("cached_samples") or 0))
+        m_frames = m.get("frames")
+        t_lat = video_latent_frames_approx(m_frames)
+        if t_lat > vae_frame_mult:
+            vae_frame_mult = t_lat
         total_uncached += unc
         total_cached += cac
         total_pairs += unc + cac
@@ -937,12 +1000,16 @@ def estimate_compare_time(
         h = max(64, int(m.get("height") or 1024))
         cfg = float(m.get("cfg") if m.get("cfg") is not None else 1.0)
         cfg_mult = 2.0 if cfg > 1.0 else 1.0
-        rf = resolution_factor(w, h)
+        rf = resolution_factor(w, h, frames=m_frames)
         offload = bool(vram_budget is not None and sz > 0 and sz * 1.08 > vram_budget)
 
-        rec = (cmp_hist.get(sha) if sha else None) or cmp_hist.get(name) or (
-            res_fallback.get(sha) if sha else None
-        ) or res_fallback.get(name)
+        is_vid_m = t_lat > 1.0
+        raw_hist_rec = (cmp_hist.get(sha) if sha else None) or cmp_hist.get(name)
+        if is_vid_m and isinstance(raw_hist_rec, dict) and not raw_hist_rec.get("frames_norm"):
+            # Ignore pre-video history entries recorded without temporal frame normalization
+            # so they don't double-multiply against `resolution_factor(..., frames=...)`.
+            raw_hist_rec = None
+        rec = raw_hist_rec or (res_fallback.get(sha) if sha else None) or res_fallback.get(name)
 
         if rec and rec.get("sec_per_step_1024"):
             cal_models += 1
@@ -951,7 +1018,13 @@ def estimate_compare_time(
             ld = float(rec.get("load_s") or max(2.0, sz / (1100 * MIB)))
         else:
             step_lo, step_mid, step_hi, src_lbl = _lookup_forward_speed(
-                hist, source_sha=sha or None, model_bytes=sz, offload=offload, phase="infer", gpu_factor=gfac
+                hist,
+                source_sha=sha or None,
+                model_bytes=sz,
+                offload=offload,
+                phase="infer",
+                gpu_factor=gfac,
+                require_frames_norm=is_vid_m,
             )
             step_lo *= rf
             step_mid *= rf
@@ -988,8 +1061,10 @@ def estimate_compare_time(
     if (pixels_mode != "none" or save_images) and (total_imgs_decode > 0 or total_pairs > 0):
         n_vae = total_imgs_decode
         n_pix_pairs = max(0, total_pairs - (total_pairs // max(1, len(models)))) if pixels_mode != "none" else 0
-        vae_s = n_vae * 0.45 * gfac
-        pix_s = n_pix_pairs * 0.18 * gfac + (2.0 if n_pix_pairs > 0 else 0.0)
+        vae_s = n_vae * 0.45 * vae_frame_mult * gfac
+        # Matches latents.DEFAULT_COMPARE_FRAMES (8 extracted frames per video).
+        pix_frame_mult = min(8.0, vae_frame_mult) if vae_frame_mult > 1.0 else 1.0
+        pix_s = n_pix_pairs * 0.18 * pix_frame_mult * gfac + (2.0 if n_pix_pairs > 0 else 0.0)
         p_mid = vae_s + pix_s
         if p_mid >= 0.4:
             stages.append(

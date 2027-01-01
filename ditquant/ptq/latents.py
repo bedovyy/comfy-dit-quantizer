@@ -17,7 +17,7 @@ from typing import Any
 import torch
 
 _STEP_STREAM_RE = re.compile(r"^s(\d+)(?:__s(\d+))?$")
-DEFAULT_COMPARE_FRAMES = 4
+DEFAULT_COMPARE_FRAMES = 8
 
 
 class NestedLatent:
