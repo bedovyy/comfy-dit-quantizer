@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the 2-panel PTQ Pareto Frontier SVG from `pareto-3gpu-2026-12-31.json`."""
+"""Generate the 2x2 PTQ Pareto Frontier SVG from `pareto-3gpu-2026-12-31.json`."""
 from __future__ import annotations
 
 import json
@@ -12,11 +12,26 @@ DEFAULT_IN = REPO / "spec_docs/benchmarks/results/pareto-3gpu-2026-12-31.json"
 DEFAULT_OUT = REPO / "spec_docs/benchmarks/pareto-frontier.svg"
 
 
-def build_svg(merged: dict) -> str:
-    pr9700 = merged["r9700_4formats"]
-    p5090_nv = merged["rtx5090_nvfp4"]
+def _esc(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    w_svg, h_svg = 1160, 540
+
+def _star_polygon(cx: float, cy: float, r_outer: float = 5.2, r_inner: float = 2.2) -> str:
+    """5-point SVG star polygon (portable across all SVG renderers without font glyph deps)."""
+    coords = []
+    for i in range(10):
+        ang = -math.pi / 2 + i * math.pi / 5
+        rad = r_outer if i % 2 == 0 else r_inner
+        coords.append(f"{cx + rad * math.cos(ang):.1f},{cy + rad * math.sin(ang):.1f}")
+    return " ".join(coords)
+
+
+def build_svg(merged: dict) -> str:
+    pr9700 = merged["r9700_4formats"]["formats"]
+    p5090_t = merged["rtx5090_timings"]["formats"]
+    p5090_nv = merged["rtx5090_nvfp4"]["formats"]
+
+    w_svg, h_svg = 1240, 856
     svg: list[str] = []
     svg.append(
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w_svg} {h_svg}" '
@@ -24,234 +39,390 @@ def build_svg(merged: dict) -> str:
         f'font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, Helvetica, Arial, sans-serif">'
     )
     svg.append(
-        '<rect width="100%" height="100%" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>'
+        '<rect width="100%" height="100%" rx="12" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>'
     )
 
+    # Header
     svg.append(
-        '<text x="28" y="34" font-size="16" font-weight="700" fill="#1f2328">'
-        "PTQ Speed-vs-Quality Pareto Frontier (Anima Turbo v1.2b, 32-Sample Multi-AR 1024px)"
+        '<text x="28" y="34" font-size="17.5" font-weight="700" fill="#1f2328">'
+        "PTQ Speed-vs-Quality Pareto Frontier — Anima Turbo v1.2b (32-Sample Multi-AR 1024px)"
         "</text>"
     )
     svg.append(
-        '<text x="28" y="54" font-size="11.5" fill="#57606a">'
-        "Bubble area = Phase 0 Hessian GPU VRAM (RTN 0 · diag 0.2–0.5 GiB · B=256 0.5 GiB · Full K×K 5.0 GiB). "
-        "Cold times: R9700 (~RTX 3090) for INT8/W4A8/W4A4, RTX 5090 for NVFP4."
+        '<text x="28" y="55" font-size="11.5" fill="#57606a">'
+        "Y-axis: Mean Quality Capture % (0% = RTN, 100% = Full K×K 64p, avg of SNR &amp; LPIPS)  ·  "
+        "X-axis: Cold Build Time on RTX 5090 (RTX 3090 / AMD R9700 ≈ 1.7–2.0×)  ·  "
+        "Bubble size = Phase 0 Hessian VRAM"
         "</text>"
     )
 
-    series = [
+    # 4 panels: (key, title, subtitle, accent, pastel_fill, metric_src, time_src, knee_rk, rks, label_offsets)
+    # label_offsets: rk -> (dx, dy, anchor, use_leader, prefix)
+    panels_cfg = [
         (
             "int8_tensorwise",
-            "INT8 ConvRot (R9700)",
+            "A. INT8 ConvRot-256 (rowwise)",
+            "8-bit balanced quality · 1.35×–1.52× inference",
             "#0969da",
-            pr9700["formats"]["int8_tensorwise"],
+            "#dbeafe",
+            pr9700["int8_tensorwise"],
+            p5090_t["int8_tensorwise"],
+            "b256_8p8s",
             ["rtn", "diag_4p4s", "b256_4p4s", "b256_8p4s", "b256_8p8s", "b256_16p8s", "full_32p8s", "full_64p8s"],
+            {
+                "rtn": (0.0, 17.0, "middle", False, "RTN"),
+                "diag_4p4s": (-12.0, -10.0, "end", True, "diag 4p×4s"),
+                "b256_4p4s": (-14.0, -10.0, "end", True, "4p×4s*"),
+                "b256_8p4s": (4.0, 23.0, "start", True, "8p×4s"),
+                "b256_8p8s": (6.0, -21.0, "start", True, "8p×8s"),
+                "b256_16p8s": (12.0, 18.0, "start", True, "16p×8s"),
+                "full_32p8s": (6.0, 27.0, "middle", True, "Full 32p"),
+                "full_64p8s": (0.0, 26.0, "middle", True, "Full 64p"),
+            },
         ),
         (
             "asym_w4a8_int8",
-            "asym_w4a8 (R9700)",
+            "B. asym_w4a8_int8 (W4A8)",
+            "Best non-Blackwell 4-bit quality · 1.32×–1.43×",
             "#1a7f37",
-            pr9700["formats"]["asym_w4a8_int8"],
+            "#dcfce7",
+            pr9700["asym_w4a8_int8"],
+            p5090_t["asym_w4a8_int8"],
+            "b256_16p8s",
             ["rtn", "diag_4p4s", "b256_4p4s", "b256_8p4s", "b256_8p8s", "b256_16p8s", "full_32p8s", "full_64p8s"],
+            {
+                "rtn": (0.0, 17.0, "middle", False, "RTN"),
+                "diag_4p4s": (-2.0, 48.0, "end", True, "diag 4p×4s"),
+                "b256_4p4s": (-14.0, -10.0, "end", True, "4p×4s"),
+                "b256_8p4s": (-12.0, -14.0, "end", True, "8p×4s"),
+                "b256_8p8s": (10.0, 18.0, "start", True, "8p×8s"),
+                "b256_16p8s": (-8.0, -21.0, "end", True, "16p×8s"),
+                "full_32p8s": (0.0, 25.0, "middle", True, "Full 32p"),
+                "full_64p8s": (0.0, 26.0, "middle", True, "Full 64p"),
+            },
         ),
         (
             "convrot_w4a4_i8",
-            "W4A4 int8-act (R9700)",
+            "C. convrot_w4a4 (int8-act / W4A8)",
+            "4-bit ConvRot weight · RDNA 4 / Ampere",
             "#cf222e",
-            pr9700["formats"]["convrot_w4a4_i8"],
-            ["rtn", "diag_4p4s_mse", "b256_4p4s", "b256_8p4s", "b256_8p8s", "b256_16p8s", "full_32p8s", "full_64p8s"],
+            "#fee2e2",
+            pr9700["convrot_w4a4_i8"],
+            p5090_t["convrot_w4a4_i8"],
+            "b256_16p8s",
+            ["rtn", "diag_4p4s", "b256_4p4s", "b256_8p4s", "b256_8p8s", "b256_16p8s", "full_32p8s", "full_64p8s"],
+            {
+                "rtn": (0.0, 17.0, "middle", False, "RTN"),
+                "diag_4p4s": (-10.0, -10.0, "end", True, "diag 4p×4s"),
+                "b256_4p4s": (-14.0, -10.0, "end", True, "4p×4s*"),
+                "b256_8p4s": (-4.0, 30.0, "start", True, "8p×4s"),
+                "b256_8p8s": (12.0, 14.0, "start", True, "8p×8s"),
+                "b256_16p8s": (0.0, -22.0, "middle", True, "16p×8s"),
+                "full_32p8s": (0.0, 25.0, "middle", True, "Full 32p"),
+                "full_64p8s": (0.0, 26.0, "middle", True, "Full 64p"),
+            },
         ),
         (
             "nvfp4",
-            "NVFP4 W4A4 (RTX 5090)",
+            "D. NVFP4 (Blackwell W4A4 + AWQ)",
+            "Native FP4 Tensor Core · 1.93×–4.34× inference",
             "#8250df",
-            p5090_nv["formats"]["nvfp4"],
+            "#f3e8ff",
+            p5090_nv["nvfp4"],
+            p5090_nv["nvfp4"],
+            "b256_8p8s",
             ["rtn", "diag_4p4s", "b256_4p4s", "b256_8p4s", "b256_8p8s", "b256_16p8s", "full_32p8s", "full_64p8s"],
+            {
+                "rtn": (0.0, 17.0, "middle", False, "RTN"),
+                "diag_4p4s": (-10.0, -14.0, "end", True, "diag 4p×4s"),
+                "b256_4p4s": (-12.0, -14.0, "end", True, "4p×4s"),
+                "b256_8p4s": (4.0, 25.0, "middle", True, "8p×4s"),
+                "b256_8p8s": (0.0, -22.0, "middle", True, "8p×8s"),
+                "b256_16p8s": (12.0, 18.0, "start", True, "16p×8s"),
+                "full_32p8s": (6.0, 25.0, "middle", True, "Full 32p"),
+                "full_64p8s": (0.0, 26.0, "middle", True, "Full 64p"),
+            },
         ),
     ]
 
     def vram_r(rk: str) -> float:
         if rk == "rtn":
-            return 4.8
+            return 5.0
         if rk.startswith("diag"):
-            return 5.8
+            return 6.0
         if rk.startswith("b256"):
             return 8.0
-        return 17.0
+        return 12.0
 
-    x_min_l, x_max_l = math.log10(4.0), math.log10(320.0)
+    x_min_l, x_max_l = math.log10(3.5), math.log10(190.0)
 
     def map_x(val: float, px0: float, pw: float) -> float:
-        t = (math.log10(max(4.0, val)) - x_min_l) / (x_max_l - x_min_l)
+        t = (math.log10(max(3.5, val)) - x_min_l) / (x_max_l - x_min_l)
         return px0 + t * pw
 
-    p_a = (66.0, 96.0, 490.0, 322.0)
-    p_b = (636.0, 96.0, 490.0, 322.0)
+    def map_y(val: float, py0: float, ph: float) -> float:
+        t = (val - (-12.0)) / (126.0 - (-12.0))
+        return py0 + ph - t * ph
 
-    def draw_panel_frame(px, py, pw, ph, title, y_ticks, y_map, y_label):
-        svg.append(f'<text x="{px}" y="{py - 12}" font-size="13" font-weight="600" fill="#1f2328">{title}</text>')
-        svg.append(f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" fill="#fafbfc" stroke="#d0d7de" stroke-width="1"/>')
-        sx1 = map_x(21.0, px, pw)
-        sx2 = map_x(68.0, px, pw)
+    pw, ph = 536.0, 274.0
+    origins = [
+        (68.0, 102.0),
+        (672.0, 102.0),
+        (68.0, 448.0),
+        (672.0, 448.0),
+    ]
+
+    for idx, (_key, title, subtitle, col, pastel, msrc, tsrc, knee_rk, rks, lbl_cfg) in enumerate(panels_cfg):
+        px, py = origins[idx]
+
+        # Panel title & subtitle
         svg.append(
-            f'<rect x="{sx1:.1f}" y="{py + 1}" width="{sx2 - sx1:.1f}" height="{ph - 2}" '
-            f'fill="#dafbe1" fill-opacity="0.46"/>'
+            f'<text x="{px}" y="{py - 16}" font-size="13.5" font-weight="700" fill="{col}">{_esc(title)}</text>'
         )
         svg.append(
-            f'<text x="{(sx1 + sx2) / 2:.1f}" y="{py + 15}" text-anchor="middle" '
-            f'font-size="10" font-weight="600" fill="#116329">Pareto Sweet Spot (B=256 + auto)</text>'
+            f'<text x="{px + pw:.1f}" y="{py - 16}" text-anchor="end" font-size="10.5" fill="#57606a">{_esc(subtitle)}</text>'
         )
-        for val, lbl in y_ticks:
-            yy = y_map(val)
-            svg.append(f'<line x1="{px}" y1="{yy:.1f}" x2="{px + pw}" y2="{yy:.1f}" stroke="#eaeef2" stroke-width="1"/>')
-            svg.append(f'<text x="{px - 8}" y="{yy + 4:.1f}" text-anchor="end" font-size="10.5" fill="#57606a">{lbl}</text>')
-        for xv in (5, 10, 20, 40, 80, 150, 250):
-            xx = map_x(xv, px, pw)
-            svg.append(f'<line x1="{xx:.1f}" y1="{py}" x2="{xx:.1f}" y2="{py + ph}" stroke="#eaeef2" stroke-width="1"/>')
-            svg.append(f'<text x="{xx:.1f}" y="{py + ph + 16}" text-anchor="middle" font-size="10.5" fill="#57606a">{xv}s</text>')
+
+        # Plot background
         svg.append(
-            f'<text x="{px + pw / 2:.1f}" y="{py + ph + 34}" text-anchor="middle" '
-            f'font-size="11" font-weight="500" fill="#24292f">Cold Build Time (seconds, log scale)</text>'
+            f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="4" fill="#fafbfc" stroke="#d0d7de" stroke-width="1"/>'
+        )
+
+        # Shaded tier zones: B=256 Sweet Spot & Full KxK
+        bx1, bx2 = map_x(18.0, px, pw), map_x(43.0, px, pw)
+        svg.append(
+            f'<rect x="{bx1:.1f}" y="{py + 1}" width="{bx2 - bx1:.1f}" height="{ph - 2}" '
+            f'fill="#dafbe1" fill-opacity="0.52"/>'
+        )
+        pill_w = 166.0
+        svg.append(
+            f'<rect x="{(bx1 + bx2) / 2 - pill_w / 2:.1f}" y="{py + 6}" width="{pill_w:.1f}" height="18" rx="9" '
+            f'fill="#ffffff" stroke="#82d49a" stroke-width="0.9"/>'
         )
         svg.append(
-            f'<text x="{px - 46}" y="{py + ph / 2:.1f}" text-anchor="middle" '
-            f'font-size="11" font-weight="500" fill="#24292f" '
-            f'transform="rotate(-90 {px - 46} {py + ph / 2:.1f})">{y_label}</text>'
+            f'<text x="{(bx1 + bx2) / 2:.1f}" y="{py + 18.5}" text-anchor="middle" '
+            f'font-size="9.5" font-weight="700" fill="#116329">B=256 + auto (0.5 GiB)</text>'
         )
 
-    def map_ya(v: float) -> float:
-        _, py, _, ph = p_a
-        t = (v - (-10.0)) / (118.0 - (-10.0))
-        return py + ph - t * ph
+        fx1, fx2 = map_x(60.0, px, pw), map_x(160.0, px, pw)
+        svg.append(
+            f'<rect x="{fx1:.1f}" y="{py + 1}" width="{fx2 - fx1:.1f}" height="{ph - 2}" '
+            f'fill="#eaeef2" fill-opacity="0.48"/>'
+        )
+        svg.append(
+            f'<text x="{(fx1 + fx2) / 2:.1f}" y="{py + 18.5}" text-anchor="middle" '
+            f'font-size="9.5" font-weight="600" fill="#57606a">Full K×K (4.9 GiB)</text>'
+        )
 
-    draw_panel_frame(
-        *p_a,
-        "A. Quality Capture % vs. Cold Time (RTN=0%, Full 64p=100%)",
-        [(0, "0%"), (25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")],
-        map_ya,
-        "Mean Capture % (SNR &amp; LPIPS avg)",
-    )
-    y100 = map_ya(100.0)
-    svg.append(
-        f'<line x1="{p_a[0]}" y1="{y100:.1f}" x2="{p_a[0] + p_a[2]}" y2="{y100:.1f}" '
-        f'stroke="#8c959f" stroke-width="1" stroke-dasharray="4,3"/>'
-    )
+        # Horizontal gridlines & Y ticks
+        for yv in (0, 25, 50, 75, 100):
+            yy = map_y(float(yv), py, ph)
+            if yv == 100:
+                svg.append(
+                    f'<line x1="{px}" y1="{yy:.1f}" x2="{px + pw}" y2="{yy:.1f}" '
+                    f'stroke="#8c959f" stroke-width="1" stroke-dasharray="4,3"/>'
+                )
+            elif yv == 0:
+                svg.append(
+                    f'<line x1="{px}" y1="{yy:.1f}" x2="{px + pw}" y2="{yy:.1f}" '
+                    f'stroke="#cbd5e1" stroke-width="1"/>'
+                )
+            else:
+                svg.append(
+                    f'<line x1="{px}" y1="{yy:.1f}" x2="{px + pw}" y2="{yy:.1f}" '
+                    f'stroke="#eaeef2" stroke-width="1"/>'
+                )
+            svg.append(
+                f'<text x="{px - 8}" y="{yy + 3.5:.1f}" text-anchor="end" font-size="10" fill="#57606a">{yv}%</text>'
+            )
 
-    pts_a: dict[tuple[str, str], tuple[float, float, float, str]] = {}
-    for key, _label, col, fdata, rks in series:
+        # Vertical gridlines & X ticks
+        for xv in (5, 10, 20, 40, 80, 130):
+            xx = map_x(float(xv), px, pw)
+            svg.append(
+                f'<line x1="{xx:.1f}" y1="{py}" x2="{xx:.1f}" y2="{py + ph}" stroke="#eaeef2" stroke-width="1"/>'
+            )
+            svg.append(
+                f'<text x="{xx:.1f}" y="{py + ph + 15}" text-anchor="middle" font-size="10" fill="#57606a">{xv}s</text>'
+            )
+
+        # Axis titles
+        if idx in (2, 3):
+            svg.append(
+                f'<text x="{px + pw / 2:.1f}" y="{py + ph + 33}" text-anchor="middle" '
+                f'font-size="11" font-weight="600" fill="#24292f">'
+                "Cold Build Time — RTX 5090 (seconds, log scale)"
+                "</text>"
+            )
+        if idx in (0, 2):
+            svg.append(
+                f'<text x="{px - 46}" y="{py + ph / 2:.1f}" text-anchor="middle" '
+                f'font-size="11" font-weight="600" fill="#24292f" '
+                f'transform="rotate(-90 {px - 46} {py + ph / 2:.1f})">'
+                "Quality Capture % (SNR &amp; LPIPS avg)"
+                "</text>"
+            )
+
+        # Compute coordinates
         pts = []
         for rk in rks:
-            t_s = fdata["builds"][rk]["cold_total_s"]
-            m = fdata["metrics"][rk]
+            t_s = float(tsrc["builds"][rk]["cold_total_s"])
+            m = msrc["metrics"][rk]
             cap = 0.5 * (float(m["snr_capture_pct"]) + float(m["lpips_capture_pct"]))
-            px_i, py_i, r_i = map_x(t_s, p_a[0], p_a[2]), map_ya(cap), vram_r(rk)
-            pts.append((rk, px_i, py_i, r_i))
-            pts_a[(key, rk)] = (px_i, py_i, r_i, col)
-        path_d = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (_, x, y, _) in enumerate(pts))
-        svg.append(f'<path d="{path_d}" fill="none" stroke="{col}" stroke-width="1.8" stroke-opacity="0.72"/>')
-        for _rk, x, y, r in pts:
+            x_i = map_x(t_s, px, pw)
+            y_i = map_y(cap, py, ph)
+            r_i = vram_r(rk)
+            pts.append((rk, x_i, y_i, r_i, t_s, cap, m))
+
+        # Connecting polyline
+        path_d = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (_, x, y, *_rest) in enumerate(pts))
+        svg.append(f'<path d="{path_d}" fill="none" stroke="{col}" stroke-width="2.1" stroke-linejoin="round"/>')
+
+        # Bubbles (pastel fill + crisp stroke; highlighted double ring on recommended knee)
+        for rk, x, y, r, _t_s, _cap, _m in pts:
+            is_knee = rk == knee_rk
+            if is_knee:
+                svg.append(
+                    f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r + 3.6:.1f}" '
+                    f'fill="none" stroke="#d97706" stroke-width="2.1" stroke-dasharray="3,2"/>'
+                )
             svg.append(
                 f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r:.1f}" '
-                f'fill="{col}" fill-opacity="0.30" stroke="{col}" stroke-width="1.5"/>'
+                f'fill="{pastel}" stroke="{col}" stroke-width="{"2.4" if is_knee else "1.8"}"/>'
             )
 
-    def _label_below_pt(
-        pt_map: dict[tuple[str, str], tuple[float, float, float, str]],
-        key: str,
-        rk: str,
-        txt: str,
-        *,
-        dx: float = 0.0,
-        dy: float = 15.0,
-        anc: str = "middle",
-    ) -> None:
-        x, y, r, col = pt_map[(key, rk)]
-        svg.append(
-            f'<text x="{x + dx:.1f}" y="{y + r + dy:.1f}" text-anchor="{anc}" '
-            f'font-size="9.5" font-weight="600" fill="{col}">{txt}</text>'
-        )
-
-    # Panel A: color-matched labels directly beneath each diag point + clean milestone labels
-    _label_below_pt(pts_a, "nvfp4", "diag_4p4s", "diag 4p×4s", dx=0.0, dy=13.0, anc="middle")
-    _label_below_pt(pts_a, "int8_tensorwise", "diag_4p4s", "diag", dx=-5.0, dy=14.0, anc="end")
-    _label_below_pt(pts_a, "convrot_w4a4_i8", "diag_4p4s_mse", "diag", dx=0.0, dy=15.0, anc="middle")
-    _label_below_pt(pts_a, "asym_w4a8_int8", "diag_4p4s", "diag 4p×4s", dx=2.0, dy=14.0, anc="middle")
-    # Shared RTN (all 4 at y=0%) and Full 32p / 64p anchors
-    rtn_x = map_x(6.3, p_a[0], p_a[2])
-    svg.append(
-        f'<text x="{rtn_x:.1f}" y="{map_ya(0.0) + 18.0:.1f}" text-anchor="middle" '
-        f'font-size="9.5" font-weight="600" fill="#57606a">RTN</text>'
-    )
-    _label_below_pt(pts_a, "nvfp4", "full_32p8s", "Full 32p", dx=0.0, dy=12.0, anc="middle")
-    _label_below_pt(pts_a, "nvfp4", "full_64p8s", "Full 64p", dx=0.0, dy=-38.0, anc="middle")
-    _label_below_pt(pts_a, "asym_w4a8_int8", "full_32p8s", "Full 32p", dx=0.0, dy=12.0, anc="middle")
-    _label_below_pt(pts_a, "int8_tensorwise", "full_64p8s", "Full 64p", dx=0.0, dy=12.0, anc="middle")
-
-    def map_yb(v: float) -> float:
-        _, py, _, ph = p_b
-        t = (0.63 - v) / (0.63 - 0.28)
-        return py + ph - t * ph
-
-    draw_panel_frame(
-        *p_b,
-        "B. 4-Bit Worst-Case Tail Defense (LPIPS p90, higher = better)",
-        [(0.60, "0.60"), (0.52, "0.52"), (0.44, "0.44"), (0.36, "0.36"), (0.30, "0.30")],
-        map_yb,
-        "LPIPS p90 (inverted: lower error ↑)",
-    )
-
-    pts_b: dict[tuple[str, str], tuple[float, float, float, str]] = {}
-    for key, _label, col, fdata, rks in series[1:]:
-        pts = []
-        for rk in rks:
-            t_s = fdata["builds"][rk]["cold_total_s"]
-            m = fdata["metrics"][rk]
-            lp90 = float(m["lpips_p90"])
-            px_i, py_i, r_i = map_x(t_s, p_b[0], p_b[2]), map_yb(lp90), vram_r(rk)
-            pts.append((rk, px_i, py_i, r_i))
-            pts_b[(key, rk)] = (px_i, py_i, r_i, col)
-        path_d = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (_, x, y, _) in enumerate(pts))
-        svg.append(f'<path d="{path_d}" fill="none" stroke="{col}" stroke-width="1.8" stroke-opacity="0.72"/>')
-        for _rk, x, y, r in pts:
+        # Labels with crisp leader lines (dynamic rounded % so labels always match summary card)
+        for rk, x, y, r, _t_s, cap, _m in pts:
+            dx, dy, anc, use_leader, prefix = lbl_cfg[rk]
+            cap_i = int(round(cap))
+            txt = prefix if rk == "rtn" else f"{prefix} ({cap_i}%)"
+            tx = x + dx
+            ty = y + dy
+            is_knee = rk == knee_rk
+            if use_leader:
+                vx, vy = tx - x, (ty - 3.5) - y
+                dist = math.hypot(vx, vy)
+                if dist > r + 5.0:
+                    sx = x + vx * ((r + 2.0) / dist)
+                    sy = y + vy * ((r + 2.0) / dist)
+                    ex = x + vx * ((dist - 4.5) / dist)
+                    ey = y + vy * ((dist - 4.5) / dist)
+                    svg.append(
+                        f'<line x1="{sx:.1f}" y1="{sy:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" '
+                        f'stroke="{col}" stroke-width="0.9" stroke-opacity="0.65"/>'
+                    )
+            lbl_fill = "#92400e" if is_knee else ("#24292f" if rk.startswith("full") or rk == "rtn" else col)
+            fw = "700" if is_knee else "600"
+            fs = "10" if is_knee else "9.2"
             svg.append(
-                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r:.1f}" '
-                f'fill="{col}" fill-opacity="0.30" stroke="{col}" stroke-width="1.5"/>'
+                f'<text x="{tx:.1f}" y="{ty:.1f}" text-anchor="{anc}" '
+                f'font-size="{fs}" font-weight="{fw}" fill="{lbl_fill}">{_esc(txt)}</text>'
             )
 
-    # Panel B: color-matched labels directly below each diag point + best sweet-spot callouts
-    _label_below_pt(pts_b, "nvfp4", "diag_4p4s", "diag 4p×4s", dx=0.0, dy=13.0, anc="middle")
-    _label_below_pt(pts_b, "asym_w4a8_int8", "diag_4p4s", "diag 4p×4s", dx=-6.0, dy=13.0, anc="end")
-    _label_below_pt(pts_b, "convrot_w4a4_i8", "diag_4p4s_mse", "diag 4p×4s", dx=0.0, dy=13.0, anc="middle")
-    _label_below_pt(pts_b, "convrot_w4a4_i8", "rtn", "RTN", dx=0.0, dy=13.0, anc="middle")
-    _label_below_pt(pts_b, "nvfp4", "rtn", "RTN", dx=0.0, dy=13.0, anc="middle")
-    _label_below_pt(pts_b, "asym_w4a8_int8", "b256_16p8s", "B=256 16p (0.320)", dx=0.0, dy=-22.0, anc="middle")
-    _label_below_pt(pts_b, "convrot_w4a4_i8", "b256_8p8s", "B=256 8p×8s (0.415)", dx=6.0, dy=-20.0, anc="start")
-    _label_below_pt(pts_b, "nvfp4", "b256_16p8s", "NVFP4 16p (0.415)", dx=0.0, dy=14.0, anc="middle")
+        # Compact Summary Callout Card in open bottom-right quadrant of each panel
+        m_rtn = msrc["metrics"]["rtn"]
+        m_knee = msrc["metrics"][knee_rk]
+        m_full = msrc["metrics"]["full_64p8s"]
+        t_knee = float(tsrc["builds"][knee_rk]["cold_total_s"])
+        t_full = float(tsrc["builds"]["full_64p8s"]["cold_total_s"])
+        speedup = t_full / t_knee
+        vram_knee = 0.59 if _key == "nvfp4" else 0.50
+        vram_full = 4.93 if _key == "nvfp4" else 4.90
+        vram_ratio = vram_full / vram_knee
+        knee_name = "B=256 8p×8s" if knee_rk == "b256_8p8s" else "B=256 16p×8s"
+        knee_cap = int(round(0.5 * (float(m_knee["snr_capture_pct"]) + float(m_knee["lpips_capture_pct"]))))
 
-    # Compact two-row bottom legend cleanly inside 1160px
-    ly1 = 486
-    lx = 66.0
-    for _, label, col, _, _ in series:
+        cx, cy, cw, ch = px + 232.0, py + 186.0, 294.0, 80.0
         svg.append(
-            f'<circle cx="{lx:.1f}" cy="{ly1 - 4}" r="5.5" fill="{col}" fill-opacity="0.4" stroke="{col}" stroke-width="1.6"/>'
+            f'<rect x="{cx:.1f}" y="{cy:.1f}" width="{cw:.1f}" height="{ch:.1f}" rx="6" '
+            f'fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>'
         )
-        svg.append(f'<text x="{lx + 11:.1f}" y="{ly1}" font-size="11" font-weight="500" fill="#24292f">{label}</text>')
-        lx += 188.0
+        svg.append(
+            f'<rect x="{cx:.1f}" y="{cy:.1f}" width="4" height="{ch:.1f}" rx="2" fill="{col}"/>'
+        )
+        # Gold SVG star icon (no Unicode glyph issues)
+        svg.append(
+            f'<polygon points="{_star_polygon(cx + 15.0, cy + 14.0, 4.8, 2.0)}" fill="#d97706"/>'
+        )
+        svg.append(
+            f'<text x="{cx + 24:.1f}" y="{cy + 17.5:.1f}" font-size="10.2" font-weight="700" fill="{col}">'
+            f'Sweet Spot: {knee_name} ({knee_cap}% capture)'
+            "</text>"
+        )
+        svg.append(
+            f'<text x="{cx + 12:.1f}" y="{cy + 34.0:.1f}" font-size="9.5" font-weight="600" fill="#116329">'
+            f'{speedup:.1f}× faster ({t_knee:.0f}s vs {t_full:.0f}s) · {vram_ratio:.1f}× less VRAM ({vram_knee:.1f} vs {vram_full:.1f} GiB)'
+            "</text>"
+        )
+        svg.append(
+            f'<text x="{cx + 12:.1f}" y="{cy + 50.5:.1f}" font-size="9.2" fill="#24292f">'
+            f'SNR: {m_rtn["snr_db"]:.2f} → {m_knee["snr_db"]:.2f} → {m_full["snr_db"]:.2f} dB (RTN → Knee → Full)'
+            "</text>"
+        )
+        svg.append(
+            f'<text x="{cx + 12:.1f}" y="{cy + 66.5:.1f}" font-size="9.2" fill="#57606a">'
+            f'LPIPS: {m_rtn["lpips"]:.3f}→{m_knee["lpips"]:.3f}→{m_full["lpips"]:.3f} · '
+            f'p90: {m_rtn["lpips_p90"]:.3f}→{m_knee["lpips_p90"]:.3f}→{m_full["lpips_p90"]:.3f}'
+            "</text>"
+        )
 
-    ly2 = 514
-    lx2 = 66.0
+    # Bottom Legend & 3-GPU Speed Strip (no <tspan> to guarantee 100% renderer compatibility)
+    ly_box = 774.0
     svg.append(
-        f'<text x="{lx2:.1f}" y="{ly2}" font-size="10.5" font-weight="600" fill="#57606a">'
-        "Bubble Area (Phase 0 Hessian VRAM):</text>"
+        f'<rect x="28" y="{ly_box}" width="{w_svg - 56}" height="68" rx="8" '
+        f'fill="#f6f8fa" stroke="#d8dee4" stroke-width="1"/>'
     )
-    lx2 += 210.0
-    for r_sz, r_lbl in [(4.8, "RTN (0)"), (5.8, "diag (0.2–0.5 GiB)"), (8.0, "B=256 (0.5 GiB)"), (13.0, "Full K×K (5.0 GiB)")]:
+
+    # Legend Row 1: Bubble size & recommended knee marker
+    ly1 = ly_box + 24.0
+    lx = 44.0
+    svg.append(
+        f'<text x="{lx:.1f}" y="{ly1}" font-size="10.5" font-weight="700" fill="#24292f">'
+        "Bubble Size (Phase 0 VRAM / Disk):</text>"
+    )
+    lx += 206.0
+    for r_sz, r_lbl, step in [
+        (5.0, "RTN (0)", 84.0),
+        (6.0, "diag (0.3–0.6 GiB / 2 MiB)", 188.0),
+        (8.0, "B=256 (0.5–0.6 GiB / 129 MiB)", 206.0),
+        (11.0, "Full K×K (4.9 GiB / 2.3 GiB)", 196.0),
+    ]:
         svg.append(
-            f'<circle cx="{lx2 + r_sz:.1f}" cy="{ly2 - 4}" r="{r_sz}" '
-            f'fill="#8c959f" fill-opacity="0.22" stroke="#57606a" stroke-width="1.2"/>'
+            f'<circle cx="{lx + r_sz:.1f}" cy="{ly1 - 3.5:.1f}" r="{r_sz}" '
+            f'fill="#e2e8f0" stroke="#475569" stroke-width="1.4"/>'
         )
-        svg.append(f'<text x="{lx2 + 2 * r_sz + 6:.1f}" y="{ly2}" font-size="10.5" fill="#57606a">{r_lbl}</text>')
-        lx2 += 2 * r_sz + 148.0
+        svg.append(
+            f'<text x="{lx + 2 * r_sz + 6:.1f}" y="{ly1}" font-size="10.2" fill="#24292f">{_esc(r_lbl)}</text>'
+        )
+        lx += step
+
+    svg.append(
+        f'<circle cx="{lx + 8:.1f}" cy="{ly1 - 3.5:.1f}" r="9" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="3,2"/>'
+    )
+    svg.append(
+        f'<circle cx="{lx + 8:.1f}" cy="{ly1 - 3.5:.1f}" r="5.5" fill="#fef3c7" stroke="#b45309" stroke-width="1.4"/>'
+    )
+    svg.append(
+        f'<text x="{lx + 22:.1f}" y="{ly1}" font-size="10.2" font-weight="700" fill="#92400e">Recommended Knee</text>'
+    )
+
+    # Legend Row 2: 3-GPU wall-time anchor & footnote (single clean <text> elements)
+    ly2 = ly_box + 50.0
+    svg.append(
+        f'<text x="44" y="{ly2}" font-size="10.2" font-weight="600" fill="#24292f">'
+        "3-GPU Cold Time (B=256 8p×8s → Full 64p):"
+        "</text>"
+    )
+    svg.append(
+        f'<text x="278" y="{ly2}" font-size="10.2" fill="#57606a">'
+        "RTX 5090 26–29s → 125–127s  ·  RTX 3090 42–45s → 248–250s  ·  AMD R9700 42–48s → 243–248s"
+        "</text>"
+    )
+    svg.append(
+        f'<text x="{w_svg - 44}" y="{ly2}" text-anchor="end" font-size="10.0" fill="#57606a">'
+        "* 4p×4s has higher single-draw variance across 3 aspect ratios; use 8p+ for stable results."
+        "</text>"
+    )
 
     svg.append("</svg>")
     return "\n".join(svg) + "\n"
