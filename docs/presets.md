@@ -57,26 +57,19 @@ Two rules that keep a config honest:
 `spec_docs/benchmarks/configs/` keeps the configs that produced the numbers in
 `spec_docs/`. They are records, not recommendations.
 
-## Calibration prompts (`prompts/`)
+## Calibration prompts (`prompts/`) & evaluation samples (`samples/`)
 
-All built-in prompt files contain 64 prompts interleaved round-robin across 8 categories so any prefix (`max_prompts: 2, 4, 8, 16, 24, 32, 48, 64`) or sequential `per_block` slice stays balanced. Rounds 1–2 (the first 8–16 prompts) front-load high-key/low-key dynamic range, smooth gradients vs. fine micro-texture, quoted typography, and style diversity so fast calibration (`8p`/`16p`) and Auto-Plan (`2p`) see representative activations immediately. Pass a bare filename (e.g. `prompts: danbooru-64.txt`) in YAML or `--prompts`; `user/prompts/` is checked before `prompts/`.
+All built-in prompt (`prompts/*.txt`) and evaluation (`samples/*.json`) presets share **1:1 symmetric names** and contain 64 entries interleaved round-robin across 8 categories so any prefix (`max_prompts` / `--max-samples` = `2, 4, 8, 16, 24, 32, 48, 64`) or sequential `per_block` slice stays balanced. Rounds 1–2 (the first 8–16 entries) front-load high-key/low-key dynamic range, smooth gradients vs. fine micro-texture, diverse human framings (portrait, full-body + scenery/architecture, person + animal), and natural typography (signage, posters, clothing) so fast calibration (`8p`/`16p`) and Auto-Plan see representative activations immediately.
 
-| preset | style & best fit |
+Every `prompts/*.txt` and `samples/*.json` pair is strictly disjoint (zero scene or quote overlap). Pass a bare filename (e.g. `prompts: anime-danbooru-64.txt` or `--input illustration-64.json`); `user/{prompts,samples}/` is checked before built-ins. Built-in `samples/*.json` omit `clip` and `vae` so the same spec works across any model family (pass `--clip`/`--clip-type`/`--vae`, or combine multiple `--input` specs for balanced multi-domain comparison).
+
+| preset pair | `prompts/*.txt` (calibration) · `samples/*.json` (evaluation) |
 |---|---|
-| `default-64.txt` | All-around multi-sentence natural language (photo, architecture, typography, macro, cel-shaded/painterly/3D art, diverse human framings) tuned for modern DiTs (Flux, Krea2, Qwen-Image, Z-Image, Lumina2, MOSS, SD3.5). Used when `calibration.prompts` is omitted. |
-| `anime-natural-64.txt` | Clean natural-language anime calibration prompts (diverse camera framings, cel-shaded/painterly/graphic-poster styles, character+scenery & character+animal) for modern natural-caption anime DiTs (Krea2, MossYume, Z-Image, Qwen-Image, Anima). Disjoint from `samples/anime-natural-64.json`. |
-| `danbooru-64.txt` | Curated, clean Danbooru general tags (free of meta-tag/white-background spam) for tag-based anime models (Anima, Illustrious, NoobAI, Pony, MossYume). Zero overlap with `samples/anime-danbooru-64.json`. |
-| `illustration-64.txt` | Broad illustration & art calibration blending modern anime/cel-shading/manga with watercolor, gouache, impasto oil, ukiyo-e, ink-and-wash, vector posters, pixel art, and 3D. |
-| `photo-64.txt` | Photography-specialized multi-sentence prompts across diverse lenses & framings (studio portrait, wide street, person+wildlife, architecture+person, macro, long exposure, monochrome 35mm film, aerial drone). |
-| `sdxl-short-64.txt` | Concise CLIP-77-safe natural language (<55 words) for SDXL and shorter-caption checkpoints. |
+| **`default-64`** | All-around multi-sentence natural language (photo, architecture, signage/clothing typography, macro, cel-shaded/painterly/3D art, diverse human framings) tuned for modern DiTs (Flux, Krea2, Qwen-Image, Z-Image, Lumina2, MOSS, SD3.5). Default for both calibration and Compare. |
+| **`illustration-64`** | Broad illustration, art, graphic design, and 3D: modern digital concept art, anime/cel-shading/manga ink, impasto oil/watercolor/gouache, woodblock/sumi-e, posters/packaging/UI typography, flat vector/pixel art, PBR 3D product/architecture/claymation renders. |
+| **`photo-64`** | Pure photography across diverse lenses & framings (85mm studio/candid portraits, 28mm/35mm street & natural signage typography, wildlife+person, architecture+person, food/macro still life, sports/apparel typography, aerial/long exposure, monochrome 35mm film). |
+| **`anime-natural-64`** | Clean natural-language anime captions (diverse camera framings, cel-shaded/painterly/graphic-poster styles, character+scenery & character+animal, natural signage/clothing typography) for modern natural-caption anime DiTs (Krea2, MossYume, Z-Image, Qwen-Image, Anima). |
+| **`anime-danbooru-64`** | Curated, clean Danbooru general tags in canonical Anima order (`[quality/meta/year/safety], [1girl/1boy/no humans], [general tags]`, lowercase + spaces, explicit `safe`, free of `score_*` / meta / white-background spam) for tag-based anime models (Anima, Illustrious, NoobAI, Pony, MossYume). |
+| **`sdxl-short-64`** | Concise CLIP-77-safe prompts (<55 words / ≤50 tokens) for SDXL and shorter-caption checkpoints (`samples/sdxl-short-64.json` covers mixed photo + anime). |
 
-## Evaluation samples (`samples/`)
-
-Built-in `compare` specs omit `clip` and `vae` so the same 64-prompt evaluation set works across any model family (pass `--clip`/`--clip-type`/`--vae` on CLI or select them in the WebUI Runtime panel; use `--max-samples` to slice, or pass multiple `--input` specs for balanced cross-domain comparison). All specs are strictly disjoint from `prompts/*.txt` and front-load key quantization diagnostic axes (skin/hands, crowds, person+animal, person+scenery/geometry, quoted text, micro-texture, extreme lighting, and cel-shaded/stylized art) into the first 8–16 samples.
-
-| preset | style & defaults |
-|---|---|
-| `dit-natural-64.json` | 64 natural-language diagnostic prompts spanning varied lengths, tonal extremes, typography, diverse framings, and photo + cel-shaded/stylized art (`steps: 8`, `cfg: 1`, `1024×1024`, `euler`). General DiT default. |
-| `anime-natural-64.json` | 64 clean natural-language anime evaluation prompts spanning portraits, dynamic action, character+scenery/animal, interiors, and graphic posters (`steps: 8`, `cfg: 1.0`, `1024×1024`, `euler`). Disjoint from `prompts/anime-natural-64.txt`. |
-| `anime-danbooru-64.json` | 64 clean curated Danbooru-tag evaluation prompts with anime negative prompt (`steps: 8`, `cfg: 1.0`, `1024×1024`, `euler`). Disjoint from `prompts/danbooru-64.txt`. |
-| `sdxl-mixed-64.json` | 64 CLIP-77-safe mixed photo + anime evaluation prompts (`steps: 8`, `cfg: 1.0`, `1024×1024`, `euler`). |
+*(Legacy preset names `danbooru-64.txt`, `dit-natural-64.json`, and `sdxl-mixed-64.json` remain transparently resolved as aliases so existing configs and scripts keep working.)*

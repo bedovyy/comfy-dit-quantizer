@@ -1,0 +1,329 @@
+{
+  "steps": 8,
+  "width": 1024,
+  "height": 1024,
+  "cfg": 1.0,
+  "sampler": "euler",
+  "samples": [
+    {
+      "name": "digital_concept-00",
+      "prompt": "A luminous high-key storybook digital illustration of a young apprentice cartographer standing full-body atop a sunlit chalk cliff parapet overlooking a sprawling pale-limestone harbor city and turquoise cove, holding a fluttering parchment scroll while seagulls wheel cleanly across smooth pastel cerulean sky gradients and layered clouds.",
+      "seed": 4000
+    },
+    {
+      "name": "anime_cel-01",
+      "prompt": "A crisp modern cel-shaded anime medium portrait of a cheerful courier pausing outside a sunlit neighborhood record shop in a mint-and-cream varsity jacket with bold embroidered chest lettering reading \"SKYLINE 07\", holding a kraft paper vinyl sleeve beneath clean dark ink lineart, bright shopfront awning shadows, and sharp pastel rim light.",
+      "seed": 4001
+    },
+    {
+      "name": "painting_trad-02",
+      "prompt": "An expressive impasto oil painting on coarse woven linen depicting a solitary red-and-ivory North Atlantic pilot boat plowing through churning slate-blue swells at stormy twilight, sculpted palette-knife ridges of Prussian blue, cadmium ochre, and titanium white catching raking gallery light with rich tactile brushwork.",
+      "seed": 4002
+    },
+    {
+      "name": "print_decor-03",
+      "prompt": "A refined traditional Japanese shin-hanga woodblock print depicting a solitary kimono-clad traveler holding a crimson oiled-paper umbrella while crossing a snow-draped arched cedar bridge at blue dusk, flat mineral pigments, visible woodgrain texture, and smooth bokashi indigo sky gradients framing distant glowing village lanterns.",
+      "seed": 4003
+    },
+    {
+      "name": "graphic_design-04",
+      "prompt": "A razor-sharp Swiss International Typographic Style exhibition poster printed on textured off-white cotton stock featuring bold asymmetric vermilion-and-black grotesque headlines reading \"FORM & RHYTHM · ZURICH 2026\" alongside a crisp geometric black-and-cobalt bauhaus grid diagram and clean micro-type schedule block.",
+      "seed": 4004
+    },
+    {
+      "name": "vector_pixel-05",
+      "prompt": "A clean flat-vector editorial architectural illustration of a sunlit coastal railway station set against smooth gradient coral-to-cerulean evening skies, sharp geometric arches, crisp cream commuter train cars, stylized pine silhouettes, and clean zero-noise color planes testing banding fidelity.",
+      "seed": 4005
+    },
+    {
+      "name": "render_3d-06",
+      "prompt": "An ultra-clean studio 3D PBR industrial product render of a matte-sage anodized aluminum analog synthesizer with brushed brass rotary knobs, glowing amber OLED waveform screen reading \"POLY-08\", translucent frosted silicone keys, and crisp softbox reflections resting on a smooth pale concrete plinth.",
+      "seed": 4006
+    },
+    {
+      "name": "editorial_light-07",
+      "prompt": "A moody low-key risograph editorial illustration of a lone jazz saxophonist performing beside a rain-streaked alley doorway lit by a glowing electric-coral neon sign reading \"BLUE NOTE\", rich overlapping teal and fluorescent-orange ink grain cutting sharply across velvety midnight shadows.",
+      "seed": 4007
+    },
+    {
+      "name": "digital_concept-08",
+      "prompt": "A warm painterly concept-art medium-wide scene of an armored desert botanist kneeling gently beside a giant bioluminescent sand-fox inside an ancient sandstone canyon oasis at dusk, soft amber lantern light illuminating intricate leather straps, fine fur, and delicate floating pollen.",
+      "seed": 4008
+    },
+    {
+      "name": "anime_cel-09",
+      "prompt": "A razor-sharp black-and-white Japanese manga ink splash page featuring a determined teenage fencer lunging dynamically forward in crisp speedlines, rich halftone screentone shadow gradients across a sunlit gymnasium floor, dramatic white rim outlines, and bold hand-inked feathering.",
+      "seed": 4009
+    },
+    {
+      "name": "painting_trad-10",
+      "prompt": "A luminous wet-on-wet watercolor and gouache illustration on cold-press rag paper showing a lively Mediterranean hilltop plaza with laundry lines strung between ochre stucco facades, translucent cerulean sky washes bleeding delicately into crisp dry-brush wrought-iron balcony railings.",
+      "seed": 4010
+    },
+    {
+      "name": "print_decor-11",
+      "prompt": "An ornate Art Nouveau gilded lithograph panel framing a poised emerald-gowned violinist inside sinuous dark-ink botanical lily scrollwork, flat jewel-toned mosaic sky discs, metallic gold leaf accents, and a crisp bottom cartouche reading \"AUTUMN SONATA\".",
+      "seed": 4011
+    },
+    {
+      "name": "graphic_design-12",
+      "prompt": "A crisp minimalist Scandinavian coffee packaging mockup arranged on pale ash wood: a matte cobalt-and-cream stand-up pouch featuring clean geometric mountain linework and razor-sharp sans-serif label text reading \"FJORD ROAST · SINGLE ORIGIN\" beside an embossed ceramic espresso tumbler under soft studio light.",
+      "seed": 4012
+    },
+    {
+      "name": "vector_pixel-13",
+      "prompt": "A finely crafted 16-bit isometric pixel-art diorama of a cozy floating greenhouse apothecary moored to a wooden sky-dock at golden sunset, crisp single-pixel outlines, warm amber window dithering, tiny hanging herb baskets, and clean limited-palette clouds.",
+      "seed": 4013
+    },
+    {
+      "name": "render_3d-14",
+      "prompt": "A charming handcrafted 3D stop-motion claymation miniature scene of a bespectacled badger clockmaker repairing a tiny brass cuckoo clock inside a warm timber workshop, subtle fingerprint texture across matte modeling clay, woven felt vest fibers, and shallow miniature tilt-shift focus.",
+      "seed": 4014
+    },
+    {
+      "name": "editorial_light-15",
+      "prompt": "A stark high-key minimalist editorial illustration of a solitary red-coated figure walking a white greyhound across an endless smooth pale-lavender snowfield at dawn, ultra-long crisp cerulean cast shadows stretching diagonally across untouched flat snow.",
+      "seed": 4015
+    },
+    {
+      "name": "digital_concept-16",
+      "prompt": "An atmospheric fantasy environment painting of a towering terraced stone observatory built around a cascading mountain waterfall at sunrise, where two tiny cloaked scholars cross a narrow arched aqueduct silhouetted against glowing golden mist.",
+      "seed": 4016
+    },
+    {
+      "name": "anime_cel-17",
+      "prompt": "A vibrant retro 1980s cel-shaded anime key visual of a short-haired mechanic leaning casually on a sleek crimson coupe parked along a sunlit coastal highway overlook, crisp hand-inked contours, glossy chrome reflections, and gentle warm analog film halation.",
+      "seed": 4017
+    },
+    {
+      "name": "painting_trad-18",
+      "prompt": "A rich matte botanical gouache painting on deep indigo cotton paper depicting blooming white night-cereus flowers, curled emerald leaves, and a pair of pale luna moths rendered with crisp fine-brush shading and velvet opaque highlights.",
+      "seed": 4018
+    },
+    {
+      "name": "print_decor-19",
+      "prompt": "A serene traditional East Asian sumi-e ink-and-wash scroll painting on warm mulberry paper portraying two cranes gliding past a windswept pine branch clinging to a sheer misty limestone cliff, bold calligraphic brushwork and generous tranquil negative space.",
+      "seed": 4019
+    },
+    {
+      "name": "graphic_design-20",
+      "prompt": "A bold mid-century modern screenprint travel poster celebrating a scenic desert railway, featuring crisp cream condensed title lettering reading \"RED CANYON EXPRESS\" across burnt-sienna mesa bands, a sleek silver streamliner curving across a turquoise bridge, and subtle halftone ink registration.",
+      "seed": 4020
+    },
+    {
+      "name": "vector_pixel-21",
+      "prompt": "A crisp isometric vector cutaway architectural diagram of a four-story sunlit timber community library filled with tiny seated readers, color-coded bookshelves, spiral brass staircases, and rooftop greenhouse gardens on a clean off-white canvas.",
+      "seed": 4021
+    },
+    {
+      "name": "render_3d-22",
+      "prompt": "A sleek photorealistic 3D architectural visualization of a minimalist cantilevered glass-and-travertine cliffside pavilion overlooking calm slate-blue Nordic fjord waters at overcast twilight, warm recessed oak ceiling lighting glowing cleanly against cool exterior reflections.",
+      "seed": 4022
+    },
+    {
+      "name": "editorial_light-23",
+      "prompt": "A striking surrealist magazine-cover illustration showing an open antique brass pocket watch resting in calm midnight tidewater whose glowing glass dial opens into a miniature sunlit spiral staircase ascending into pale rose clouds.",
+      "seed": 4023
+    },
+    {
+      "name": "digital_concept-24",
+      "prompt": "A richly detailed sci-fi concept illustration of an orbital botanical dome interior where three suited agronomists tend luminous vertical hydroponic orchards beneath curved transparent steel ribs revealing a sweeping blue crescent planet outside.",
+      "seed": 4024
+    },
+    {
+      "name": "anime_cel-25",
+      "prompt": "A kinetic low-angle cel-shaded anime street scene of a teenage skateboarder mid-kickflip down sunlit concrete subway steps wearing a cobalt windbreaker printed on the back with crisp white lettering reading \"METRO CLUB\", dynamic foreshortening against vivid summer clouds.",
+      "seed": 4025
+    },
+    {
+      "name": "painting_trad-26",
+      "prompt": "A warm textured soft-pastel children's book illustration of a sleepy red-tailed fox curled inside a mossy hollow chestnut root beside glowing amber forest mushrooms and a tiny brass lantern beneath a starry teal twilight sky.",
+      "seed": 4026
+    },
+    {
+      "name": "print_decor-27",
+      "prompt": "A bold two-color black-and-ochre linocut relief print depicting a fisherman hauling a net overflowing with stylized geometric herring aboard a rocking wooden dory beneath swirling carved ocean waves and crisp hand-gouged chatter marks.",
+      "seed": 4027
+    },
+    {
+      "name": "graphic_design-28",
+      "prompt": "A clean modern editorial hardcover book-jacket mockup standing upright on smooth matte travertine, showcasing geometric embossed cobalt-and-gold astronomical rings and crisp serif cover typography reading \"ATLAS OF QUIET STARS\" by \"M. VANDERBILT\" under crisp raking studio light.",
+      "seed": 4028
+    },
+    {
+      "name": "vector_pixel-29",
+      "prompt": "A vibrant low-poly geometric vector wildlife portrait of a leaping snow leopard composed of crisp faceted silver, ice-blue, and slate triangles arranged across a smooth minimal arctic twilight gradient background.",
+      "seed": 4029
+    },
+    {
+      "name": "render_3d-30",
+      "prompt": "A playful stylized 3D PBR isometric toy-world diorama of a whimsical coastal bakery lighthouse perched on stacked basalt rocks, glossy glazed porcelain roof tiles, warm glowing bakery windows, miniature delivery scooter, and crisp soft global illumination.",
+      "seed": 4030
+    },
+    {
+      "name": "editorial_light-31",
+      "prompt": "A dramatic chiaroscuro digital charcoal-and-gold-leaf portrait of an elderly cellist bowed over his instrument in a shadowed recital chamber, a single razor-sharp shaft of golden spotlight illuminating silver hair, weathered fingers, and glowing spruce grain.",
+      "seed": 4031
+    },
+    {
+      "name": "digital_concept-32",
+      "prompt": "A whimsical gouache-styled digital character illustration of a cheerful elderly airship postman in brass goggles sorting banded parcels alongside a perched carrier pelican on a breezy timber sky-pier high above sunlit cumulus billows.",
+      "seed": 4032
+    },
+    {
+      "name": "anime_cel-33",
+      "prompt": "A serene rainy-evening cel-shaded anime street scene outside a cozy glowing corner bookstore whose warm illuminated timber signboard reads \"TSUKI BOOKS\", crisp reflections of umbrellas and amber window displays shimmering along dark wet cobblestones.",
+      "seed": 4033
+    },
+    {
+      "name": "painting_trad-34",
+      "prompt": "A sunlit impressionist plein-air oil study of a lively Parisian riverfront bookstall promenade in spring, broken shimmering brushstrokes of emerald chestnut leaves, pale limestone parapets, dappled strolling figures, and luminous cerulean sky reflections on the Seine.",
+      "seed": 4034
+    },
+    {
+      "name": "print_decor-35",
+      "prompt": "A luminous stained-glass circular medallion illustration depicting a soaring golden phoenix framed by bold black lead cames, faceted ruby, cobalt, and amber cathedral glass textures glowing intensely against deep backlit midnight contrast.",
+      "seed": 4035
+    },
+    {
+      "name": "graphic_design-36",
+      "prompt": "A sleek contemporary flat-lay UI and brand-identity design presentation board laid out on cool pale-grey paper, displaying a crisp dark-mode weather dashboard card reading \"SEOUL · 18°C CLEAR\", minimal monoline icons, color-swatch chips, and structured grid typography.",
+      "seed": 4036
+    },
+    {
+      "name": "vector_pixel-37",
+      "prompt": "A nostalgic 32-bit side-scrolling pixel-art night cityscape looking down a rain-slicked neon ramen alley with tiny glowing red paper lanterns, animated steam plumes, crisp tiled brickwork, and deep indigo skyline parallax layers.",
+      "seed": 4037
+    },
+    {
+      "name": "render_3d-38",
+      "prompt": "An ultra-crisp 3D glass-and-metal abstract optical sculpture studio render featuring interlocking dichroic borosilicate prisms, polished chrome spheres, and brushed titanium rings casting razor-sharp rainbow caustic dispersion patterns across a bright matte white cyclorama.",
+      "seed": 4038
+    },
+    {
+      "name": "editorial_light-39",
+      "prompt": "A poetic backlit silhouette editorial illustration of a lone child releasing glowing origami paper boats into a vast mirror-calm twilight lagoon where intense burnt-orange horizon bands blend smoothly into deep violet zenith skies.",
+      "seed": 4039
+    },
+    {
+      "name": "digital_concept-40",
+      "prompt": "A sweeping painterly sci-fi landscape illustration of a colossal rusted terraforming windmill towering silently over rolling emerald alpine meadows while two nomadic riders on sleek white hover-bikes pause along a flower-lined dirt trail.",
+      "seed": 4040
+    },
+    {
+      "name": "anime_cel-41",
+      "prompt": "A bright high-key anime sports-magazine illustration of a smiling track sprinter pausing on a sunlit stadium oval wiping her brow, wearing a crisp crimson-and-white singlet printed with sharp front lettering reading \"APEX 14\" against crisp white lane stripes.",
+      "seed": 4041
+    },
+    {
+      "name": "painting_trad-42",
+      "prompt": "A richly textured egg-tempera and gilded-panel botanical still life featuring split ruby pomegranates, tarnished silver goblets, curled parchment scrolls, and fragile glass decanters painted with hyper-fine crosshatched modeling on a dark walnut ledge.",
+      "seed": 4042
+    },
+    {
+      "name": "print_decor-43",
+      "prompt": "An intricate Persian miniature inspired illuminated gouache illustration showing a walled turquoise-tiled orchard pavilion surrounded by blossoming almond trees, stylized deer, geometric carpet motifs, and finely burnished gold clouds.",
+      "seed": 4043
+    },
+    {
+      "name": "graphic_design-44",
+      "prompt": "A crisp minimalist vinyl record sleeve and heavyweight translucent emerald LP pulled halfway out onto a matte limestone surface, featuring bold Swiss-grid album typography reading \"SOLAR DRIFT · SIDE A\" and geometric concentric acoustic waves.",
+      "seed": 4044
+    },
+    {
+      "name": "vector_pixel-45",
+      "prompt": "A charming mid-century flat-vector geometric pattern illustration of a bustling harbor regatta filled with crisp triangular terracotta, mustard, and navy sailboats skimming across rhythmic horizontal teal wave bands beneath a clean lemon sun.",
+      "seed": 4045
+    },
+    {
+      "name": "render_3d-46",
+      "prompt": "A layered hand-cut papercraft shadow-box 3D diorama of a deep coral canyon with gliding manta rays, sculpted cardstock kelp fronds, and a tiny matte-yellow research submarine lit from behind by warm tiered gradient light.",
+      "seed": 4046
+    },
+    {
+      "name": "editorial_light-47",
+      "prompt": "A striking high-contrast duotone cobalt-and-cream newspaper editorial illustration showing a giant mechanical whale surfacing calmly beside a miniature suspension bridge under crisp engraved crosshatching and bold graphic shadow shapes.",
+      "seed": 4047
+    },
+    {
+      "name": "digital_concept-48",
+      "prompt": "A warm candlelit fantasy tavern interior concept painting where an eccentric clockwork-armed alchemist demonstrates glowing bottled starlight to three intrigued travelers seated around a scarred oak table piled with leather grimoires.",
+      "seed": 4048
+    },
+    {
+      "name": "anime_cel-49",
+      "prompt": "A vibrant golden-hour anime theatrical background illustration of a quiet coastal train platform lined with weathered teal vending machines, crisp overhead catenary wires, and a lone student silhouetted against glowing crimson harbor clouds.",
+      "seed": 4049
+    },
+    {
+      "name": "painting_trad-50",
+      "prompt": "A loose luminous watercolor architectural sketch with fine waterproof sepia fountain-pen linework capturing an ornate Parisian cast-iron metro entrance framed by autumn plane trees, crisp cream paper highlights, and delicate sage-and-ochre washes.",
+      "seed": 4050
+    },
+    {
+      "name": "print_decor-51",
+      "prompt": "A crisp Nordic folk-art woodblock illustration printed in terracotta, forest green, and midnight navy on textured natural linen paper depicting a crowned white stag framed by symmetrical stylized pine cones, stars, and geometric floral borders.",
+      "seed": 4051
+    },
+    {
+      "name": "graphic_design-52",
+      "prompt": "A clean architectural wayfinding signage system mockup mounted on a pale fluted concrete museum lobby wall, showing crisp brushed-brass directional arrows and sharp dark sans-serif lettering reading \"GALLERY 2 · DESIGN ARCHIVE\" with realistic soft wall shadows.",
+      "seed": 4052
+    },
+    {
+      "name": "vector_pixel-53",
+      "prompt": "A crisp high-contrast isometric vector technical illustration of an open transparent mechanical camera body showing exploded brass shutter gears, coated multi-element glass lenses, and numbered callout lines against a clean drafting-grid background.",
+      "seed": 4053
+    },
+    {
+      "name": "render_3d-54",
+      "prompt": "A sleek studio 3D PBR sneaker product render hovering subtly above a pale frosted acrylic plinth, showcasing knit pale-grey mesh weave, sculpted matte-ivory foam sole, coral translucent air-cushion window, and razor-sharp rim studio lighting.",
+      "seed": 4054
+    },
+    {
+      "name": "editorial_light-55",
+      "prompt": "A vibrant neon-noir digital comic illustration of a rain-coated courier pausing beneath a flickering emerald pharmacy cross in a wet narrow alley, razor-sharp ink blacks contrasting with glowing cyan and magenta reflections across puddles.",
+      "seed": 4055
+    },
+    {
+      "name": "digital_concept-56",
+      "prompt": "A crisp daylight fantasy concept illustration of a serene stone bridge crossing a sunlit turquoise glacier canyon where a caravan of packed alpine yaks and red-cloaked merchants winds steadily toward a snow-crowned citadel.",
+      "seed": 4056
+    },
+    {
+      "name": "anime_cel-57",
+      "prompt": "A bright crisp cel-shaded anime close-up of a cheerful young barista holding out a glossy paper takeaway cup printed with bold navy lettering reading \"MORNING BREW\" beside a sunlit wooden cafe counter filled with warm croissants.",
+      "seed": 4057
+    },
+    {
+      "name": "painting_trad-58",
+      "prompt": "A dramatic romantic landscape oil painting of a towering waterfall plunging into a misty alpine chasm framed by wind-twisted pines, luminous golden twilight breaking through brooding silver storm clouds with layered classical glazing.",
+      "seed": 4058
+    },
+    {
+      "name": "print_decor-59",
+      "prompt": "A clean modern Japanese kokeshi and ceramic textile screenprint pattern illustration displaying neatly arranged stylized swallows, indigo waves, and gilded crescent moons printed with crisp ink grain across unbleached cream cotton.",
+      "seed": 4059
+    },
+    {
+      "name": "graphic_design-60",
+      "prompt": "A bold contemporary architectural festival tote-bag and badge-set mockup laid flat on matte sage board: heavy natural canvas printed with crisp black geometric type reading \"OPEN HOUSE · AUTUMN 26\" beside a woven coral lanyard.",
+      "seed": 4060
+    },
+    {
+      "name": "vector_pixel-61",
+      "prompt": "A clean 16-bit top-down pixel-art RPG harbor village scene bathed in bright noon sun, crisp red terracotta roofs, bobbing wooden fishing boats, tiny market stalls with striped awnings, and sparkling tiled turquoise bay water.",
+      "seed": 4061
+    },
+    {
+      "name": "render_3d-62",
+      "prompt": "A whimsical 3D stylized character bust render of a friendly ceramic-shelled garden robot holding a tiny terracotta sprout pot in soft studio skylight, subtle micro-glaze crazing, matte terracotta pores, brushed copper joints, and clean pastel backdrop.",
+      "seed": 4062
+    },
+    {
+      "name": "editorial_light-63",
+      "prompt": "A tranquil minimalist gouache-and-pencil editorial illustration of a lone cyclist pedaling across a vast sunlit salt flat beneath an enormous smooth peach-to-cobalt twilight dome, delicate mirrored tire tracks fading cleanly into infinity.",
+      "seed": 4063
+    }
+  ]
+}

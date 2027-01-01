@@ -318,6 +318,30 @@ def test_pairwise_zero_variance_does_not_emit_nonfinite_t_stat(capsys):
     assert "±0.00 dB" in out
 
 
+def test_symmetric_preset_names_and_legacy_aliases():
+    from ditquant import sample_input as si
+
+    expected_stems = [
+        "anime-danbooru-64",
+        "anime-natural-64",
+        "default-64",
+        "illustration-64",
+        "photo-64",
+        "sdxl-short-64",
+    ]
+    for stem in expected_stems:
+        assert si.resolve_prompts_path(f"{stem}.txt").is_file()
+        assert si.resolve_sample_path(f"{stem}.json").is_file()
+
+    # Legacy filenames transparently resolve to their renamed 1:1 presets
+    assert si.resolve_prompts_path("danbooru-64.txt").name == "anime-danbooru-64.txt"
+    assert si.resolve_prompts_path("prompts/danbooru-64.txt").name == "anime-danbooru-64.txt"
+    assert si.resolve_sample_path("dit-natural-64.json").name == "default-64.json"
+    assert si.resolve_sample_path("samples/dit-natural-64.json").name == "default-64.json"
+    assert si.resolve_sample_path("sdxl-mixed-64.json").name == "sdxl-short-64.json"
+    assert si.resolve_sample_path("samples/sdxl-mixed-64.json").name == "sdxl-short-64.json"
+
+
 def test_run_sample_reports_one_based_steps(monkeypatch):
     """0-based ComfyUI sampler callbacks (0..7) must be exported as 1-based steps (1..8)."""
     monkeypatch.setattr(cl.inputs, "empty_latent", lambda model, size: torch.zeros(1, 4, 4, 4))

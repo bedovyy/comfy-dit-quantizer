@@ -194,7 +194,7 @@ def _interleave(buckets: dict[str, list[list[str]]], start: int, count: int) -> 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out-calib", type=Path, default=Path("prompts/danbooru-64.txt"),
+    p.add_argument("--out-calib", type=Path, default=Path("prompts/anime-danbooru-64.txt"),
                    help="output calibration prompt .txt file")
     p.add_argument("--out-eval", type=Path, default=Path("samples/anime-danbooru-64.json"),
                    help="output Compare sample spec .json file")

@@ -288,7 +288,7 @@ calibration:
     type: qwen_image
   vae:
     path: qwen_image_vae.safetensors
-  prompts: prompts/danbooru-64.txt
+  prompts: prompts/anime-danbooru-64.txt
   cfg: 5.0
   steps: 8
   resolution: 1024

@@ -437,8 +437,8 @@ async function loadEnv() {
     renderConfigSelect({ preserveValue: true });
     const samplesList = env.samples || [];
     state.samplesList = samplesList;
-    const defaultSpec = samplesList.includes("dit-natural-64.json")
-      ? "dit-natural-64.json"
+    const defaultSpec = samplesList.includes("default-64.json")
+      ? "default-64.json"
       : (samplesList[0] || "");
     renderPromptPresetSelect();
     await Promise.all([

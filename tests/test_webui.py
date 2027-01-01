@@ -235,7 +235,7 @@ def test_bridge_compare_preview_and_progress_normalization(tmp_path):
     )
     argv = br.preview_compare_argv(cfg, {
         "models": ["orig.safetensors", "q1.safetensors"],
-        "input": "samples/dit-natural-64.json",
+        "input": "samples/default-64.json",
         "clip": "qwen_3_06b_base.safetensors",
         "clip_type": "qwen_image",
         "vae": "qwen_image_vae.safetensors",
@@ -260,7 +260,7 @@ def test_bridge_compare_preview_and_progress_normalization(tmp_path):
 
     argv_nc = br.preview_compare_argv(cfg, {
         "models": ["orig.safetensors", "q1.safetensors"],
-        "input": "samples/dit-natural-64.json",
+        "input": "samples/default-64.json",
         "no_cache": True,
     })
     assert "--no-cache" in argv_nc
@@ -735,7 +735,7 @@ def test_bridge_short_run_id_layers_and_hessian_check_http(tmp_path):
     )
     argv, run_name, err = br.build_compare_argv(
         cfg_b,
-        {"models": long_models, "input": "samples/dit-natural-64.json", "samples_selected": ["portrait-00", "crowd-01"]},
+        {"models": long_models, "input": "samples/default-64.json", "samples_selected": ["portrait-00", "crowd-01"]},
         spec_override_path=spec,
     )
     assert err is None and argv is not None and run_name is not None
@@ -1369,7 +1369,7 @@ def test_model_hints_include_sampling_and_compare_passes_sampler_scheduler(tmp_p
     }
     argv = br.preview_compare_argv(
         cfg,
-        {"models": ["a.safetensors", "b.safetensors"], "input": "samples/dit-natural-64.json", "sampler": "dpmpp_2m", "scheduler": "beta"},
+        {"models": ["a.safetensors", "b.safetensors"], "input": "samples/default-64.json", "sampler": "dpmpp_2m", "scheduler": "beta"},
     )
     assert "--sampler" in argv and argv[argv.index("--sampler") + 1] == "dpmpp_2m"
     assert "--scheduler" in argv and argv[argv.index("--scheduler") + 1] == "beta"
@@ -1735,14 +1735,14 @@ def test_compare_argv_and_model_listing_support_custom_loaders_and_gguf(tmp_path
 
     # No loaders -> no --loader flags
     argv_plain = br.preview_compare_argv(
-        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json"}
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/default-64.json"}
     )
     assert "--loader" not in argv_plain
 
     # Multiple loaders with `;` + kwargs preserved
     loaders_str = "ComfyUI-FITQ; *.gguf=ComfyUI-GGUF:UnetLoaderGGUFAdvanced:dequant_dtype=float16,patch_on_device=true"
     argv_prev = br.preview_compare_argv(
-        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json", "loaders": loaders_str}
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/default-64.json", "loaders": loaders_str}
     )
     loader_vals = [argv_prev[i + 1] for i, tok in enumerate(argv_prev) if tok == "--loader"]
     assert loader_vals == [
@@ -1751,7 +1751,7 @@ def test_compare_argv_and_model_listing_support_custom_loaders_and_gguf(tmp_path
     ]
 
     argv_run, _run, err = br.build_compare_argv(
-        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json", "loaders": loaders_str}
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/default-64.json", "loaders": loaders_str}
     )
     assert err is None and argv_run is not None
     run_loaders = [argv_run[i + 1] for i, tok in enumerate(argv_run) if tok == "--loader"]
@@ -1759,15 +1759,15 @@ def test_compare_argv_and_model_listing_support_custom_loaders_and_gguf(tmp_path
 
     # loader_mode="auto" emits --loader auto only when needed; "native" emits none even with stale loaders
     argv_auto_none = br.preview_compare_argv(
-        cfg, {"models": [str(ref), str(ref)], "input": "samples/dit-natural-64.json", "loader_mode": "auto", "auto_loader_needed": False}
+        cfg, {"models": [str(ref), str(ref)], "input": "samples/default-64.json", "loader_mode": "auto", "auto_loader_needed": False}
     )
     assert "--loader" not in argv_auto_none
     argv_auto_yes = br.preview_compare_argv(
-        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json", "loader_mode": "auto", "auto_loader_needed": True}
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/default-64.json", "loader_mode": "auto", "auto_loader_needed": True}
     )
     assert [argv_auto_yes[i + 1] for i, tok in enumerate(argv_auto_yes) if tok == "--loader"] == ["auto"]
     argv_native = br.preview_compare_argv(
-        cfg, {"models": [str(ref), str(gguf)], "input": "samples/dit-natural-64.json", "loader_mode": "native", "loaders": loaders_str}
+        cfg, {"models": [str(ref), str(gguf)], "input": "samples/default-64.json", "loader_mode": "native", "loaders": loaders_str}
     )
     assert "--loader" not in argv_native
 
@@ -2096,7 +2096,7 @@ def test_http_preview_endpoints_return_timing_estimates(tmp_path):
             base + "/api/compare/preview",
             data=json.dumps({
                 "models": [str(orig), str(quant)],
-                "input": "dit-natural-64.json",
+                "input": "default-64.json",
                 "max_samples": 8,
             }).encode("utf-8"),
             headers={"Content-Type": "application/json"},

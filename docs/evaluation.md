@@ -10,7 +10,7 @@ Pass **RTN as the first quantized checkpoint** right after the reference model â
 python main.py compare \
     orig.safetensors rtn.safetensors ldlq.safetensors gptq.safetensors \
     --comfyui "$COMFYUI_PATH" \
-    --input samples/dit-natural-64.json \
+    --input samples/default-64.json \
     --clip qwen_3_4b.safetensors --clip-type flux2 --vae flux2-vae.safetensors \
     --max-samples 16 --sample-order sequential \
     --pixels final \
@@ -39,7 +39,7 @@ To include checkpoints built by external ComfyUI custom nodes (FITQ, GGUF, custo
 
 ```bash
 python main.py compare orig.safetensors native-int8.safetensors anima-fitq.safetensors anima-Q4_K_M.gguf \
-    --comfyui "$COMFYUI_PATH" --input samples/dit-natural-64.json --max-samples 16 --pixels final \
+    --comfyui "$COMFYUI_PATH" --input samples/default-64.json --max-samples 16 --pixels final \
     --loader auto
 ```
 

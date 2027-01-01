@@ -1,0 +1,329 @@
+{
+  "steps": 8,
+  "width": 1024,
+  "height": 1024,
+  "cfg": 1.0,
+  "sampler": "euler",
+  "samples": [
+    {
+      "name": "portrait-00",
+      "prompt": "A crisp high-key natural-light 85mm close-up portrait of a smiling young florist standing inside a bright whitewashed glass conservatory holding a bunch of pale ranunculus stems, diffused morning daylight illuminating natural skin texture, light freckles, stray dark curls, and fine fingers against soft airy botanical bokeh.",
+      "seed": 5000
+    },
+    {
+      "name": "street_sign-01",
+      "prompt": "A candid 35mm twilight street photograph outside a lively neighborhood corner bistro in Lyon where warm tungsten pendant lights spill across rain-damp cobblestones beneath a crisp cream-on-burgundy painted wooden fascia reading \"BISTRO DU MARCHE · OUVERT\" as patrons chat beneath folded canvas awnings.",
+      "seed": 5001
+    },
+    {
+      "name": "wildlife_person-02",
+      "prompt": "A crisp golden-hour medium-wide documentary photograph of a Scottish highland shepherd leaning calmly against a mossy dry-stone wall beside an alert black-and-white border collie gazing out across sunlit heather moorlands, fine frosted wool, sharp coat texture, and smooth pastel dusk sky gradients.",
+      "seed": 5002
+    },
+    {
+      "name": "arch_person-03",
+      "prompt": "A stark wide-angle 24mm architectural photograph inside a monumental sunlit concrete-and-glass train concourse where a lone full-body commuter wearing a mustard overcoat walks across polished terrazzo beneath soaring ribbed steel arches and razor-sharp diagonal skylight shadow bands.",
+      "seed": 5003
+    },
+    {
+      "name": "macro_still-04",
+      "prompt": "A low-key directional studio macro photograph of freshly roasted espresso beans spilling from a hammered copper scoop onto dark matte basalt stone beside a thick porcelain demitasse cup streaked with velvety golden crema, crisp specular highlights catching fine oil sheen and deep shadows.",
+      "seed": 5004
+    },
+    {
+      "name": "action_apparel-05",
+      "prompt": "A sharp daylight sports-editorial photograph of a track-and-field hurdler pausing hands-on-hips beside a red synthetic running oval in a crisp navy-and-white team jersey displaying bold front lettering reading \"NORTH COAST 24\", fine sweat droplets and clean stadium lane geometry in sharp focus.",
+      "seed": 5005
+    },
+    {
+      "name": "landscape_aerial-06",
+      "prompt": "A sweeping high-key winter aerial drone photograph looking obliquely across a winding turquoise glacial river carving through untouched pale snow-covered braided gravel plains under soft pastel rose dawn light, smooth snow gradients contrasting with intricate dark braided water channels.",
+      "seed": 5006
+    },
+    {
+      "name": "film_mono-07",
+      "prompt": "A rich medium-format black-and-white 35mm film street portrait of a weathered jazz trumpeter leaning inside a brick theater stage door between sets, soft side-streetlamp light sculpting fine silver-grey skin tones, polished brass valves, and organic film grain against velvety deep blacks.",
+      "seed": 5007
+    },
+    {
+      "name": "portrait-08",
+      "prompt": "A warm late-afternoon environmental portrait of an elderly Italian violin luthier holding an unvarnished spruce soundboard up toward a dusty tall workshop window, weathered fingers, fine curled wood shavings on his linen apron, and glowing golden wood grain in shallow 50mm depth of field.",
+      "seed": 5008
+    },
+    {
+      "name": "street_sign-09",
+      "prompt": "A vibrant rainy-night 28mm street photograph of a crowded Seoul food-alley intersection where umbrellas bob beneath vivid glowing neon shop signs and a crisp illuminated yellow-and-black corner signboard reading \"MIDNIGHT NOODLE 24H\", saturated cyan and amber reflections rippling cleanly across wet asphalt.",
+      "seed": 5009
+    },
+    {
+      "name": "wildlife_person-10",
+      "prompt": "A crisp telephoto wildlife photograph of an Atlantic puffin standing upright on a wind-swept mossy sea-cliff ledge holding a beakful of shimmering silver sand eels, bright orange ribbed bill and crisp black-and-white plumage standing out sharply against smooth misty slate-blue ocean bokeh.",
+      "seed": 5010
+    },
+    {
+      "name": "arch_person-11",
+      "prompt": "A clean midday architectural exterior photograph of a colorful tiled Lisbon tramway turning past pastel-pink stucco townhouses while two pedestrians cross sunlit cobblestone tracks beneath criss-crossed overhead power lines and a clear deep cerulean sky.",
+      "seed": 5011
+    },
+    {
+      "name": "macro_still-12",
+      "prompt": "A bright overhead editorial food photograph on pale linen showing a freshly baked fig-and-ricotta galette resting on a speckled stoneware plate beside a brushed silver pastry server, dripping golden honey, flaky crust crumbs, and clean crisp morning window shadows.",
+      "seed": 5012
+    },
+    {
+      "name": "action_apparel-13",
+      "prompt": "A candid daylight street-fashion full-body photograph of a cyclist standing beside a vintage steel road bike outside a whitewashed concrete gallery wearing a faded olive canvas jacket with clean screenprinted back lettering reading \"SUNDAY RIDE CLUB\", crisp shadows falling across clean sidewalk paving.",
+      "seed": 5013
+    },
+    {
+      "name": "landscape_aerial-14",
+      "prompt": "A serene tripod long-exposure blue-hour coastal photograph of weathered dark timber breakwater pilings marching straight out into mist-smoothed pale opal sea water, tranquil pastel lavender horizon grading seamlessly into deep twilight indigo.",
+      "seed": 5014
+    },
+    {
+      "name": "film_mono-15",
+      "prompt": "A dramatic high-contrast monochrome architectural photograph looking straight up inside a spiral concrete museum stairwell, crisp geometric arcs sweeping cleanly from bright white skylight highlight through smooth silver midtones to velvety shadow.",
+      "seed": 5015
+    },
+    {
+      "name": "portrait-16",
+      "prompt": "A candid golden-hour outdoor portrait of a laughing young woman in a knit terracotta sweater shielding her eyes slightly against warm backlit autumn sunbeams along a birch-lined park path, crisp glowing hair rim light and natural skin tones.",
+      "seed": 5016
+    },
+    {
+      "name": "street_sign-17",
+      "prompt": "A crisp daytime documentary street photograph of an independent neighborhood vinyl store window filled with colorful LP sleeves beneath a clean painted forest-green awning reading \"HARBOR RECORDS · BUY & SELL\", crisp sidewalk reflections shimmering across the spotless glass.",
+      "seed": 5017
+    },
+    {
+      "name": "wildlife_person-18",
+      "prompt": "A tender early-morning farm documentary photograph of a young veterinarian crouching beside a sunlit timber barn door examining a curious spotted dairy calf while cool dawn mist drifts across green pastures in the layered background.",
+      "seed": 5018
+    },
+    {
+      "name": "arch_person-19",
+      "prompt": "An atmospheric twilight interior photograph of an ornate historic European central train hall with towering arched iron-and-glass vaults glowing softly in amber light as blurred evening commuters hurry across polished granite concourses.",
+      "seed": 5019
+    },
+    {
+      "name": "macro_still-20",
+      "prompt": "An extreme close-up macro nature photograph of a translucent emerald damselfly resting on a dew-beaded wild grass stem at cool dawn, intricate compound eye facets, glistening water micro-spheres, and creamy pastel rose background bokeh.",
+      "seed": 5020
+    },
+    {
+      "name": "action_apparel-21",
+      "prompt": "A frozen high-shutter-speed action photograph of a surfer carving a steep turquoise ocean wave face in crisp morning sun, explosive arcs of backlit white sea spray crystallizing sharply against smooth clear pale-blue sky.",
+      "seed": 5021
+    },
+    {
+      "name": "landscape_aerial-22",
+      "prompt": "A dramatic wide-angle landscape photograph of sculpted red-ochre desert sand dunes curving into sharp razor-edged shadow ridges under low golden late-afternoon sun, a tiny solitary hiker cresting the distant wind-rippled spine for scale.",
+      "seed": 5022
+    },
+    {
+      "name": "film_mono-23",
+      "prompt": "A nostalgic 35mm Tri-X black-and-white candid documentary photograph inside a sunlit vintage diner booth where an elderly man reads a folded broadsheet newspaper beside a chrome napkin holder and steaming ceramic mug under crisp window venetian-blind stripes.",
+      "seed": 5023
+    },
+    {
+      "name": "portrait-24",
+      "prompt": "A crisp studio-lit editorial portrait of a young ceramicist wearing a clay-smudged denim apron holding a freshly glazed celadon pitcher near chest height against a smooth textured neutral warm-grey seamless backdrop.",
+      "seed": 5024
+    },
+    {
+      "name": "street_sign-25",
+      "prompt": "A sunlit coastal harbor photograph of a weathered white timber boat-rental shack displaying a crisp hand-painted navy wooden plank sign reading \"COVE KAYAKS · OPEN 8AM\" beside stacked yellow-and-teal kayaks along glistening wooden docks.",
+      "seed": 5025
+    },
+    {
+      "name": "wildlife_person-26",
+      "prompt": "A crisp winter telephoto wildlife photograph of a sleek red fox mid-leap across wind-crusted alpine snow under bright high-key overcast light, vivid copper fur and dark tipped ears popping sharply against pure white powder.",
+      "seed": 5026
+    },
+    {
+      "name": "arch_person-27",
+      "prompt": "A crisp symmetrical architectural photograph looking straight down a serene Kyoto cedar temple corridor toward a sunlit mossy courtyard garden, gleaming dark lacquered floorboards mirroring pale shoji screen grids and emerald maple leaves.",
+      "seed": 5027
+    },
+    {
+      "name": "macro_still-28",
+      "prompt": "A tactile studio close-up photograph of an open vintage brass-and-leather mechanical medium-format film camera resting on pale oak beside three yellow 120 film rolls, brushed chrome shutter dials, and coated lens glass reflections.",
+      "seed": 5028
+    },
+    {
+      "name": "action_apparel-29",
+      "prompt": "An energetic candid street photograph of a young barista stepping out onto a sunny sidewalk carrying a kraft paper tray of iced coffees, wearing a heavy charcoal canvas apron embroidered in crisp white capitals reading \"ROASTERY LAB\".",
+      "seed": 5029
+    },
+    {
+      "name": "landscape_aerial-30",
+      "prompt": "A crisp vertical top-down aerial drone photograph of terraced emerald-and-gold tea plantations swirling in concentric contour curves across misty hillside slopes at clear early morning, tiny red-roofed harvest sheds dotting narrow dirt paths.",
+      "seed": 5030
+    },
+    {
+      "name": "film_mono-31",
+      "prompt": "A moody low-key night street photograph shot on grainy 35mm cinema film showing a classic yellow taxi idling outside a steam-venting Manhattan avenue grate as warm amber headlights slice sharply through dark winter mist.",
+      "seed": 5031
+    },
+    {
+      "name": "portrait-32",
+      "prompt": "An intimate rainy-window natural-light portrait of a contemplative young man in a charcoal wool turtleneck resting one elbow on a café table as blurred amber street reflections shimmer softly behind rain-beaded glass.",
+      "seed": 5032
+    },
+    {
+      "name": "street_sign-33",
+      "prompt": "A crisp sunlit Parisian neighborhood street photograph of a classic blue-and-white enameled corner street plaque bolted to weathered limestone reading \"RUE DES LILAS\" above a flower shop overflowing with pastel peonies and eucalyptus.",
+      "seed": 5033
+    },
+    {
+      "name": "wildlife_person-34",
+      "prompt": "A calm misty dawn photograph of an equestrian rider walking slowly alongside a dappled grey horse across a dewy meadow lined by ancient oak trees, golden low sunlight igniting fine floating mist and backlit mane strands.",
+      "seed": 5034
+    },
+    {
+      "name": "arch_person-35",
+      "prompt": "A bold minimalist modern architectural photograph of a bright terracotta geometric courtyard wall framed cleanly against a cloudless cobalt midday sky while a lone full-body visitor in crisp white linen ascends a cantilevered limestone staircase.",
+      "seed": 5035
+    },
+    {
+      "name": "macro_still-36",
+      "prompt": "A crisp sunlit tabletop photograph of a cut-crystal water carafe and two tumblers standing on a pale travertine balcony ledge, intense raking afternoon sunlight casting shimmering prismatic caustic arcs across the matte stone surface.",
+      "seed": 5036
+    },
+    {
+      "name": "action_apparel-37",
+      "prompt": "A sharp panning motorsport documentary photograph of a vintage silver-and-crimson rally coupe kicking up sunlit gravel dust along a winding alpine forest hairpin turn, crisp motion blur in background pines while chassis numbers stay tack-sharp.",
+      "seed": 5037
+    },
+    {
+      "name": "landscape_aerial-38",
+      "prompt": "A majestic twilight landscape photograph of jagged snow-dusted Dolomite limestone spires glowing deep alpenglow rose above calm emerald alpine valley meadows and weathered dark timber hay barns under clear dusk skies.",
+      "seed": 5038
+    },
+    {
+      "name": "film_mono-39",
+      "prompt": "A serene high-key black-and-white fine-art seascape photograph of a solitary weathered wooden jetty fading gently into bright silver sea fog under long exposure, ultra-smooth luminous tonal gradation from white horizon to crisp wet timber planks.",
+      "seed": 5039
+    },
+    {
+      "name": "portrait-40",
+      "prompt": "A joyful candid close-up portrait of a smiling grandmother and her young grandson baking fresh bread side by side in a sunlit tiled kitchen, fine flour dusting their fingers and cheeks in crisp warm window light.",
+      "seed": 5040
+    },
+    {
+      "name": "street_sign-41",
+      "prompt": "A sharp daytime railway-platform documentary photograph of an illuminated overhead digital-and-enamel departure board reading \"EXPRESS 14:20 · PLATFORM 3\" above brisk travelers wheeling carry-on luggage beside a gleaming silver commuter train.",
+      "seed": 5041
+    },
+    {
+      "name": "wildlife_person-42",
+      "prompt": "A sharp telephoto savannah photograph at golden hour capturing a graceful reticulated giraffe silhouetted half-lit beside flat-topped acacia branches, intricate geometric coat markings crisp against glowing amber dust haze.",
+      "seed": 5042
+    },
+    {
+      "name": "arch_person-43",
+      "prompt": "A clean interior architectural photograph of a soaring timber-ribbed Nordic public library atrium filled with pale birch bookshelves, soft diffused northern skylight, and scattered visitors studying quietly along curved upper balconies.",
+      "seed": 5043
+    },
+    {
+      "name": "macro_still-44",
+      "prompt": "A vibrant low-key culinary close-up photograph of glossy hand-pulled ramen noodles lifted with wooden chopsticks above a dark glazed stoneware bowl of rich miso broth, rising steam catching crisp warm tungsten backlight.",
+      "seed": 5044
+    },
+    {
+      "name": "action_apparel-45",
+      "prompt": "A candid golden-hour outdoor portrait of a smiling teenage skater carrying a scuffed wooden deck under one arm along a sunlit concrete pier, wearing an oversized white cotton tee printed cleanly across the chest with dark lettering reading \"PACIFIC 98\".",
+      "seed": 5045
+    },
+    {
+      "name": "landscape_aerial-46",
+      "prompt": "A dramatic overcast landscape photograph of cascading twin white waterfalls spilling down mossy dark basalt canyon walls in Iceland while a lone hiker in a bright orange shell jacket stands beside a footbridge in the misty foreground.",
+      "seed": 5046
+    },
+    {
+      "name": "film_mono-47",
+      "prompt": "A tactile vintage Kodachrome-styled 35mm documentary photograph of a sunlit mid-century coastal filling station with gleaming chrome gas pumps, pastel turquoise trim, and a classic cream station wagon parked under crisp clear skies.",
+      "seed": 5047
+    },
+    {
+      "name": "portrait-48",
+      "prompt": "A dramatic side-lit studio portrait of a classical ballet dancer standing in profile against a deep matte slate backdrop, crisp rim light tracing sculpted shoulders, braided hair, and delicate tulle layers with refined tonal falloff.",
+      "seed": 5048
+    },
+    {
+      "name": "street_sign-49",
+      "prompt": "A warm late-afternoon documentary photograph of a rustic sidewalk chalkboard easel propped outside a sunlit neighborhood bakery reading \"FRESH SOURDOUGH · WARM CROISSANTS\" in neat white chalk beside potted rosemary and warm window loaves.",
+      "seed": 5049
+    },
+    {
+      "name": "wildlife_person-50",
+      "prompt": "A crystal-clear shallow-water wildlife photograph of a vibrant orange-and-white koi carp gliding smoothly beneath drifting pink cherry petals in a sunlit stone temple pond, crisp water surface ripples refracting dark river pebbles below.",
+      "seed": 5050
+    },
+    {
+      "name": "arch_person-51",
+      "prompt": "A sweeping blue-hour urban skyline photograph shot across a calm reflective riverfront promenade where illuminated glass towers mirror cleanly in rippling midnight water beside a softly lit pedestrian suspension footbridge.",
+      "seed": 5051
+    },
+    {
+      "name": "macro_still-52",
+      "prompt": "A rich directional studio still-life photograph of hand-bound linen notebooks, gleaming brass drafting dividers, and glass bottles of cobalt and sepia fountain ink neatly arranged on a scarred walnut architect's desk.",
+      "seed": 5052
+    },
+    {
+      "name": "action_apparel-53",
+      "prompt": "A crisp high-shutter-speed winter sports photograph of a backcountry skier carving a soaring plume of sunlit champagne powder down a steep sunlit alpine bowl beneath vivid cobalt skies and razor-sharp ridge shadows.",
+      "seed": 5053
+    },
+    {
+      "name": "landscape_aerial-54",
+      "prompt": "A serene vertical top-down coastal drone photograph where lacy white ocean surf fans evenly across smooth wet pale-tan sand beside deep emerald shallows, two tiny strolling beachgoers casting long slender morning shadows.",
+      "seed": 5054
+    },
+    {
+      "name": "film_mono-55",
+      "prompt": "A crisp black-and-white documentary photograph inside a crowded vintage printmaker's pressroom showing iron letterpress rollers, stacked lead type trays, and an ink-stained apprentice inspecting a freshly pulled broadside sheet.",
+      "seed": 5055
+    },
+    {
+      "name": "portrait-56",
+      "prompt": "A bright crisp outdoor editorial portrait of a young marine biologist wearing a weathered yellow waterproof shell standing on a sunlit wooden research pier holding a glass plankton jar against sparkling azure harbor waves.",
+      "seed": 5056
+    },
+    {
+      "name": "street_sign-57",
+      "prompt": "A crisp dusk street photograph of a historic neighborhood independent cinema entrance glowing under warm recessed marquee bulbs displaying sharp black plastic letters reading \"AUTUMN FILM RETROSPECTIVE · 7PM\" above a vintage ticket booth.",
+      "seed": 5057
+    },
+    {
+      "name": "wildlife_person-58",
+      "prompt": "A breathtaking sunlit coastal photograph of a wildlife kayaker gliding quietly across calm glassy fjord waters while a breaching humpback whale tail rises cleanly in the middle distance surrounded by drifting silver mist.",
+      "seed": 5058
+    },
+    {
+      "name": "arch_person-59",
+      "prompt": "A warm golden-hour architectural photograph inside a sunlit Moroccan tiled riad courtyard featuring carved cedar arches, geometric emerald zellige fountains, orange trees in terracotta pots, and long lacy lattice shadows.",
+      "seed": 5059
+    },
+    {
+      "name": "macro_still-60",
+      "prompt": "A bright crisp studio macro photograph of a freshly sliced ruby blood orange resting on matte white marble beside glistening juice droplets, translucent backlit pulp vesicles, and fine dimpled citrus zest texture.",
+      "seed": 5060
+    },
+    {
+      "name": "action_apparel-61",
+      "prompt": "A candid daylight documentary photograph of a smiling street musician tuning a weathered acoustic guitar on a stone plaza bench wearing a faded denim vest pinned with an embroidered cream canvas patch reading \"FOLK FEST 26\".",
+      "seed": 5061
+    },
+    {
+      "name": "landscape_aerial-62",
+      "prompt": "A crisp golden-hour countryside photograph of rolling misty Tuscan cypress hills and plowed ochre fields lined by stone farmhouses receding smoothly into layered pale violet atmospheric perspective.",
+      "seed": 5062
+    },
+    {
+      "name": "film_mono-63",
+      "prompt": "An evocative twilight long-exposure street photograph on 35mm color negative film capturing glowing crimson and white car light trails curving smoothly around an illuminated historic stone plaza fountain against deep indigo evening skies.",
+      "seed": 5063
+    }
+  ]
+}

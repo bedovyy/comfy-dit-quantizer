@@ -753,7 +753,7 @@ function renderRuleCards(raw, s) {
         }
         if (sp.type === "input_scale") {
           const selVal = (cur === true || cur === "max") ? "true" : (cur === false || cur === undefined || cur === null ? "false" : String(cur));
-          const presets = [["false", "off"], ["true", "auto (1.0×)"], ["1.1", "1.1×"], ["1.25", "1.25×"], ["1.5", "1.5×"]];
+          const presets = [["false", "off (dynamic)"], ["true", "auto (1.0×)"], ["1.1", "1.1×"], ["1.25", "1.25×"], ["1.5", "1.5×"]];
           if (!presets.some(([v]) => v === selVal)) presets.push([selVal, `${selVal}×`]);
           return `<label>${esc(sp.key)} <select data-ropt="${esc(sp.key)}" data-rtype="input_scale">` +
             presets.map(([v, lbl]) => `<option value="${esc(v)}"${v === selVal ? " selected" : ""}>${esc(lbl)}</option>`).join("") +

@@ -480,7 +480,7 @@ def test_webui_zero_value_flags_preserved(tmp_path):
         cfg,
         {
             "models": ["ref.safetensors", "q.safetensors"],
-            "input": "dit-natural-64.json",
+            "input": "default-64.json",
             "seed": 0,
             "cfg": 0,
         },

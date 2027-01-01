@@ -115,7 +115,7 @@ Evaluate one or more quantized checkpoints against a reference checkpoint (`ORIG
 
 | Option | Meaning |
 |---|---|
-| `--input FILE` | Sample spec JSON (e.g. `samples/dit-natural-64.json`, required). |
+| `--input FILE` | Sample spec JSON (e.g. `samples/default-64.json`, required). |
 | `--comfyui DIR` | ComfyUI checkout path (default: `COMFYUI_PATH`). |
 | `--clip FILE` / `--clip-type TYPE` / `--vae FILE` | Override CLIP / CLIP type / VAE (omittable when recorded in quantized checkpoint metadata). |
 | `--pixels {none,final,all}` | Compute decoded pixel metrics (`psnr`, `ms_ssim`, `lpips`, `dists`, `patch_lp`; default `none`). Prefer `final`. |
@@ -215,19 +215,19 @@ Third-party ComfyUI quantization custom nodes (e.g. FITQ, GGUF, custom ops) are 
 ```bash
 # Auto-detect FITQ, GGUF, and user/loaders/*.py plugins alongside native BF16 / NVFP4
 python main.py compare orig.safetensors nvfp4.safetensors fitq.safetensors model-Q4_K_M.gguf \
-    --comfyui "$COMFYUI_PATH" --input samples/dit-natural-64.json --max-samples 16 \
+    --comfyui "$COMFYUI_PATH" --input samples/default-64.json --max-samples 16 \
     --loader auto
 
 # Override one loader's options while auto-detecting the rest
 python main.py compare orig.safetensors fitq.safetensors model-Q4_K_M.gguf \
-    --comfyui "$COMFYUI_PATH" --input samples/dit-natural-64.json \
+    --comfyui "$COMFYUI_PATH" --input samples/default-64.json \
     --loader "*.gguf=ComfyUI-GGUF:UnetLoaderGGUFAdvanced:dequant_dtype=float16" \
     --loader auto
 
 # Verify load or time throughput for a GGUF checkpoint
 python main.py check-load model-Q4_K_M.gguf --comfyui "$COMFYUI_PATH" --loader auto
 python main.py time-inference orig.safetensors model-Q4_K_M.gguf \
-    --comfyui "$COMFYUI_PATH" --input samples/dit-natural-64.json --loader auto
+    --comfyui "$COMFYUI_PATH" --input samples/default-64.json --loader auto
 ```
 
 ## Environment variables

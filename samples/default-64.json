@@ -12,7 +12,7 @@
     },
     {
       "name": "crowd-01",
-      "prompt": "A wide candid street photograph of a lively Sunday flower market beneath soaring steel-and-glass arches in Amsterdam during crisp overcast morning light. Diverse shoppers carry kraft-paper bouquets of crimson tulips, yellow mimosa, and silver eucalyptus while vendors arrange galvanized metal buckets along glistening rain-dampened cobblestones beneath detailed iron trusses and warm sunlit storefronts stretching into the deep background.",
+      "prompt": "A wide candid street photograph of a lively Sunday flower market beneath soaring steel-and-glass arches in Amsterdam during crisp overcast morning light. Diverse shoppers carry kraft-paper bouquets of crimson tulips, yellow mimosa, and silver eucalyptus past a canvas stall banner reading \"BLOEMENMARKT\" while vendors arrange galvanized metal buckets along glistening rain-dampened cobblestones beneath detailed iron trusses and warm sunlit storefronts stretching into the deep background.",
       "seed": 101
     },
     {
@@ -37,7 +37,7 @@
     },
     {
       "name": "lighting-06",
-      "prompt": "A cinematic low-key twilight photograph of a solitary vintage roadside gas station glowing beside a rain-slick desert highway moments after a summer thunderstorm. Saturated emerald-green and hot-coral fluorescent canopy tubes reflect sharply across wide dark asphalt puddles while towering indigo anvil clouds and a thin streak of burnt-orange dusk horizon create extreme highlight-to-shadow dynamic range.",
+      "prompt": "A cinematic low-key twilight photograph of a solitary vintage roadside gas station glowing beside a rain-slick desert highway moments after a summer thunderstorm, its coral neon canopy lettering reading \"ROUTE 66 · SERVICE\" shining sharply against emerald fluorescent tubes reflected across wide dark asphalt puddles while towering indigo anvil clouds and a thin streak of burnt-orange dusk horizon create extreme highlight-to-shadow dynamic range.",
       "seed": 106
     },
     {

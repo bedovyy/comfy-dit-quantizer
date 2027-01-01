@@ -15,6 +15,20 @@ PROMPTS_DIR = REPO_ROOT / "prompts"
 SAMPLES_DIR = REPO_ROOT / "samples"
 DEFAULT_PROMPTS = PROMPTS_DIR / "default-64.txt"
 
+# Backward-compatible aliases for built-in presets renamed to 1:1 symmetric names.
+_LEGACY_PRESET_ALIASES: dict[str, dict[str, str]] = {
+    "prompts": {
+        "danbooru-64.txt": "anime-danbooru-64.txt",
+        "danbooru-64": "anime-danbooru-64.txt",
+    },
+    "samples": {
+        "dit-natural-64.json": "default-64.json",
+        "dit-natural-64": "default-64.json",
+        "sdxl-mixed-64.json": "sdxl-short-64.json",
+        "sdxl-mixed-64": "sdxl-short-64.json",
+    },
+}
+
 
 def user_dir(repo_root: Path | None = None) -> Path:
     """Resolve the user directory (`$DITQUANT_USER_DIR` or `<repo>/user`)."""
@@ -86,12 +100,19 @@ def resolve_asset_path(
         for cand in _candidates(pkind, rel, exts):
             if cand.is_file():
                 return cand
+        alias = _LEGACY_PRESET_ALIASES.get(kind, {}).get(rel.as_posix())
+        if alias and (pkind / alias).is_file():
+            return pkind / alias
         return pkind / rel
 
     for base in (ukind, pkind):
         for cand in _candidates(base, p, exts):
             if cand.is_file():
                 return cand
+
+    alias = _LEGACY_PRESET_ALIASES.get(kind, {}).get(norm)
+    if alias and (pkind / alias).is_file():
+        return pkind / alias
 
     # Fallback: relative to repo root (e.g. legacy subpaths)
     repo_rel = root / p

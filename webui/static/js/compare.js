@@ -1796,7 +1796,7 @@ export function initCompare() {
         const fallback = stripUserPrefix(cur);
         const nextSpec = state.samplesList.includes(fallback)
           ? fallback
-          : (state.samplesList.includes("dit-natural-64.json") ? "dit-natural-64.json" : (state.samplesList[0] || ""));
+          : (state.samplesList.includes("default-64.json") ? "default-64.json" : (state.samplesList[0] || ""));
         await loadSampleSpec(nextSpec);
       }
     } catch (err) {
