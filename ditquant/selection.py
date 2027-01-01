@@ -23,7 +23,7 @@ DENY = re.compile(
     r"scale_shift|rope|rotary|rel_pos|pos_?embed|embedder|"
     r"embed_tokens|word_embeddings|token_embedding|(?:^|_)embed(?:_|$)|"
     r"gate_logits|router|routing|logit|temperature|"
-    r"(?:^|_)time|(?:^|_)temb(?:_|$)|(?:^|_)t_emb(?:_|$)|guidance|register|refiner_blocks|adapter|"
+    r"(?:^|_)time|(?:^|_)temb(?:_|$)|(?:^|_)t_emb(?:_|$)|guidance|register|refiner_blocks|token_refiner|adapter|"
     r"adaln|modulation|"
     r"(?:^|_)norm|"
     r"(?:^|_)(?:final|head|proj_out|out_layer)(?:_|$)",

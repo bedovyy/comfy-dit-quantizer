@@ -45,10 +45,10 @@ TORCHMETRICS_METRICS = frozenset({"px_ssim", "px_ms_ssim"})
 
 @dataclass
 class RefFeatures:
-    """Cached reference-image features reused across all candidate models."""
+    """Cached reference-image (or multi-frame `[K, 3, H, W]`) features reused across candidates."""
 
     a_flat: torch.Tensor | None = None
-    a_norm: float = 0.0
+    a_norm: torch.Tensor | None = None
     lpips_feats: list[torch.Tensor] | None = None
     dists_feats: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
 
@@ -137,12 +137,12 @@ class PixelMetricEngine:
 
     @torch.inference_mode()
     def encode_ref(self, a: torch.Tensor) -> RefFeatures:
-        """Precompute backbone features of reference image `a` (`[1, 3, H, W]` in `[0, 1]`)."""
+        """Precompute backbone features of reference `a` (`[K, 3, H, W]` in `[0, 1]`)."""
         ref = RefFeatures()
         if "px_cos" in self.keys:
-            fa = a.double().flatten()
+            fa = a.double().flatten(1)
             ref.a_flat = fa
-            ref.a_norm = float(fa.norm())
+            ref.a_norm = fa.norm(dim=1)
         if self._lpips_net is not None:
             a_in = self._lpips_net.scaling_layer(a * 2.0 - 1.0)
             outs = self._lpips_net.net(a_in)
@@ -168,9 +168,13 @@ class PixelMetricEngine:
         want = set(self.keys)
 
         if "px_psnr" in want:
-            mse = (b.float() - a.float()).pow(2).mean()
-            mse_val = float(mse)
-            out["px_psnr"] = 99.0 if mse_val <= 0.0 else float(-10.0 * torch.log10(mse.clamp_min(1e-30)))
+            mse_f = (b.float() - a.float()).pow(2).mean(dim=(1, 2, 3))
+            psnr_f = torch.where(
+                mse_f <= 0.0,
+                torch.full_like(mse_f, 99.0),
+                -10.0 * torch.log10(mse_f.clamp_min(1e-30)),
+            )
+            out["px_psnr"] = float(psnr_f.mean())
 
         if self._ssim is not None:
             self._ssim.update(b, a)
@@ -218,11 +222,13 @@ class PixelMetricEngine:
                 xy_cov = (fx * fy).mean([2, 3], keepdim=True) - xm * ym
                 s2 = (2.0 * xy_cov + c2) / (xv + yv + c2)
                 dist2 = dist2 + (bk * s2).sum(1, keepdim=True)
-            out["px_dists"] = float((1.0 - (dist1 + dist2)).squeeze())
+            out["px_dists"] = float((1.0 - (dist1 + dist2)).mean())
 
-        if "px_cos" in want and ref.a_flat is not None:
-            fb = b.double().flatten()
-            out["px_cos"] = float(torch.dot(ref.a_flat, fb) / (ref.a_norm * float(fb.norm()) + 1e-30))
+        if "px_cos" in want and ref.a_flat is not None and ref.a_norm is not None:
+            fb = b.double().flatten(1)
+            dots = (ref.a_flat * fb).sum(dim=1)
+            cos_f = dots / (ref.a_norm * fb.norm(dim=1) + 1e-30)
+            out["px_cos"] = float(cos_f.mean())
 
         return out
 
@@ -286,10 +292,10 @@ def build_engine_with_fallback(
 def tensor_to_uint8_hwc(pixels: torch.Tensor):
     """Convert `[1, 3, H, W]` or BHWC float tensor in `[0, 1]` to HWC uint8 numpy on GPU first."""
     t = pixels.detach().clamp(0, 1)
-    while t.ndim > 4:  # video latents decode to [B, T, H, W, C]; keep first frame
-        t = t[:, 0]
+    while t.ndim > 4:  # video latents decode to [B, T, H, W, C]; keep middle frame
+        t = t[:, t.shape[1] // 2]
     if t.ndim == 4:
-        t = t[0]
+        t = t[t.shape[0] // 2]
     if t.ndim == 3 and t.shape[0] in (3, 4) and t.shape[-1] not in (3, 4):
         t = t.permute(1, 2, 0)
     # Scale & cast to uint8 on GPU before PCIe transfer (4x smaller host copy, no CPU float work).

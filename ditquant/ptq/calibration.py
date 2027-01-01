@@ -34,6 +34,7 @@ from ..safetensors_meta import (
     hessian_settings_key,
     hessian_settings_key_from_manifest,
     hessian_settings_parts_from_dict,
+    normalize_frames,
     resolution_buckets,
     shapes_signature16,
 )
@@ -480,6 +481,10 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         want_rk = canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
         if have_rk != want_rk:
             odd.append(f"measured with resolution={have_rk}, this run uses {want_rk}")
+    have_f = normalize_frames(meta.get("frames"))
+    want_f = normalize_frames(identity.get("frames"))
+    if have_f != want_f:
+        odd.append(f"measured with frames={have_f or 'image'}, this run uses {want_f or 'image'}")
     cur_attn = provenance.attention()
     have_attn = meta.get("attention")
     if cur_attn and have_attn and have_attn != cur_attn:
@@ -591,6 +596,8 @@ def _manifest_matches_amax_settings(meta: dict, identity: dict) -> bool:
         != canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
     ):
         return False
+    if normalize_frames(meta.get("frames")) != normalize_frames(identity.get("frames")):
+        return False
     return str(meta.get("compute_dtype") or "auto") == str(identity.get("compute_dtype") or "auto")
 
 
@@ -701,6 +708,7 @@ def _save_input_amax_cache(
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
         **({"aspect_ratios": sampling["aspect_ratios"]} if sampling.get("aspect_ratios") != [DEFAULT_ASPECT_RATIO] else {}),
+        **({"frames": sampling["frames"]} if sampling.get("frames") is not None else {}),
         "cfg": sampling["cfg"],
         "seed": sampling["seed"],
         "sampler": sampling["sampler"],
@@ -800,7 +808,9 @@ def calibrate_input_amax(
         try:
             with torch.inference_mode():
                 for n in order:
-                    latent = inputs.empty_latent(model, bucket_for_prompt(buckets, n))
+                    latent = inputs.empty_latent(
+                        model, bucket_for_prompt(buckets, n), frames=sampling.get("frames")
+                    )
                     positive = positives[n] if positives is not None else None
                     bars.begin()
                     inputs.sample(
@@ -876,6 +886,7 @@ def _awq_manifest(
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
         **({"aspect_ratios": sampling["aspect_ratios"]} if sampling.get("aspect_ratios") != [DEFAULT_ASPECT_RATIO] else {}),
+        **({"frames": sampling["frames"]} if sampling.get("frames") is not None else {}),
         "cfg": sampling["cfg"],
         "seed": sampling["seed"],
         "sampler": sampling["sampler"],
@@ -929,6 +940,8 @@ def verify_awq_cache(
         or canonical_resolution_key(meta.get("resolution"), meta.get("aspect_ratios"))
         != canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
     ):
+        return False
+    if normalize_frames(meta.get("frames")) != normalize_frames(identity.get("frames")):
         return False
     m_awq = meta.get("awq") if isinstance(meta.get("awq"), dict) else {}
     if (
@@ -1044,7 +1057,9 @@ def calibrate_awq(
         try:
             with torch.inference_mode():
                 for n in order:
-                    latent = inputs.empty_latent(model, bucket_for_prompt(buckets, n))
+                    latent = inputs.empty_latent(
+                        model, bucket_for_prompt(buckets, n), frames=sampling.get("frames")
+                    )
                     positive = positives[n] if positives is not None else None
                     bars.begin()
                     inputs.sample(
@@ -1145,10 +1160,11 @@ def _collect(
     indices = list(prompt_indices) if prompt_indices is not None else list(range(len(prompts)))
     buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
     res_disp = format_resolution_display(sampling["resolution"], sampling.get("aspect_ratios"))
+    frames_disp = f", {sampling['frames']} frame(s)" if sampling.get("frames") else ""
     log(
         f"  sampling: cfg {sampling['cfg']}, {sampling['steps']} step(s), "
         f"{sampling['sampler']}/{sampling['scheduler']} at "
-        f"{res_disp}, seed {sampling['seed']}, {len(prompts)} prompt(s)"
+        f"{res_disp}{frames_disp}, seed {sampling['seed']}, {len(prompts)} prompt(s)"
     )
     if len(buckets) > 1 or (len(buckets) == 1 and buckets[0][0] != buckets[0][1]):
         b_summary = ", ".join(f"{w}x{h} ({c})" for (w, h), c in bucket_counts(buckets, len(prompts), indices=indices))
@@ -1287,7 +1303,11 @@ def _collect(
                         done_count = 0
                         try:
                             for step_i, n in enumerate(order):
-                                latent = inputs.empty_latent(model, bucket_for_prompt(buckets, indices[n]))
+                                latent = inputs.empty_latent(
+                                    model,
+                                    bucket_for_prompt(buckets, indices[n]),
+                                    frames=sampling.get("frames"),
+                                )
                                 positive = positives[n] if positives is not None else None
                                 bars.begin()
                                 inputs.sample(
@@ -1508,6 +1528,7 @@ def _manifest(
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
         **({"aspect_ratios": sampling["aspect_ratios"]} if sampling.get("aspect_ratios") != [DEFAULT_ASPECT_RATIO] else {}),
+        **({"frames": sampling["frames"]} if sampling.get("frames") is not None else {}),
         "cfg": sampling["cfg"],
         "seed": sampling["seed"],
         "sampler": sampling["sampler"],

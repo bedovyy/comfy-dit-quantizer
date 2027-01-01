@@ -48,6 +48,7 @@ CALIBRATION_KEYS = {
     "steps",
     "resolution",
     "aspect_ratios",
+    "frames",
     "sampler",
     "scheduler",
     "negative",
@@ -158,6 +159,7 @@ CALIBRATION_DEFAULTS = {
     # non-distilled CFG models.
     "cfg": 5.0,
     "steps": 8,
+    "frames": None,
     "resolution": 1024,
     "aspect_ratios": ["1:1"],
     "sampler": "euler",
@@ -396,7 +398,7 @@ def _check_calibration(cal) -> None:
     steps = cal.get("steps", CALIBRATION_DEFAULTS["steps"])
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
         raise ConfigError(f"calibration.steps: expected an integer >= 1, got {steps!r}")
-    from .safetensors_meta import normalize_aspect_ratios, normalize_resolutions
+    from .safetensors_meta import normalize_aspect_ratios, normalize_frames, normalize_resolutions
 
     resolution = cal.get("resolution", CALIBRATION_DEFAULTS["resolution"])
     try:
@@ -408,6 +410,11 @@ def _check_calibration(cal) -> None:
         normalize_aspect_ratios(aspect_ratios)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+    if "frames" in cal:
+        try:
+            normalize_frames(cal.get("frames"))
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
     guidance = cal.get("cfg", CALIBRATION_DEFAULTS["cfg"])
     if isinstance(guidance, bool) or not isinstance(guidance, (int, float)) or guidance < 0:
         raise ConfigError(f"calibration.cfg: expected a number >= 0, got {guidance!r}")
@@ -526,11 +533,14 @@ def calibration_settings(cfg: Config) -> dict:
                 sub_vals[key] = block[key]
     cal.update(raw)
     cal.update(sub_vals)
+    from .safetensors_meta import normalize_frames
+
     cal["hessian_dtype"] = normalize_hessian_dtype(
         str(cal.get("hessian_dtype", CALIBRATION_DEFAULTS["hessian_dtype"]))
     )
     cal["hessian_block"] = normalize_hessian_block(cal.get("hessian_block"))
     cal["hessian_shrinkage"] = normalize_hessian_shrinkage(cal.get("hessian_shrinkage"))
+    cal["frames"] = normalize_frames(cal.get("frames"))
     cal["awq"] = {**AWQ_DEFAULTS, **awq_raw}
     return cal
 

@@ -173,11 +173,13 @@ function _syncDropdowns({ resetFields = false } = {}) {
     _planRatios = ["1:1"];
     if ($("planCfg")) $("planCfg").value = "1.0";
     if ($("planSteps")) $("planSteps").value = "8";
+    if ($("planFrames")) $("planFrames").value = "";
     if ($("planAttn")) $("planAttn").value = "default";
     if ($("planTargetBpw")) $("planTargetBpw").value = "";
     if ($("planMaxVram")) $("planMaxVram").value = "";
     if ($("planNumPrompts")) $("planNumPrompts").value = "2";
     if ($("planProbeRes")) $("planProbeRes").value = "512";
+    if ($("planProbeFrames")) $("planProbeFrames").value = "";
     if ($("planProbeSteps")) $("planProbeSteps").value = "4";
     if ($("planNegative")) $("planNegative").value = "";
     _applyRememberedPlanAssets(curModel, { force: true });
@@ -232,6 +234,16 @@ export function updatePlanUI() {
   if (!Number.isFinite(msVal) || msVal < 0) errs.push("Max slowdown must be >= 0 (e.g. 0.05 for +5%).");
   const resText = ($("planRes")?.value || "1024").trim();
   if (!parseResolutionInput(resText)) errs.push("Target resolution must be integer(s) >= 16 (e.g. 1024 or 1024, 1536).");
+  const framesRaw = ($("planFrames")?.value || "").trim();
+  const framesVal = framesRaw ? Number(framesRaw) : null;
+  if (framesRaw && (!Number.isInteger(framesVal) || framesVal < 2)) {
+    errs.push("Frames must be blank (image) or an integer >= 2.");
+  }
+  const pFramesRaw = ($("planProbeFrames")?.value || "").trim();
+  const pFramesVal = pFramesRaw ? Number(pFramesRaw) : null;
+  if (pFramesRaw && (!Number.isInteger(pFramesVal) || pFramesVal < 2)) {
+    errs.push("Probe frames must be blank (auto) or an integer >= 2.");
+  }
 
   const isAlgoAuto = Boolean($("planAlgoAuto")?.checked);
   if ($("planAlgo")) $("planAlgo").disabled = isAlgoAuto;
@@ -241,8 +253,9 @@ export function updatePlanUI() {
     warns.push("RTN target: emits calibration-free YAML and benchmarks NVFP4 without calibrated input_scale.");
   }
   const ratiosTag = _planRatios.length === 1 && _planRatios[0] === "1:1" ? "" : ` (${_planRatios.join(",")})`;
+  const framesTag = framesVal && framesVal >= 2 ? `, ${framesVal}f` : "";
   const autoTag = isAlgoAuto ? ", auto PTQ recipe" : "";
-  const okTxt = `Ready (~10–35s single-GPU probe @ ${resText}px${ratiosTag}, max slowdown +${Math.round(Math.max(0, msVal) * 100)}%${autoTag})`;
+  const okTxt = `Ready (~10–35s single-GPU probe @ ${resText}px${ratiosTag}${framesTag}, max slowdown +${Math.round(Math.max(0, msVal) * 100)}%${autoTag})`;
   renderPreflight(pre, errs, warns, okTxt);
 
   const busy = Boolean(state.running);
@@ -280,6 +293,10 @@ function _collectPayload() {
     probe_steps: Number($("planProbeSteps").value === "" ? 4 : $("planProbeSteps").value),
     negative: $("planNegative").value || "",
   };
+  const frames = ($("planFrames")?.value || "").trim();
+  if (frames !== "") payload.frames = Number(frames);
+  const pFrames = ($("planProbeFrames")?.value || "").trim();
+  if (pFrames !== "") payload.probe_frames = Number(pFrames);
   const bpw = $("planTargetBpw").value.trim();
   if (bpw !== "") payload.target_bpw = Number(bpw);
   const vram = $("planMaxVram").value.trim();
@@ -596,7 +613,7 @@ export function initPlanModal() {
   });
   for (const id of [
     "planProfile", "planAlgo", "planMaxSlowdown", "planClipType", "planVae",
-    "planCfg", "planSteps", "planAttn",
+    "planCfg", "planSteps", "planFrames", "planProbeFrames", "planAttn",
   ]) {
     $(id)?.addEventListener("input", updatePlanUI);
     $(id)?.addEventListener("change", updatePlanUI);

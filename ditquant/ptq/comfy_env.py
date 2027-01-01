@@ -393,6 +393,20 @@ class ComfyEnv:
         except Exception:
             return False
 
+        # ComfyUI's main.py lowers aimdo's C log level right after init_devices();
+        # without this, aimdo stays at VVERBOSE and invokes its Python ctypes
+        # `_native_log` callback on every cudaMallocAsync/cudaFreeAsync — which
+        # corrupts CPython's exception state and segfaults whenever a tensor is
+        # freed during StopIteration (generator exit, e.g. MiniMax H3 video VAE)
+        # or CUDA OOM unwinding. Mute by default unless explicitly requested.
+        lvl = os.environ.get("DITQUANT_AIMDO_LOG", "none").strip().lower()
+        setter = getattr(aimdo, f"set_log_{lvl}", None) or getattr(aimdo, "set_log_none", None)
+        if callable(setter):
+            try:
+                setter()
+            except Exception:
+                pass
+
         mp.CoreModelPatcher = mp.ModelPatcherDynamic
         mm.aimdo_enabled = True
         return True

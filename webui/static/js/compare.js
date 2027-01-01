@@ -8,7 +8,7 @@ import {
   $, appendLog, applyAssetSelects, computeClientBuckets, DEFAULT_RATIO_PRESETS, esc,
   fillGroupedAssetSelect, fillNamedFileSelect, fillSelectOptions, hooks, isUserAsset,
   lookupModelAssets, normalizeRatiosClient, parseResolutionInput, renderPreflight,
-  renderRatioChipsControl, renderTimeEstBox, state, stripUserPrefix,
+  renderRatioChipsControl, renderTimeEstBox, state, stepOf, stripUserPrefix,
 } from "./state.js";
 import { confirmUnsavedAction, showErrorModal } from "./modals.js";
 import { handleCancel, runCompareJob } from "./jobs.js";
@@ -157,6 +157,7 @@ function saveRuntimeSelection() {
       vae: $("cmpVaePath").value.trim(),
       steps: $("cmpSteps").value.trim(),
       cfg: $("cmpCfg").value.trim(),
+      frames: ($("cmpFrames")?.value || "").trim(),
       size_mode: state.cmpSizeMode,
       width: $("cmpWidth").value.trim(),
       height: $("cmpHeight").value.trim(),
@@ -202,7 +203,7 @@ export function restoreSavedCompareRuntime() {
     state.cmpAspectRatios = normalizeRatiosClient(saved.aspect_ratios);
   }
   for (const [id, key] of [
-    ["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpWidth", "width"],
+    ["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpFrames", "frames"], ["cmpWidth", "width"],
     ["cmpHeight", "height"], ["cmpResolution", "resolution"],
     ["cmpSampler", "sampler"], ["cmpScheduler", "scheduler"],
     ["cmpLoaders", "loaders"],
@@ -984,6 +985,7 @@ function renderSamplingHintBar() {
   } else if (samp.width != null && samp.height != null) {
     bits.push(`${samp.width}×${samp.height}`);
   }
+  if (samp.frames != null) bits.push(`${samp.frames}f`);
   if (samp.sampler) bits.push(samp.sampler);
   if (samp.scheduler && samp.scheduler !== "simple") bits.push(samp.scheduler);
   txt.textContent = `meta: ${bits.join(" · ")}`;
@@ -1397,10 +1399,12 @@ export async function loadResultIntoCompare(res, runName = "") {
   // 4. Sampling overrides & resolution/buckets
   const steps = cmpCfg.steps ?? _uniformSampleField(runSamples, "steps");
   const cfgVal = cmpCfg.cfg ?? _uniformSampleField(runSamples, "cfg");
+  const framesVal = cmpCfg.frames ?? _uniformSampleField(runSamples, "frames");
   const sampler = cmpCfg.sampler ?? _uniformSampleField(runSamples, "sampler");
   const scheduler = cmpCfg.scheduler ?? _uniformSampleField(runSamples, "scheduler");
   $("cmpSteps").value = steps != null ? String(steps) : "";
   $("cmpCfg").value = cfgVal != null ? String(cfgVal) : "";
+  if ($("cmpFrames")) $("cmpFrames").value = framesVal != null ? String(framesVal) : "";
   $("cmpSampler").value = sampler ? String(sampler) : "";
   $("cmpScheduler").value = scheduler ? String(scheduler) : "";
   $("cmpSeed").value = cmpCfg.seed != null ? String(cmpCfg.seed) : "";
@@ -1422,9 +1426,12 @@ export async function loadResultIntoCompare(res, runName = "") {
     let multiStep = false;
     for (const bySample of Object.values(res.images)) {
       if (bySample && typeof bySample === "object") {
-        for (const arr of Object.values(bySample)) {
-          if (Array.isArray(arr) && arr.length > 1) { multiStep = true; break; }
+      for (const arr of Object.values(bySample)) {
+        if (Array.isArray(arr) && new Set(arr.map((fn) => stepOf(fn)).filter((st) => st >= 0)).size > 1) {
+          multiStep = true;
+          break;
         }
+      }
       }
       if (multiStep) break;
     }
@@ -1686,10 +1693,10 @@ function comparePayload() {
   const rn = $("cmpRunName").value.trim();
   if (rn) p.run = rn;
   const numKeys = state.cmpSizeMode === "buckets"
-    ? [["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpSeed", "seed"]]
-    : [["cmpSteps", "steps"], ["cmpWidth", "width"], ["cmpHeight", "height"], ["cmpCfg", "cfg"], ["cmpSeed", "seed"]];
+    ? [["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpFrames", "frames"], ["cmpSeed", "seed"]]
+    : [["cmpSteps", "steps"], ["cmpWidth", "width"], ["cmpHeight", "height"], ["cmpCfg", "cfg"], ["cmpFrames", "frames"], ["cmpSeed", "seed"]];
   for (const [elId, key] of numKeys) {
-    const v = $(elId).value.trim();
+    const v = ($(elId)?.value || "").trim();
     if (v) p[key] = Number(v);
   }
   if (state.cmpSizeMode === "buckets") {
@@ -2163,6 +2170,7 @@ export function initCompare() {
     if (!samp) return;
     if (samp.steps != null) $("cmpSteps").value = String(samp.steps);
     if (samp.cfg != null) $("cmpCfg").value = String(samp.cfg);
+    if ($("cmpFrames")) $("cmpFrames").value = samp.frames != null ? String(samp.frames) : "";
     const resArr = Array.isArray(samp.resolution) ? samp.resolution : [];
     const arArr = Array.isArray(samp.aspect_ratios) ? normalizeRatiosClient(samp.aspect_ratios) : ["1:1"];
     const isExplicitFixedRect = !resArr.length && samp.width != null && samp.height != null && samp.width !== samp.height;
@@ -2185,7 +2193,7 @@ export function initCompare() {
     updateCompareUI();
   });
   $("cmpClearSampling").addEventListener("click", () => {
-    for (const id of ["cmpSteps", "cmpCfg", "cmpWidth", "cmpHeight", "cmpResolution", "cmpSampler", "cmpScheduler"]) {
+    for (const id of ["cmpSteps", "cmpCfg", "cmpFrames", "cmpWidth", "cmpHeight", "cmpResolution", "cmpSampler", "cmpScheduler"]) {
       if ($(id)) $(id).value = "";
     }
     state.cmpAspectRatios = ["1:1"];
@@ -2233,7 +2241,7 @@ export function initCompare() {
   // Persist user's manual CLIP/VAE, sampling overrides, and custom loaders to localStorage
   for (const id of [
     "cmpClipPath", "cmpClipType", "cmpVaePath",
-    "cmpSteps", "cmpWidth", "cmpHeight", "cmpResolution", "cmpCfg", "cmpSampler", "cmpScheduler",
+    "cmpSteps", "cmpWidth", "cmpHeight", "cmpResolution", "cmpCfg", "cmpFrames", "cmpSampler", "cmpScheduler",
     "cmpAttention", "cmpLoaderMode", "cmpLoaders",
   ]) {
     const persist = () => {

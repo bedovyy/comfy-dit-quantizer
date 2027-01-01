@@ -1,0 +1,170 @@
+{
+  "steps": 20,
+  "width": 832,
+  "height": 480,
+  "frames": 81,
+  "cfg": 6.0,
+  "sampler": "euler",
+  "samples": [
+    {
+      "name": "anime-00",
+      "prompt": "Crisp modern 2D cel-shaded anime medium shot of Hatsune Miku with long glowing turquoise twin-tails, teal tie, and dark sleeveless collared top standing on a brightly lit pastel-cyan and white minimalist studio stage. The camera pushes in slowly as she bounces lightly in a lively dance step with her twin-tails and pleated skirt swaying rhythmically; she swings her right hand gracefully up beside her cheek to form a crisp cheerful V sign with two fingers, winks brightly, and tilts her head playfully to the side while tiny floating light sparkles drift around her.",
+      "seed": 300
+    },
+    {
+      "name": "portrait-01",
+      "prompt": "Cinematic live-action close-up of a middle-aged violinist tuning a varnished spruce violin beneath warm amber backstage lights before a concert. The camera pushes in slowly as weathered fingers turn a wooden peg, draw the horsehair bow cleanly across an open string, and he nods with quiet focus while fine dust motes drift through warm overhead light.",
+      "seed": 301
+    },
+    {
+      "name": "action-02",
+      "prompt": "Cinematic dynamic low-angle tracking shot of a female sprinter in a bright crimson track kit exploding out of starting blocks down a rain-dampened synthetic stadium lane at dusk. The camera tracks swiftly alongside her with slight handheld motion as water droplets spray off spiked shoes, stadium floodlights flare in misty air, and her stride opens powerfully down the painted white lines.",
+      "seed": 302
+    },
+    {
+      "name": "wildlife-03",
+      "prompt": "Documentary wide-angle shot of a red fox stepping delicately across a frosty autumn meadow blanketed with golden fallen leaves at early sunrise. The camera pans smoothly left as the fox freezes with ears perked forward, leaps gracefully in a high arc into tall frost-rimmed grass, and lifts its bright whiskered snout with fine morning mist swirling behind it.",
+      "seed": 303
+    },
+    {
+      "name": "city_arch-04",
+      "prompt": "Cinematic wide street shot of a sunlit corner flower shop in Paris with a dark emerald timber fascia bearing crisp gilded lettering reading \"FLEURS DU JOUR · PARIS\" above galvanized buckets of yellow mimosa and crimson tulips. The camera glides smoothly right as a florist carries fresh wrapped bouquets onto the sidewalk and a silver bicycle rides smoothly past in the foreground.",
+      "seed": 304
+    },
+    {
+      "name": "macro_fx-05",
+      "prompt": "Cinematic extreme macro close-up of warm golden honey drizzling in a smooth translucent ribbon from a wooden dipper onto stacked buttermilk pancakes topped with fresh blueberries. The camera zooms in slowly as glossy folds coil and settle over the porous surface while soft morning sunlight ignites crisp amber highlights and faint wisps of steam.",
+      "seed": 305
+    },
+    {
+      "name": "lighting-06",
+      "prompt": "Cinematic wide blue-hour shot of a solitary stone lighthouse perched on a dark rocky headland as storm surf explodes white against black cliffs. The camera pulls backward slowly while the bright golden Fresnel beacon sweeps cleanly through thick coastal mist, casting a rotating shaft of warm light across foaming dark waves.",
+      "seed": 306
+    },
+    {
+      "name": "stylized-07",
+      "prompt": "Stylized 3D CG animated feature medium-wide shot of a small glowing paper lantern floating gently upward from a wooden bridge above a tranquil twilight river lined with mossy cherry trees. The camera rises smoothly upward following the lantern as hundreds of soft golden embers and drifting pink petals mirror smoothly across dark rippled water.",
+      "seed": 307
+    },
+    {
+      "name": "anime-08",
+      "prompt": "Crisp modern 2D anime medium-wide shot of a young mage in a dark navy cloak standing atop a mossy ruin parapet at golden dusk. The camera arcs slowly around her left side as she raises a brass-tipped wooden staff, glowing emerald runes spiral smoothly around the crystal tip, and gusts of wind lift her long silver hair and cape against a smooth peach-and-indigo sunset sky.",
+      "seed": 308
+    },
+    {
+      "name": "portrait-09",
+      "prompt": "Cinematic live-action medium close-up of a young ceramicist seated at a spinning pottery wheel inside a sunlit studio as wet terracotta clay rises cleanly between her damp palms into a tall narrow vase, transitioning smoothly onto her smiling face looking down at the finished curve under soft natural window light.",
+      "seed": 309
+    },
+    {
+      "name": "action-10",
+      "prompt": "Cinematic first-person POV shot gliding smoothly down a sunlit snow-covered pine slope from the perspective of a snowboarder carving wide flowing turns across fresh powder. Subtle left-to-right horizon tilt follows each carve as crisp shadows of evergreen branches sweep across sparkling snow and fine spray arcs off the board edge.",
+      "seed": 310
+    },
+    {
+      "name": "wildlife-11",
+      "prompt": "Crisp telephoto documentary static shot of a snow-white egret standing still in shallow mirror-calm dawn marsh water before striking swiftly downward with its yellow beak. Concentric crystal ripples radiate cleanly across pink-and-silver sky reflections, fine neck feathers ruffle in cool breeze, and the egret spreads its broad wings to lift smoothly into flight.",
+      "seed": 311
+    },
+    {
+      "name": "city_arch-12",
+      "prompt": "Cinematic wide interior shot looking across a grand modern glass airport terminal at early morning where travelers roll luggage beneath a crisp dark-blue hanging board reading \"DEPARTURES · GATE B14\". The camera glides slowly left as diagonal golden sunbeams stripe the polished terrazzo floor and an airliner taxis smoothly past floor-to-ceiling windows outside.",
+      "seed": 312
+    },
+    {
+      "name": "macro_fx-13",
+      "prompt": "Clean studio macro static close-up of a single drop of deep cobalt ink plunging into a crystal glass vessel filled with clear water against a bright pure-white backdrop. Dense blue pigment blooms downward into intricate curling tendrils and velvety translucent plumes twisting in crisp slow motion.",
+      "seed": 313
+    },
+    {
+      "name": "lighting-14",
+      "prompt": "Cinematic medium-wide night shot inside a moody neon-lit diner looking through a rain-beaded plate-glass window at a solitary traveler stirring coffee in a red vinyl booth beneath a glowing pink window neon sign reading \"OPEN 24H\". The camera pushes in slowly while amber headlights of passing cars sweep gently across the wet glass and tiled interior walls.",
+      "seed": 314
+    },
+    {
+      "name": "stylized-15",
+      "prompt": "Handcrafted stop-motion claymation medium shot of a miniature brass-goggled fox inventor testing a small clockwork paper airplane on a cluttered wooden attic desk. The camera pans smoothly right as the tiny airplane launches off a coiled spring, loops neatly past hanging string bulbs, and lands softly atop a stack of leather-bound books.",
+      "seed": 315
+    },
+    {
+      "name": "anime-16",
+      "prompt": "Crisp modern 2D anime wide shot of a schoolgirl with short dark hair holding a clear vinyl umbrella while walking across a glistening rain-washed railway crossing at twilight. The camera tracks slowly right as red crossing warning lights blink cleanly in rhythmic alternation, raindrops ripple in asphalt puddles, and a warmly lit commuter train rushes past behind the striped barrier.",
+      "seed": 316
+    },
+    {
+      "name": "portrait-17",
+      "prompt": "Cinematic sunlit outdoor medium two-shot of a grandfather and his young granddaughter sitting on a wooden pier beside calm lake water as he hands her a folded white paper boat. The camera pushes in slowly as the smiling girl leans forward to place the paper boat gently onto the sparkling water and watches it float smoothly away while her grandfather laughs warmly beside her.",
+      "seed": 317
+    },
+    {
+      "name": "action-18",
+      "prompt": "Cinematic wide tracking shot following a bright vintage red rally car kicking up dense sunlit ochre gravel dust while drifting cleanly around a mountain hairpin turn. The camera pans swiftly right as gravel sprays off spinning tires, sunlight flashes off chrome trim, and the car accelerates straight up the pine-bordered ridge.",
+      "seed": 318
+    },
+    {
+      "name": "wildlife-19",
+      "prompt": "Documentary wide coastal shot of a humpback whale breaching powerfully out of deep cobalt Pacific swells beneath bright afternoon clouds. The camera zooms out slightly as glistening dark skin and pleated white throat grooves twist cleanly mid-air before crashing back down in a towering explosion of frothy white ocean spray.",
+      "seed": 319
+    },
+    {
+      "name": "city_arch-20",
+      "prompt": "Cinematic low-angle architectural shot starting on a sunlit tiled plaza outside a soaring cantilevered white concrete opera house with a crisp dark stone inscription reading \"SYMPHONY HALL\". The camera tilts smoothly upward past reflecting pools and walking visitors toward gleaming angled roof sails cutting cleanly against a deep cloudless cerulean sky.",
+      "seed": 320
+    },
+    {
+      "name": "macro_fx-21",
+      "prompt": "Cinematic tight close-up inside a glassblowing studio showing a glowing molten amber glass orb rotating smoothly on the tip of a steel blowpipe. The camera glides slowly left as the glassblower rolls the incandescent gather across a dark graphite marver pad, shaping crisp luminous contours while subtle heat shimmer ripples upward.",
+      "seed": 321
+    },
+    {
+      "name": "lighting-22",
+      "prompt": "Cinematic static medium-wide shot inside a quiet traditional tatami room where soft late-afternoon sunbeams stream through slatted wooden shoji doors onto a low cedar tea table. Fine white steam rises smoothly from a cast-iron teapot while swaying bamboo silhouettes outside paint shifting golden shadow lattices across the woven straw floor.",
+      "seed": 322
+    },
+    {
+      "name": "stylized-23",
+      "prompt": "Hand-painted watercolor animated wide shot of a solitary crimson steam locomotive puffing soft white painted clouds as it crosses a tall stone viaduct over a misty emerald gorge. The camera pans slowly right following the train while textured mineral pigments flow gently across visible paper grain and pale golden sunlight breaks between distant painted peaks.",
+      "seed": 323
+    },
+    {
+      "name": "anime-24",
+      "prompt": "Crisp modern 2D anime medium shot of a young female chef in a white headscarf flipping golden fluffy pancakes in a cast-iron pan inside a sunlit country kitchen. The camera pushes in slightly as the pancake arcs cleanly upward through diagonal morning sunbeams, lands smoothly back in the pan, and she grins proudly with fluttering apron ties.",
+      "seed": 324
+    },
+    {
+      "name": "portrait-25",
+      "prompt": "Cinematic live-action tight close-up of a young Korean coffee roaster inspecting freshly roasted glossy brown coffee beans scooped on a brass trier beneath warm cafe pendant lights. The camera glides slowly left as fragrant pale vapor curls upward and he smiles warmly while smelling the fresh roast.",
+      "seed": 325
+    },
+    {
+      "name": "action-26",
+      "prompt": "Cinematic medium-wide shot inside a warmly lit dance studio showing a contemporary dancer in loose charcoal linen pants leaping cleanly across diagonal afternoon sunbeams. The camera tracks smoothly right as she lands silently on bare feet, pivots cleanly into a sweeping floor spin, and rises into an extended arm reach with fluid cloth movement.",
+      "seed": 326
+    },
+    {
+      "name": "wildlife-27",
+      "prompt": "Documentary wide golden-hour landscape of hundreds of dark starlings wheeling in a fluid undulating murmuration above a mirror-calm wetland estuary. The camera pulls slowly backward as the dense ribbon of birds banks sharply against a glowing amber-and-lavender sky while still shallow reeds reflect the shifting dark silhouette below.",
+      "seed": 327
+    },
+    {
+      "name": "city_arch-28",
+      "prompt": "Cinematic wide evening shot of an ornate art-deco cinema exterior on a lively boulevard featuring crisp backlit lettering on the marquee reading \"STARLIGHT CINEMA · TONIGHT\". The camera descends slowly downward past glowing warm marquee bulbs toward well-dressed couples strolling beneath the canopy as classic yellow cabs glide past in the foreground.",
+      "seed": 328
+    },
+    {
+      "name": "macro_fx-29",
+      "prompt": "Crisp cinematic studio macro shot of dry birch logs burning steadily inside a dark stone hearth as bright orange-and-gold flames curl upward around charred bark. The camera pushes in slowly while glowing embers crackle, lift cleanly into swirling dark air, and paint warm dancing reflections across hammered brass fire tools.",
+      "seed": 329
+    },
+    {
+      "name": "lighting-30",
+      "prompt": "Cinematic wide dawn shot of a mirror-calm alpine glacial lake surrounded by snow-dusted granite peaks as first pink sunlight touches the highest summit, transitioning smoothly to a low water-level view where a wooden canoe bow glides forward into frame, parting the glassy reflection into crisp concentric silver ripples.",
+      "seed": 330
+    },
+    {
+      "name": "stylized-31",
+      "prompt": "Warm 16mm vintage film medium-wide shot with soft natural grain and halation showing a classic cream convertible cruising slowly along a sunlit Mediterranean coastal cliff road overlooking sparkling turquoise sea. The camera tracks smoothly beside the car as sea breeze ruffles a silk headscarf, cypress shadows sweep across polished chrome, and warm afternoon light flares softly across the lens.",
+      "seed": 331
+    }
+  ]
+}

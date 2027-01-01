@@ -333,7 +333,7 @@ def _run_worker(spec_path: Path) -> int:
     from tools import compare_cache as cc
     from tools import custom_loaders as cl
     from tools._pixel_metrics import AsyncPngWriter
-    from tools.compare_latents import _save_pixels_png, decode_pixels, run_sample
+    from tools.compare_latents import _save_pixels_png, decode_pixel_frames, run_sample
 
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     cache_dir = Path(spec["cache_dir"])
@@ -426,10 +426,22 @@ def _run_worker(spec_path: Path) -> int:
                     "steps": int(s["steps"]),
                 }
                 if decode_pngs and vae_spec.get("path"):
+                    from ditquant.ptq import latents as latmod
+
                     steps = sorted(lat_dict)
                     wanted = steps if decode_all_steps else steps[-1:]
+                    is_vid = bool(s.get("frames") is not None and int(s["frames"]) >= 2)
+                    final_st = steps[-1]
                     for st in wanted:
-                        to_decode.append((mname, mid, s["name"], skey, int(st), lat_dict[st].detach().cpu()))
+                        to_decode.append((
+                            mname,
+                            mid,
+                            s["name"],
+                            skey,
+                            int(st),
+                            latmod.primary(lat_dict[st]).detach().cpu(),
+                            bool(is_vid and int(st) == final_st),
+                        ))
                 del lat_dict
                 print(
                     _WORKER_PREFIX
@@ -451,17 +463,22 @@ def _run_worker(spec_path: Path) -> int:
 
         if to_decode and vae_spec.get("path"):
             pixel_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-            pending_dec: list[tuple[str, str, str, str, int, torch.Tensor, Path, str]] = []
-            for mname, mid, sname, skey, st, lat in to_decode:
+            pending_dec: list[tuple[str, str, str, str, int, torch.Tensor, bool]] = []
+            for mname, mid, sname, skey, st, lat, is_multi in to_decode:
                 if use_cache_read:
-                    hit_rel, _hit_path = cc.find_cached_image_rel(cache_dir, mid, vae_id, skey, st)
-                    if hit_rel is not None:
-                        cache_refs.add(hit_rel)
-                        decoded_pngs.append([mname, sname, st])
-                        continue
-                rel = cc.image_rel_path(mid, vae_id, skey, st)
-                cpath = cache_dir / rel
-                pending_dec.append((mname, mid, sname, skey, st, lat, cpath, rel))
+                    if is_multi:
+                        hits = cc.find_cached_image_frames(cache_dir, mid, vae_id, skey, st)
+                        if hits:
+                            cache_refs.update(rel for _, rel, _ in hits)
+                            decoded_pngs.append([mname, sname, st])
+                            continue
+                    else:
+                        hit_rel, _hit_path = cc.find_cached_image_rel(cache_dir, mid, vae_id, skey, st)
+                        if hit_rel is not None:
+                            cache_refs.add(hit_rel)
+                            decoded_pngs.append([mname, sname, st])
+                            continue
+                pending_dec.append((mname, mid, sname, skey, st, lat, is_multi))
             to_decode.clear()
             if pending_dec:
                 vae = env.load_vae(vae_spec["path"])
@@ -470,13 +487,24 @@ def _run_worker(spec_path: Path) -> int:
                 writer = AsyncPngWriter()
                 try:
                     while pending_dec:
-                        mname, _mid, sname, _skey, st, lat, cpath, rel = pending_dec.pop(0)
-                        pix = decode_pixels(vae, lat, pixel_device)
+                        mname, mid, sname, skey, st, lat, is_multi = pending_dec.pop(0)
+                        pix, frame_indices = decode_pixel_frames(
+                            vae, lat, pixel_device, max_frames=None if is_multi else 1
+                        )
                         del lat
-                        cpath.parent.mkdir(parents=True, exist_ok=True)
-                        _save_pixels_png(pix, cpath, writer=writer)
+                        use_multi = bool(frame_indices) and is_multi
+                        items = (
+                            [(pix[i : i + 1], fidx) for i, fidx in enumerate(frame_indices)]
+                            if use_multi
+                            else [(pix[:1], None)]
+                        )
+                        for frame_t, fidx in items:
+                            rel = cc.image_rel_path(mid, vae_id, skey, st, frame_idx=fidx)
+                            cpath = cache_dir / rel
+                            cpath.parent.mkdir(parents=True, exist_ok=True)
+                            _save_pixels_png(frame_t, cpath, writer=writer)
+                            cache_refs.add(rel)
                         del pix
-                        cache_refs.add(rel)
                         decoded_pngs.append([mname, sname, st])
                 finally:
                     writer.close()

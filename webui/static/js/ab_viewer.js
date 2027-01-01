@@ -3,7 +3,7 @@
  * synchronized independent Side-by-Side zoom/pan, 5x Diff heatmap, Fullscreen).
  */
 import { api } from "../api.js";
-import { $, esc, fillSelectOptions, fix, isNil, state, stepOf } from "./state.js";
+import { $, esc, fillSelectOptions, fix, frameOf, isNil, state, stepOf } from "./state.js";
 import { isAnyModalOpen } from "./modals.js";
 import { fill5xDiffRgba, initABExport } from "./ab_export.js";
 
@@ -192,7 +192,7 @@ function stepABZoom(dir) {
   zoomABAt(target);
 }
 
-export function openABCompare(sampleName, preferredModelB = null) {
+export function openABCompare(sampleName, preferredModelB = null, preferredFrame = null) {
   const res = state.selectedResult;
   if (!res) return;
   if (preferredModelB && [...$("abModelB").options].some((o) => o.value === preferredModelB)) {
@@ -202,6 +202,9 @@ export function openABCompare(sampleName, preferredModelB = null) {
   if (sampleName && [...$("abSample").options].some((o) => o.value === sampleName)) {
     $("abSample").value = sampleName;
     state.ab.sample = sampleName;
+  }
+  if (preferredFrame !== null && preferredFrame !== undefined) {
+    state.ab.frame = Number(preferredFrame);
   }
   if (state.ab.fitMode) {
     state.ab.panX = 0;
@@ -250,11 +253,64 @@ function sortedSamplesForAB(res, sortBy) {
   return samples.sort((a, b) => (spec.desc ? score(b) - score(a) : score(a) - score(b)) || a.localeCompare(b));
 }
 
-function findImageFile(res, model, sample, step) {
+function filesForStep(res, model, sample, step) {
   const files = ((res.images || {})[model] || {})[sample] || [];
-  if (!files.length) return null;
-  const exact = files.find((f) => stepOf(f) === Number(step));
-  return exact || files[files.length - 1];
+  if (!files.length) return [];
+  let matched = files.filter((f) => stepOf(f) === Number(step));
+  if (!matched.length) {
+    const lastStep = Math.max(...files.map((f) => stepOf(f)));
+    matched = lastStep >= 0 ? files.filter((f) => stepOf(f) === lastStep) : [files[files.length - 1]];
+  }
+  return [...matched].sort((a, b) => (frameOf(a) ?? -1) - (frameOf(b) ?? -1));
+}
+
+function framesForStep(res, sample, step, models = null) {
+  const imgs = (res && res.images) || {};
+  const list = Array.isArray(models) && models.length ? models : Object.keys(imgs);
+  const fset = new Set();
+  for (const m of list) {
+    for (const f of filesForStep(res, m, sample, step)) {
+      const fr = frameOf(f);
+      if (fr !== null) fset.add(fr);
+    }
+  }
+  return [...fset].sort((a, b) => a - b);
+}
+
+function findImageFile(res, model, sample, step, frame = state.ab.frame) {
+  const matched = filesForStep(res, model, sample, step);
+  if (!matched.length) return null;
+  if (frame !== null && frame !== undefined) {
+    const exact = matched.find((f) => frameOf(f) === Number(frame));
+    if (exact) return exact;
+  }
+  return matched[0];
+}
+
+function syncABFrameSelect(res, mA, mB, sample, step) {
+  const grp = $("abFrameGroup");
+  const sel = $("abFrame");
+  const frames = framesForStep(res, sample, step, [mA, mB]);
+  if (!grp || !sel) return frames;
+  if (frames.length <= 1) {
+    state.ab.frame = frames.length === 1 ? frames[0] : null;
+    grp.classList.add("hidden");
+    sel.innerHTML = "";
+    return frames;
+  }
+  const cur = state.ab.frame;
+  const nextFrame = (cur !== null && cur !== undefined && frames.includes(Number(cur)))
+    ? Number(cur)
+    : frames[Math.floor((frames.length - 1) / 2)];
+  state.ab.frame = nextFrame;
+  fillSelectOptions(
+    sel,
+    frames.map((fr, idx) => ({ value: String(fr), label: `f${fr} (${idx + 1}/${frames.length})` })),
+    { preserveValue: false }
+  );
+  sel.value = String(nextFrame);
+  grp.classList.remove("hidden");
+  return frames;
 }
 
 function renderOverviewPreviewGrid() {
@@ -277,11 +333,27 @@ function renderOverviewPreviewGrid() {
   const cands = imgModels.filter((m) => m !== ref);
   const step = state.ab.step;
 
-  $("ovPreviewHint").textContent = `${samples.length} sample(s) · click any preview for A/B Compare`;
+  const hasAnyMulti = samples.some((s) => {
+    const sf = filesForStep(res, thumbModel, s, step);
+    return (sf.length ? sf : filesForStep(res, imgModels[0], s, step)).length > 1;
+  });
+  $("ovPreviewHint").textContent = hasAnyMulti
+    ? `${samples.length} sample(s) · hover thumbnail to scrub frames · click for A/B Compare`
+    : `${samples.length} sample(s) · click any preview for A/B Compare`;
+
+  const multiMeta = new Map();
 
   grid.innerHTML = samples.map((s) => {
-    const f = findImageFile(res, thumbModel, s, step) || findImageFile(res, imgModels[0], s, step);
-    const url = f ? api.compareImageUrl(run, f) : "";
+    let stepFiles = filesForStep(res, thumbModel, s, step);
+    if (!stepFiles.length) stepFiles = filesForStep(res, imgModels[0], s, step);
+    const urls = stepFiles.map((f) => api.compareImageUrl(run, f));
+    const frameNums = stepFiles.map((f) => frameOf(f));
+    const isMulti = urls.length > 1;
+    const restIdx = isMulti ? Math.floor((urls.length - 1) / 2) : 0;
+    const url = urls[restIdx] || "";
+    if (isMulti) {
+      multiMeta.set(s, { urls, frameNums, restIdx });
+    }
     const inspectModels = (thumbModel !== ref && cands.includes(thumbModel)) ? [thumbModel] : cands;
     let worstLp = null, worstPatch = null, worstDi = null, worstSnr = null;
     for (const m of inspectModels) {
@@ -303,8 +375,12 @@ function renderOverviewPreviewGrid() {
     }
     if (worstDi !== null) metrics.push(`<span>DI ${fix(worstDi, 3)}</span>`);
     if (worstSnr !== null) metrics.push(`<span>SNR ${fix(worstSnr, 1)}</span>`);
+    const multiOverlay = isMulti
+      ? `<span class="preview-frame-badge">f${frameNums[restIdx] ?? restIdx} · ${restIdx + 1}/${urls.length}</span>`
+        + `<div class="preview-scrub-bar">${urls.map((_, i) => `<span class="preview-scrub-seg${i === restIdx ? " active" : ""}"></span>`).join("")}</div>`
+      : "";
     return `<div class="preview-card" data-open-sample="${esc(s)}">
-      <div class="preview-thumb">${url ? `<img src="${url}" loading="lazy" alt="${esc(s)}">` : ""}</div>
+      <div class="preview-thumb">${url ? `<img src="${url}" loading="lazy" alt="${esc(s)}">` : ""}${multiOverlay}</div>
       <div class="preview-body">
         <div class="preview-title" title="${esc(s)}">${esc(s)}</div>
         <div class="preview-metrics">${metrics.join("") || '<span class="muted">no metrics</span>'}</div>
@@ -313,9 +389,41 @@ function renderOverviewPreviewGrid() {
   }).join("");
 
   grid.querySelectorAll(".preview-card[data-open-sample]").forEach((el) => {
+    const s = el.dataset.openSample;
+    const mm = multiMeta.get(s);
+    let hoveredIdx = mm ? mm.restIdx : 0;
+    if (mm) {
+      const thumb = el.querySelector(".preview-thumb");
+      const img = thumb && thumb.querySelector("img");
+      const badge = thumb && thumb.querySelector(".preview-frame-badge");
+      const segs = thumb ? [...thumb.querySelectorAll(".preview-scrub-seg")] : [];
+      let preloaded = false;
+      const setIdx = (idx) => {
+        if (idx === hoveredIdx) return;
+        hoveredIdx = idx;
+        if (img) img.src = mm.urls[idx];
+        if (badge) badge.textContent = `f${mm.frameNums[idx] ?? idx} · ${idx + 1}/${mm.urls.length}`;
+        segs.forEach((sg, i) => sg.classList.toggle("active", i === idx));
+      };
+      if (thumb) {
+        thumb.addEventListener("mouseenter", () => {
+          if (preloaded) return;
+          preloaded = true;
+          mm.urls.forEach((u) => { const im = new Image(); im.src = u; });
+        });
+        thumb.addEventListener("mousemove", (e) => {
+          const rect = thumb.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const frac = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / rect.width));
+          setIdx(Math.floor(frac * mm.urls.length));
+        });
+        thumb.addEventListener("mouseleave", () => setIdx(mm.restIdx));
+      }
+    }
     el.addEventListener("click", () => {
       const candB = (thumbModel !== ref && cands.includes(thumbModel)) ? thumbModel : null;
-      openABCompare(el.dataset.openSample, candB);
+      const prefFrame = mm ? mm.frameNums[hoveredIdx] : null;
+      openABCompare(s, candB, prefFrame);
     });
   });
 }
@@ -324,6 +432,7 @@ export function setupABViewer(runName, res) {
   state.ab.fitMode = true;
   state.ab.panX = 0;
   state.ab.panY = 0;
+  state.ab.frame = null;
   showResultsStage("overview");
   const summaryRow = state.runs.find((r) => r.name === runName);
   $("abRunPill").textContent = (summaryRow && summaryRow.display_title) || runName;
@@ -456,7 +565,8 @@ function renderABHudAndCard(res, mA, mB, sample, step) {
     ["Cosine ↑", "lat", "cos", 5, true],
     ["Var Ratio", "lat", "var_ratio", 3, null],
   ];
-  let card = `<div class="ab-card-title">${esc(sample)} · step ${esc(step)}</div>`;
+  const frameTag = state.ab.frame !== null && state.ab.frame !== undefined ? ` · f${esc(state.ab.frame)}` : "";
+  let card = `<div class="ab-card-title">${esc(sample)} · step ${esc(step)}${frameTag}</div>`;
   const promptObj = (res.samples || []).find((s) => s.name === sample);
   if (promptObj && promptObj.prompt) {
     card += `<div class="ab-prompt-box">${esc(promptObj.prompt)}</div>`;
@@ -520,7 +630,8 @@ function renderABHudAndCard(res, mA, mB, sample, step) {
       card += `<div class="ab-metric-row"><span class="mk">Gen time</span><span class="mv">${fix(sP, 2)}s${refBit}</span></div>`;
     }
   }
-  card += `<div class="ab-controls-hint">Ctrl+Wheel: zoom · Space+Drag: pan<br>Double-click / 0: Fit · ←/→: sample · F: Fullscreen · Esc: Back</div>`;
+  const frameHint = !$("abFrameGroup")?.classList.contains("hidden") ? " · [/]: frame" : "";
+  card += `<div class="ab-controls-hint">Ctrl+Wheel: zoom · Space+Drag: pan<br>Double-click / 0: Fit · ←/→: sample${frameHint} · F: Fullscreen · Esc: Back</div>`;
   $("abMetricsCard").innerHTML = card;
 }
 
@@ -567,9 +678,10 @@ function renderABStage() {
   state.ab.modelB = mB;
   state.ab.sample = sample;
   state.ab.step = step;
+  syncABFrameSelect(res, mA, mB, sample, step);
 
-  const fA = findImageFile(res, mA, sample, step);
-  const fB = findImageFile(res, mB, sample, step);
+  const fA = findImageFile(res, mA, sample, step, state.ab.frame);
+  const fB = findImageFile(res, mB, sample, step, state.ab.frame);
   const urlA = fA ? api.compareImageUrl(run, fA) : "";
   const urlB = fB ? api.compareImageUrl(run, fB) : "";
 
@@ -692,6 +804,15 @@ export function initABViewer() {
     renderABStage();
   };
 
+  const stepFrame = (delta) => {
+    const sel = $("abFrame");
+    if (!sel || sel.options.length <= 1 || $("abFrameGroup")?.classList.contains("hidden")) return;
+    const next = (sel.selectedIndex + delta + sel.options.length) % sel.options.length;
+    sel.selectedIndex = next;
+    state.ab.frame = Number(sel.value);
+    renderABStage();
+  };
+
   document.addEventListener("fullscreenchange", () => {
     const sec = $("abSection");
     if (!document.fullscreenElement && state.ab.fullscreen) {
@@ -730,6 +851,10 @@ export function initABViewer() {
       stepSample(-1);
     } else if (e.key === "ArrowRight") {
       stepSample(1);
+    } else if (e.key === "[") {
+      stepFrame(-1);
+    } else if (e.key === "]") {
+      stepFrame(1);
     } else if (e.key === "0") {
       setABFitMode();
     } else if (e.key === "f" || e.key === "F") {
@@ -787,6 +912,12 @@ export function initABViewer() {
   for (const id of ["abSample", "abStep", "abHudToggle"]) {
     $(id).addEventListener("change", renderABStage);
   }
+  $("abFrame")?.addEventListener("change", () => {
+    state.ab.frame = $("abFrame").value !== "" ? Number($("abFrame").value) : null;
+    renderABStage();
+  });
+  $("abPrevFrame")?.addEventListener("click", () => stepFrame(-1));
+  $("abNextFrame")?.addEventListener("click", () => stepFrame(1));
   $("abPrevSample").addEventListener("click", () => stepSample(-1));
   $("abNextSample").addEventListener("click", () => stepSample(1));
 

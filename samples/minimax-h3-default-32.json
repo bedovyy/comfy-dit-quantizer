@@ -1,0 +1,170 @@
+{
+  "steps": 20,
+  "width": 1344,
+  "height": 768,
+  "frames": 124,
+  "cfg": 1.0,
+  "sampler": "euler",
+  "samples": [
+    {
+      "name": "anime-00",
+      "prompt": "integrated_multimodal_description: [Shot 1] 2D-animated, crisp modern anime style, a medium shot frames Hatsune Miku with long glowing turquoise twin-tails, teal tie, and dark sleeveless collared top standing on a brightly lit pastel-cyan and white minimalist studio stage. The camera pushes in with small amplitude at slow speed as she bounces lightly in a lively dance step, her twin-tails and pleated skirt swaying rhythmically with crisp cel-shaded cloth physics; she swings her right hand gracefully up beside her cheek to form a crisp cheerful V sign with two fingers, winks brightly, and tilts her head playfully to the side while tiny floating light sparkles drift around her.\n\noverall_soundscape: Light rhythmic shoe taps on a smooth studio stage floor blend with the soft swish of pleated fabric and a brief airy giggle.\n\nnon_diegetic_music: Upbeat electronic synth-pop melody at a brisk tempo with crisp hi-hat percussion and a bouncy bassline.",
+      "seed": 300
+    },
+    {
+      "name": "portrait-01",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a close-up frames a middle-aged violinist tuning a varnished spruce violin beneath warm amber backstage lights before a concert. The camera pushes in with small amplitude at slow speed as weathered fingers turn a wooden peg, draw the horsehair bow cleanly across an open string, and the man with a quiet, focused voice (S1) says: <d>[English] Almost ready to go on.</d>\n\noverall_soundscape: A single resonant violin string rings clear and adjusts sharply in pitch while muffled concert hall chatter hums behind a heavy curtain.\n\nnon_diegetic_music: N/A",
+      "seed": 301
+    },
+    {
+      "name": "action-02",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a dynamic low-angle tracking shot follows a female sprinter in a bright crimson track kit exploding out of starting blocks down a rain-dampened synthetic stadium lane at dusk. The camera tracks left at fast speed with slight handheld shake as droplets spray off spiked shoes, stadium floodlights flare in misty air, and her stride opens smoothly down the painted white lines.\n\noverall_soundscape: Spiked running shoes strike wet rubber track in rapid accelerating bursts accompanied by sharp focused exhales and distant stadium air.\n\nnon_diegetic_music: Driving low percussion pulses and tight muted bass notes accelerating in tempo.",
+      "seed": 302
+    },
+    {
+      "name": "wildlife-03",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, documentary, a wide-angle shot frames a red fox stepping delicately across a frosty autumn meadow blanketed with golden fallen leaves at early sunrise. The camera pans left smoothly at slow speed as the fox freezes with ears perked forward, leaps gracefully in a high arc into tall frost-rimmed grass, and lifts its bright whiskered snout with fine morning mist swirling behind it.\n\noverall_soundscape: Crisp frosted leaves rustle under light paws before a quick spring into dry grass and soft morning wind sweeping across the open valley.\n\nnon_diegetic_music: Soft acoustic cello plucks at a slow tempo with airy high strings.",
+      "seed": 303
+    },
+    {
+      "name": "city_arch-04",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a wide street shot frames a sunlit corner flower shop in Paris with a dark emerald timber fascia bearing crisp gilded lettering reading \"FLEURS DU JOUR · PARIS\" above buckets of yellow mimosa and crimson tulips. The camera trucks right with moderate amplitude at slow speed as a florist carries fresh wrapped bouquets onto the sidewalk and a silver bicycle glides smoothly past in the foreground.\n\noverall_soundscape: Soft rustling kraft paper and light footsteps on stone pavement blend with a bicycle bell chime and cheerful morning street ambience.\n\nnon_diegetic_music: Light acoustic guitar chords and gentle brushed snare at a relaxed tempo.",
+      "seed": 304
+    },
+    {
+      "name": "macro_fx-05",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, an extreme macro close-up frames warm golden honey drizzling in a smooth translucent ribbon from a wooden dipper onto stacked buttermilk pancakes topped with fresh blueberries. The camera zooms in with small amplitude at slow speed as glossy folds coil and settle over the porous surface while soft morning sunlight ignites crisp amber highlights and faint wisps of steam.\n\noverall_soundscape: Quiet kitchen ambience surrounds the soft viscous drizzle of thick honey and faint porcelain clink on a wooden table.\n\nnon_diegetic_music: N/A",
+      "seed": 305
+    },
+    {
+      "name": "lighting-06",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a wide blue-hour shot frames a solitary stone lighthouse on a dark rocky headland as storm surf explodes white against black cliffs. The camera pulls out with small amplitude at slow speed while the bright golden Fresnel beacon sweeps cleanly through thick coastal mist, casting a rotating shaft of warm light across foaming dark waves.\n\noverall_soundscape: Heavy ocean waves crash rhythmically against wet basalt cliffs beneath brisk coastal gale winds and a low distant foghorn tone.\n\nnon_diegetic_music: Deep sustained brass chords and low cello drones at a slow tempo.",
+      "seed": 306
+    },
+    {
+      "name": "stylized-07",
+      "prompt": "integrated_multimodal_description: [Shot 1] 3D CG, stylized animated feature film look, a medium-wide shot frames a small glowing paper lantern floating gently upward from a wooden bridge above a tranquil twilight river lined with mossy cherry trees. The camera pedestals up slowly following the rising lantern as hundreds of soft golden embers and drifting pink petals mirror smoothly across dark rippled water.\n\noverall_soundscape: Gentle stream water flows beneath the timber bridge while warm lantern paper flutters softly in a calm evening breeze.\n\nnon_diegetic_music: Delicate harp arpeggios and warm sustained strings rising gradually in volume.",
+      "seed": 307
+    },
+    {
+      "name": "anime-08",
+      "prompt": "integrated_multimodal_description: [Shot 1] 2D-animated, crisp modern anime style, a medium-wide shot frames a young mage in a dark navy cloak standing atop a mossy ruin parapet at golden dusk. The camera arcs slowly around her left side as she raises a brass-tipped wooden staff, glowing emerald runes spiral smoothly around the crystal tip, and gusts of wind lift her long silver hair and cape against a smooth peach-and-indigo sunset sky.\n\noverall_soundscape: Evening wind whips heavy cloak fabric while crystalline chimes shimmer upward in pitch as glowing particles scatter outward.\n\nnon_diegetic_music: Swelling orchestral strings and bright chime accents at a moderate tempo.",
+      "seed": 308
+    },
+    {
+      "name": "portrait-09",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium close-up frames a young ceramicist seated at a spinning pottery wheel inside a sunlit studio as wet terracotta clay rises cleanly between her damp palms into a tall narrow vase. [Shot 2] At 00:02.600, the camera cuts to a tight shot of her smiling face looking down at her work; the young woman with a bright, relaxed voice (S1) says: <d>[English] That curve finally held.</d>\n\noverall_soundscape: The quiet hum of an electric pottery wheel runs beneath the smooth wet glide of hands shaping clay and occasional light water drips.\n\nnon_diegetic_music: N/A",
+      "seed": 309
+    },
+    {
+      "name": "action-10",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a first-person POV shot glides smoothly down a sunlit snow-covered pine slope from the view of a snowboarder carving wide flowing turns across fresh powder. The camera rolls slightly left then right at moderate speed as crisp shadows of evergreen branches sweep across sparkling snow and fine spray arcs off the board edge.\n\noverall_soundscape: Crisp snow slices and sprays beneath the snowboard edge as brisk mountain wind rushes past.\n\nnon_diegetic_music: N/A",
+      "seed": 310
+    },
+    {
+      "name": "wildlife-11",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, documentary, a crisp telephoto shot frames a snow-white egret standing still in shallow mirror-calm dawn marsh water before striking swiftly downward with its yellow beak. The camera holds a static shot as concentric crystal ripples radiate cleanly across pink-and-silver sky reflections, fine neck feathers ruffle in cool breeze, and the egret spreads its broad wings to lift off.\n\noverall_soundscape: Quiet marsh dawn ambience is broken by a sharp quick water splash, expanding gentle ripples, and slow powerful wingbeats lifting into the air.\n\nnon_diegetic_music: N/A",
+      "seed": 311
+    },
+    {
+      "name": "city_arch-12",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a crisp wide interior shot looks across a grand modern glass airport terminal at early morning where travelers roll luggage beneath a crisp dark-blue hanging board reading \"DEPARTURES · GATE B14\". The camera trucks left at slow speed as diagonal golden sunbeams stripe the polished terrazzo floor and an airliner taxis smoothly past floor-to-ceiling windows outside.\n\noverall_soundscape: Suitcase wheels roll softly over polished terrazzo beneath hushed terminal footsteps and the faint muffled hum of an outdoor jet engine.\n\nnon_diegetic_music: N/A",
+      "seed": 312
+    },
+    {
+      "name": "macro_fx-13",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a studio macro close-up frames a single drop of deep cobalt ink plunging into a crystal glass vessel filled with clear water against a bright pure-white backdrop. The camera holds a static shot as the dense blue pigment blooms downward into intricate curling tendrils and velvety translucent plumes twisting in crisp slow motion.\n\noverall_soundscape: A single delicate water droplet plinks into still glass, followed by subtle underwater swirl.\n\nnon_diegetic_music: Sparse high piano notes with gentle reverb at a slow tempo.",
+      "seed": 313
+    },
+    {
+      "name": "lighting-14",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium-wide night shot inside a moody neon-lit diner looks through a rain-beaded plate-glass window at a solitary traveler stirring coffee in a red vinyl booth beneath a pink window neon reading \"OPEN 24H\". The camera pushes in with small amplitude at slow speed while amber headlights of passing cars sweep slowly across the wet glass and tiled interior walls.\n\noverall_soundscape: Steady rain patters against window glass while passing tires hiss on wet asphalt and a metal spoon clinks softly inside a ceramic mug.\n\nnon_diegetic_music: Slow muted tenor saxophone notes over soft brushed drums.",
+      "seed": 314
+    },
+    {
+      "name": "stylized-15",
+      "prompt": "integrated_multimodal_description: [Shot 1] Claymation, tactile handcrafted stop-motion animation, a medium shot frames a miniature brass-goggled fox inventor testing a small clockwork paper airplane on a cluttered wooden attic desk. The camera pans right with moderate amplitude as the tiny airplane launches off a coiled spring, loops neatly past hanging string bulbs, and lands softly atop a stack of leather-bound books.\n\noverall_soundscape: A coiled metal spring snaps cleanly, followed by crisp fluttering paper wings and a light thud onto a hardcover book.\n\nnon_diegetic_music: Playful marimba patterns and light plucked bass at a lively tempo.",
+      "seed": 315
+    },
+    {
+      "name": "anime-16",
+      "prompt": "integrated_multimodal_description: [Shot 1] 2D-animated, crisp modern anime style, a wide shot frames a schoolgirl with short dark hair holding a clear vinyl umbrella while walking across a glistening rain-washed railway crossing at twilight. The camera tracks slowly right as red crossing warning lights blink cleanly in rhythmic alternation, raindrops ripple in asphalt puddles, and a warmly lit commuter train rushes past behind the striped barrier.\n\noverall_soundscape: Steady rain taps cleanly on a vinyl umbrella while rhythmic metal crossing bells chime over the rushing roar of a passing train.\n\nnon_diegetic_music: Gentle piano chords at a slow tempo fading softly beneath the passing train.",
+      "seed": 316
+    },
+    {
+      "name": "portrait-17",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a sunlit outdoor medium two-shot frames a grandfather and his young granddaughter sitting on a wooden pier beside calm lake water as he hands her a folded white paper boat. The camera pushes in slowly as the girl leans over to place the boat gently onto the rippling water; the cheerful young girl (S1) says: <d>[English] Look, it is floating!</d> The grandfather laughs warmly beside her.\n\noverall_soundscape: Gentle lake ripples lap against timber pilings beside crisp rustling paper, warm shared laughter, and distant summer birds.\n\nnon_diegetic_music: Warm acoustic guitar fingerpicking at a slow relaxed tempo.",
+      "seed": 317
+    },
+    {
+      "name": "action-18",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a wide tracking shot follows a bright vintage red rally car kicking up dense sunlit ochre gravel dust while drifting cleanly around a mountain hairpin turn. The camera pans right with large amplitude at fast speed as gravel sprays off spinning tires, sunlight flashes off chrome trim, and the car accelerates straight up the pine-bordered ridge.\n\noverall_soundscape: A throaty engine roars and revs down into gravel crunching sharply under sliding tires before accelerating briskly out of the corner.\n\nnon_diegetic_music: N/A",
+      "seed": 318
+    },
+    {
+      "name": "wildlife-19",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, documentary, a wide coastal shot frames a humpback whale breaching powerfully out of deep cobalt Pacific swells beneath bright afternoon clouds. The camera zooms out with small amplitude as glistening dark skin and pleated white throat grooves twist cleanly mid-air before crashing back down in a towering explosion of frothy white ocean spray.\n\noverall_soundscape: Rushing ocean swells give way to a massive deep water breach impact and cascading curtains of heavy sea spray.\n\nnon_diegetic_music: N/A",
+      "seed": 319
+    },
+    {
+      "name": "city_arch-20",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a low-angle architectural shot starts on a sunlit tiled plaza outside a soaring cantilevered white concrete opera house with a crisp dark stone inscription reading \"SYMPHONY HALL\". The camera tilts up smoothly at slow speed past reflecting pools and walking visitors toward gleaming angled roof sails cutting cleanly against a deep cloudless cerulean sky.\n\noverall_soundscape: Gentle fountain water splashes in the plaza while scattered footsteps and faint gulls echo across open stone.\n\nnon_diegetic_music: Crisp sustained string harmonics rising slowly in pitch.",
+      "seed": 320
+    },
+    {
+      "name": "macro_fx-21",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a tight close-up inside a glassblowing studio frames a glowing molten amber glass orb rotating smoothly on the tip of a steel blowpipe. The camera trucks left with small amplitude at slow speed as the glassblower rolls the incandescent gather across a dark graphite marver pad, shaping crisp luminous contours while subtle heat shimmer ripples upward.\n\noverall_soundscape: A steady furnace roar hums in the background beneath the faint hiss of glowing glass rolling over cool graphite.\n\nnon_diegetic_music: N/A",
+      "seed": 321
+    },
+    {
+      "name": "lighting-22",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium-wide shot inside a quiet traditional tatami room frames soft late-afternoon sunbeams streaming through slatted wooden shoji doors onto a low cedar tea table. The camera holds a static shot as faint white steam rises smoothly from a cast-iron teapot, swaying bamboo silhouettes outside paint shifting golden shadow lattices across the woven straw floor.\n\noverall_soundscape: Gentle kettle steam hisses softly while bamboo leaves rustle in a light breeze outside the sliding paper doors.\n\nnon_diegetic_music: Sparse solo koto notes plucked at a slow deliberate tempo.",
+      "seed": 322
+    },
+    {
+      "name": "stylized-23",
+      "prompt": "integrated_multimodal_description: [Shot 1] Watercolor, hand-painted animated short style, a wide shot frames a solitary crimson steam locomotive puffing soft white painted clouds as it crosses a tall stone viaduct over a misty emerald gorge. The camera pans right slowly following the train while textured mineral pigments flow gently across visible paper grain and pale golden sunlight breaks between distant painted peaks.\n\noverall_soundscape: Rhythmic soft chugging of a steam engine blends with a brief distant brass whistle echoing through a wooded canyon.\n\nnon_diegetic_music: Warm acoustic violin melody accompanied by soft cello chords at a moderate tempo.",
+      "seed": 323
+    },
+    {
+      "name": "anime-24",
+      "prompt": "integrated_multimodal_description: [Shot 1] 2D-animated, crisp modern anime style, a medium shot frames a young female chef in a white headscarf flipping golden fluffy pancakes in a cast-iron pan inside a sunlit country kitchen. The camera pushes in slightly as the pancake arcs cleanly upward through diagonal morning sunbeams, lands smoothly back in the pan, and she grins proudly with fluttering apron ties.\n\noverall_soundscape: Soft butter sizzles lightly in hot iron before a crisp toss and gentle landing slap in the pan.\n\nnon_diegetic_music: Cheerful acoustic guitar and light glockenspiel notes at a brisk tempo.",
+      "seed": 324
+    },
+    {
+      "name": "portrait-25",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a tight close-up frames a young Korean coffee roaster inspecting freshly roasted glossy brown beans scooped on a brass trier beneath warm cafe pendant lights. The camera trucks left with small amplitude at slow speed as fragrant pale vapor curls upward; the young man with a warm, clear voice (S1) says: <d>[Korean] 향이 딱 좋게 올라왔네요.</d>\n\noverall_soundscape: Roasted coffee beans rattle softly in a metal scoop over the steady mechanical rumble of a cooling drum.\n\nnon_diegetic_music: N/A",
+      "seed": 325
+    },
+    {
+      "name": "action-26",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium-wide shot inside a warmly lit dance studio frames a contemporary dancer in loose charcoal linen pants leaping cleanly across diagonal afternoon sunbeams. The camera tracks right at moderate speed as she lands silently on bare feet, pivots smoothly into a sweeping floor spin, and rises into an extended arm reach with fluid cloth movement.\n\noverall_soundscape: Bare feet brush smoothly across sprung hardwood floors accompanied by the airy swish of wide linen fabric and controlled breathing.\n\nnon_diegetic_music: Solo cello playing a rhythmic bow pattern at a steady moderate tempo.",
+      "seed": 326
+    },
+    {
+      "name": "wildlife-27",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, documentary, a wide golden-hour landscape frames a flock of hundreds of dark starlings wheeling in a fluid undulating murmuration above a mirror-calm wetland estuary. The camera pulls out slowly as the dense ribbon of birds banks sharply against a glowing amber-and-lavender sky while still shallow reeds reflect the shifting dark silhouette below.\n\noverall_soundscape: A collective rushing whisper of hundreds of beating wings swells and recedes over quiet marshland wind.\n\nnon_diegetic_music: Sustained warm string chords and distant solo French horn at a slow tempo.",
+      "seed": 327
+    },
+    {
+      "name": "city_arch-28",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a wide evening shot frames an ornate art-deco cinema exterior on a lively boulevard featuring crisp backlit lettering on the marquee reading \"STARLIGHT CINEMA · TONIGHT\". The camera pedestals down slowly past glowing warm marquee bulbs toward well-dressed couples strolling beneath the canopy as classic yellow cabs glide past in the foreground.\n\noverall_soundscape: Lively evening sidewalk footsteps and hushed conversation mingle with smooth passing traffic and the faint electrical hum of marquee lamps.\n\nnon_diegetic_music: Soft jazz upright bass walking line with gentle piano chords at a moderate tempo.",
+      "seed": 328
+    },
+    {
+      "name": "macro_fx-29",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a crisp studio macro shot frames dry birch logs burning steadily inside a dark stone hearth as bright orange-and-gold flames curl upward around charred bark. The camera pushes in with small amplitude at slow speed while glowing embers crackle, lift cleanly into swirling dark air, and paint warm dancing reflections across hammered brass fire tools.\n\noverall_soundscape: Dry birch wood snaps and crackles briskly beneath the steady warm rush of flickering hearth flames.\n\nnon_diegetic_music: N/A",
+      "seed": 329
+    },
+    {
+      "name": "lighting-30",
+      "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a wide dawn shot frames a mirror-calm alpine glacial lake surrounded by snow-dusted granite peaks as first pink sunlight touches the highest summit. [Shot 2] At 00:02.800, the camera cuts to a low water-level angle where a wooden canoe bow glides forward into frame, parting the glassy reflection into crisp concentric silver ripples.\n\noverall_soundscape: Still mountain dawn silence opens into the smooth ripple of a wooden canoe bow slicing calm water and a single soft paddle dip.\n\nnon_diegetic_music: Sparse solo piano tones at a slow tempo with soft sustained strings.",
+      "seed": 330
+    },
+    {
+      "name": "stylized-31",
+      "prompt": "integrated_multimodal_description: [Shot 1] Vintage film, warm 16mm grain with soft natural halation, a medium-wide shot frames a classic cream convertible cruising slowly along a sunlit Mediterranean coastal cliff road overlooking sparkling turquoise sea. The camera tracks beside the car at slow speed as sea breeze ruffles a silk headscarf, cypress shadows sweep smoothly across polished chrome, and warm afternoon light flares softly across the lens.\n\noverall_soundscape: A warm vintage engine purrs steadily beneath light ocean wind and tires rolling smoothly over coastal tarmac.\n\nnon_diegetic_music: Warm acoustic guitar bossa-nova rhythm with soft muted trumpet at a relaxed tempo.",
+      "seed": 331
+    }
+  ]
+}

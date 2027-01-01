@@ -886,7 +886,9 @@ def run_sequential(
                     return h_col, awq_col
 
                 if _needs_topo_order(order):
-                    probe_latent = inputs.empty_latent(model, bucket_for_prompt(buckets, 0))
+                    probe_latent = inputs.empty_latent(
+                        model, bucket_for_prompt(buckets, 0), frames=sampling.get("frames")
+                    )
                     probe_pos = positives[0] if positives is not None else None
                     topo_order = _probe_group_order(
                         order, groups, model, probe_pos, negative, probe_latent, sampling
@@ -918,7 +920,7 @@ def run_sequential(
                     for n in range(per_block):
                         pidx = (start + n) % len(prompts)
                         wh = bucket_for_prompt(buckets, pidx)
-                        latent = inputs.empty_latent(model, wh)
+                        latent = inputs.empty_latent(model, wh, frames=sampling.get("frames"))
                         positive = positives[pidx] if positives is not None else None
                         bars.begin()
                         inputs.sample(

@@ -50,6 +50,7 @@ def test_block_of_pads_so_groups_sort_numerically():
         ("time_embedder.mlp.0", (2048, 2048), "not-in-indexed-block"),
         ("final_layer.linear", (64, 2048), "not-in-indexed-block"),
         ("llm_adapter.blocks.0.cross_attn.q_proj", (2048, 2048), "denylist"),
+        ("token_refiner.blocks.0.self_attn_qkv", (2048, 2048), "denylist"),
     ],
 )
 def test_rejected(layer, shape, why):

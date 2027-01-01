@@ -230,6 +230,7 @@ def _hessian_settings_parts(
     negative: str,
     compute_dtype: str,
     aspect_ratios: list[str] | str | None = None,
+    frames: int | None = None,
 ) -> list[str]:
     from ditquant.safetensors_meta import hessian_settings_parts
 
@@ -246,6 +247,7 @@ def _hessian_settings_parts(
         negative,
         compute_dtype,
         aspect_ratios=aspect_ratios,
+        frames=frames,
     )
 
 
@@ -271,14 +273,14 @@ def _load_prompt_lines(
     user_dir: Path | None = None,
 ) -> list[str]:
     """Resolve and parse calibration prompt lines identically to `ditquant.sample_input`."""
+    root_str = str(repo_root)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    from ditquant.sample_input import decode_prompt_line, resolve_prompts_path
+
     if prompt_text is not None:
         raw_text = prompt_text
     else:
-        root_str = str(repo_root)
-        if root_str not in sys.path:
-            sys.path.insert(0, root_str)
-        from ditquant.sample_input import resolve_prompts_path
-
         target = resolve_prompts_path(
             prompts_path,
             config_path=config_path,
@@ -292,7 +294,7 @@ def _load_prompt_lines(
         except OSError:
             return []
     lines = [
-        ln.strip()
+        decode_prompt_line(ln)
         for ln in raw_text.splitlines()
         if ln.strip() and not ln.lstrip().startswith("#")
     ]
@@ -634,7 +636,7 @@ def _build_apply_settings(
     m: dict[str, Any], known_presets: list[tuple[str, list[str], list[str]]]
 ) -> dict[str, Any] | None:
     """Build one-click UI settings payload from a reusable bundle manifest."""
-    from ditquant.safetensors_meta import resolution_buckets
+    from ditquant.safetensors_meta import normalize_frames, resolution_buckets
 
     raw_dt = str(m.get("dtype") or "fp32")
     if raw_dt == "fp16":
@@ -644,6 +646,10 @@ def _build_apply_settings(
     hb_lbl = "diag" if hb_m == "diag" else (f"B={hb_m}" if isinstance(hb_m, int) else "Full")
     np_m = m.get("n_prompts")
     st_m = m.get("steps")
+    try:
+        frames_m = normalize_frames(m.get("frames"))
+    except ValueError:
+        frames_m = None
     dt_m = raw_dt if raw_dt in ("fp32", "corr16") else "fp32"
     phs_m = m.get("prompt_hashes") if isinstance(m.get("prompt_hashes"), list) else None
     b_bk = None
@@ -659,12 +665,14 @@ def _build_apply_settings(
     preset_file_m = re.sub(r"\[:\d+\]$", "", preset_m) if preset_m else ""
     mc = m.get("clip") if isinstance(m.get("clip"), dict) else {}
     cfg_m = m.get("cfg")
+    frames_tag = f" {frames_m}f" if frames_m is not None else ""
     return {
         "hessian_block": hb_m,
         "hessian_dtype": dt_m,
         "steps": st_m,
         "resolution": m.get("resolution"),
         "aspect_ratios": m.get("aspect_ratios") or ["1:1"],
+        "frames": frames_m,
         "cfg": cfg_m,
         "seed": m.get("seed"),
         "sampler": m.get("sampler"),
@@ -674,7 +682,7 @@ def _build_apply_settings(
         "prompts": preset_file_m,
         "clip": {"path": mc.get("name"), "type": mc.get("type")} if mc.get("name") else None,
         "compute_dtype": str(m.get("compute_dtype") or "auto"),
-        "label": f"{hb_lbl} {np_m or '?'}p×{st_m or '?'}s",
+        "label": f"{hb_lbl} {np_m or '?'}p×{st_m or '?'}s{frames_tag}",
     }
 
 
@@ -726,6 +734,7 @@ def _find_projected_bundle_hit(
     steps: int,
     resolution: Any,
     aspect_ratios: Any,
+    frames: int | None = None,
     cfg_val: float,
     seed: int,
     sampler: str,
@@ -775,6 +784,7 @@ def _find_projected_bundle_hit(
             compute_dtype,
             aspect_ratios=aspect_ratios,
             hessian_block=sup_hb,
+            frames=frames,
         )
         sup_sk = hessian_settings_key(sup_parts)
         sup_ek = hessian_exact_key(sup_parts, prompts_hash)
@@ -810,6 +820,7 @@ def _diagnose_cache_miss(
     cfg_val: float,
     want_res_key: str,
     want_res_disp: str,
+    want_frames: int | None = None,
     sampler: str,
     scheduler: str,
     seed: int,
@@ -826,6 +837,7 @@ def _diagnose_cache_miss(
         canonical_resolution_key,
         covered_prompt_hashes,
         format_resolution_display,
+        normalize_frames,
     )
 
     if not hdir.is_dir():
@@ -873,6 +885,15 @@ def _diagnose_cache_miss(
         m_hb = m.get("hessian_block")
         if m_hb != want_hessian_block:
             diffs.append(f"hessian_block: cache {m_hb or 'full'} vs {want_hessian_block or 'full'}")
+        try:
+            m_frames = normalize_frames(m.get("frames"))
+        except ValueError:
+            m_frames = None
+        if m_frames != want_frames:
+            diffs.append(
+                f"frames: cache {f'{m_frames}f' if m_frames else 'image'} vs "
+                f"{f'{want_frames}f' if want_frames else 'image'}"
+            )
         cov = covered_prompt_hashes(m) or (
             m.get("prompt_hashes") if isinstance(m.get("prompt_hashes"), list) else []
         )
@@ -1110,13 +1131,19 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     want_hessian_dtype = str(flags.get("hessian_dtype") or eff_cal.get("hessian_dtype") or "fp32")
     if want_hessian_dtype == "fp16":
         want_hessian_dtype = "corr16"
-    from ditquant.safetensors_meta import normalize_hessian_block
+    from ditquant.safetensors_meta import normalize_frames, normalize_hessian_block
 
     raw_hb = flags.get("hessian_block") if "hessian_block" in flags and flags.get("hessian_block") not in (None, "") else eff_cal.get("hessian_block")
     try:
         want_hessian_block = normalize_hessian_block(raw_hb)
     except ValueError:
         want_hessian_block = None
+
+    raw_fr = flags.get("calib_frames") if "calib_frames" in flags and flags.get("calib_frames") not in (None, "") else eff_cal.get("frames")
+    try:
+        want_frames = normalize_frames(raw_fr)
+    except ValueError:
+        want_frames = None
 
     parts = hessian_settings_parts(
         source_sha,
@@ -1132,6 +1159,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         compute_dtype,
         aspect_ratios=aspect_ratios,
         hessian_block=want_hessian_block,
+        frames=want_frames,
     )
     settings_key = hessian_settings_key(parts)
     exact_key = hessian_exact_key(parts, prompts_hash)
@@ -1184,6 +1212,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
             steps=steps,
             resolution=resolution,
             aspect_ratios=aspect_ratios,
+            frames=want_frames,
             cfg_val=cfg_val,
             seed=seed,
             sampler=sampler,
@@ -1229,6 +1258,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         cfg_val=cfg_val,
         want_res_key=want_res_key,
         want_res_disp=want_res_disp,
+        want_frames=want_frames,
         sampler=sampler,
         scheduler=scheduler,
         seed=seed,
@@ -1297,6 +1327,7 @@ def list_hessian_bundles(cfg: BridgeConfig) -> dict[str, Any]:
                 "cfg": m.get("cfg"),
                 "resolution": m.get("resolution"),
                 "aspect_ratios": m.get("aspect_ratios"),
+                "frames": m.get("frames"),
                 "sampler": str(m.get("sampler") or ""),
                 "dtype": str(m.get("dtype") or ""),
                 "hessian_block": m.get("hessian_block"),

@@ -79,6 +79,7 @@ from ditquant.ptq.hooks import (  # noqa: E402
     enable_force_forward,
     linear_like,
 )
+from ditquant.ptq import latents as latmod  # noqa: E402
 from ditquant.ptq.inputs import empty_latent, encode  # noqa: E402
 from ditquant.quant_type import QuantContext  # noqa: E402
 from ditquant.quant_type import get as get_qt  # noqa: E402
@@ -100,7 +101,9 @@ from tools import custom_loaders as cl  # noqa: E402
 # Host-RAM lifecycle, DynamicVRAM backward guard, & isolated CLIP encoding
 # ---------------------------------------------------------------------------
 def _to_plain_cpu(obj: Any) -> Any:
-    """Recursively detach and clone tensors to plain non-inference CPU storage."""
+    """Recursively detach and clone tensors (and NestedTensors) to plain non-inference CPU storage."""
+    if latmod.is_nested(obj):
+        return latmod.apply_streams(obj, lambda t: t.detach().cpu().clone().contiguous())
     if torch.is_tensor(obj):
         return obj.detach().cpu().clone().contiguous()
     if isinstance(obj, tuple):
@@ -396,6 +399,8 @@ def _encode_prompts_subprocess(
 # Tensor-tree helpers for forward capture & autograd activation probing
 # ---------------------------------------------------------------------------
 def _clone_to_cpu(obj: Any) -> Any:
+    if latmod.is_nested(obj):
+        return latmod.apply_streams(obj, lambda t: t.detach().cpu())
     if torch.is_tensor(obj):
         return obj.detach().cpu()
     if isinstance(obj, tuple):
@@ -408,7 +413,9 @@ def _clone_to_cpu(obj: Any) -> Any:
 
 
 def _move_to_dev_grad_safe(obj: Any, device: torch.device) -> Any:
-    """Move tensors to *device* and `.clone()` outside inference_mode so autograd can save them."""
+    """Move tensors (and NestedTensors) to *device* and `.clone()` outside inference_mode for autograd."""
+    if latmod.is_nested(obj):
+        return latmod.apply_streams(obj, lambda t: t.to(device=device).clone())
     if torch.is_tensor(obj):
         return obj.to(device=device).clone()
     if isinstance(obj, tuple):
@@ -431,6 +438,8 @@ def _mark_floats_requires_grad(args: Any, kwargs: Any) -> tuple[Any, Any, bool]:
 
     def _mark(obj: Any, min_ndim: int) -> Any:
         nonlocal marked
+        if latmod.is_nested(obj):
+            return latmod.apply_streams(obj, lambda t: _mark(t, min_ndim))
         if torch.is_tensor(obj) and obj.is_floating_point() and obj.ndim >= min_ndim:
             marked += 1
             return obj.detach().requires_grad_(True)
@@ -448,6 +457,20 @@ def _mark_floats_requires_grad(args: Any, kwargs: Any) -> tuple[Any, Any, bool]:
         new_args = _mark(args, 0)
         new_kwargs = _mark(kwargs, 0)
     return new_args, new_kwargs, marked > 0
+
+
+def _hutchinson_loss(out: Any, gen: torch.Generator, dev: torch.device) -> torch.Tensor:
+    """Rademacher Hutchinson projection loss across one tensor or all streams of a NestedTensor."""
+    ot = out[0] if isinstance(out, (tuple, list)) else out
+    parts = [t for t in latmod.streams(ot) if torch.is_tensor(t) and t.is_floating_point() and t.numel() > 0]
+    if not parts:
+        raise RuntimeError(f"diffusion_model returned no floating-point output tensor ({type(out).__name__})")
+    terms = []
+    for t in parts:
+        rms = t.detach().float().pow(2).mean().sqrt().clamp(min=1e-6)
+        v = torch.randint(0, 2, t.shape, device=dev, generator=gen, dtype=torch.float32) * 2.0 - 1.0
+        terms.append(((t.float() / rms) * v).sum() / math.sqrt(t.numel()))
+    return sum(terms) / math.sqrt(len(terms))
 
 
 def _select_probe_indices(total: int, max_probes: int) -> list[int]:
@@ -1569,6 +1592,7 @@ def build_yaml_config(
     vae_path: str | None = None,
     resolutions: list[int] | None = None,
     aspect_ratios: list[str] | None = None,
+    frames: int | None = None,
     cfg_scale: float = 1.0,
     steps: int = 8,
     sampler: str = "euler",
@@ -1668,6 +1692,8 @@ def build_yaml_config(
                 cal["resolution"] = res_val
         if aspect_ratios and list(aspect_ratios) != [DEFAULT_ASPECT_RATIO]:
             cal["aspect_ratios"] = list(aspect_ratios)
+        if frames is not None and int(frames) >= 2:
+            cal["frames"] = int(frames)
         portable_prompts = _portable_prompts_path(prompts_path)
         if portable_prompts and portable_prompts != "prompts/default-64.txt":
             cal["prompts"] = portable_prompts
@@ -1702,11 +1728,12 @@ def build_yaml_config(
     i8_txt = f", {pm['ratio_vs_int8']:.2f}x int8 time" if pm.get("ratio_vs_int8") else ""
     hist_txt = ", ".join(f"{k}={v}" for k, v in summary["histogram"].items())
     rat_txt = f", ratios={aspect_ratios}" if (aspect_ratios and list(aspect_ratios) != [DEFAULT_ASPECT_RATIO]) else ""
+    fr_txt = f", frames={frames}" if (frames is not None and int(frames) >= 2) else ""
     algo_hdr = f"auto -> {eff_algo}" if calibration_recipe else eff_algo
     hdr_lines = [
         f"# Auto-planned by `main.py plan --profile {summary['profile']}`",
         f"# Model: {model_name or 'unknown'} | Target GPU: {gpu_name or 'unknown'}",
-        f"# Workload: res={resolutions or [1024]}{rat_txt}, cfg={cfg_scale}, steps={steps}, algo={algo_hdr}",
+        f"# Workload: res={resolutions or [1024]}{rat_txt}{fr_txt}, cfg={cfg_scale}, steps={steps}, algo={algo_hdr}",
         f"# Allocation ({summary['num_layers']} layers): {hist_txt}",
         f"# Predicted GEMM: {pm['planned']:.1f} ms/step ({sp_txt}{i8_txt}; peak={pm['peak_free_speed']:.1f} ms, max_slowdown={summary['max_slowdown']:.2f})",
         f"# Estimated size: ~{summary['est_file_gib']:.2f} GiB (quantized layers avg {summary['achieved_quant_bpw']:.2f} bpw)",
@@ -1846,6 +1873,18 @@ def _run_plan(args: argparse.Namespace) -> int:
     res_list = normalize_resolutions(parse_resolutions_arg(args.resolution))
     ratio_list = parse_aspect_ratios_arg(args.aspect_ratios)
     buckets = resolution_buckets(res_list, ratio_list)
+    from ditquant.safetensors_meta import normalize_frames
+
+    try:
+        frames = normalize_frames(getattr(args, "frames", None))
+        raw_pf = getattr(args, "probe_frames", None)
+        probe_frames = (
+            normalize_frames(raw_pf)
+            if raw_pf is not None
+            else (min(frames, 21) if frames is not None else None)
+        )
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from None
     prompt_lines = load_prompts(args.prompts)
     sel_prompts = prompt_lines[: max(1, int(args.num_prompts))]
     probe_res = int(args.probe_resolution)
@@ -2094,7 +2133,7 @@ def _run_plan(args: argparse.Namespace) -> int:
                 t_r0 = time.perf_counter()
                 try:
                     with _intercept_linear_input_act(comfy_ops, active_fused), torch.no_grad():
-                        lat = empty_latent(model, wh)
+                        lat = empty_latent(model, wh, frames=frames)
                         noise = cs.prepare_noise(lat, int(args.seed) + run_i)
                         cs.sample(
                             model, noise, 1, cfg_scale, args.sampler, args.scheduler,
@@ -2153,7 +2192,7 @@ def _run_plan(args: argparse.Namespace) -> int:
                     )
                     try:
                         with torch.no_grad():
-                            lat = empty_latent(model, probe_res)
+                            lat = empty_latent(model, probe_res, frames=probe_frames)
                             noise = cs.prepare_noise(lat, int(args.seed) + p_idx)
                             cs.sample(
                                 model, noise, steps, cfg_scale, args.sampler, args.scheduler,
@@ -2324,15 +2363,12 @@ def _run_plan(args: argparse.Namespace) -> int:
                                             raise RuntimeError("no floating-point input tensor found for diffusion_model")
                                         state["in_backward"] = False
                                         out = dm_mod(*ma, **mkw)
-                                        ot = out[0] if isinstance(out, (tuple, list)) else out
-                                        rms = ot.detach().float().pow(2).mean().sqrt().clamp(min=1e-6)
-                                        v = torch.randint(0, 2, ot.shape, device=dev, generator=gen, dtype=torch.float32) * 2.0 - 1.0
-                                        loss = ((ot.float() / rms) * v).sum() / math.sqrt(ot.numel())
+                                        loss = _hutchinson_loss(out, gen, dev)
                                         state["in_backward"] = True
                                         loss.backward()
                                         state["in_backward"] = False
                                         n_done += 1
-                                        del ma, mkw, out, ot, v, loss
+                                        del ma, mkw, out, loss
                                     finally:
                                         active_guard[0] = None
                         torch.cuda.synchronize(dev)
@@ -2614,6 +2650,7 @@ def _run_plan(args: argparse.Namespace) -> int:
         "convrot_w4a4_int4_act": convrot_w4a4_int4_act,
         "resolutions": res_list,
         "aspect_ratios": ratio_list,
+        "frames": frames,
         "buckets": [list(b) for b in buckets],
         "cfg": cfg_scale,
         "steps": steps,
@@ -2670,6 +2707,7 @@ def _run_plan(args: argparse.Namespace) -> int:
             vae_path=args.vae,
             resolutions=res_list,
             aspect_ratios=ratio_list,
+            frames=frames,
             cfg_scale=cfg_scale,
             steps=steps,
             sampler=args.sampler,
@@ -2771,7 +2809,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--negative", default=None, help="Negative prompt for CFG > 1 probing (default: calibration default)")
     ap.add_argument("--resolution", default="1024", help="Target resolution(s) for latency profiling, e.g. 1024 or 1024,1536")
     ap.add_argument("--aspect-ratios", default="1:1", help="Target aspect ratio(s), e.g. 1:1 or 1:1,2:3,3:2 (default: 1:1)")
+    ap.add_argument("--frames", type=int, default=None, help="Video frame count for video/AV models (e.g. 21 for Wan, 22/39 for MiniMax H3; omit for images)")
     ap.add_argument("--probe-resolution", type=int, default=512, help="Spatial resolution for backward Fisher probe (default: 512)")
+    ap.add_argument("--probe-frames", type=int, default=None, help="Video frame count for backward Fisher probe (default: min(frames, 21) when --frames is set)")
     ap.add_argument("--steps", type=int, default=8, help="Denoising step schedule for probing (default: 8)")
     ap.add_argument("--probe-steps", type=int, default=4, help="Evenly spaced timesteps per prompt to backprop (default: 4)")
     ap.add_argument("--cfg", type=float, default=1.0, help="CFG scale for shape & trajectory probing (default: 1.0)")

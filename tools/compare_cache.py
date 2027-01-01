@@ -343,9 +343,17 @@ def sample_cache_key(
         "clip": clip_name,
         "clip_type": clip_type,
     }
-    # Omit default "simple" and default SDPA attention to keep 100% cache compatibility.
+    # Omit default "simple", default SDPA attention, and image frames<=1 to keep 100% cache compatibility.
     if sched and sched != "simple":
         canonical["scheduler"] = sched
+    raw_frames = sample.get("frames")
+    if raw_frames is not None:
+        try:
+            nf = int(raw_frames)
+        except (TypeError, ValueError):
+            nf = 0
+        if nf >= 2:
+            canonical["frames"] = nf
     attn_key = normalize_attention_key(attention)
     if attn_key:
         canonical["attention"] = attn_key
@@ -400,12 +408,14 @@ def image_rel_path(
     sample_key: str,
     step: int,
     *,
+    frame_idx: int | None = None,
     ext: str | None = None,
 ) -> str:
     suffix = ext if ext is not None else compare_image_ext()
     if not suffix.startswith("."):
         suffix = "." + suffix
-    return f"{model_id}/images/{vae_id}__{sample_key}__s{int(step):03d}{suffix}"
+    ftag = f"__f{int(frame_idx):03d}" if frame_idx is not None else ""
+    return f"{model_id}/images/{vae_id}__{sample_key}__s{int(step):03d}{ftag}{suffix}"
 
 
 def find_cached_image_rel(
@@ -414,17 +424,53 @@ def find_cached_image_rel(
     vae_id: str,
     sample_key: str,
     step: int,
+    *,
+    frame_idx: int | None = None,
 ) -> tuple[str | None, Path | None]:
     """Return `(rel, path)` for an existing valid cached image (`.webp` or `.png`), checking preferred format first."""
     pref = compare_image_ext()
     order = (pref, *(e for e in IMAGE_EXTS if e != pref))
     base = Path(cache_dir)
     for ext in order:
-        rel = image_rel_path(model_id, vae_id, sample_key, step, ext=ext)
+        rel = image_rel_path(model_id, vae_id, sample_key, step, frame_idx=frame_idx, ext=ext)
         cand = base / rel
         if is_valid_image_file(cand):
             return rel, cand
     return None, None
+
+
+def find_cached_image_frames(
+    cache_dir: Path,
+    model_id: str,
+    vae_id: str,
+    sample_key: str,
+    step: int,
+) -> list[tuple[int, str, Path]]:
+    """Return sorted `[(frame_idx, rel, path), ...]` for cached multi-frame video images of one step."""
+    img_dir = Path(cache_dir) / model_id / "images"
+    if not img_dir.is_dir():
+        return []
+    prefix = f"{vae_id}__{sample_key}__s{int(step):03d}__f"
+    pref = compare_image_ext()
+    by_frame: dict[int, tuple[str, Path, bool]] = {}
+    for cand in img_dir.iterdir():
+        name = cand.name
+        if not name.startswith(prefix):
+            continue
+        ext = cand.suffix.lower()
+        if ext not in IMAGE_EXTS:
+            continue
+        idx_str = name[len(prefix) : -len(ext)]
+        if not idx_str.isdigit():
+            continue
+        if not is_valid_image_file(cand):
+            continue
+        fidx = int(idx_str)
+        is_pref = ext == pref
+        prev = by_frame.get(fidx)
+        if prev is None or (is_pref and not prev[2]):
+            by_frame[fidx] = (f"{model_id}/images/{name}", cand, is_pref)
+    return [(fidx, rel, path) for fidx, (rel, path, _) in sorted(by_frame.items())]
 
 
 def meta_file_path(cache_dir: Path, model_id: str) -> Path:
@@ -567,23 +613,20 @@ def load_cached_latents(
     need_all_steps: bool = False,
     expected_steps: int | None = None,
 ) -> dict[int, Any] | None:
-    """Load cached latent tensor(s) as `{step: cpu_fp32_tensor}`, or None on miss."""
+    """Load cached latent tensor(s) as `{step: cpu_fp32_tensor_or_nested}`, or None on miss."""
     rel = latent_rel_path(model_id, sample_key)
     p = safe_cache_path(cache_dir, rel)
     if p is None or not p.is_file():
         return None
     try:
-        import torch
         from safetensors.torch import load_file
 
+        from ditquant.ptq.latents import unpack_step_tensors
+
         raw = load_file(str(p), device="cpu")
+        out = unpack_step_tensors(raw)
     except Exception:
         return None
-    out: dict[int, Any] = {}
-    for k, tensor in raw.items():
-        m = _STEP_KEY_RE.match(k)
-        if m:
-            out[int(m.group(1))] = tensor.to(dtype=torch.float32)
     if not out:
         return None
     if need_all_steps and expected_steps and len(out) < int(expected_steps):
@@ -604,9 +647,13 @@ def save_cached_latents(
     Always writes the final step in `fp32` (~1 MiB at 1024px) for exact latent
     metric fidelity; earlier steps are stored in `fp16` only when
     `keep_all_steps=True` (or preserved if an existing file already held them).
+    Multi-stream `NestedTensor` latents serialize their streams cleanly via
+    `ditquant.ptq.latents.pack_step_tensors`.
     """
     import torch
     from safetensors.torch import load_file, save_file
+
+    from ditquant.ptq.latents import pack_step_tensors, step_key_number
 
     rel = latent_rel_path(model_id, sample_key)
     dest = Path(cache_dir) / rel
@@ -617,20 +664,20 @@ def save_cached_latents(
         tensors: dict[str, Any] = {}
         if keep_all_steps:
             for st in sorted(steps_dict):
-                t = steps_dict[st].detach().to("cpu")
-                tensors[f"s{st:03d}"] = t.to(torch.float32).contiguous() if st == last_step else t.to(torch.float16).contiguous()
+                dt = torch.float32 if st == last_step else torch.float16
+                tensors.update(pack_step_tensors(st, steps_dict[st], dt))
         else:
             # Preserve any previously cached intermediate steps instead of downgrading.
             if dest.is_file():
                 try:
                     existing = load_file(str(dest), device="cpu")
                     for k, v in existing.items():
-                        m = _STEP_KEY_RE.match(k)
-                        if m and int(m.group(1)) != last_step:
+                        st_num = step_key_number(k)
+                        if st_num is not None and st_num != last_step:
                             tensors[k] = v.contiguous()
                 except Exception:
                     tensors.clear()
-            tensors[f"s{last_step:03d}"] = steps_dict[last_step].detach().to("cpu", dtype=torch.float32).contiguous()
+            tensors.update(pack_step_tensors(last_step, steps_dict[last_step], torch.float32))
 
         tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         try:
@@ -699,6 +746,15 @@ def load_image_tensor(path: Path, device) -> Any:
         arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
     t = torch.from_numpy(arr.copy()).permute(2, 0, 1).unsqueeze(0)
     return t.to(device=device, dtype=torch.float32, non_blocking=True).div_(255.0)
+
+
+def load_image_stack(paths: list[Path], device) -> Any:
+    """Load one or more cached RGB frames into a batched `[K, 3, H, W]` `float32` tensor on *device*."""
+    import torch
+
+    if len(paths) == 1:
+        return load_image_tensor(paths[0], device)
+    return torch.cat([load_image_tensor(p, device) for p in paths], dim=0)
 
 
 load_png_tensor = load_image_tensor

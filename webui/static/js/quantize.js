@@ -227,7 +227,8 @@ function updatePromptCountDisplays() {
   if (sumEl && s.effCal) {
     const pStr = pCount ? (maxP ? ` · ${pCount} prompts (max ${maxP})` : ` · ${pCount} prompts`) : "";
     const resStr = formatResSummary(s.effCal.resolution, s.effCal.aspect_ratios);
-    const txt = `${s.effCal.steps} steps · ${resStr} · cfg ${s.effCal.cfg}${pStr}`;
+    const frStr = s.effCal.frames ? ` · ${s.effCal.frames}f` : "";
+    const txt = `${s.effCal.steps} steps · ${resStr}${frStr} · cfg ${s.effCal.cfg}${pStr}`;
     sumEl.textContent = txt;
     sumEl.title = txt;
   }
@@ -637,6 +638,7 @@ async function applyCachedSettings(settings) {
   const ratios = normalizeRatiosClient(settings.aspect_ratios);
   if (ratios.length === 1 && ratios[0] === "1:1") delete cal.aspect_ratios;
   else cal.aspect_ratios = ratios;
+  setCalOrDel("frames", settings.frames, null);
   setCalOrDel("cfg", settings.cfg, defs.cfg ?? 5.0);
   setCalOrDel("seed", settings.seed, defs.seed ?? 39);
   setCalOrDel("sampler", settings.sampler, defs.sampler || "euler");
@@ -930,6 +932,7 @@ function renderCalibrationGui(raw, s, rules) {
   $("cfgCfg").value = s.effCal.cfg ?? "";
   $("cfgSampler").value = s.effCal.sampler || "";
   $("cfgScheduler").value = s.effCal.scheduler || "";
+  if ($("cfgFrames")) $("cfgFrames").value = s.effCal.frames ?? "";
   $("cfgSeed").value = s.effCal.seed ?? "";
   $("cfgMaxPrompts").value = s.effCal.max_prompts ?? "";
   $("cfgMaxRamGb").value = s.effCal.max_ram_gb ?? "";
@@ -1147,6 +1150,8 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
     setCal("cfg", optFloat("cfgCfg"), defs.cfg ?? 5.0);
     setCal("sampler", $("cfgSampler").value.trim() || defs.sampler, defs.sampler || "euler");
     setCal("scheduler", $("cfgScheduler").value.trim() || defs.scheduler, defs.scheduler || "simple");
+    const frRaw = $("cfgFrames") ? optInt("cfgFrames") : null;
+    setCal("frames", (frRaw === 0 || frRaw === 1) ? null : frRaw, null);
     setCal("seed", optInt("cfgSeed"), defs.seed ?? 39);
     setCal("max_prompts", optInt("cfgMaxPrompts"), null);
     setCal("max_ram_gb", optFloat("cfgMaxRamGb"), defs.max_ram_gb ?? 8);
@@ -2035,7 +2040,7 @@ function initCalibrationEvents() {
     "cfgHessianDir", "cfgHessianDtype", "cfgGroups", "cfgPerBlock",
     "cfgActorder", "cfgDamp", "cfgRefit", "cfgBlock", "cfgCarry",
     "cfgAlpha", "cfgTrust", "cfgAwqStep", "cfgAwqTokens", "cfgAwqCalls",
-    "cfgSteps", "cfgRes", "cfgCfg", "cfgSampler", "cfgScheduler", "cfgSeed",
+    "cfgSteps", "cfgRes", "cfgCfg", "cfgSampler", "cfgScheduler", "cfgFrames", "cfgSeed",
     "cfgMaxPrompts", "cfgMaxRamGb", "cfgNegative",
   ]) {
     $(id).addEventListener("change", () => applyCfgGuiToObj({ rerenderGui: false }));

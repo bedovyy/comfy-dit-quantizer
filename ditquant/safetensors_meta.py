@@ -538,6 +538,31 @@ def effective_resolution_stats(
     return max_eff, mean_eff, buckets
 
 
+def normalize_frames(value: Any) -> int | None:
+    """Validate and normalize optional video frame count (`None` for images, int >= 2 for video)."""
+    if value is None or value is False:
+        return None
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if not s or s in ("none", "null", "0", "1", "image", "off"):
+            return None
+        try:
+            value = int(s)
+        except ValueError:
+            raise ValueError(
+                f"calibration.frames: expected an integer >= 2 (or null for images), got {value!r}"
+            ) from None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"calibration.frames: expected an integer >= 2 (or null for images), got {value!r}"
+        )
+    if value in (0, 1):
+        return None
+    if value < 0:
+        raise ValueError(f"calibration.frames: expected an integer >= 2 (or null for images), got {value!r}")
+    return int(value)
+
+
 def normalize_hessian_block(value: Any) -> int | str | None:
     """Validate and normalize `calibration.global.hessian_block`.
 
@@ -593,6 +618,7 @@ def hessian_settings_parts(
     compute_dtype: str = "auto",
     aspect_ratios: list[str] | str | None = None,
     hessian_block: int | None = None,
+    frames: int | None = None,
 ) -> list[str]:
     """Canonical prompt-free Hessian settings tuple shared by core PTQ and WebUI."""
     clip = clip_rec or {}
@@ -622,6 +648,9 @@ def hessian_settings_parts(
     hb = normalize_hessian_block(hessian_block)
     if hb is not None:
         parts.append(f"hblock={hb}")
+    nf = normalize_frames(frames)
+    if nf is not None:
+        parts.append(f"frames={nf}")
     return parts
 
 
@@ -646,6 +675,7 @@ def hessian_settings_parts_from_dict(record: dict[str, Any]) -> list[str]:
         str(record.get("compute_dtype") or "auto"),
         aspect_ratios=record.get("aspect_ratios"),
         hessian_block=record.get("hessian_block"),
+        frames=record.get("frames"),
     )
 
 

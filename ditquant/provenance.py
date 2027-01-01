@@ -308,6 +308,8 @@ def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
         cal_out["steps"] = cal.get("steps")
         cal_out["resolution"] = cal.get("resolution")
         cal_out["aspect_ratios"] = list(cal.get("aspect_ratios") or ["1:1"])
+        if cal.get("frames") is not None:
+            cal_out["frames"] = int(cal["frames"])
         cal_out["cfg"] = cal.get("cfg")
         cal_out["sampler"] = cal.get("sampler")
         cal_out["scheduler"] = cal.get("scheduler")
@@ -418,6 +420,7 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                 if cal.get("aspect_ratios") not in (None, ["1:1"])
                 else {}
             ),
+            **({"frames": int(cal["frames"])} if cal.get("frames") is not None else {}),
             "cfg": cal.get("cfg"),
             "seed": cal.get("seed"),
             "sampler": cal.get("sampler"),

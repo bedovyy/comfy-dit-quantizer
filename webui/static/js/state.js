@@ -111,6 +111,7 @@ export const state = {
     modelA: "",
     modelB: "",
     step: null,
+    frame: null,
     dragging: false,
   },
 };
@@ -196,8 +197,13 @@ export function fmtBytes(bytes) {
 }
 
 export function stepOf(filename) {
-  const m = /s(\d+)\.(?:png|webp)$/i.exec(String(filename || ""));
+  const m = /s(\d+)(?:__f\d+)?\.(?:png|webp)$/i.exec(String(filename || ""));
   return m ? Number(m[1]) : -1;
+}
+
+export function frameOf(filename) {
+  const m = /__f(\d+)\.(?:png|webp)$/i.exec(String(filename || ""));
+  return m ? Number(m[1]) : null;
 }
 
 // ---------------------------------------------------------------------------

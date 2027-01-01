@@ -180,6 +180,7 @@ def balanced_quotas(counts: list[int], total: int) -> list[int]:
 
 
 def load_spec(path: str) -> tuple[dict, list[dict]]:
+    from ditquant.safetensors_meta import normalize_frames
     from ditquant.sample_input import resolve_sample_path
 
     spec_path = resolve_sample_path(path)
@@ -192,7 +193,12 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
     for i, raw in enumerate(raw_samples):
         if not isinstance(raw, dict) or not raw.get("prompt"):
             raise SystemExit(f"input: samples[{i}] needs a prompt")
-        samples.append({
+        raw_fr = raw.get("frames", spec.get("frames"))
+        try:
+            nf = normalize_frames(raw_fr) if raw_fr is not None else None
+        except ValueError as exc:
+            raise SystemExit(f"input: samples[{i}]: {exc}") from None
+        entry = {
             "name": str(raw.get("name") or f"s{i}"),
             "source": src_label,
             "prompt": str(raw["prompt"]),
@@ -204,7 +210,10 @@ def load_spec(path: str) -> tuple[dict, list[dict]]:
             "scheduler": str(raw.get("scheduler", spec.get("scheduler", "simple"))),
             "width": int(raw.get("width", spec.get("width", 512))),
             "height": int(raw.get("height", spec.get("height", 512))),
-        })
+        }
+        if nf is not None:
+            entry["frames"] = nf
+        samples.append(entry)
     return spec, samples
 
 
@@ -370,8 +379,7 @@ def result_path(args) -> Path | None:
     return Path(args.json) if args.json else None
 
 
-def metrics(a: torch.Tensor, b: torch.Tensor, device: torch.device | str | None = None) -> dict:
-    """Latent-space error of *b* against *a* (both flattened, fp64)."""
+def _tensor_metrics(a: torch.Tensor, b: torch.Tensor, device: torch.device | str | None = None) -> dict:
     if device is not None:
         a = a.to(device=device, dtype=torch.float64, non_blocking=True).flatten()
         b = b.to(device=device, dtype=torch.float64, non_blocking=True).flatten()
@@ -399,20 +407,41 @@ def metrics(a: torch.Tensor, b: torch.Tensor, device: torch.device | str | None 
     }
 
 
-def run_sample(model, positive, negative, s: dict, bars=None) -> dict[int, torch.Tensor]:
+def metrics(a, b, device: torch.device | str | None = None) -> dict:
+    """Latent-space error of *b* against *a* (plain tensor or multi-stream `NestedTensor`)."""
+    from ditquant.ptq import latents as latmod
+
+    sa = latmod.streams(a)
+    sb = latmod.streams(b)
+    out = _tensor_metrics(sa[0], sb[0], device=device)
+    if len(sa) >= 2 and len(sb) >= 2:
+        aux = _tensor_metrics(sa[1], sb[1], device=device)
+        out["audio_snr_db"] = aux["snr_db"]
+        out["audio_rel_rmse"] = aux["rel_rmse"]
+    return out
+
+
+def run_sample(model, positive, negative, s: dict, bars=None) -> dict[int, Any]:
     """Sample one prompt and keep the latent after every step.
 
     Intermediate steps stay on device during the sampling loop and move to CPU
     once after `inputs.sample()` returns, avoiding blocking per-step GPU->CPU
-    synchronizations.
+    synchronizations. Handles plain 4D/5D tensors and `NestedTensor` AV latents.
     """
-    latent = inputs.empty_latent(model, (s["width"], s["height"]))
-    steps_dev: dict[int, torch.Tensor] = {}
+    from ditquant.ptq import latents as latmod
+
+    fr = s.get("frames")
+    latent = (
+        inputs.empty_latent(model, (s["width"], s["height"]), frames=fr)
+        if fr is not None
+        else inputs.empty_latent(model, (s["width"], s["height"]))
+    )
+    steps_dev: dict[int, Any] = {}
 
     def callback(step, x0, x, total):
         # ComfyUI's sampler callback passes 0-based indices (0..steps-1);
         # record 1-based step numbers (1..steps) so 8 steps ends at step 8.
-        steps_dev[int(step) + 1] = x.detach().clone()
+        steps_dev[int(step) + 1] = latmod.detach_clone(x)
         if bars is not None:
             bars.callback(step, x0, x, total)
 
@@ -433,17 +462,17 @@ def run_sample(model, positive, negative, s: dict, bars=None) -> dict[int, torch
     # noisy; the sampler's return value is the finished latent. Keep the latter
     # for the last step or every image ends up looking like grain.
     if steps_dev:
-        steps_dev[max(steps_dev)] = final.detach().clone()
+        steps_dev[max(steps_dev)] = latmod.detach_clone(final)
     if not steps_dev:
         raise SystemExit(f"{s['name']}: the sampler reported no steps")
-    return {st: t.to("cpu", dtype=torch.float32) for st, t in steps_dev.items()}
+    return {st: latmod.to_cpu_fp32(t) for st, t in steps_dev.items()}
 
 
 def safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "x"
 
 
-def _decode(vae, latent: torch.Tensor, device) -> torch.Tensor:
+def _decode(vae, latent, device) -> torch.Tensor:
     """VAE-decode one latent, falling back to tiled decode on OOM.
 
     The fused decoder allocates its whole upsample buffer at once: ~30 GB for
@@ -455,6 +484,9 @@ def _decode(vae, latent: torch.Tensor, device) -> torch.Tensor:
     Once a given `(vae, latent.shape)` hits OOM, tiled mode is latched on the
     VAE instance so subsequent images skip the doomed untiled attempt.
     """
+    from ditquant.ptq import latents as latmod
+
+    latent = latmod.primary(latent)
     shape = tuple(latent.shape)
     tiled_shapes = getattr(vae, "_ditquant_tiled_shapes", None)
     if tiled_shapes is None:
@@ -508,23 +540,32 @@ def save_png(
     _save_pixels_png(pixels, path, writer=writer)
 
 
-def decode_pixels(vae, latent: torch.Tensor, device) -> torch.Tensor:
-    """VAE-decode one latent to [1, 3, H, W] in [0, 1] on *device*.
+def decode_pixel_frames(
+    vae,
+    latent,
+    device,
+    *,
+    max_frames: int | None = None,
+) -> tuple[torch.Tensor, list[int]]:
+    """VAE-decode one latent to `([K, 3, H, W], frame_indices)` in `[0, 1]` on *device*.
 
-    ComfyUI's VAE decodes to channels-last on `vae.output_device` (CPU), which
-    is what save_png hands to PIL; the metrics below want channels-first on
-    *device* (GPU when available), and a silent [1, 1024, 1024, 3] reads as
-    1024 channels of three pixels.
+    Images return `([1, 3, H, W], [])`. Multi-frame videos return up to
+    `max_frames` evenly spaced generated frames skipping frame 0
+    (`([K, 3, H, W], [f1, ...])`).
     """
+    from ditquant.ptq import latents as latmod
+
+    mf = latmod.DEFAULT_COMPARE_FRAMES if max_frames is None else int(max_frames)
     with torch.inference_mode():
         pixels = _decode(vae, latent, device)
-        if pixels.ndim == 5:  # [B, T, H, W, C]: the first frame, as save_png keeps
-            pixels = pixels[:, 0]
-        if pixels.ndim == 3:  # [H, W, C]
-            pixels = pixels[None]
-        if pixels.shape[-1] in (3, 4) and pixels.shape[1] not in (3, 4):
-            pixels = pixels[..., :3].permute(0, 3, 1, 2)
-        return pixels.to(device=device, dtype=torch.float32, non_blocking=True).clamp_(0, 1)
+        frames, indices = latmod.extract_decoded_frames(pixels, max_frames=mf, skip_first=True)
+        return frames.to(device=device, dtype=torch.float32, non_blocking=True).clamp_(0, 1), indices
+
+
+def decode_pixels(vae, latent: torch.Tensor, device) -> torch.Tensor:
+    """VAE-decode one latent to a single `[1, 3, H, W]` frame in `[0, 1]` on *device*."""
+    frames, _ = decode_pixel_frames(vae, latent, device, max_frames=1)
+    return frames
 
 
 def perceptual_available() -> tuple[bool, str]:
@@ -1102,6 +1143,8 @@ def _write_and_print_results(
             cmp_cfg["height"] = int(args.height)
     if getattr(args, "seed", None) is not None:
         cmp_cfg["seed"] = int(args.seed)
+    if getattr(args, "frames", None) is not None:
+        cmp_cfg["frames"] = int(args.frames)
     if getattr(args, "images", None) and getattr(args, "images_steps", None):
         cmp_cfg["images_steps"] = str(args.images_steps)
     raw_loaders = getattr(args, "loader", None) or []
@@ -1714,19 +1757,41 @@ def main(argv=None) -> int:
         if images_out is not None:
             images_out.mkdir(parents=True, exist_ok=True)
 
-        def _target_cache_img(model_name: str, sample_name: str, step: int) -> tuple[Path | None, str | None]:
+        sample_is_video: dict[str, bool] = {
+            s["name"]: bool(s.get("frames") is not None and int(s["frames"]) >= 2)
+            for s in samples
+        }
+        sample_final_step: dict[str, int] = {
+            s["name"]: int(s["steps"]) for s in samples
+        }
+
+        def _is_multi_frame_step(sample_name: str, step: int) -> bool:
+            return bool(sample_is_video.get(sample_name) and int(step) == sample_final_step.get(sample_name))
+
+        def _target_cache_img(
+            model_name: str, sample_name: str, step: int, frame_idx: int | None = None
+        ) -> tuple[Path | None, str | None]:
             if work_cache_dir is None:
                 return None, None
-            rel = cc.image_rel_path(model_ids[model_name], vae_id, sample_keys[sample_name], step)
+            rel = cc.image_rel_path(
+                model_ids[model_name], vae_id, sample_keys[sample_name], step, frame_idx=frame_idx
+            )
             return work_cache_dir / rel, rel
 
-        def _find_cached_img(model_name: str, sample_name: str, step: int) -> tuple[Path | None, str | None]:
+        def _find_cached_imgs(
+            model_name: str, sample_name: str, step: int
+        ) -> tuple[list[Path], list[str]]:
             if work_cache_dir is None:
-                return None, None
+                return [], []
+            if _is_multi_frame_step(sample_name, step):
+                hits = cc.find_cached_image_frames(
+                    work_cache_dir, model_ids[model_name], vae_id, sample_keys[sample_name], step
+                )
+                return ([p for _, _, p in hits], [rel for _, rel, _ in hits])
             rel, cpath = cc.find_cached_image_rel(
                 work_cache_dir, model_ids[model_name], vae_id, sample_keys[sample_name], step
             )
-            return cpath, rel
+            return ([cpath], [rel]) if (cpath is not None and rel is not None) else ([], [])
 
         def _has_cached_img(model_name: str, sample_name: str, step: int) -> bool:
             if work_cache_dir is None:
@@ -1734,8 +1799,8 @@ def main(argv=None) -> int:
             from_worker = (model_name, sample_name, step) in worker_decoded_pngs
             if not use_cache_read and not from_worker:
                 return False
-            cpath, _ = _find_cached_img(model_name, sample_name, step)
-            return cpath is not None
+            cpaths, _ = _find_cached_imgs(model_name, sample_name, step)
+            return bool(cpaths)
 
         # Plan pixel pairs & image exports first so we can skip loading the VAE
         # entirely when every required image is already present in compare_cache.
@@ -1828,9 +1893,65 @@ def main(argv=None) -> int:
             elif needed_image_triples:
                 log("[vae] all required images cached — skipping VAE load")
 
-        saved_cache_rels: dict[tuple[str, str, int], str] = {}
-        saved_out_names: dict[tuple[str, str, int], str] = {}
+        saved_cache_rels: dict[tuple[str, str, int], list[str]] = {}
+        saved_out_names: dict[tuple[str, str, int], list[str]] = {}
         img_writer = AsyncPngWriter() if (images_out is not None or cache_dir is not None) else None
+
+        def _out_frame_name(
+            model_name: str, sample_name: str, step: int, frame_idx: int | None, ext: str
+        ) -> str:
+            ftag = f"__f{int(frame_idx):03d}" if frame_idx is not None else ""
+            return f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}{ftag}{ext}"
+
+        def _save_decoded_stack(
+            model_name: str,
+            sample_name: str,
+            step: int,
+            pix: torch.Tensor,
+            frame_indices: list[int],
+            *,
+            save_to_out: bool,
+        ) -> None:
+            key = (model_name, sample_name, step)
+            use_multi = bool(frame_indices) and _is_multi_frame_step(sample_name, step)
+            items: list[tuple[torch.Tensor, int | None]] = (
+                [(pix[i : i + 1], fidx) for i, fidx in enumerate(frame_indices)]
+                if use_multi
+                else [(pix[:1], None)]
+            )
+            if cache_dir is not None and work_cache_dir is not None and key not in saved_cache_rels:
+                rels: list[str] = []
+                for frame_t, fidx in items:
+                    cpath, crel = _target_cache_img(model_name, sample_name, step, frame_idx=fidx)
+                    if cpath is not None and crel is not None:
+                        cpath.parent.mkdir(parents=True, exist_ok=True)
+                        _save_pixels_png(frame_t, cpath, writer=img_writer)
+                        rels.append(crel)
+                        cache_refs.add(crel)
+                if rels:
+                    saved_cache_rels[key] = rels
+            if save_to_out and images_out is not None and key not in saved_out_names:
+                ext = cc.compare_image_ext()
+                fns: list[str] = []
+                for frame_t, fidx in items:
+                    fn = _out_frame_name(model_name, sample_name, step, fidx, ext)
+                    _save_pixels_png(frame_t, images_out / fn, writer=img_writer)
+                    fns.append(fn)
+                if fns:
+                    saved_out_names[key] = fns
+
+        def _copy_cached_to_out(
+            model_name: str, sample_name: str, step: int, cpaths: list[Path]
+        ) -> list[str]:
+            assert images_out is not None
+            fns: list[str] = []
+            for cp in cpaths:
+                m_f = re.search(r"__f(\d+)\.(?:png|webp)$", cp.name, re.IGNORECASE)
+                fidx = int(m_f.group(1)) if m_f else None
+                fn = _out_frame_name(model_name, sample_name, step, fidx, cp.suffix.lower())
+                shutil.copy2(cp, images_out / fn)
+                fns.append(fn)
+            return fns
 
         def _obtain_pixels(
             model_name: str,
@@ -1842,24 +1963,25 @@ def main(argv=None) -> int:
             key = (model_name, sample_name, step)
             can_read_img = use_cache_read or key in worker_decoded_pngs
             if can_read_img:
-                cpath, crel = _find_cached_img(model_name, sample_name, step)
-                if cpath is not None and crel is not None:
+                cpaths, crels = _find_cached_imgs(model_name, sample_name, step)
+                if cpaths and crels:
                     try:
-                        pix_cached = cc.load_image_tensor(cpath, pixel_device)
+                        pix_cached = cc.load_image_stack(cpaths, pixel_device)
                     except Exception:
                         # Corrupted image payload despite intact container header: drop and re-decode.
-                        try:
-                            cpath.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        for cp in cpaths:
+                            try:
+                                cp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                     else:
                         if cache_dir is not None:
-                            cache_refs.add(crel)
-                        saved_cache_rels[key] = crel
+                            cache_refs.update(crels)
+                        saved_cache_rels[key] = crels
                         if save_to_out and images_out is not None and key not in saved_out_names:
-                            fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}{cpath.suffix.lower()}"
-                            shutil.copy2(cpath, images_out / fn)
-                            saved_out_names[key] = fn
+                            saved_out_names[key] = _copy_cached_to_out(
+                                model_name, sample_name, step, cpaths
+                            )
                         return pix_cached
 
             if latent is None and work_cache_dir is not None:
@@ -1872,17 +1994,13 @@ def main(argv=None) -> int:
                 if reloaded is not None:
                     latent = reloaded.get(step)
             assert latent is not None, f"missing latent for {model_name}/{sample_name} step {step}"
-            pix = decode_pixels(ensure_vae(), latent, pixel_device)
-            cpath, crel = _target_cache_img(model_name, sample_name, step)
-            if cache_dir is not None and cpath is not None and crel is not None and key not in saved_cache_rels:
-                cpath.parent.mkdir(parents=True, exist_ok=True)
-                _save_pixels_png(pix, cpath, writer=img_writer)
-                saved_cache_rels[key] = crel
-                cache_refs.add(crel)
-            if save_to_out and images_out is not None and key not in saved_out_names:
-                fn = f"{safe(model_name)}__{safe(sample_name)}__s{step:03d}{cc.compare_image_ext()}"
-                _save_pixels_png(pix, images_out / fn, writer=img_writer)
-                saved_out_names[key] = fn
+            is_multi = _is_multi_frame_step(sample_name, step)
+            pix, frame_indices = decode_pixel_frames(
+                ensure_vae(), latent, pixel_device, max_frames=None if is_multi else 1
+            )
+            _save_decoded_stack(
+                model_name, sample_name, step, pix, frame_indices, save_to_out=save_to_out
+            )
             return pix
 
         try:
@@ -1947,45 +2065,38 @@ def main(argv=None) -> int:
 
             images: dict[str, dict[str, list[str]]] = {}
             if args.images:
-                img_plan: list[tuple[str, str, int, torch.Tensor]] = []
+                img_plan: list[tuple[str, str, int, Any]] = []
                 for name, sname, step in export_image_triples:
                     key = (name, sname, step)
                     files = images.setdefault(name, {}).setdefault(sname, [])
                     if images_in_cache and work_cache_dir is not None:
-                        existing_rel = saved_cache_rels.get(key)
-                        if existing_rel is not None:
-                            files.append(existing_rel)
-                            cache_refs.add(existing_rel)
+                        existing_rels = saved_cache_rels.get(key)
+                        if existing_rels:
+                            files.extend(existing_rels)
+                            cache_refs.update(existing_rels)
                             continue
                         can_read_img = use_cache_read or key in worker_decoded_pngs
-                        hit_path, hit_rel = _find_cached_img(name, sname, step) if can_read_img else (None, None)
-                        if hit_path is not None and hit_rel is not None:
-                            files.append(hit_rel)
-                            cache_refs.add(hit_rel)
-                            saved_cache_rels[key] = hit_rel
+                        hit_paths, hit_rels = _find_cached_imgs(name, sname, step) if can_read_img else ([], [])
+                        if hit_paths and hit_rels:
+                            files.extend(hit_rels)
+                            cache_refs.update(hit_rels)
+                            saved_cache_rels[key] = hit_rels
                         else:
-                            _, tgt_rel = _target_cache_img(name, sname, step)
-                            assert tgt_rel is not None
-                            files.append(tgt_rel)
-                            cache_refs.add(tgt_rel)
                             img_plan.append((name, sname, step, captured[(name, sname)][step]))
                     elif images_out is not None:
-                        existing_fn = saved_out_names.get(key)
-                        if existing_fn is not None:
-                            files.append(existing_fn)
+                        existing_fns = saved_out_names.get(key)
+                        if existing_fns:
+                            files.extend(existing_fns)
                             continue
                         can_copy = use_cache_read or key in worker_decoded_pngs
-                        hit_path, hit_rel = _find_cached_img(name, sname, step) if can_copy else (None, None)
-                        if hit_path is not None:
-                            fn = f"{safe(name)}__{safe(sname)}__s{step:03d}{hit_path.suffix.lower()}"
-                            shutil.copy2(hit_path, images_out / fn)
-                            saved_out_names[key] = fn
-                            files.append(fn)
-                            if cache_dir is not None and hit_rel:
-                                cache_refs.add(hit_rel)
+                        hit_paths, hit_rels = _find_cached_imgs(name, sname, step) if can_copy else ([], [])
+                        if hit_paths:
+                            fns = _copy_cached_to_out(name, sname, step, hit_paths)
+                            saved_out_names[key] = fns
+                            files.extend(fns)
+                            if cache_dir is not None and hit_rels:
+                                cache_refs.update(hit_rels)
                         else:
-                            fn = f"{safe(name)}__{safe(sname)}__s{step:03d}{cc.compare_image_ext()}"
-                            files.append(fn)
                             img_plan.append((name, sname, step, captured[(name, sname)][step]))
                 if img_plan:
                     ibar = Bar(len(img_plan), desc="images")
@@ -1993,18 +2104,23 @@ def main(argv=None) -> int:
                         for name, sname, step, lat in img_plan:
                             key = (name, sname, step)
                             ibar.set_desc(f"{name}/{sname} s{step}")
-                            pix = _decode(ensure_vae(), lat, pixel_device)
-                            cpath, crel = _target_cache_img(name, sname, step)
-                            if cpath is not None and crel is not None and key not in saved_cache_rels:
-                                cpath.parent.mkdir(parents=True, exist_ok=True)
-                                _save_pixels_png(pix, cpath, writer=img_writer)
-                                saved_cache_rels[key] = crel
-                                if cache_dir is not None:
-                                    cache_refs.add(crel)
-                            if images_out is not None and key not in saved_out_names:
-                                fn = f"{safe(name)}__{safe(sname)}__s{step:03d}{cc.compare_image_ext()}"
-                                _save_pixels_png(pix, images_out / fn, writer=img_writer)
-                                saved_out_names[key] = fn
+                            is_multi = _is_multi_frame_step(sname, step)
+                            pix, frame_indices = decode_pixel_frames(
+                                ensure_vae(), lat, pixel_device, max_frames=None if is_multi else 1
+                            )
+                            _save_decoded_stack(
+                                name,
+                                sname,
+                                step,
+                                pix,
+                                frame_indices,
+                                save_to_out=images_out is not None,
+                            )
+                            files = images.setdefault(name, {}).setdefault(sname, [])
+                            if images_in_cache and key in saved_cache_rels:
+                                files.extend(saved_cache_rels[key])
+                            elif images_out is not None and key in saved_out_names:
+                                files.extend(saved_out_names[key])
                             ibar.step()
                     finally:
                         ibar.close()

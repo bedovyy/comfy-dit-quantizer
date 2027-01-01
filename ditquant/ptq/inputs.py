@@ -4,19 +4,36 @@ from __future__ import annotations
 import torch
 
 from ..sample_input import load_prompts
+from . import latents as latmod
 
 
-def empty_latent(model, size: int | tuple[int, int], batch: int = 1) -> torch.Tensor:
-    """Empty latent at the model's native spatial scale.
+def empty_latent(
+    model,
+    size: int | tuple[int, int],
+    batch: int = 1,
+    *,
+    frames: int | None = None,
+):
+    """Empty latent at the model's native spatial (and optional video/AV temporal) scale.
 
-    ComfyUI's EmptyLatentImage node builds [1, 4, h // 8, w // 8] and passes
-    its downscale ratio to fix_empty_latent_channels, which rescales the tensor
-    when the model's latent format is not 8x. flux2 is 16x: without the ratio a
-    1024 request silently becomes a 128x128 latent, i.e. 2048 px.
+    For images (`frames is None` or `<= 1`), builds `[B, 4, h // 8, w // 8]` and
+    passes downscale ratio 8 to `fix_empty_latent_channels`. For 3D video / AV
+    models with `frames >= 2`, delegates to `latents.build_video_latent`.
     """
     import comfy.sample
 
     w, h = (size, size) if isinstance(size, int) else size
+    if frames is not None and int(frames) >= 2:
+        latent_format = None
+        get_obj = getattr(model, "get_model_object", None)
+        if callable(get_obj):
+            try:
+                latent_format = get_obj("latent_format")
+            except Exception:
+                latent_format = None
+        if latent_format is not None and int(getattr(latent_format, "latent_dimensions", 2) or 2) == 3:
+            return latmod.build_video_latent(model, latent_format, w, h, int(frames), batch=batch)
+
     x = torch.zeros([batch, 4, h // 8, w // 8])
     return comfy.sample.fix_empty_latent_channels(model, x, 8)
 
@@ -88,6 +105,7 @@ def sample(
                 denoise=1.0,
                 callback=callback,
                 disable_pbar=disable_pbar,
+                seed=seed,
             )
     finally:
         cleanup_aimdo_sampling()
@@ -118,12 +136,13 @@ def sampling(cal: dict) -> dict:
     apart and the bundle key cannot name settings a run did not use.
     """
     from ..config import CALIBRATION_DEFAULTS as D
-    from ..safetensors_meta import normalize_aspect_ratios, normalize_resolutions
+    from ..safetensors_meta import normalize_aspect_ratios, normalize_frames, normalize_resolutions
 
     res_list = normalize_resolutions(cal.get("resolution", D["resolution"]))
     res_val: int | list[int] = res_list[0] if len(res_list) == 1 else res_list
     ratios = normalize_aspect_ratios(cal.get("aspect_ratios", D["aspect_ratios"]))
-    return {
+    nf = normalize_frames(cal.get("frames", D["frames"]))
+    out = {
         "steps": int(cal.get("steps", D["steps"])),
         "resolution": res_val,
         "aspect_ratios": ratios,
@@ -133,3 +152,6 @@ def sampling(cal: dict) -> dict:
         "negative": str(cal.get("negative", D["negative"]) or ""),
         "seed": int(cal.get("seed", D["seed"])),
     }
+    if nf is not None:
+        out["frames"] = nf
+    return out

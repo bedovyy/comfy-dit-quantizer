@@ -287,6 +287,7 @@ function renderHessianList() {
         ? ` (${f.aspect_ratios.join(",")})` : "";
       parts.push(`${rStr}px${rats}`);
     }
+    if (f.frames) parts.push(`${f.frames}f`);
     if (f.dtype) parts.push(f.dtype);
     if (f.hessian_block) parts.push(`block=${f.hessian_block}`);
     if (f.layers) parts.push(`${f.layers}L`);

@@ -828,8 +828,8 @@ def run(
             gpus=gpus,
         )
         cal_elapsed = time.monotonic() - t_cal_start
-        # Record real forward-step throughput when single-GPU fresh calibration ran (elapsed >= 10s filters cache hits).
-        if cal_elapsed >= 10.0 and est is not None and not (gpus and len(gpus) >= 2):
+        # Record real forward-step throughput when single-GPU fresh image calibration ran (elapsed >= 10s filters cache hits).
+        if cal_elapsed >= 10.0 and est is not None and not (gpus and len(gpus) >= 2) and cal.get("frames") is None:
             try:
                 from .ptq import inputs as inputsmod
                 from .timing import record_forward_step
@@ -875,7 +875,7 @@ def run(
         awq_precollected=piggyback_awq or None,
     )
     act_elapsed = time.monotonic() - t_act_start
-    if act_elapsed >= 10.0 and est is not None and not piggyback_awq and (awq_stats or input_amax_map):
+    if act_elapsed >= 10.0 and est is not None and not piggyback_awq and (awq_stats or input_amax_map) and cal.get("frames") is None:
         try:
             from .ptq import inputs as inputsmod
             from .timing import record_forward_step

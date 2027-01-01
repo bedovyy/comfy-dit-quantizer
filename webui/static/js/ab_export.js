@@ -331,7 +331,8 @@ export function initABExport({ findImageFile, lookupMetrics, preloadImage, getAB
         if (opts.metrics) {
           let sub = "";
           if (isRef) {
-            sub = `${sample} · step ${step} · ${natW}×${natH}`;
+            const fBit = state.ab.frame !== null && state.ab.frame !== undefined ? ` · f${state.ab.frame}` : "";
+            sub = `${sample} · step ${step}${fBit} · ${natW}×${natH}`;
           } else {
             const mm = lookupMetrics(res, m, sample, step);
             const parts = [];
@@ -383,7 +384,8 @@ export function initABExport({ findImageFile, lookupMetrics, preloadImage, getAB
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
       if (!blob) throw new Error("Failed to encode PNG.");
       const safe = (s) => String(s || "").replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
-      const fname = `${safe(run)}_${safe(sample)}_s${step}_${opts.scope}${opts.diff ? "_diff5x" : ""}.png`;
+      const fPart = state.ab.frame !== null && state.ab.frame !== undefined ? `_f${state.ab.frame}` : "";
+      const fname = `${safe(run)}_${safe(sample)}_s${step}${fPart}_${opts.scope}${opts.diff ? "_diff5x" : ""}.png`;
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;

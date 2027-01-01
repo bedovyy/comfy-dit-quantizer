@@ -44,7 +44,7 @@ def _sync() -> None:
 
 def timed_sample(model, positive, negative, s: dict, callback=None) -> float:
     with torch.inference_mode():
-        latent = inputs.empty_latent(model, (s["width"], s["height"]))
+        latent = inputs.empty_latent(model, (s["width"], s["height"]), frames=s.get("frames"))
         _sync()
         started = time.perf_counter()
         inputs.sample(

@@ -593,6 +593,15 @@ def read_model_hints(cfg: BridgeConfig, model_values: list[str]) -> dict[str, An
                 sampling["resolution"] = res_list
             if ar_list:
                 sampling["aspect_ratios"] = ar_list
+        if cal.get("frames") is not None:
+            try:
+                from ditquant.safetensors_meta import normalize_frames
+
+                nf = normalize_frames(cal["frames"])
+                if nf is not None:
+                    sampling["frames"] = nf
+            except (TypeError, ValueError):
+                pass
         if cal.get("sampler"):
             sampling["sampler"] = str(cal["sampler"])
         if cal.get("scheduler"):

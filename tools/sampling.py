@@ -29,6 +29,12 @@ def add_sampling_overrides(ap: argparse.ArgumentParser) -> argparse.ArgumentPars
         metavar="R[,R]",
         help="aspect ratio bucket(s) paired with --resolution (or spec size), e.g. 1:1,2:3,3:2",
     )
+    ap.add_argument(
+        "--frames",
+        type=int,
+        metavar="N",
+        help="override video frame count for video/AV models (e.g. 21 for Wan, 22/39 for MiniMax H3)",
+    )
     ap.add_argument("--seed", type=int, help="override base seed (also seeds --sample-order random)")
     return ap
 
@@ -111,6 +117,17 @@ def apply_overrides(
                 s["width"] = args.width
             if getattr(args, "height", None) is not None:
                 s["height"] = args.height
+        if getattr(args, "frames", None) is not None:
+            from ditquant.safetensors_meta import normalize_frames
+
+            try:
+                nf = normalize_frames(args.frames)
+            except ValueError as exc:
+                raise SystemExit(f"error: {exc}") from exc
+            if nf is not None:
+                s["frames"] = nf
+            else:
+                s.pop("frames", None)
         if getattr(args, "seed", None) is not None:
             s["seed"] = args.seed + i
     return samples

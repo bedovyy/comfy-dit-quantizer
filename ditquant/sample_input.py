@@ -174,11 +174,17 @@ def resolve_sample_path(
     )
 
 
+def decode_prompt_line(line: str) -> str:
+    """Trim one prompt line and expand optional `\\n` paragraph escapes (for structured AV prompts)."""
+    s = line.strip()
+    return s.replace("\\n", "\n") if "\\n" in s else s
+
+
 def load_prompts(path: str | Path | None = None) -> list[str]:
     """Prompts from a text file; blank lines and '#' comments are skipped."""
     p = resolve_prompts_path(path)
     prompts = [
-        line.strip()
+        decode_prompt_line(line)
         for line in p.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]

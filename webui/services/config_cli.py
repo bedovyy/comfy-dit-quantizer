@@ -213,6 +213,13 @@ def inspect_config_text(
             normalize_aspect_ratios(cal_raw["aspect_ratios"])
         except ValueError as exc:
             schema_errors.append(str(exc))
+    if "frames" in cal_raw:
+        from ditquant.safetensors_meta import normalize_frames
+
+        try:
+            normalize_frames(cal_raw["frames"])
+        except ValueError as exc:
+            schema_errors.append(str(exc))
     if "hessian_block" in glob:
         from ditquant.safetensors_meta import normalize_hessian_block
 
@@ -325,6 +332,7 @@ def build_flag_args(flags: dict | None) -> list[str]:
         ("calib_steps", "--calib-steps"),
         ("calib_resolution", "--calib-resolution"),
         ("calib_ratios", "--calib-ratios"),
+        ("calib_frames", "--calib-frames"),
         ("gpus", "--gpus"),
         ("metrics", "--metrics"),
     )
@@ -720,6 +728,7 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
         ("steps", "--steps"),
         ("width", "--width"),
         ("height", "--height"),
+        ("frames", "--frames"),
         ("cfg", "--cfg"),
         ("sampler", "--sampler"),
         ("scheduler", "--scheduler"),
@@ -1077,6 +1086,18 @@ def build_plan_argv(
             argv += ["--seed", str(int(payload["seed"]))]
         except (TypeError, ValueError):
             return None, {"error": "seed must be an integer"}
+
+    from ditquant.safetensors_meta import normalize_frames
+
+    for f_key, f_flag in (("frames", "--frames"), ("probe_frames", "--probe-frames")):
+        raw_fv = payload.get(f_key)
+        if raw_fv is not None and str(raw_fv).strip() != "":
+            try:
+                nf = normalize_frames(raw_fv)
+            except ValueError as exc:
+                return None, {"error": str(exc)}
+            if nf is not None:
+                argv += [f_flag, str(nf)]
 
     for opt_key, flag in (("target_bpw", "--target-bpw"), ("max_vram_gb", "--max-vram-gb")):
         raw_v = payload.get(opt_key)

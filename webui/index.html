@@ -352,7 +352,8 @@
                     <div class="ratio-chips" id="cfgRatioChips"></div>
                     <span class="hint" id="cfgBucketPreview"></span>
                   </div>
-                  <div class="grid3 mt-sm">
+                  <div class="grid4 mt-sm">
+                    <div><label class="field-lbl" title="Video frame count (blank = image; e.g. 21 for Wan, 22 for MiniMax H3)"><span>Frames</span></label><input id="cfgFrames" type="number" min="2" placeholder="image"></div>
                     <div><label class="field-lbl"><span>Seed</span></label><input id="cfgSeed" type="number" min="0" placeholder="39"></div>
                     <div><label class="field-lbl"><span>Max prompts</span></label><input id="cfgMaxPrompts" type="number" min="1" placeholder="all"></div>
                     <div><label class="field-lbl" title="Host CPU RAM cap (GiB) for CPU Hessian accumulators and GPTAQ reference captures"><span>Max RAM (GiB)</span></label><input id="cfgMaxRamGb" type="number" min="1" step="1" placeholder="8"></div>
@@ -551,9 +552,10 @@
               <span class="hint-text" id="cmpSamplingHintText"></span>
               <button class="xs" id="cmpApplySamplingHints" type="button" title="Apply sampling settings recorded in checkpoint metadata">Apply</button>
             </div>
-            <div class="grid2 mt-sm">
+            <div class="grid3 mt-sm">
               <div><label class="field-lbl"><span>Steps</span></label><input id="cmpSteps" type="number" min="1" placeholder="spec"></div>
               <div><label class="field-lbl"><span>CFG</span></label><input id="cmpCfg" type="number" min="0" step="0.5" placeholder="spec"></div>
+              <div><label class="field-lbl" title="Video frame count (blank = image / spec default; e.g. 21 for Wan, 22 for MiniMax H3)"><span>Frames</span></label><input id="cmpFrames" type="number" min="2" placeholder="image"></div>
             </div>
             <div class="flex-between mt-sm">
               <span class="muted-sm">Resolution</span>
@@ -1164,6 +1166,12 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
                   <span class="hint">Step</span>
                   <select id="abStep" class="compact"></select>
                 </div>
+                <div class="tool-group hidden" id="abFrameGroup">
+                  <span class="hint">Frame</span>
+                  <button class="xs" id="abPrevFrame" type="button" title="Previous video frame ([)">‹</button>
+                  <select id="abFrame" class="compact" title="Video frame"></select>
+                  <button class="xs" id="abNextFrame" type="button" title="Next video frame (])">›</button>
+                </div>
                 <div class="tool-group push-right ab-fs-hide" id="abSliderControls">
                   <span class="hint" id="abSplitPct">50%</span>
                   <input type="range" id="abRange" min="0" max="100" value="50">
@@ -1481,7 +1489,7 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
           </div>
         </div>
 
-        <div class="grid3">
+        <div class="grid4">
           <div>
             <label class="field-lbl"><span>CFG</span></label>
             <input id="planCfg" type="number" min="0" step="0.5" value="1.0">
@@ -1489,6 +1497,10 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
           <div>
             <label class="field-lbl"><span>Steps</span></label>
             <input id="planSteps" type="number" min="1" value="8">
+          </div>
+          <div>
+            <label class="field-lbl" title="Video frame count (blank = image; e.g. 21 for Wan, 22 for MiniMax H3)"><span>Frames</span></label>
+            <input id="planFrames" type="number" min="2" placeholder="image">
           </div>
           <div>
             <label class="field-lbl"><span>Attention</span></label>
@@ -1529,7 +1541,7 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
                 <input id="planProbeSteps" type="number" min="1" max="16" value="4">
               </div>
             </div>
-            <div class="grid3">
+            <div class="grid4">
               <div>
                 <label class="field-lbl"><span>Prompt preset</span></label>
                 <select id="planPrompts"></select>
@@ -1537,6 +1549,10 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
               <div>
                 <label class="field-lbl"><span>Probe resolution (px)</span></label>
                 <input id="planProbeRes" type="number" min="128" step="64" value="512">
+              </div>
+              <div>
+                <label class="field-lbl" title="Video frame count for sensitivity backward probes (blank = auto min(frames, 21))"><span>Probe frames</span></label>
+                <input id="planProbeFrames" type="number" min="2" placeholder="auto">
               </div>
               <div>
                 <label class="field-lbl"><span>Cached Hessian (optional)</span></label>
