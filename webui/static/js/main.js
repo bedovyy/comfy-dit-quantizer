@@ -18,9 +18,9 @@ import {
   loadPromptPreset, renderPromptPresetSelect, resolveSelectedPromptName,
 } from "./quantize_prompts.js";
 import {
-  applyRememberedCompareAssets, handoffFromQuantize, initCompare, loadSampleSpec,
-  refreshCompareLoaderDetection, renderCompareModelControls, restoreSavedCompareRuntime,
-  showSpecEditorMode, updateCompareUI,
+  applyRememberedCompareAssets, handoffFromQuantize, initCompare, loadResultIntoCompare,
+  loadSampleSpec, refreshCompareLoaderDetection, renderCompareModelControls,
+  restoreSavedCompareRuntime, showSpecEditorMode, updateCompareUI,
 } from "./compare.js";
 import { initResults, loadCompareRuns, selectCompareRun } from "./results.js";
 import { initInspector, refreshInspector, renderInspectorModels } from "./inspector.js";
@@ -344,6 +344,12 @@ function renderEnvStrip(env) {
   $("comfyBanner").classList.toggle("hidden", hasComfy);
   $("navCompare").disabled = !hasComfy;
   $("navCompare").title = hasComfy ? "" : "Requires --comfyui or COMFYUI_PATH";
+  if ($("loadIntoCompareBtn")) {
+    $("loadIntoCompareBtn").disabled = !hasComfy;
+    $("loadIntoCompareBtn").title = hasComfy
+      ? "Load this run's models, sample specs, and evaluation settings into Compare"
+      : "Requires --comfyui or COMFYUI_PATH";
+  }
   if (!hasComfy && state.view === "compare") showView("quantize");
   for (const opt of $("cfgAlgorithm").options) {
     if (opt.value && opt.value !== "rtn") {
@@ -480,6 +486,7 @@ hooks.refreshPlanBundles = refreshPlanBundles;
 hooks.renderConfigSelect = renderConfigSelect;
 hooks.refreshPatchBundles = refreshPatchBundles;
 hooks.handoffToCompare = handoffFromQuantize;
+hooks.loadResultIntoCompare = loadResultIntoCompare;
 
 initTheme();
 initSidebar();

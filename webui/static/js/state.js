@@ -148,6 +148,7 @@ export const hooks = {
   renderConfigSelect: () => {},
   refreshPatchBundles: async () => {},
   handoffToCompare: () => {},
+  loadResultIntoCompare: async () => {},
 };
 
 // ---------------------------------------------------------------------------

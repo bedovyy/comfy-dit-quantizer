@@ -5,10 +5,10 @@
  */
 import { api } from "../api.js";
 import {
-  $, appendLog, applyAssetSelects, computeClientBuckets, esc, fillGroupedAssetSelect,
-  fillNamedFileSelect, fillSelectOptions, hooks, isUserAsset, lookupModelAssets,
-  normalizeRatiosClient, parseResolutionInput, renderPreflight, renderRatioChipsControl,
-  renderTimeEstBox, state, stripUserPrefix,
+  $, appendLog, applyAssetSelects, computeClientBuckets, DEFAULT_RATIO_PRESETS, esc,
+  fillGroupedAssetSelect, fillNamedFileSelect, fillSelectOptions, hooks, isUserAsset,
+  lookupModelAssets, normalizeRatiosClient, parseResolutionInput, renderPreflight,
+  renderRatioChipsControl, renderTimeEstBox, state, stripUserPrefix,
 } from "./state.js";
 import { confirmUnsavedAction, showErrorModal } from "./modals.js";
 import { handleCancel, runCompareJob } from "./jobs.js";
@@ -1116,6 +1116,359 @@ export function handoffFromQuantize(build = null) {
   renderCompareModelControls();
   refreshCompareModelHints();
   updateCompareUI();
+}
+
+function _normSlash(p) {
+  return String(p || "").replace(/\\/g, "/");
+}
+
+function _resolveModelPath(rawPath) {
+  if (!rawPath) return "";
+  const models = state.models || [];
+  const exact = models.find((m) => m.path === rawPath);
+  if (exact) return exact.path;
+  const norm = _normSlash(rawPath);
+  const byNorm = models.find((m) => _normSlash(m.path) === norm);
+  if (byNorm) return byNorm.path;
+  const base = norm.split("/").pop();
+  if (base) {
+    const matches = models.filter((m) => _normSlash(m.path).split("/").pop() === base);
+    if (matches.length === 1) return matches[0].path;
+  }
+  return "";
+}
+
+function _resolveSpecNameFromList(rawName) {
+  if (!rawName) return "";
+  const list = state.samplesList || [];
+  const s = String(rawName).trim();
+  if (!s) return "";
+  if (list.includes(s)) return s;
+  const base = _normSlash(s).split("/").pop();
+  const baseJson = /\.json$/i.test(base) ? base : `${base}.json`;
+  for (const cand of [base, baseJson, `user/${base}`, `user/${baseJson}`]) {
+    if (list.includes(cand)) return cand;
+  }
+  const byStripped = list.find((x) => stripUserPrefix(x) === base || stripUserPrefix(x) === baseJson);
+  return byStripped || "";
+}
+
+function _uniformSampleField(samples, key) {
+  let seen = null;
+  for (const s of samples || []) {
+    if (!s || s[key] === undefined || s[key] === null || s[key] === "") return null;
+    if (seen === null) seen = s[key];
+    else if (seen !== s[key]) return null;
+  }
+  return seen;
+}
+
+function _inferBucketGrid(uniqueDims) {
+  const presets = (state.schema && state.schema.aspect_ratio_presets) || DEFAULT_RATIO_PRESETS;
+  const resSet = new Set();
+  const ratioSet = new Set();
+  for (const [w, h] of uniqueDims) {
+    const areaRoot = Math.sqrt(w * h);
+    const candRes = [...new Set([
+      Math.max(64, Math.round(areaRoot / 64) * 64),
+      Math.max(64, Math.round(areaRoot / 32) * 32),
+    ])];
+    let matched = false;
+    for (const r of candRes) {
+      for (const ratio of presets) {
+        const [bw, bh] = computeClientBuckets([r], [ratio])[0];
+        if (bw === w && bh === h) {
+          resSet.add(r);
+          ratioSet.add(ratio);
+          matched = true;
+          break;
+        }
+      }
+      if (matched) break;
+    }
+    if (!matched) return null;
+  }
+  const resList = [...resSet].sort((a, b) => a - b);
+  const ratios = presets.filter((r) => ratioSet.has(r));
+  if (!resList.length || !ratios.length) return null;
+  const grid = new Set(computeClientBuckets(resList, ratios).map(([w, h]) => `${w}x${h}`));
+  if (!uniqueDims.every(([w, h]) => grid.has(`${w}x${h}`))) return null;
+  return { resList, ratios };
+}
+
+function _applySizeFromResult(cmpCfg, runSamples) {
+  if (cmpCfg.resolution || cmpCfg.aspect_ratios) {
+    setCompareSizeMode("buckets");
+    $("cmpResolution").value = cmpCfg.resolution ? String(cmpCfg.resolution) : "";
+    state.cmpAspectRatios = cmpCfg.aspect_ratios
+      ? normalizeRatiosClient(String(cmpCfg.aspect_ratios).split(","))
+      : ["1:1"];
+    $("cmpWidth").value = "";
+    $("cmpHeight").value = "";
+    return;
+  }
+  if (cmpCfg.width != null || cmpCfg.height != null) {
+    setCompareSizeMode("fixed");
+    $("cmpWidth").value = cmpCfg.width != null ? String(cmpCfg.width) : "";
+    $("cmpHeight").value = cmpCfg.height != null ? String(cmpCfg.height) : "";
+    $("cmpResolution").value = "";
+    state.cmpAspectRatios = ["1:1"];
+    return;
+  }
+  const dimMap = new Map();
+  for (const s of runSamples || []) {
+    const w = Number(s && s.width);
+    const h = Number(s && s.height);
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      dimMap.set(`${w}x${h}`, [w, h]);
+    }
+  }
+  const uniqueDims = [...dimMap.values()];
+  if (uniqueDims.length === 1) {
+    const [w, h] = uniqueDims[0];
+    if (w === h) {
+      setCompareSizeMode("buckets");
+      $("cmpResolution").value = String(w);
+      state.cmpAspectRatios = ["1:1"];
+      $("cmpWidth").value = "";
+      $("cmpHeight").value = "";
+    } else {
+      setCompareSizeMode("fixed");
+      $("cmpWidth").value = String(w);
+      $("cmpHeight").value = String(h);
+      $("cmpResolution").value = "";
+      state.cmpAspectRatios = ["1:1"];
+    }
+    return;
+  }
+  if (uniqueDims.length > 1) {
+    const grid = _inferBucketGrid(uniqueDims);
+    if (grid) {
+      setCompareSizeMode("buckets");
+      $("cmpResolution").value = grid.resList.join(", ");
+      state.cmpAspectRatios = normalizeRatiosClient(grid.ratios);
+      $("cmpWidth").value = "";
+      $("cmpHeight").value = "";
+      return;
+    }
+  }
+  setCompareSizeMode("buckets");
+  $("cmpResolution").value = "";
+  $("cmpWidth").value = "";
+  $("cmpHeight").value = "";
+  state.cmpAspectRatios = ["1:1"];
+}
+
+/**
+ * Load a saved Compare run's models, sample specs, CLIP/VAE, and evaluation
+ * settings into the Compare tab for editing or re-running.
+ */
+export async function loadResultIntoCompare(res, runName = "") {
+  if (!res || !(state.env && state.env.comfyui)) return;
+  const cmpCfg = (res.compare_config && typeof res.compare_config === "object") ? res.compare_config : {};
+  const runModels = Array.isArray(res.models) ? res.models : [];
+  const runSamples = Array.isArray(res.samples) ? res.samples : [];
+  const notes = [];
+
+  // Refresh model list once if any path in this run isn't in state.models yet
+  if (runModels.some((m) => m && m.path && !_resolveModelPath(m.path)) && !state.refreshingModels) {
+    await hooks.loadModels({ refresh: true });
+  }
+
+  // 1. Reference & Candidate models (preserving baseline order)
+  $("cmpModelFilter").value = "";
+  renderCompareModelControls();
+  const refEntry = runModels.find((m) => m && m.name === res.reference) || runModels[0] || null;
+  const candEntries = runModels.filter((m) => m && m !== refEntry);
+  if (refEntry && refEntry.path) {
+    const refPath = _resolveModelPath(refEntry.path);
+    if (refPath) {
+      $("cmpRef").value = refPath;
+    } else {
+      notes.push(`Reference model not found on disk: ${refEntry.path}`);
+    }
+  }
+  const refVal = $("cmpRef").value;
+  const nextCands = [];
+  for (const cm of candEntries) {
+    if (!cm.path) continue;
+    const resolved = _resolveModelPath(cm.path);
+    if (!resolved) {
+      notes.push(`Candidate model not found on disk: ${cm.path}`);
+    } else if (resolved !== refVal && !nextCands.includes(resolved)) {
+      nextCands.push(resolved);
+    }
+  }
+  state.cmpCandidates = nextCands;
+
+  // 2. Sample spec(s) & sample selection
+  const rawInputList = Array.isArray(cmpCfg.inputs) && cmpCfg.inputs.length
+    ? cmpCfg.inputs
+    : (Array.isArray(res.inputs) && res.inputs.length
+      ? res.inputs
+      : [...new Set(runSamples.map((s) => s && s.source).filter(Boolean))]);
+  const matchedSpecs = [];
+  const missingSpecs = [];
+  for (const rawIn of rawInputList) {
+    const resolved = _resolveSpecNameFromList(rawIn);
+    if (resolved) {
+      if (!matchedSpecs.includes(resolved)) matchedSpecs.push(resolved);
+    } else if (rawIn) {
+      missingSpecs.push(String(rawIn));
+    }
+  }
+  if (missingSpecs.length) {
+    notes.push(`Sample spec(s) not found: ${missingSpecs.join(", ")}`);
+  }
+  if (matchedSpecs.length) {
+    _saveActiveToCache();
+    await Promise.all(matchedSpecs.map((sn) => fetchSpecIntoCache(sn)));
+    state.cmpInputs = matchedSpecs;
+    state.cmpCustomSelected = null;
+    state.cmpRandomSelected = null;
+    _loadActiveFromCache(matchedSpecs[0]);
+
+    const fileCounts = matchedSpecs.map((sn) => _samplesForSpec(sn).length);
+    const totalAvail = fileCounts.reduce((a, b) => a + b, 0);
+    if (Array.isArray(cmpCfg.samples) && cmpCfg.samples.length) {
+      const mapped = _mapCliSelectedToSpecKeys(cmpCfg.samples);
+      if (mapped.size) {
+        state.cmpCustomSelected = mapped;
+        $("cmpSampleOrder").value = "custom";
+        $("cmpMaxSamples").value = String(mapped.size);
+      } else {
+        $("cmpSampleOrder").value = "sequential";
+        $("cmpMaxSamples").value = runSamples.length && runSamples.length < totalAvail ? String(runSamples.length) : "";
+      }
+    } else if (cmpCfg.sample_order === "random") {
+      $("cmpSampleOrder").value = "random";
+      const lim = cmpCfg.max_samples ?? runSamples.length;
+      $("cmpMaxSamples").value = lim && lim < totalAvail ? String(lim) : "";
+    } else if (cmpCfg.max_samples != null) {
+      $("cmpSampleOrder").value = "sequential";
+      $("cmpMaxSamples").value = Number(cmpCfg.max_samples) >= totalAvail ? "" : String(cmpCfg.max_samples);
+    } else if (!runSamples.length || runSamples.length >= totalAvail) {
+      $("cmpSampleOrder").value = "sequential";
+      $("cmpMaxSamples").value = "";
+    } else {
+      // Infer whether runSamples matches exact sequential balanced slice, else custom checkboxes
+      const quotas = _balancedQuotasClient(fileCounts, runSamples.length);
+      const multi = matchedSpecs.length >= 2;
+      const labels = _sourceLabelsClient(matchedSpecs);
+      const expectedSeq = [];
+      matchedSpecs.forEach((sn, fi) => {
+        const samps = _samplesForSpec(sn);
+        const lbl = labels[fi];
+        for (let i = 0; i < Math.min(quotas[fi], samps.length); i++) {
+          const sname = samps[i].name ?? `s${i}`;
+          expectedSeq.push(multi ? `${lbl}/${sname}` : sname);
+        }
+      });
+      const actualNames = runSamples.map((s) => s && s.name).filter(Boolean);
+      const isExactSeq = actualNames.length === expectedSeq.length
+        && actualNames.every((nm, i) => nm === expectedSeq[i]);
+      if (isExactSeq) {
+        $("cmpSampleOrder").value = "sequential";
+        $("cmpMaxSamples").value = String(runSamples.length);
+      } else {
+        const mapped = _mapCliSelectedToSpecKeys(actualNames);
+        if (mapped.size) {
+          state.cmpCustomSelected = mapped;
+          $("cmpSampleOrder").value = "custom";
+          $("cmpMaxSamples").value = String(mapped.size);
+        } else {
+          $("cmpSampleOrder").value = "sequential";
+          $("cmpMaxSamples").value = String(runSamples.length);
+        }
+      }
+    }
+  } else if (!rawInputList.length) {
+    notes.push("Legacy run did not record sample spec filenames — kept your current sample spec selection.");
+  }
+
+  // 3. Runtime CLIP & VAE
+  const clipPath = (res.clip && res.clip.path) || "";
+  const clipType = (res.clip && res.clip.type) || "";
+  const vaePath = (res.vae && res.vae.path) || "";
+  fillNamedFileSelect($("cmpClipPath"), state.clips, clipPath, "(from spec / metadata)");
+  fillNamedFileSelect($("cmpClipType"), (state.schema && state.schema.clip_types) || [], clipType, "(auto / from metadata)");
+  fillNamedFileSelect($("cmpVaePath"), state.vaes, vaePath, "(from spec / metadata)");
+
+  // 4. Sampling overrides & resolution/buckets
+  const steps = cmpCfg.steps ?? _uniformSampleField(runSamples, "steps");
+  const cfgVal = cmpCfg.cfg ?? _uniformSampleField(runSamples, "cfg");
+  const sampler = cmpCfg.sampler ?? _uniformSampleField(runSamples, "sampler");
+  const scheduler = cmpCfg.scheduler ?? _uniformSampleField(runSamples, "scheduler");
+  $("cmpSteps").value = steps != null ? String(steps) : "";
+  $("cmpCfg").value = cfgVal != null ? String(cfgVal) : "";
+  $("cmpSampler").value = sampler ? String(sampler) : "";
+  $("cmpScheduler").value = scheduler ? String(scheduler) : "";
+  $("cmpSeed").value = cmpCfg.seed != null ? String(cmpCfg.seed) : "";
+  _applySizeFromResult(cmpCfg, runSamples);
+
+  const rawAttn = String(res.attention || "").toLowerCase();
+  const normAttn = (!rawAttn || rawAttn === "pytorch" || rawAttn === "sdpa" || rawAttn === "default") ? "default" : rawAttn;
+  const attnOpts = [...$("cmpAttention").options].map((o) => o.value);
+  $("cmpAttention").value = attnOpts.includes(normAttn) ? normAttn : "default";
+
+  // 5. Pixels, images, loaders, and run flags
+  const pxVal = res.pixels && ["final", "none", "all"].includes(res.pixels) ? res.pixels : "none";
+  $("cmpPixels").value = pxVal;
+  const hasImgs = Boolean(res.images && Object.keys(res.images).length);
+  $("cmpImages").checked = hasImgs;
+  if (cmpCfg.images_steps && ["auto", "final", "all"].includes(cmpCfg.images_steps)) {
+    $("cmpImagesSteps").value = cmpCfg.images_steps;
+  } else if (hasImgs) {
+    let multiStep = false;
+    for (const bySample of Object.values(res.images)) {
+      if (bySample && typeof bySample === "object") {
+        for (const arr of Object.values(bySample)) {
+          if (Array.isArray(arr) && arr.length > 1) { multiStep = true; break; }
+        }
+      }
+      if (multiStep) break;
+    }
+    $("cmpImagesSteps").value = multiStep ? "all" : "auto";
+  } else {
+    $("cmpImagesSteps").value = "auto";
+  }
+
+  if (Array.isArray(cmpCfg.loader) && cmpCfg.loader.length) {
+    if (cmpCfg.loader.length === 1 && cmpCfg.loader[0] === "auto") {
+      $("cmpLoaderMode").value = "auto";
+      $("cmpLoaders").value = "";
+    } else {
+      $("cmpLoaderMode").value = "custom";
+      $("cmpLoaders").value = cmpCfg.loader.join("; ");
+    }
+  } else {
+    $("cmpLoaderMode").value = "auto";
+    $("cmpLoaders").value = "";
+  }
+  $("cmpRunName").value = "";
+  $("cmpNoCache").checked = false;
+  $("cmpForce").checked = false;
+
+  // 6. Persist, render, switch to Compare view
+  _cmpLastRefModel = $("cmpRef").value || "";
+  saveRuntimeSelection();
+  renderCompareModelControls();
+  renderSampleSpecControls();
+  renderMaxSamplesMenu();
+  renderSpecGui();
+  renderCompareRatioChips();
+  hooks.showView("compare");
+  hooks.showCompareRightTab("editor");
+  await refreshCompareModelHints();
+  $("cmpHintsBadge").textContent = runName ? `loaded: ${runName.replace(/\.json$/i, "")}` : "loaded from run";
+  updateCompareUI();
+  appendLog("compare", `loaded settings from run ${runName || "(selected)"}`, "ok");
+  if (notes.length) {
+    showErrorModal({
+      title: "Loaded into Compare (partial match)",
+      errors: notes,
+    });
+  }
 }
 
 function renderSpecGui() {

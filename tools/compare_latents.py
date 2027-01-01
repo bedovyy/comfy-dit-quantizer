@@ -1061,6 +1061,54 @@ def _write_and_print_results(
     raw_inputs = args.input if isinstance(args.input, list) else ([args.input] if args.input else [])
     if raw_inputs:
         result["inputs"] = [Path(str(p)).name for p in raw_inputs]
+    cmp_cfg: dict[str, object] = {}
+    if raw_inputs:
+        norm_inputs: list[str] = []
+        for raw_in in raw_inputs:
+            p_in = Path(str(raw_in))
+            parts = p_in.parts
+            if len(parts) >= 3 and parts[-2] == "samples" and parts[-3] == "user":
+                norm_inputs.append(f"user/{p_in.name}")
+            else:
+                norm_inputs.append(p_in.name)
+        cmp_cfg["inputs"] = norm_inputs
+    if getattr(args, "max_samples", None) is not None:
+        cmp_cfg["max_samples"] = int(args.max_samples)
+    if getattr(args, "sample_order", None):
+        cmp_cfg["sample_order"] = str(args.sample_order)
+    if getattr(args, "samples", None):
+        sel_names = [s.strip() for s in str(args.samples).split(",") if s.strip()]
+        if sel_names:
+            cmp_cfg["samples"] = sel_names
+    if getattr(args, "steps", None) is not None:
+        cmp_cfg["steps"] = int(args.steps)
+    if getattr(args, "cfg", None) is not None:
+        cmp_cfg["cfg"] = float(args.cfg)
+    if getattr(args, "sampler", None):
+        cmp_cfg["sampler"] = str(args.sampler)
+    if getattr(args, "scheduler", None):
+        cmp_cfg["scheduler"] = str(args.scheduler)
+    if getattr(args, "resolution", None):
+        cmp_cfg["resolution"] = str(args.resolution)
+    if getattr(args, "aspect_ratios", None):
+        cmp_cfg["aspect_ratios"] = str(args.aspect_ratios)
+    if getattr(args, "size", None) is not None:
+        cmp_cfg["width"] = int(args.size)
+        cmp_cfg["height"] = int(args.size)
+    else:
+        if getattr(args, "width", None) is not None:
+            cmp_cfg["width"] = int(args.width)
+        if getattr(args, "height", None) is not None:
+            cmp_cfg["height"] = int(args.height)
+    if getattr(args, "seed", None) is not None:
+        cmp_cfg["seed"] = int(args.seed)
+    if getattr(args, "images", None) and getattr(args, "images_steps", None):
+        cmp_cfg["images_steps"] = str(args.images_steps)
+    raw_loaders = getattr(args, "loader", None) or []
+    if raw_loaders:
+        cmp_cfg["loader"] = [str(x) for x in raw_loaders]
+    if cmp_cfg:
+        result["compare_config"] = cmp_cfg
     # Per-domain breakdown when >= 2 sample sources are combined
     source_order: list[str] = []
     source_samples: dict[str, set[str]] = {}

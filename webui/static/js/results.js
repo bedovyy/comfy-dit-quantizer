@@ -958,6 +958,22 @@ export function initResults() {
   $("deleteSelectedRunsBtn").addEventListener("click", () => handleDeleteRuns([...state.checkedRuns]));
   $("runFilter").addEventListener("input", renderRunsList);
 
+  $("loadIntoCompareBtn")?.addEventListener("click", async () => {
+    if (!state.selectedResult) return;
+    const btn = $("loadIntoCompareBtn");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Loading…";
+    try {
+      await hooks.loadResultIntoCompare(state.selectedResult, state.selectedRun || "");
+    } catch (err) {
+      showErrorModal({ title: "Failed to load run into Compare", errors: [err.message] });
+    } finally {
+      btn.textContent = orig;
+      btn.disabled = !(state.env && state.env.comfyui);
+    }
+  });
+
   $("copyMdBtn").addEventListener("click", async () => {
     if (!state.selectedRun || !state.selectedResult) return;
     const md = buildRunMarkdown(state.selectedRun, state.selectedResult);

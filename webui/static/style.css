@@ -716,6 +716,20 @@ button.danger { border-color: var(--err); color: var(--err); background: var(--e
 button.danger:hover:not(:disabled) { background: var(--err); color: #ffffff; }
 button.warn-btn { border-color: var(--warn); color: var(--warn); background: var(--warn-soft); }
 button.warn-btn:hover:not(:disabled) { background: var(--warn); color: #ffffff; }
+button.cyan-btn {
+  border-color: color-mix(in srgb, var(--cyan) 65%, var(--border));
+  color: var(--cyan);
+  background: var(--cyan-soft);
+  font-weight: 600;
+}
+button.cyan-btn:hover:not(:disabled) {
+  background: var(--cyan);
+  border-color: var(--cyan);
+  color: var(--bg);
+}
+[data-theme="light"] button.cyan-btn:hover:not(:disabled) {
+  color: #ffffff;
+}
 button.sm { padding: 3px 8px; font-size: 11px; }
 button.xs { padding: 2px 6px; font-size: 10.5px; }
 button.active-toggle { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
