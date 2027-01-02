@@ -197,6 +197,86 @@ def test_export_compare_video_mp4_and_webp_with_diff(tmp_path: Path):
     assert wdata is not None and wdata[:4] == b"RIFF" and wdata[8:12] == b"WEBP"
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_export_compare_video_multirow_grid_mp4_and_webp(tmp_path: Path):
+    """Multi-row grid (3 models in 2x2 with 1 blank trailing cell + per-row headers) encodes cleanly."""
+    cache_dir = tmp_path / "output" / "compare_cache"
+    results_dir = tmp_path / "output" / "results"
+    results_dir.mkdir(parents=True)
+    shas = ["1111111111111111", "2222222222222222", "3333333333333333"]
+    names = ["orig", "m1", "m2"]
+    colors = ["blue", "red", "green"]
+    videos: dict[str, dict] = {}
+    models_meta = []
+    for sha, nm, col in zip(shas, names, colors, strict=True):
+        (cache_dir / sha / "images").mkdir(parents=True)
+        rel = f"{sha}/images/v1__abcdef012345__s020.mp4"
+        _make_test_mp4(cache_dir / rel, color=col, w=80, h=48, with_audio=True)
+        videos[nm] = {"s0": {"file": rel, "fps": 24.0, "frames": 12, "width": 80, "height": 48, "has_audio": True}}
+        models_meta.append({"name": nm, "sha16": sha})
+
+    run_obj = {"reference": "orig", "models": models_meta, "videos": videos, "compare_config": {"steps": 20}}
+    (results_dir / "grid_run.json").write_text(json.dumps(run_obj), encoding="utf-8")
+
+    cfg = BridgeConfig(
+        repo_root=Path(__file__).resolve().parent.parent,
+        models_dir=tmp_path,
+        results_dir=results_dir,
+        compare_cache_dir=cache_dir,
+    )
+    # 2x2 grid: total_w = 2*80 + 4 = 164; each row hdr = 20px, video = 48px, gap between rows = 4px
+    # Expected total_h = (20 + 48) + 4 + (20 + 48) = 140
+    row_hdrs = [
+        "data:image/png;base64," + base64.b64encode(_make_tiny_png(164, 20)).decode("ascii"),
+        "data:image/png;base64," + base64.b64encode(_make_tiny_png(164, 20)).decode("ascii"),
+    ]
+    data, ctype, _fname, err, status = export_compare_video(cfg, {
+        "run": "grid_run",
+        "sample": "s0",
+        "step": 20,
+        "scope": "all",
+        "format": "mp4",
+        "models": names,
+        "diff": False,
+        "audio_model": "orig",
+        "tile_w": 80,
+        "tile_h": 48,
+        "gap": 4,
+        "cols": 2,
+        "row_header_pngs_b64": row_hdrs,
+    })
+    assert status == 200 and err is None and ctype == "video/mp4"
+    assert data is not None and data[4:8] == b"ftyp"
+
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        out_mp4 = tmp_path / "grid.mp4"
+        out_mp4.write_bytes(data)
+        probe = json.loads(subprocess.check_output([
+            ffprobe, "-v", "error", "-show_streams", "-of", "json", str(out_mp4)
+        ], text=True))
+        vstream = next(s for s in probe["streams"] if s["codec_type"] == "video")
+        assert (vstream["width"], vstream["height"]) == (164, 140)
+
+    wdata, wtype, _wfname, werr, wstatus = export_compare_video(cfg, {
+        "run": "grid_run",
+        "sample": "s0",
+        "step": 20,
+        "scope": "all",
+        "format": "webp",
+        "webp_fps": 12,
+        "models": names,
+        "diff": False,
+        "tile_w": 80,
+        "tile_h": 48,
+        "gap": 4,
+        "cols": 2,
+        "row_header_pngs_b64": row_hdrs,
+    })
+    assert wstatus == 200 and werr is None and wtype == "image/webp"
+    assert wdata is not None and wdata[:4] == b"RIFF" and wdata[8:12] == b"WEBP"
+
+
 def test_export_video_endpoint_409_when_latent_and_gpu_job_running(tmp_path: Path, monkeypatch):
     srv = webui_server.ThreadingHTTPServer(("127.0.0.1", 0), webui_server.Handler)
     port = srv.server_address[1]

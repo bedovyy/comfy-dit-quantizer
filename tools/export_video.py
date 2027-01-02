@@ -25,9 +25,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# Maximum canvas width when exporting Animated WebP so multi-model strips stay
-# fast to encode and web-shareable (libwebp hard cap is 16383 px).
-WEBP_MAX_WIDTH = 2560
+# Maximum canvas width when exporting Animated WebP so multi-model grids/strips
+# keep 3-column 480p grids unscaled while staying fast and web-shareable
+# (libwebp hard cap is 16383 px).
+WEBP_MAX_WIDTH = 3072
 MP4_MAX_WIDTH = 8192
 
 _SAMPLE_KEY_RE = re.compile(r"__([0-9a-f]{8,64})__s\d+", re.IGNORECASE)
@@ -136,9 +137,11 @@ def build_ffmpeg_composite_cmd(
     tile_w: int,
     tile_h: int,
     gap: int,
+    cols: int | None = None,
     src_fps: float = 24.0,
     webp_fps: float | None = None,
     header_png: Path | None = None,
+    row_header_pngs: list[Path | None] | None = None,
     diff: bool = False,
     ref_idx: int | None = None,
     ref_clip: Path | None = None,
@@ -147,13 +150,16 @@ def build_ffmpeg_composite_cmd(
     audio_clip: Path | None = None,
     audio_wav: Path | None = None,
 ) -> list[str]:
-    """Construct the `ffmpeg` command that composites columns, headers, 5x diff, and audio."""
+    """Construct the `ffmpeg` command that composites grids/strips, headers, 5x diff, and audio."""
     if fmt not in ("mp4", "webp"):
         raise ValueError(f"unsupported export format: {fmt!r}")
     if not model_clips:
         raise ValueError("at least one video clip is required")
 
-    n_cols = len(model_clips)
+    n_models = len(model_clips)
+    # Multi-row grids are used only when 5x diff is disabled; with diff keep a single row + diff row.
+    n_cols = n_models if diff else max(1, min(n_models, int(cols or n_models)))
+    n_rows = max(1, math.ceil(n_models / n_cols))
     tw = max(32, int(tile_w))
     th = max(32, int(tile_h))
     gp = max(0, int(gap))
@@ -177,9 +183,18 @@ def build_ffmpeg_composite_cmd(
     if diff and ref_idx is None and ref_clip is not None:
         extra_ref_idx = add_input("-i", str(ref_clip))
 
-    hdr_in: int | None = None
-    if header_png is not None and header_png.is_file():
-        hdr_in = add_input("-loop", "1", "-framerate", f"{fps_val:.6g}", "-i", str(header_png))
+    eff_row_hdrs: list[Path | None]
+    if row_header_pngs:
+        eff_row_hdrs = list(row_header_pngs[:n_rows]) + [None] * max(0, n_rows - len(row_header_pngs))
+    else:
+        eff_row_hdrs = [header_png] + [None] * max(0, n_rows - 1)
+
+    row_hdr_ins: list[int | None] = []
+    for hp in eff_row_hdrs:
+        if hp is not None and hp.is_file():
+            row_hdr_ins.append(add_input("-loop", "1", "-framerate", f"{fps_val:.6g}", "-i", str(hp)))
+        else:
+            row_hdr_ins.append(None)
 
     diff_hdr_in: int | None = None
     if diff and diff_header_png is not None and diff_header_png.is_file():
@@ -205,7 +220,7 @@ def build_ffmpeg_composite_cmd(
 
     # 1. Normalize each model video stream to RGB24 at exact `(tw, th)` and split when needed for diff.
     # For diff, ref stream needs one copy for main row (if present) + one copy per candidate column.
-    cand_indices = [i for i in range(n_cols) if i != ref_idx]
+    cand_indices = [i for i in range(n_models) if i != ref_idx]
     need_diff = bool(diff and (ref_idx is not None or extra_ref_idx is not None))
 
     main_labels: list[str] = []
@@ -243,22 +258,33 @@ def build_ffmpeg_composite_cmd(
             filters.append(f"[{base}]split={len(cand_indices)}" + "".join(f"[{o}]" for o in outs))
             ref_copies = outs
 
-    # 2. Horizontal stack of main video row with `#e5e7eb` gaps matching `ab_export.js`.
-    padded_main: list[str] = []
-    for i, lbl in enumerate(main_labels):
-        if i == 0 or gp == 0:
-            padded_main.append(lbl)
+    # 2. Horizontal stack per grid row (`n_rows == 1` when diff is active; multi-row 16:9 grid otherwise).
+    row_video_labels: list[str] = []
+    for r in range(n_rows):
+        row_items = main_labels[r * n_cols : (r + 1) * n_cols]
+        padded_row: list[str] = []
+        for c in range(n_cols):
+            if c < len(row_items):
+                lbl = row_items[c]
+                gap_color = "0xe5e7eb"
+            else:
+                lbl = f"r{r}_c{c}_blank"
+                filters.append(f"color=c=white:s={tw}x{th}:r={fps_val:.6g},format=rgb24[{lbl}]")
+                gap_color = "0xffffff"
+            if c == 0 or gp == 0:
+                padded_row.append(lbl)
+            else:
+                pl = f"r{r}_c{c}_mp"
+                filters.append(f"[{lbl}]pad=w={tw + gp}:h={th}:x={gp}:y=0:color={gap_color}[{pl}]")
+                padded_row.append(pl)
+        if n_cols == 1:
+            row_video_labels.append(padded_row[0])
         else:
-            pl = f"c{i}_mp"
-            filters.append(f"[{lbl}]pad=w={tw + gp}:h={th}:x={gp}:y=0:color=0xe5e7eb[{pl}]")
-            padded_main.append(pl)
-    if n_cols == 1:
-        main_row = padded_main[0]
-    else:
-        main_row = "main_row"
-        filters.append("".join(f"[{lbl}]" for lbl in padded_main) + f"hstack=inputs={n_cols}:shortest=1[{main_row}]")
+            row_lbl = "main_row" if n_rows == 1 else f"main_row_{r}"
+            filters.append("".join(f"[{lbl}]" for lbl in padded_row) + f"hstack=inputs={n_cols}:shortest=1[{row_lbl}]")
+            row_video_labels.append(row_lbl)
 
-    # 3. Optional bottom 5x |model - ref| diff row (exact match to `fill5xDiffRgba`).
+    # 3. Optional bottom 5x |model - ref| diff row (exact match to `fill5xDiffRgba`, single-row mode only).
     diff_row: str | None = None
     if need_diff:
         diff_tiles: list[str] = []
@@ -298,12 +324,24 @@ def build_ffmpeg_composite_cmd(
             diff_row = "diff_row"
             filters.append("".join(f"[{lbl}]" for lbl in diff_tiles) + f"hstack=inputs={n_cols}:shortest=1[{diff_row}]")
 
-    # 4. Vertical stack: optional header + main row + optional diff header + diff row.
+    # 4. Vertical stack: per-row header + video row (separated by `#e5e7eb` gap), plus optional diff row.
     v_parts: list[str] = []
-    if hdr_in is not None:
-        filters.append(f"[{hdr_in}:v]scale={total_w}:-1:flags=lanczos,setsar=1,format=rgb24[hdr_v]")
-        v_parts.append("hdr_v")
-    v_parts.append(main_row)
+    for r in range(n_rows):
+        h_in = row_hdr_ins[r]
+        rv = row_video_labels[r]
+        if h_in is not None:
+            hl = f"hdr_v_{r}" if n_rows > 1 else "hdr_v"
+            pad_top = f",pad=w={total_w}:h=ih+{gp}:x=0:y={gp}:color=0xe5e7eb" if (r > 0 and gp > 0) else ""
+            filters.append(f"[{h_in}:v]scale={total_w}:-1:flags=lanczos,setsar=1,format=rgb24{pad_top}[{hl}]")
+            v_parts.append(hl)
+            v_parts.append(rv)
+        else:
+            if r > 0 and gp > 0:
+                rv_p = f"{rv}_pad"
+                filters.append(f"[{rv}]pad=w={total_w}:h={th + gp}:x=0:y={gp}:color=0xe5e7eb[{rv_p}]")
+                v_parts.append(rv_p)
+            else:
+                v_parts.append(rv)
     if diff_row is not None:
         if diff_hdr_in is not None:
             filters.append(f"[{diff_hdr_in}:v]scale={total_w}:-1:flags=lanczos,setsar=1,format=rgb24[dhdr_v]")
@@ -367,9 +405,11 @@ def export_composite_from_clips(
     tile_w: int,
     tile_h: int,
     gap: int,
+    cols: int | None = None,
     src_fps: float = 24.0,
     webp_fps: float | None = None,
     header_png_b64: str | None = None,
+    row_header_pngs_b64: list[str | None] | None = None,
     diff: bool = False,
     ref_idx: int | None = None,
     ref_clip: Path | None = None,
@@ -386,6 +426,12 @@ def export_composite_from_clips(
     with tempfile.TemporaryDirectory(prefix="dq_vexp_") as td_str:
         td = Path(td_str)
         hdr_p = _write_optional_b64_png(header_png_b64, td / "hdr.png")
+        row_hdr_ps: list[Path | None] | None = None
+        if row_header_pngs_b64:
+            row_hdr_ps = [
+                _write_optional_b64_png(b64, td / f"hdr_r{idx}.png")
+                for idx, b64 in enumerate(row_header_pngs_b64)
+            ]
         dhdr_p = _write_optional_b64_png(diff_header_png_b64, td / "dhdr.png") if diff else None
         rinfo_p = _write_optional_b64_png(ref_info_png_b64, td / "rinfo.png") if diff else None
 
@@ -397,9 +443,11 @@ def export_composite_from_clips(
             tile_w=tile_w,
             tile_h=tile_h,
             gap=gap,
+            cols=cols,
             src_fps=src_fps,
             webp_fps=webp_fps,
             header_png=hdr_p,
+            row_header_pngs=row_hdr_ps,
             diff=diff,
             ref_idx=ref_idx,
             ref_clip=ref_clip,
@@ -591,9 +639,11 @@ def _run_decode_manifest(manifest_path: Path) -> None:
                 tile_w=int(m["tile_w"]),
                 tile_h=int(m["tile_h"]),
                 gap=int(m["gap"]),
+                cols=int(m["cols"]) if m.get("cols") is not None else None,
                 src_fps=src_fps,
                 webp_fps=float(m["webp_fps"]) if m.get("webp_fps") is not None else None,
                 header_png_b64=m.get("header_png_b64"),
+                row_header_pngs_b64=m.get("row_header_pngs_b64"),
                 diff=bool(m.get("diff", False)),
                 ref_idx=int(ref_idx) if ref_idx is not None else None,
                 ref_clip=ref_clip,

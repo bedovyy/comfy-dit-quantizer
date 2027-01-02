@@ -12,8 +12,9 @@ import { showErrorModal } from "./modals.js";
 
 const EXPORT_OPTS_KEY = "dq_ab_export_opts";
 const MAX_CANVAS_W = 16384;
-const WEBP_MAX_W = 2560;
+const WEBP_MAX_W = 3072;
 const MP4_MAX_W = 8192;
+const TARGET_GRID_AR = 16 / 9;
 const EXT_RE = /\.(safetensors|gguf|ckpt|pt|pth|bin)$/i;
 const FONT_SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans KR", sans-serif';
 const FONT_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
@@ -88,12 +89,47 @@ function resolveModels(res, opts, hasMediaForModel) {
   return out;
 }
 
-function computeLayout(cols, natW, natH, opts, maxW = MAX_CANVAS_W) {
-  if (!cols || !natW || !natH) return null;
-  const rawGap = Math.max(2, Math.round(4 * Math.max(0.75, Math.min(1.5, natW / 1024))));
+function chooseExportGrid(count, natW, natH, opts) {
+  if (!count || count <= 1) return { cols: Math.max(1, count || 1), rows: 1 };
+  // Keep 1-row + diff-row alignment when 5x diff is enabled, and 2x1 side-by-side for A/B (count === 2).
+  if (opts.diff || count <= 2) return { cols: count, rows: 1 };
+
+  const u = Math.max(0.75, Math.min(1.5, natW / 1024));
+  const gap = Math.max(2, Math.round(4 * u));
+  const hdrH = Math.round((opts.metrics ? 68 : 44) * u);
+  let best = null;
+
+  for (let cols = 2; cols <= count; cols++) {
+    const rows = Math.ceil(count / cols);
+    const gw = cols * natW + (cols - 1) * gap;
+    const gh = rows * (hdrH + natH) + (rows - 1) * gap;
+    // Maximize rendered tile size when fit into a 16:9 viewport; break ties by fewer empty cells and AR closeness.
+    const fit = Math.min(TARGET_GRID_AR / gw, 1.0 / gh);
+    const empty = cols * rows - count;
+    const arErr = Math.abs(Math.log((gw / gh) / TARGET_GRID_AR));
+    if (
+      !best
+      || fit > best.fit + 1e-9
+      || (Math.abs(fit - best.fit) <= 1e-9 && (empty < best.empty || (empty === best.empty && arErr < best.arErr)))
+    ) {
+      best = { cols, rows, fit, empty, arErr };
+    }
+  }
+  return best ? { cols: best.cols, rows: best.rows } : { cols: count, rows: 1 };
+}
+
+function computeLayout(count, natW, natH, opts, maxW = MAX_CANVAS_W) {
+  if (!count || !natW || !natH) return null;
+  const { cols, rows } = chooseExportGrid(count, natW, natH, opts);
+  const rawU = Math.max(0.75, Math.min(1.5, natW / 1024));
+  const rawGap = Math.max(2, Math.round(4 * rawU));
+  const rawHdrH = Math.round((opts.metrics ? 68 : 44) * rawU);
+  const rawDiffHdrH = opts.diff ? Math.round(32 * rawU) : 0;
   const rawW = cols * natW + (cols - 1) * rawGap;
+  const rawH = rows * (rawHdrH + natH) + (rows - 1) * rawGap + (opts.diff ? rawDiffHdrH + natH : 0);
   const capW = maxW || MAX_CANVAS_W;
-  const scaleDown = rawW > capW ? capW / rawW : 1.0;
+  const capH = capW;
+  const scaleDown = Math.min(1.0, capW / rawW, capH / rawH);
   let tw = Math.max(64, Math.floor(natW * scaleDown));
   let th = Math.max(64, Math.floor(natH * scaleDown));
   // Keep tiles even-sized for clean video scaling and chroma alignment.
@@ -111,8 +147,8 @@ function computeLayout(cols, natW, natH, opts, maxW = MAX_CANVAS_W) {
     if (diffHdrH % 2 === 1) diffHdrH += 1;
   }
   const totalW = cols * tw + (cols - 1) * gap;
-  const totalH = hdrH + th + (opts.diff ? diffHdrH + th : 0);
-  return { cols, tw, th, u, gap, hdrH, diffHdrH, totalW, totalH, scaled: scaleDown < 0.999 };
+  const totalH = rows * (hdrH + th) + (rows - 1) * gap + (opts.diff ? diffHdrH + th : 0);
+  return { count, cols, rows, tw, th, u, gap, hdrH, diffHdrH, totalW, totalH, scaled: scaleDown < 0.999 };
 }
 
 function drawFittedText(ctx, text, cx, cy, maxW, basePx, fontFamily, weight = "600", minPx = 11) {
@@ -203,22 +239,22 @@ function drawRefDiffInfoTile(ctx, x, y, tw, th, u, sample, step, natW, natH, pro
   }
 }
 
-function drawHeaderCell(ctx, res, m, idx, ref, lay, { sample, step, natW, natH, exportFrame, metrics, lookupMetrics }) {
-  const x = idx * (lay.tw + lay.gap);
+function drawHeaderCell(ctx, res, m, col, rowY, ref, lay, { sample, step, natW, natH, exportFrame, metrics, lookupMetrics }) {
+  const x = col * (lay.tw + lay.gap);
   const cx = x + lay.tw / 2;
   const pad = Math.round(12 * lay.u);
   const maxW = lay.tw - pad * 2;
   const isRef = m === ref;
 
-  if (idx > 0) {
+  if (col > 0) {
     ctx.fillStyle = "#e5e7eb";
-    ctx.fillRect(x - lay.gap, 0, lay.gap, lay.hdrH);
+    ctx.fillRect(x - lay.gap, rowY, lay.gap, lay.hdrH);
   }
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillStyle = "#111827";
   const title = displayModelLabel(res, m, ref);
-  const titleY = metrics ? Math.round(22 * lay.u) : Math.round(lay.hdrH / 2);
+  const titleY = rowY + (metrics ? Math.round(22 * lay.u) : Math.round(lay.hdrH / 2));
   drawFittedText(ctx, title, cx, titleY, maxW, Math.round(20 * lay.u), FONT_SANS, "700", 12);
 
   if (metrics) {
@@ -241,10 +277,10 @@ function drawHeaderCell(ctx, res, m, idx, ref, lay, { sample, step, natW, natH, 
       sub = parts.join(" · ") || `${sample} · step ${step}`;
     }
     ctx.fillStyle = "#4b5563";
-    drawFittedText(ctx, sub, cx, Math.round(49 * lay.u), maxW, Math.round(15 * lay.u), FONT_MONO, "500", 10);
+    drawFittedText(ctx, sub, cx, rowY + Math.round(49 * lay.u), maxW, Math.round(15 * lay.u), FONT_MONO, "500", 10);
   }
   ctx.fillStyle = "#e5e7eb";
-  ctx.fillRect(x, lay.hdrH - 1, lay.tw, 1);
+  ctx.fillRect(x, rowY + lay.hdrH - 1, lay.tw, 1);
 }
 
 function drawDiffHeaderCell(ctx, m, idx, ref, lay, stripY) {
@@ -274,24 +310,29 @@ function drawDiffHeaderCell(ctx, m, idx, ref, lay, stripY) {
 }
 
 function renderVideoOverlayStrips(res, validModels, ref, lay, { sample, step, natW, natH, metrics, diff, lookupMetrics }) {
-  const hdrC = document.createElement("canvas");
-  hdrC.width = lay.totalW;
-  hdrC.height = lay.hdrH;
-  const hctx = hdrC.getContext("2d");
-  hctx.fillStyle = "#ffffff";
-  hctx.fillRect(0, 0, lay.totalW, lay.hdrH);
-  validModels.forEach((m, idx) => {
-    drawHeaderCell(hctx, res, m, idx, ref, lay, {
-      sample,
-      step,
-      natW,
-      natH,
-      exportFrame: null,
-      metrics,
-      lookupMetrics,
+  const row_header_pngs_b64 = [];
+  for (let r = 0; r < lay.rows; r++) {
+    const hdrC = document.createElement("canvas");
+    hdrC.width = lay.totalW;
+    hdrC.height = lay.hdrH;
+    const hctx = hdrC.getContext("2d");
+    hctx.fillStyle = "#ffffff";
+    hctx.fillRect(0, 0, lay.totalW, lay.hdrH);
+    const rowModels = validModels.slice(r * lay.cols, (r + 1) * lay.cols);
+    rowModels.forEach((m, col) => {
+      drawHeaderCell(hctx, res, m, col, 0, ref, lay, {
+        sample,
+        step,
+        natW,
+        natH,
+        exportFrame: null,
+        metrics,
+        lookupMetrics,
+      });
     });
-  });
-  const header_png_b64 = hdrC.toDataURL("image/png");
+    row_header_pngs_b64.push(hdrC.toDataURL("image/png"));
+  }
+  const header_png_b64 = row_header_pngs_b64[0] || null;
 
   let diff_header_png_b64 = null;
   let ref_info_png_b64 = null;
@@ -318,7 +359,7 @@ function renderVideoOverlayStrips(res, validModels, ref, lay, { sample, step, na
       ref_info_png_b64 = infoC.toDataURL("image/png");
     }
   }
-  return { header_png_b64, diff_header_png_b64, ref_info_png_b64 };
+  return { header_png_b64, row_header_pngs_b64, diff_header_png_b64, ref_info_png_b64 };
 }
 
 function makeDiffTileCanvas(refImg, candImg, w, h) {
@@ -493,8 +534,12 @@ export function initABExport({
       vidHint.textContent = bits.join(" · ");
     }
 
+    const metaTags = [];
+    if (lay && lay.rows > 1) metaTags.push(`${lay.cols}×${lay.rows}`);
+    if (lay && lay.scaled) metaTags.push("scaled");
+    const metaSuffix = metaTags.length ? ` (${metaTags.join(", ")})` : "";
     $("abExpSizeHint").textContent = lay
-      ? `${lay.totalW}×${lay.totalH}px${lay.scaled ? " (scaled)" : ""}`
+      ? `${lay.totalW}×${lay.totalH}px${metaSuffix}`
       : `${cols} model(s)`;
 
     dlBtn.textContent = fmt === "mp4" ? "Download MP4" : (fmt === "webp" ? "Download WebP" : "Download PNG");
@@ -563,7 +608,9 @@ export function initABExport({
       tile_w: lay.tw,
       tile_h: lay.th,
       gap: lay.gap,
+      cols: lay.cols,
       header_png_b64: overlays.header_png_b64,
+      row_header_pngs_b64: lay.rows > 1 ? overlays.row_header_pngs_b64 : null,
       diff_header_png_b64: overlays.diff_header_png_b64,
       ref_info_png_b64: overlays.ref_info_png_b64,
     });
@@ -608,14 +655,24 @@ export function initABExport({
     const promptObj = (res.samples || []).find((s) => s.name === sample);
     const promptText = promptObj ? promptObj.prompt : "";
 
+    const rowStep = lay.hdrH + lay.th + lay.gap;
+    for (let r = 1; r < lay.rows; r++) {
+      ctx.fillStyle = "#e5e7eb";
+      ctx.fillRect(0, r * rowStep - lay.gap, lay.totalW, lay.gap);
+    }
+
     validModels.forEach((m, idx) => {
-      const x = idx * (lay.tw + lay.gap);
+      const col = idx % lay.cols;
+      const row = Math.floor(idx / lay.cols);
+      const x = col * (lay.tw + lay.gap);
+      const rowY = row * rowStep;
       const isRef = m === ref;
-      if (idx > 0) {
+      if (col > 0) {
         ctx.fillStyle = "#e5e7eb";
-        ctx.fillRect(x - lay.gap, 0, lay.gap, lay.totalH);
+        const divH = opts.diff ? lay.totalH : (lay.hdrH + lay.th);
+        ctx.fillRect(x - lay.gap, rowY, lay.gap, divH);
       }
-      drawHeaderCell(ctx, res, m, idx, ref, lay, {
+      drawHeaderCell(ctx, res, m, col, rowY, ref, lay, {
         sample,
         step,
         natW,
@@ -624,12 +681,12 @@ export function initABExport({
         metrics: opts.metrics,
         lookupMetrics,
       });
-      ctx.drawImage(loaded.get(m), x, lay.hdrH, lay.tw, lay.th);
+      ctx.drawImage(loaded.get(m), x, rowY + lay.hdrH, lay.tw, lay.th);
 
       if (opts.diff) {
         const stripY = lay.hdrH + lay.th;
         const diffY = stripY + lay.diffHdrH;
-        drawDiffHeaderCell(ctx, m, idx, ref, lay, stripY);
+        drawDiffHeaderCell(ctx, m, col, ref, lay, stripY);
         if (isRef || !refImg) {
           drawRefDiffInfoTile(ctx, x, diffY, lay.tw, lay.th, lay.u, sample, step, natW, natH, promptText);
         } else {

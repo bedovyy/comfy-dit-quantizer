@@ -323,12 +323,16 @@ def export_compare_video(
         tile_h = int(payload.get("tile_h") or 0)
         gap = int(payload.get("gap") if payload.get("gap") is not None else 4)
         step = int(payload.get("step") or 0)
+        cols_raw = payload.get("cols")
+        cols = int(cols_raw) if cols_raw is not None and str(cols_raw).strip() != "" else None
     except (TypeError, ValueError):
-        return None, None, None, "tile_w, tile_h, gap, and step must be integers", 400
+        return None, None, None, "tile_w, tile_h, gap, cols, and step must be integers", 400
     if tile_w < 32 or tile_h < 32 or tile_w > 4096 or tile_h > 4096:
         return None, None, None, "tile_w and tile_h must be between 32 and 4096", 400
     if gap < 0 or gap > 64:
         return None, None, None, "gap must be between 0 and 64", 400
+    if cols is not None and (cols < 1 or cols > len(models)):
+        return None, None, None, f"cols must be between 1 and {len(models)}", 400
 
     webp_fps_raw = payload.get("webp_fps")
     webp_fps: float | None = None
@@ -341,6 +345,8 @@ def export_compare_video(
             return None, None, None, "webp_fps must be between 1 and 120", 400
 
     header_png_b64 = payload.get("header_png_b64")
+    raw_row_hdrs = payload.get("row_header_pngs_b64")
+    row_header_pngs_b64 = raw_row_hdrs if isinstance(raw_row_hdrs, list) else None
     diff_header_png_b64 = payload.get("diff_header_png_b64")
     ref_info_png_b64 = payload.get("ref_info_png_b64")
 
@@ -419,9 +425,11 @@ def export_compare_video(
                     tile_w=tile_w,
                     tile_h=tile_h,
                     gap=gap,
+                    cols=cols,
                     src_fps=src_fps,
                     webp_fps=webp_fps,
                     header_png_b64=header_png_b64,
+                    row_header_pngs_b64=row_header_pngs_b64,
                     diff=diff,
                     ref_idx=ref_idx,
                     ref_clip=ref_clip,
@@ -498,8 +506,10 @@ def export_compare_video(
             "tile_w": tile_w,
             "tile_h": tile_h,
             "gap": gap,
+            "cols": cols,
             "diff": diff,
             "header_png_b64": header_png_b64,
+            "row_header_pngs_b64": row_header_pngs_b64,
             "diff_header_png_b64": diff_header_png_b64,
             "ref_info_png_b64": ref_info_png_b64,
         }

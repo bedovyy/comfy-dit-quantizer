@@ -11,12 +11,29 @@ import { fill5xDiffRgba, initABExport } from "./ab_export.js";
 let abExport = null;
 let abVideoRaf = null;
 let abFrameTimer = null;
+let abFrameNextAtMs = 0;
 let abScrubbing = false;
 let abLastSyncFixMs = 0;
 let abActiveVideoMeta = { a: null, b: null, fps: 24, frames: 0, hasAudio: false };
 let abActiveExtractedFrames = []; // [{ frame, urlA, urlB }]
+let abLastRenderedSample = "";
+let abLastVideoSample = "";
 
-const FRAME_PLAY_BASE_MS = 700;
+const AB_IMG_CACHE_MAX = 128;
+const abImgCache = new Map(); // url -> Promise<HTMLImageElement | null>
+
+function framePlaybackTiming() {
+  const n = abActiveExtractedFrames.length;
+  const fps = (Number.isFinite(abActiveVideoMeta.fps) && abActiveVideoMeta.fps > 0)
+    ? abActiveVideoMeta.fps
+    : 24;
+  const lastF = n > 0 ? Number(abActiveExtractedFrames[n - 1].frame) : 0;
+  const totalF = Math.max(Number(abActiveVideoMeta.frames) || 0, lastF + 1, n);
+  const durSec = totalF / fps;
+  // Distribute real video duration (`totalF / fps`) evenly across the N extracted keyframes.
+  const stepMs = n > 1 ? (durSec / n) * 1000 : 300;
+  return { fps, totalF, durSec, stepMs };
+}
 
 function nearestExtractedFrameForVideo() {
   if (!abActiveExtractedFrames.length) return state.ab.frame;
@@ -71,6 +88,7 @@ function stopPlaybackTimers() {
     clearTimeout(abFrameTimer);
     abFrameTimer = null;
   }
+  abFrameNextAtMs = 0;
 }
 
 function updatePlayButtonUI() {
@@ -94,6 +112,7 @@ export function pauseABPlayback() {
     try { vidB.pause(); } catch (_) {}
   }
   updatePlayButtonUI();
+  if (abExport) abExport.refreshUI();
 }
 
 function applyAudioStateUI() {
@@ -258,10 +277,12 @@ function updateVideoScrubUI() {
     );
     const total = abActiveExtractedFrames.length;
     const frNum = abActiveExtractedFrames[idx] ? abActiveExtractedFrames[idx].frame : idx;
+    const { fps, totalF, durSec } = framePlaybackTiming();
+    const curSec = frNum / fps;
     range.min = "0";
     range.max = String(Math.max(0, total - 1));
     if (!abScrubbing) range.value = String(idx);
-    lbl.textContent = `f${frNum} · ${idx + 1}/${total}`;
+    lbl.textContent = `f${frNum}/${totalF} (${idx + 1}/${total}) · ${fmtSec(curSec)}/${fmtSec(durSec)}`;
   }
 }
 
@@ -332,14 +353,45 @@ function videoSyncTick() {
   abVideoRaf = requestAnimationFrame(videoSyncTick);
 }
 
-function scheduleNextFrameTick() {
+function swapExtractedFrame(item) {
+  if (!item) return;
+  const seq = ++state.abLoadSeq;
+  updateVideoScrubUI();
+  const titleEl = $("abMetricsCard")?.querySelector(".ab-card-title");
+  if (titleEl) {
+    titleEl.textContent = `${state.ab.sample} · step ${state.ab.step} · f${item.frame}`;
+  }
+  Promise.all([preloadImage(item.urlA), preloadImage(item.urlB)]).then(([imA, imB]) => {
+    if (seq !== state.abLoadSeq || isVideoViewActive()) return;
+    const imgA = $("abImgA");
+    const imgB = $("abImgB");
+    if (item.urlA) { imgA.src = item.urlA; $("abSideImgA").src = item.urlA; }
+    if (item.urlB) { imgB.src = item.urlB; $("abSideImgB").src = item.urlB; }
+    if (state.ab.mode === "diff" && imA && imB && imA.naturalWidth && imB.naturalWidth) {
+      render5xDiffCanvas(imA, imB);
+    }
+  });
+}
+
+function scheduleNextFrameTick({ resetClock = false } = {}) {
   if (abFrameTimer !== null) {
     clearTimeout(abFrameTimer);
     abFrameTimer = null;
   }
   if (!state.ab.playing || isVideoViewActive() || abActiveExtractedFrames.length <= 1) return;
   const speed = Math.max(0.1, Number(state.ab.playSpeed) || 1.0);
-  const delayMs = Math.max(80, Math.round(FRAME_PLAY_BASE_MS / speed));
+  const { stepMs } = framePlaybackTiming();
+  const intervalMs = Math.max(16, stepMs / speed);
+  const now = performance.now();
+  if (resetClock || !abFrameNextAtMs) {
+    abFrameNextAtMs = now + intervalMs;
+  } else {
+    abFrameNextAtMs += intervalMs;
+    if (abFrameNextAtMs < now - intervalMs) {
+      abFrameNextAtMs = now + intervalMs;
+    }
+  }
+  const waitMs = Math.max(10, Math.round(abFrameNextAtMs - now));
   abFrameTimer = setTimeout(() => {
     abFrameTimer = null;
     if (!state.ab.playing || isVideoViewActive() || abActiveExtractedFrames.length <= 1) return;
@@ -348,12 +400,12 @@ function scheduleNextFrameTick() {
       abActiveExtractedFrames.findIndex((it) => it.frame === Number(state.ab.frame))
     );
     const nextIdx = (curIdx + 1) % abActiveExtractedFrames.length;
-    const nextFrame = abActiveExtractedFrames[nextIdx].frame;
-    state.ab.frame = nextFrame;
-    if ($("abFrame")) $("abFrame").value = String(nextFrame);
-    renderABStage({ preservePlayback: true });
+    const nextItem = abActiveExtractedFrames[nextIdx];
+    state.ab.frame = nextItem.frame;
+    if ($("abFrame")) $("abFrame").value = String(nextItem.frame);
+    swapExtractedFrame(nextItem);
     scheduleNextFrameTick();
-  }, delayMs);
+  }, waitMs);
 }
 
 function seekVideoTo(videoEl, targetSec) {
@@ -373,7 +425,7 @@ function seekVideoTo(videoEl, targetSec) {
       videoEl.removeEventListener("error", finish);
       resolve();
     };
-    const timer = setTimeout(finish, 400);
+    const timer = setTimeout(finish, 1500);
     videoEl.addEventListener("seeked", finish, { once: true });
     videoEl.addEventListener("error", finish, { once: true });
     try {
@@ -436,7 +488,11 @@ function startABPlayback() {
   } else if (abActiveExtractedFrames.length > 1) {
     state.ab.playing = true;
     updatePlayButtonUI();
-    scheduleNextFrameTick();
+    for (const fr of abActiveExtractedFrames) {
+      if (fr.urlA) preloadImage(fr.urlA);
+      if (fr.urlB) preloadImage(fr.urlB);
+    }
+    scheduleNextFrameTick({ resetClock: true });
   }
 }
 
@@ -453,7 +509,7 @@ function setABPlaySpeed(speedVal) {
   if (vidA) vidA.playbackRate = sp;
   if (vidB) vidB.playbackRate = sp;
   if (state.ab.playing && !isVideoViewActive()) {
-    scheduleNextFrameTick();
+    scheduleNextFrameTick({ resetClock: true });
   }
 }
 
@@ -673,7 +729,7 @@ export function openABCompare(sampleName, preferredModelB = null, preferredFrame
     state.ab.panY = 0;
   }
   showResultsStage("compare");
-  renderABStage();
+  renderABStage({ keepExplicitFrame: preferredFrame !== null && preferredFrame !== undefined });
 }
 
 function lookupMetrics(res, model, sample, step) {
@@ -753,7 +809,7 @@ function findImageFile(res, model, sample, step, frame = state.ab.frame) {
   return matched[0];
 }
 
-function syncABFrameSelect(res, mA, mB, sample, step, hideInVideo = false) {
+function syncABFrameSelect(res, mA, mB, sample, step, hideInVideo = false, resetToFirst = false) {
   const grp = $("abFrameGroup");
   const sel = $("abFrame");
   const frames = framesForStep(res, sample, step, [mA, mB]);
@@ -765,9 +821,9 @@ function syncABFrameSelect(res, mA, mB, sample, step, hideInVideo = false) {
     return frames;
   }
   const cur = state.ab.frame;
-  const nextFrame = (cur !== null && cur !== undefined && frames.includes(Number(cur)))
+  const nextFrame = (!resetToFirst && cur !== null && cur !== undefined && frames.includes(Number(cur)))
     ? Number(cur)
-    : frames[Math.floor((frames.length - 1) / 2)];
+    : (resetToFirst ? frames[0] : frames[Math.floor((frames.length - 1) / 2)]);
   state.ab.frame = nextFrame;
   fillSelectOptions(
     sel,
@@ -903,6 +959,8 @@ function renderOverviewPreviewGrid() {
 
 export function setupABViewer(runName, res) {
   pauseABPlayback();
+  abLastRenderedSample = "";
+  abLastVideoSample = "";
   state.ab.fitMode = true;
   state.ab.panX = 0;
   state.ab.panY = 0;
@@ -1156,15 +1214,26 @@ function render5xDiffCanvas(srcA, srcB) {
 
 function preloadImage(url) {
   if (!url) return Promise.resolve(null);
-  return new Promise((resolve) => {
+  const cached = abImgCache.get(url);
+  if (cached) return cached;
+  const p = new Promise((resolve) => {
     const im = new Image();
     im.onload = () => {
       if (im.decode) im.decode().then(() => resolve(im)).catch(() => resolve(im));
       else resolve(im);
     };
-    im.onerror = () => resolve(null);
+    im.onerror = () => {
+      abImgCache.delete(url);
+      resolve(null);
+    };
     im.src = url;
   });
+  if (abImgCache.size >= AB_IMG_CACHE_MAX) {
+    const oldest = abImgCache.keys().next().value;
+    if (oldest !== undefined) abImgCache.delete(oldest);
+  }
+  abImgCache.set(url, p);
+  return p;
 }
 
 function loadVideoElement(videoEl, url) {
@@ -1195,7 +1264,7 @@ function loadVideoElement(videoEl, url) {
   });
 }
 
-function renderABStage({ preservePlayback = false } = {}) {
+function renderABStage({ preservePlayback = false, keepExplicitFrame = false } = {}) {
   const res = state.selectedResult;
   const run = state.selectedRun;
   if (!res || !run) return;
@@ -1204,12 +1273,22 @@ function renderABStage({ preservePlayback = false } = {}) {
   const mB = $("abModelB").value;
   const sample = $("abSample").value;
   const step = Number($("abStep").value);
-  const changedContent = (
-    mA !== state.ab.modelA
-    || mB !== state.ab.modelB
-    || sample !== state.ab.sample
-    || step !== state.ab.step
-  );
+  const sampleChanged = sample !== state.ab.sample || sample !== abLastRenderedSample;
+  const modelChanged = mA !== state.ab.modelA || mB !== state.ab.modelB;
+  const stepChanged = step !== state.ab.step;
+  const changedContent = sampleChanged || modelChanged || stepChanged;
+  const wantResetPos = sampleChanged;
+
+  // Capture current video timestamp before pausing/swapping sources so model switches keep position.
+  const prevVidA = $("abVidA");
+  const prevVideoTime = (
+    !wantResetPos
+    && prevVidA
+    && prevVidA.readyState >= 1
+    && Number.isFinite(prevVidA.currentTime)
+    && prevVidA.currentTime > 0
+  ) ? prevVidA.currentTime : 0;
+
   if (!preservePlayback && changedContent) {
     pauseABPlayback();
   }
@@ -1217,6 +1296,7 @@ function renderABStage({ preservePlayback = false } = {}) {
   state.ab.modelB = mB;
   state.ab.sample = sample;
   state.ab.step = step;
+  abLastRenderedSample = sample;
 
   const vMetaA = findVideoMeta(res, mA, sample);
   const vMetaB = findVideoMeta(res, mB, sample);
@@ -1235,7 +1315,8 @@ function renderABStage({ preservePlayback = false } = {}) {
   const showVideo = isVideoViewActive();
 
   // Extracted frames list (used in Frames mode AND for scrub bar hover previews in Video mode)
-  const frames = syncABFrameSelect(res, mA, mB, sample, step, showVideo);
+  const resetFrameToFirst = wantResetPos && !keepExplicitFrame;
+  const frames = syncABFrameSelect(res, mA, mB, sample, step, showVideo, resetFrameToFirst);
   abActiveExtractedFrames = frames.map((fr) => {
     const fnA = findImageFile(res, mA, sample, step, fr);
     const fnB = findImageFile(res, mB, sample, step, fr);
@@ -1287,9 +1368,13 @@ function renderABStage({ preservePlayback = false } = {}) {
     const vidB = $("abVidB");
     const urlA = api.compareImageUrl(run, vMetaA.file);
     const urlB = api.compareImageUrl(run, vMetaB.file);
-    const shouldResetTime = changedContent && !preservePlayback;
-    if (shouldResetTime) {
-      // Immediately reflect frame 0 on scrub bar symmetrically for both A and B switches.
+    const vidSampleChanged = wantResetPos || sample !== abLastVideoSample;
+    const vidUrlChanged = vidA.dataset.loadedUrl !== urlA || vidB.dataset.loadedUrl !== urlB;
+    abLastVideoSample = sample;
+    const targetVideoTime = vidSampleChanged ? 0 : prevVideoTime;
+    const shouldSeekAfterLoad = vidSampleChanged || vidUrlChanged || (changedContent && !preservePlayback);
+    if (vidSampleChanged) {
+      // Immediately reflect frame 0 on scrub bar when switching to a new sample.
       try { if (vidA.readyState >= 1) vidA.currentTime = 0; } catch (_) {}
       try { if (vidB.readyState >= 1) vidB.currentTime = 0; } catch (_) {}
       updateVideoScrubUI();
@@ -1297,8 +1382,8 @@ function renderABStage({ preservePlayback = false } = {}) {
     Promise.all([loadVideoElement(vidA, urlA), loadVideoElement(vidB, urlB)])
       .then(() => {
         if (seq !== state.abLoadSeq) return null;
-        if (shouldResetTime) {
-          return Promise.all([seekVideoTo(vidA, 0), seekVideoTo(vidB, 0)]);
+        if (shouldSeekAfterLoad) {
+          return Promise.all([seekVideoTo(vidA, targetVideoTime), seekVideoTo(vidB, targetVideoTime)]);
         }
         return Promise.resolve();
       })
@@ -1329,7 +1414,7 @@ function renderABStage({ preservePlayback = false } = {}) {
   const fB = findImageFile(res, mB, sample, step, state.ab.frame);
   const urlA = fA ? api.compareImageUrl(run, fA) : "";
   const urlB = fB ? api.compareImageUrl(run, fB) : "";
-  Promise.all([preloadImage(urlA), preloadImage(urlB)]).then(() => {
+  Promise.all([preloadImage(urlA), preloadImage(urlB)]).then(([imA, imB]) => {
     if (seq !== state.abLoadSeq) return;
     const imgA = $("abImgA");
     const imgB = $("abImgB");
@@ -1344,8 +1429,8 @@ function renderABStage({ preservePlayback = false } = {}) {
       applySplitPosition(state.ab.splitPct);
       applyABTransform();
       updateVideoScrubUI();
-      if (state.ab.mode === "diff" && imgA.naturalWidth && imgB.naturalWidth) {
-        render5xDiffCanvas(imgA, imgB);
+      if (state.ab.mode === "diff" && imA && imB && imA.naturalWidth && imB.naturalWidth) {
+        render5xDiffCanvas(imA, imB);
       }
       if (abExport) abExport.refreshUI();
     });
@@ -1483,7 +1568,10 @@ export function initABViewer() {
     const next = (sel.selectedIndex + delta + sel.options.length) % sel.options.length;
     sel.selectedIndex = next;
     state.ab.frame = Number(sel.value);
-    renderABStage({ preservePlayback: true });
+    const item = abActiveExtractedFrames.find((it) => it.frame === state.ab.frame);
+    if (item) swapExtractedFrame(item);
+    else renderABStage({ preservePlayback: true });
+    if (state.ab.playing && !isVideoViewActive()) scheduleNextFrameTick({ resetClock: true });
   };
 
   document.addEventListener("fullscreenchange", () => {
@@ -1621,7 +1709,8 @@ export function initABViewer() {
       } else if (abActiveExtractedFrames[idx]) {
         state.ab.frame = abActiveExtractedFrames[idx].frame;
         if ($("abFrame")) $("abFrame").value = String(state.ab.frame);
-        renderABStage({ preservePlayback: true });
+        swapExtractedFrame(abActiveExtractedFrames[idx]);
+        if (state.ab.playing && !isVideoViewActive()) scheduleNextFrameTick({ resetClock: true });
       }
     });
     scrub.addEventListener("mousemove", (e) => updateScrubHoverPreview(e.clientX));

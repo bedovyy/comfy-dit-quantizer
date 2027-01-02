@@ -6,6 +6,8 @@ Empirically measured calibration efficiency sweeps (`frames × steps × prompts 
 - **Preset configs derived from this study**: [../configs/minimax-h3-int8.yaml](../configs/minimax-h3-int8.yaml) (Tier 1 HQ `19.53 GiB`), [../configs/minimax-h3-w6a8.yaml](../configs/minimax-h3-w6a8.yaml) (Tier 2 Compact HQ `15.45 GiB`), [../configs/minimax-h3-nvfp4.yaml](../configs/minimax-h3-nvfp4.yaml) (Tier 3 Fast Low-VRAM `11.67 GiB`)
 - **Prompts & evaluation sets**: `prompts/minimax-h3-default-32.txt`, `samples/minimax-h3-default-32.json` (disjoint, 8 categories round-robin, rich audio/dialogue/violin/foley & signage/subtitle typography)
 
+![Video & Audio-Video PTQ Pareto Frontier](benchmarks/video-pareto-frontier.svg)
+
 ---
 
 ## 1. Architecture, Alignment & Runtime Bottlenecks
