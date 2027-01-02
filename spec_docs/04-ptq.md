@@ -737,3 +737,39 @@ reference:
   `keep` blocks, or `*_out` mutating kwargs) are detected automatically at runtime via
   tensor identity probing without architecture hardcoding (`DITQUANT_DISABLE_BLOCK_CHAIN=1`
   or `DITQUANT_DISABLE_BLOCK_REPLAY=1` disable chaining/replay for debugging).
+
+---
+
+## Calibration option internals & resource footprint
+
+*(Moved from `docs/calibration.md` so the user guide stays concise while preserving exact behavior notes.)*
+
+### Bundle storage, projection & AWQ piggybacking
+
+- **`global.hessian_dtype`**: `fp32` keeps cumulative extensions exact; `corr16` stores the exact FP32 diagonal plus 15-bit INT16 normalized correlations — halving disk size and SSD Phase 1 I/O while matching FP32 Cholesky stability and accuracy (`w_err` diff `<0.0002%`). Legacy `fp16` configs/flags automatically map to `corr16`.
+- **`global.hessian_block`**: `null`/`full` (exact $K \times K$), a multiple of `32 >= 32` such as `256` (block-diagonal), or `"diag"` / `1` (SYRK-free 1-D channel energy $d_j = \sum x_j^2$; rotates `diag(d)` into exact $B^\top \mathrm{diag}(d) B$ blocks on ConvRot formats). Each mode uses an isolated cache key (`triangle` / `block_triangle` / `diag`).
+- **Automatic superior-cache projection (`Full → B=256 / diag`, `B=256 → diag`)**: when no direct hit exists for a narrower `hessian_block`, if a cached wider/full bundle matches **every sampling parameter and 100% of the requested prompts**, `ditquant` projects/slices it in memory with 0 s calibration and zero extra disk usage (`corr16 → diag` reads only the 1-D FP32 `H_diag` tensor directly). If prompt count or step count differs (e.g., running `diag 4p×4s` when `Full 32p×8s` is cached), it calibrates the lightweight bundle independently instead of projecting.
+- **Overlays & dormant branches**: extra layers explicitly targeted outside the default base set (e.g. `adaln_modulation`) live in a separate `-x<hash>.safetensors` overlay without invalidating the base bundle. Layers that receive 0 tokens during calibration are recorded in `unseen` and kept in original precision.
+- **AWQ-Lite cache piggybacking**: in `mode: global`, AWQ stats (`act_scale`, `act_amax_ch`, and channel-normalized `int8` phase-offset strided `x_sub`) piggyback onto pass 1 of fresh Hessian calibration (0 extra diffusion passes) and are cached in `--hessian-dir` under `<model>-<key>-awq.safetensors` (keyed independently of `hessian_block`, deduplicated across shared-input siblings, and cold-streamed per sibling owner during quantization).
+
+### Solver & precision controls
+
+- **`compute_dtype`**: `auto` keeps FP32 layers in FP32/FP64 and uses verified IEEE FP32 Cholesky (with automatic FP64 fallback) for BF16/FP16 layers; `fp32` forces FP64 math everywhere; `bf16` downcasts FP32 layers with a warning.
+- **`ptq.hessian_shrinkage`**: `0.0` (off), `"auto"`, or $\lambda \in [0, 1]$. Replaces $H$ with $(1 - \lambda) H + \lambda\,\mathrm{diag}(H)$ before rotation/Cholesky without re-calibration (preserves exact channel energies and commutes with AWQ `pre_quant_scale`; ignored on `diag` since off-diagonals are 0). On `nvfp4`, `16×16` Local-Hessian scale sweeps use unshrunk blocks while shrinkage regularizes the wider `B=256`/full factorization (dual-scope). **`"auto"`** computes closed-form per-block OAS shrinkage from off-diagonal energy and `n_prompts` (stronger on noisy attention blocks, light on structured MLPs, decaying automatically with more prompts).
+- **`ptq.actorder`**: `false` (sequential), `true` (global Hessian-ordered), or `"group"` (sorts scale groups while keeping on-the-fly `fit_group` active on NVFP4 / `w*a8_int8`; falls back to global on formats without `fit_group`).
+- **`ptq.damp` / `block` / `carry` / `refit_channel` / `rtn_frozen`**: `damp` adds relative diagonal damping (escalated 10× on Cholesky failure); `carry: false` caps GPTQ feedback to group width; `refit_channel` applies post-quantization per-output-row rescaling (`"ls"`, `"energy"`, `"unit_gain"`); `rtn_frozen: true` rounds RTN on PTQ's frozen grid for ablations.
+- **Video `frames` edge behavior (`ditquant/ptq/inputs.py`)**:
+  - `empty_latent()` delegates to `build_video_latent()` only when `frames >= 2` **and** `latent_format.latent_dimensions == 3`.
+  - Setting `frames >= 2` on a 2D-latent image model (Flux, SDXL, Z-Image, Krea2, MOSS) is ignored by `empty_latent()`, **except** it splits Hessian/Compare cache keys and makes `main.py plan` treat the run as video — and on 3D-VAE image models (`latent_dimensions == 3`, such as **Anima** or **Qwen-Image 1.0** using `Wan21`), it constructs a real multi-frame 5D tensor and causes slow/broken sampling.
+  - Omitting `frames` on a 3D video model builds a 4D latent that ComfyUI's `fix_empty_latent_channels` unsqueezes to `T = 1` (single still frame), losing temporal calibration/evaluation (or hitting minimum-frame shape errors on strict temporal architectures).
+
+### Resource footprint (`global` vs `sequential`)
+
+| Mode / Tier | Accumulator VRAM (`2B` / `12B`) | Bundle disk (`2B` / `12B`) | Notes |
+|---|---:|---:|---|
+| `global` + `diag` | `2 MiB` / `4 MiB` | `2.1 MiB` / `3.8 MiB` (`fp32`) | Zero 2-D SYRK; always 1-pass on any GPU ≥ 6–8 GB. |
+| `global` + `B=256` (`corr16`) | `0.34 GiB` / `0.63 GiB` | `136 MiB` / `250 MiB` | Always 1-pass up to 12B (`K=16384`); matches `convrot_groupsize: 256`. |
+| `global` + `Full` (`corr16` / `fp32`) | `5.0 GiB` / `21.4 GiB` *(packed Triton)* | `2.3–4.6 GiB` / `10.1–20.2 GiB` | Deduplicates shared-input siblings (`q/k/v`, `gate/up`); auto-splits `-g N` when tight. |
+| `sequential` (`ldlq` / `gptaq`) | `1.8–2.2 GiB` | `0` (not cached) | Cold streaming reader/writer keeps host RAM bounded (`max_ram_gb: 8`). |
+
+Low-level storage and kernel benchmarks live in [02-architecture.md](02-architecture.md) and [ptq-optimization-benchmarks.md](ptq-optimization-benchmarks.md).
