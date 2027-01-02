@@ -1446,7 +1446,6 @@ def recommend_calibration_recipe(
     bundle_meta: dict[str, Any] | None = None,
     n_buckets: int = 1,
     frames: int | None = None,
-    resolutions: list[int] | None = None,
 ) -> dict[str, Any]:
     """Select a concrete Pareto-optimal PTQ calibration recipe from hardware and model facts.
 
@@ -1461,7 +1460,6 @@ def recommend_calibration_recipe(
         allocated formats, VRAM headroom, and workload cost.
       - For video workloads (`frames >= 2`), caps calibration length at the empirically proven
         `39f` temporal knee (`5f`/`22f` under-calibrate temporal correlations; `73f` saturates),
-        caps calibration resolution at `<= 640px` (`r1024` costs `+71%` time and hurts NVFP4),
         keeps `calib_steps = min(steps, 8)` under `B=256` to cover high-shift low-noise steps,
         and switches NVFP4 to dynamic activation scaling (`input_scale: false`, `awq: false`).
     """
@@ -1480,11 +1478,6 @@ def recommend_calibration_recipe(
     workload_steps = max(1, int(steps))
     is_video = frames is not None and int(frames) >= 2
     video_calib_frames: int | None = min(int(frames), 39) if is_video else None
-    video_calib_resolutions: list[int] | None = None
-    if is_video:
-        src_res = [int(r) for r in resolutions] if resolutions else [int(CALIBRATION_DEFAULTS["resolution"])]
-        if any(r > 640 for r in src_res):
-            video_calib_resolutions = sorted({min(r, 640) for r in src_res})
 
     def _footprint(hb: int | str | None, hdtype: str) -> tuple[float, float]:
         if not layer_shapes:
@@ -1524,14 +1517,12 @@ def recommend_calibration_recipe(
         n_p: int,
         n_s: int,
         n_f: int | None = None,
-        calib_res: list[int] | None = None,
     ) -> str:
         hb_s = "diag" if hb == "diag" else (f"B={hb}" if isinstance(hb, int) else "full")
         dt_s = f"({hdtype})" if hb != "diag" else "(fp32)"
         sh_s = f" · OAS {shrink}" if shrink not in (None, 0, 0.0) else ""
         fr_s = f" · {n_f}f" if n_f is not None else ""
-        res_s = f" · ≤{max(calib_res)}px" if calib_res else ""
-        return f"ldlq · {hb_s} {dt_s}{sh_s} · {n_p}p×{n_s}s{fr_s}{res_s}"
+        return f"ldlq · {hb_s} {dt_s}{sh_s} · {n_p}p×{n_s}s{fr_s}"
 
     # 1. Explicit cached Hessian bundle provided: inherit its exact structure for instant cache reuse.
     if isinstance(bundle_meta, dict) and bundle_meta:
@@ -1561,7 +1552,6 @@ def recommend_calibration_recipe(
             "max_prompts": n_p,
             "calib_steps": n_s,
             "calib_frames": n_f,
-            "calib_resolutions": None,
             "actorder": actorder,
             "scale_override": "amax" if (hb == "diag" and not uses_4bit) else None,
             "nvfp4_awq": bool(uses_nvfp4 and hb != "diag" and not bun_is_video),
@@ -1606,7 +1596,6 @@ def recommend_calibration_recipe(
             "max_prompts": n_p,
             "calib_steps": n_s,
             "calib_frames": video_calib_frames,
-            "calib_resolutions": video_calib_resolutions,
             "actorder": actorder,
             # Post-345933b & H3 sweep: scale: mse wins strongly on 4-bit convrot_w4a4 under diag;
             # amax is faster with tighter tails (+1.1 dB on H3 INT8) on pure INT8.
@@ -1616,7 +1605,7 @@ def recommend_calibration_recipe(
             "est_acc_gib": acc_g,
             "est_disk_mib": disk_m,
             "tier": "ultra_fast_diag",
-            "summary": _format_summary(hb, hdtype, shrink, n_p, n_s, video_calib_frames, video_calib_resolutions),
+            "summary": _format_summary(hb, hdtype, shrink, n_p, n_s, video_calib_frames),
             "reason": (
                 f"0-SYRK diag video knee ({video_calib_frames}f, {model_gib:.1f} GiB on {vram_gib:.0f} GiB GPU)"
                 if is_video
@@ -1685,7 +1674,6 @@ def recommend_calibration_recipe(
         "max_prompts": n_p,
         "calib_steps": n_s,
         "calib_frames": video_calib_frames,
-        "calib_resolutions": video_calib_resolutions,
         "actorder": actorder,
         "scale_override": None,
         # Video models (long sequences S >= 10k, large cross-step activation swings) lose
@@ -1695,7 +1683,7 @@ def recommend_calibration_recipe(
         "est_acc_gib": acc_g,
         "est_disk_mib": disk_m,
         "tier": tier,
-        "summary": _format_summary(hb, hdtype, shrink, n_p, n_s, video_calib_frames, video_calib_resolutions),
+        "summary": _format_summary(hb, hdtype, shrink, n_p, n_s, video_calib_frames),
         "reason": reason,
     }
 
@@ -1815,13 +1803,8 @@ def build_yaml_config(
             cal["scheduler"] = scheduler
         if negative is not None and float(cfg_scale) > 1.0 and negative != CALIBRATION_DEFAULTS["negative"]:
             cal["negative"] = negative
-        eff_resolutions = (
-            list(calibration_recipe["calib_resolutions"])
-            if (calibration_recipe and calibration_recipe.get("calib_resolutions"))
-            else resolutions
-        )
-        if eff_resolutions:
-            res_val: int | list[int] = eff_resolutions[0] if len(eff_resolutions) == 1 else list(eff_resolutions)
+        if resolutions:
+            res_val: int | list[int] = resolutions[0] if len(resolutions) == 1 else list(resolutions)
             if res_val != CALIBRATION_DEFAULTS["resolution"]:
                 cal["resolution"] = res_val
         if aspect_ratios and list(aspect_ratios) != [DEFAULT_ASPECT_RATIO]:
@@ -2874,7 +2857,6 @@ def _run_plan(args: argparse.Namespace) -> int:
                 bundle_meta=bundle_meta_snap,
                 n_buckets=len(buckets),
                 frames=frames,
-                resolutions=res_list,
             )
             summary["calibration_recipe"] = cal_rec
         _, yaml_text = build_yaml_config(

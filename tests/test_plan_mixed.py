@@ -977,7 +977,7 @@ def test_max_slowdown_zero_fast_path_matches_full_fisher_allocation(
 
 
 def test_recommend_calibration_recipe_video_knee_and_nvfp4_guards() -> None:
-    """Video models cap calib_frames at 39f and resolution at <=640px, keep 8s under B=256, disable static input_scale/AWQ, and never use diag for NVFP4."""
+    """Video models cap calib_frames at 39f, preserve user resolutions, keep 8s under B=256, disable static input_scale/AWQ, and never use diag for NVFP4."""
     from tools.plan_mixed import _resolve_plan_prompts, recommend_calibration_recipe
 
     gib = 1 << 30
@@ -985,7 +985,7 @@ def test_recommend_calibration_recipe_video_knee_and_nvfp4_guards() -> None:
     alloc_int8 = {k: "int8_tensorwise" for k in shapes}
     alloc_nvfp4 = {k: "nvfp4" for k in shapes}
 
-    # 1. Offloaded 20B video model (37.5 GiB on 32 GB RTX 5090, 120f, 20s, 1024px) -> 39f x 8s <=640px B=256, dynamic NVFP4
+    # 1. Offloaded 20B video model (37.5 GiB on 32 GB RTX 5090, 120f, 20s) -> 39f x 8s B=256, dynamic NVFP4
     r_vid_nv = recommend_calibration_recipe(
         profile="speed",
         alloc=alloc_nvfp4,
@@ -994,17 +994,15 @@ def test_recommend_calibration_recipe_video_knee_and_nvfp4_guards() -> None:
         vram_total_bytes=32 * gib,
         steps=20,
         frames=120,
-        resolutions=[1024],
     )
     assert r_vid_nv["hessian_block"] == 256
     assert r_vid_nv["calib_frames"] == 39
-    assert r_vid_nv["calib_resolutions"] == [640]
     assert (r_vid_nv["max_prompts"], r_vid_nv["calib_steps"]) == (8, 8)
     assert r_vid_nv["nvfp4_awq"] is False
     assert r_vid_nv["nvfp4_input_scale"] is False
-    assert "39f" in r_vid_nv["summary"] and "≤640px" in r_vid_nv["summary"]
+    assert "39f" in r_vid_nv["summary"]
 
-    # 2. Shorter video (21f Wan @ 480px) keeps 21f and leaves resolution uncapped
+    # 2. Shorter video (21f Wan) keeps 21f without inflating
     r_wan = recommend_calibration_recipe(
         profile="quality",
         alloc=alloc_int8,
@@ -1013,11 +1011,9 @@ def test_recommend_calibration_recipe_video_knee_and_nvfp4_guards() -> None:
         vram_total_bytes=24 * gib,
         steps=20,
         frames=21,
-        resolutions=[480],
     )
     assert r_wan["hessian_block"] == 256
     assert r_wan["calib_frames"] == 21
-    assert r_wan["calib_resolutions"] is None
     assert r_wan["calib_steps"] == 8
 
     # 2b. Video multi-bucket floor: 6 buckets on 32 GB bumps 8p -> 12p (>=2 prompts/bucket)
@@ -1030,10 +1026,8 @@ def test_recommend_calibration_recipe_video_knee_and_nvfp4_guards() -> None:
         steps=20,
         frames=120,
         n_buckets=6,
-        resolutions=[640, 1024],
     )
     assert (r_vid_mb["max_prompts"], r_vid_mb["calib_steps"]) == (12, 8)
-    assert r_vid_mb["calib_resolutions"] == [640]
 
     # 2c. Video prompt auto-selection when --prompts is omitted
     assert _resolve_plan_prompts(None, frames=None, clip_type="minimax") is None
@@ -1053,7 +1047,7 @@ def test_recommend_calibration_recipe_video_knee_and_nvfp4_guards() -> None:
     assert r_8g_nv["hessian_block"] == 256
     assert r_8g_nv["hessian_shrinkage"] == "auto"
 
-    # 4. build_yaml_config emits capped calib_frames=39, resolution=640, and omits static input_scale/awq for video NVFP4
+    # 4. build_yaml_config emits capped calib_frames=39, preserves user resolution (e.g. 1024px / 768p), and omits static input_scale/awq for video NVFP4
     rows = [
         _mk_row(
             ln,
@@ -1077,7 +1071,7 @@ def test_recommend_calibration_recipe_video_knee_and_nvfp4_guards() -> None:
         calibration_recipe=r_vid_nv,
     )
     assert raw["calibration"]["frames"] == 39
-    assert raw["calibration"]["resolution"] == 640
+    assert "resolution" not in raw["calibration"]  # preserves user 1024 default without downgrading to 640
     assert raw["calibration"]["steps"] == 8
     assert raw["calibration"]["resolution_multiple"] == 32
     assert raw["calibration"]["prompts"] == "prompts/minimax-h3-default-32.txt"
@@ -1085,7 +1079,22 @@ def test_recommend_calibration_recipe_video_knee_and_nvfp4_guards() -> None:
     assert nv_rules and all("options" not in r for r in nv_rules)
     parsed = parse_config(raw)
     assert parsed.calibration["frames"] == 39
-    assert parsed.calibration["resolution"] == 640
+    assert "resolution" not in parsed.calibration  # inherits default 1024px without downgrading to 640px
+
+    # Non-default user resolution (e.g. 640px) is also preserved verbatim
+    raw_640, _ = build_yaml_config(
+        alloc,
+        summary,
+        algorithm="auto",
+        clip_path="clip.safetensors",
+        clip_type="minimax",
+        resolutions=[640],
+        frames=120,
+        steps=20,
+        resolution_multiple=32,
+        calibration_recipe=r_vid_nv,
+    )
+    assert raw_640["calibration"]["resolution"] == 640
 
 
 def test_nvfp4_act_err_and_score_layer_format_plain_act_noise() -> None:
