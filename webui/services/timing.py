@@ -181,8 +181,10 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
     max_ram_gb = float(_pick(eff_cal.get("max_ram_gb"), default=8))
     gptaq_overflow = False
     if eff_mode == "sequential" and eff_algo == "gptaq":
+        from ditquant.timing import video_latent_frames_approx
+
         pb_val = per_block or n_prompts
-        tokens = max(1, (res // 16) ** 2)
+        tokens = max(1, int(round(((res // 16) ** 2) * video_latent_frames_approx(eff_frames))))
         elem_b = 4 if hstats["has_fp32"] else 2
         # Approximate block hidden sum ~ 4 * sqrt(total_params / (n_blocks * 4))
         approx_k = max(1024, int((hstats["total_params"] / max(1, hstats["n_blocks"] * 12)) ** 0.5)) * 4

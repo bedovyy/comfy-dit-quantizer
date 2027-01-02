@@ -231,6 +231,7 @@ def _hessian_settings_parts(
     compute_dtype: str,
     aspect_ratios: list[str] | str | None = None,
     frames: int | None = None,
+    resolution_multiple: int | None = None,
 ) -> list[str]:
     from ditquant.safetensors_meta import hessian_settings_parts
 
@@ -248,6 +249,7 @@ def _hessian_settings_parts(
         compute_dtype,
         aspect_ratios=aspect_ratios,
         frames=frames,
+        resolution_multiple=resolution_multiple,
     )
 
 
@@ -743,6 +745,7 @@ def _find_projected_bundle_hit(
     steps: int,
     resolution: Any,
     aspect_ratios: Any,
+    resolution_multiple: int | None = None,
     frames: int | None = None,
     cfg_val: float,
     seed: int,
@@ -794,6 +797,7 @@ def _find_projected_bundle_hit(
             aspect_ratios=aspect_ratios,
             hessian_block=sup_hb,
             frames=frames,
+            resolution_multiple=resolution_multiple,
         )
         sup_sk = hessian_settings_key(sup_parts)
         sup_ek = hessian_exact_key(sup_parts, prompts_hash)
@@ -866,8 +870,16 @@ def _diagnose_cache_miss(
             diffs.append(f"cfg: cache {m['cfg']} vs {cfg_val}")
         if m.get("resolution") is not None:
             try:
-                cache_rk = canonical_resolution_key(m.get("resolution"), m.get("aspect_ratios"))
-                cache_rd = format_resolution_display(m.get("resolution"), m.get("aspect_ratios"))
+                cache_rk = canonical_resolution_key(
+                    m.get("resolution"),
+                    m.get("aspect_ratios"),
+                    multiple=m.get("resolution_multiple"),
+                )
+                cache_rd = format_resolution_display(
+                    m.get("resolution"),
+                    m.get("aspect_ratios"),
+                    multiple=m.get("resolution_multiple"),
+                )
             except ValueError:
                 cache_rk = str(m.get("resolution"))
                 cache_rd = f"{m.get('resolution')}px"
@@ -1226,6 +1238,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
             steps=steps,
             resolution=resolution,
             aspect_ratios=aspect_ratios,
+            resolution_multiple=want_res_mult,
             frames=want_frames,
             cfg_val=cfg_val,
             seed=seed,

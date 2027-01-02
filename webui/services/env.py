@@ -698,6 +698,15 @@ def read_model_hints(cfg: BridgeConfig, model_values: list[str]) -> dict[str, An
                 sampling["resolution"] = res_list
             if ar_list:
                 sampling["aspect_ratios"] = ar_list
+        if cal.get("resolution_multiple") is not None:
+            try:
+                from ditquant.safetensors_meta import normalize_resolution_multiple
+
+                rm = normalize_resolution_multiple(cal["resolution_multiple"])
+                if rm is not None:
+                    sampling["resolution_multiple"] = rm
+            except (TypeError, ValueError):
+                pass
         if cal.get("frames") is not None:
             try:
                 from ditquant.safetensors_meta import normalize_frames

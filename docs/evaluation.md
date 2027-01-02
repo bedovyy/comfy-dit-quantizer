@@ -67,7 +67,7 @@ When `--loader` and `DITQUANT_LOADERS` are not set, no `custom_nodes` are import
 | Pixel (structural) | `ms_ssim` | ↑ | `> 0.95` very close · `0.88–0.95` solid · `< 0.80` noticeable drift |
 | Pixel (structural) | `psnr` | ↑ | `> 25 dB` very close |
 | Pixel (tail) | `lpips_max` / `dists_max` / `ms_min` | ↓ / ↓ / ↑ | Watch for big spikes vs mean |
-| Video (temporal) | `t_psnr` / `t_err` | ↑ / ↓ | Frame-to-frame temporal difference PSNR / L1 error across sampled frames (detects flicker & motion drift) |
+| Video (temporal) | `t_psnr` / `t_err` | ↑ / ↓ | Frame-to-frame temporal difference PSNR / L1 error across all consecutive decoded frames (excluding frame 0 when `T ≥ 3`; detects flicker & motion drift) |
 | Audio (AV models) | `aud_snr` / `aud_stft` | ↑ / ↓ | Decoded audio waveform SNR (dB) and multi-resolution STFT log-magnitude L1 distance (e.g. MiniMax H3) |
 | Latent (headline) | `snr_db` | ↑ | `> 15 dB` strong · `10–15 dB` usable · `< 8 dB` divergent |
 | Latent (tail) | `snr_p10` / `snr_min` | ↑ | Aim for `snr_p10 > 10 dB`, `snr_min > 8 dB` |

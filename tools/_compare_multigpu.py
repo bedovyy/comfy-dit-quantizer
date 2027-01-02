@@ -106,6 +106,7 @@ def run_compare_multigpu(
     decode_pngs: bool,
     decode_all_steps: bool,
     use_cache_read: bool,
+    skip_video_final_decode: bool = False,
     video_frames: int | None = None,
     attention: str,
     comfyui: str,
@@ -213,6 +214,7 @@ def run_compare_multigpu(
                     "need_all_steps": bool(need_all_steps),
                     "decode_pngs": bool(decode_pngs),
                     "decode_all_steps": bool(decode_all_steps),
+                    "skip_video_final_decode": bool(skip_video_final_decode),
                     "video_frames": video_frames,
                     "use_cache_read": bool(use_cache_read),
                     "attention": attention,
@@ -342,6 +344,7 @@ def _run_worker(spec_path: Path) -> int:
     need_all_steps = bool(spec["need_all_steps"])
     decode_pngs = bool(spec["decode_pngs"])
     decode_all_steps = bool(spec["decode_all_steps"])
+    skip_video_final_decode = bool(spec.get("skip_video_final_decode", False))
     video_frames = spec.get("video_frames")
     use_cache_read = bool(spec["use_cache_read"])
     clip_spec = spec.get("clip_spec") or {}
@@ -437,6 +440,8 @@ def _run_worker(spec_path: Path) -> int:
                     is_vid = frames_val >= 2
                     final_st = steps[-1]
                     for st in wanted:
+                        if is_vid and skip_video_final_decode and int(st) == final_st:
+                            continue
                         to_decode.append((
                             mname,
                             mid,

@@ -1532,6 +1532,9 @@ def main(argv=None) -> int:
                 raw_loader_args = list(getattr(args, "loader", None) or [])
                 decode_pngs = bool((args.pixels != "none" or args.images) and vae_spec.get("path"))
                 decode_all_steps = bool(args.pixels == "all" or (args.images and images_steps == "all"))
+                # Skip redundant final-step 3D video VAE decode on workers when the parent must
+                # perform full-video decode anyway (for MP4 preview export or temporal metrics).
+                skip_video_final_decode = bool(args.pixels != "none" or args.images)
                 assert work_cache_dir is not None
                 t_mgpu0 = time.perf_counter()
                 w_timings, w_refs, worker_decoded_pngs, worker_attn_backend = run_compare_multigpu(
@@ -1549,6 +1552,7 @@ def main(argv=None) -> int:
                     need_all_steps=need_all_steps,
                     decode_pngs=decode_pngs,
                     decode_all_steps=decode_all_steps,
+                    skip_video_final_decode=skip_video_final_decode,
                     video_frames=getattr(args, "video_frames", None),
                     use_cache_read=use_cache_read,
                     attention=args.attention,
@@ -2215,7 +2219,7 @@ def main(argv=None) -> int:
 
             vae = ensure_vae()
             raw_pixels = _decode(vae, latent, pixel_device)
-            all_frames = _vmed.all_decoded_frames_nchw(raw_pixels)
+            all_frames = _vmed.all_decoded_frames_nchw(raw_pixels, as_float=False)
             del raw_pixels
             pix, frame_indices = _latmod.extract_decoded_frames(
                 all_frames, max_frames=req_video_frames, skip_first=True
@@ -2282,7 +2286,7 @@ def main(argv=None) -> int:
                     save_to_out=save_to_out,
                 )
 
-            all_cpu_fp16 = all_frames.to(device="cpu", dtype=torch.float16)
+            all_cpu_fp16 = all_frames.to(device="cpu", dtype=torch.float16).clamp_(0.0, 1.0)
             del all_frames
             return pix, all_cpu_fp16, audio_wav
 

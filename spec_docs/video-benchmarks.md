@@ -163,7 +163,7 @@ Round 1 of `samples/minimax-h3-default-32.json` (`8` categories, `480p-ish 32px 
 
 ## 6. Final 16-Sample (2 Full 8-Category Rounds) 3-Tier Release Benchmark (RTX 5090)
 
-Evaluated on **16 samples** (Rounds 1–2 of `samples/minimax-h3-default-32.json`), `640px`, `2:3,16:9` × `32px` (`512×768` / `864×480`), `120f`, `20 steps`, `cfg=1.0`, `qwen3vl_32b_minimax_h3_bf16.safetensors`, 16 lossless PNG frames + audio VAE (`user/results/20270102-minimax-h3-final-6m-16s.json`):
+Evaluated on **16 samples** (Rounds 1–2 of `samples/minimax-h3-default-32.json`, whose built-in spec default is `1344×768` / `96f` 4s), overridden via CLI to `--resolution 640 --aspect-ratios 2:3,16:9 --resolution-multiple 32 --frames 120 --steps 20 --cfg 1.0` (`512×768` / `864×480`, 5s), `qwen3vl_32b_minimax_h3_bf16.safetensors`, 16 lossless PNG frames + audio VAE (`user/results/20270102-minimax-h3-final-6m-16s.json`):
 
 | Model | Preset / Source | Size | `s/img` (`×BF16`) | `SNR (p10/min)` | `PSNR` | `MS-SSIM (min)` | `LPIPS (max)` | `DISTS` | `Patch LP` | `tPSNR` | `AudSNR` | `AudSTFT` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

@@ -1056,14 +1056,16 @@ function renderSamplingHintBar() {
   if (samp.cfg != null) bits.push(`cfg ${samp.cfg}`);
   const resArr = Array.isArray(samp.resolution) ? samp.resolution : [];
   const arArr = Array.isArray(samp.aspect_ratios) ? normalizeRatiosClient(samp.aspect_ratios) : [];
+  const multVal = samp.resolution_multiple != null ? normalizeResolutionMultipleClient(samp.resolution_multiple) : 64;
+  const multBit = multVal !== 64 ? ` %${multVal}` : "";
   const isMultiBucket = resArr.length > 1 || arArr.some((r) => r !== "1:1");
   if (isMultiBucket && resArr.length) {
     const arBit = arArr.length ? ` (${arArr.join(",")})` : "";
-    bits.push(`${resArr.join(",")}${arBit}`);
+    bits.push(`${resArr.join(",")}${arBit}${multBit}`);
   } else if (samp.width != null && samp.height != null) {
-    bits.push(`${samp.width}×${samp.height}`);
+    bits.push(`${samp.width}×${samp.height}${multBit}`);
   }
-  if (samp.frames != null) bits.push(`${samp.frames}f`);
+  if (samp.frames != null) bits.push(`video (cal ${samp.frames}f)`);
   if (samp.sampler) bits.push(samp.sampler);
   if (samp.scheduler && samp.scheduler !== "simple") bits.push(samp.scheduler);
   txt.textContent = `meta: ${bits.join(" · ")}`;
@@ -2323,10 +2325,12 @@ export function initCompare() {
     if (samp.steps != null) $("cmpSteps").value = String(samp.steps);
     if (samp.cfg != null) $("cmpCfg").value = String(samp.cfg);
     if (samp.frames != null && Number(samp.frames) >= 2) {
+      // Switch to Video mode without overwriting eval frames with short calibration length (e.g. 39f).
       setCompareMediaType("video", { save: false });
-      if ($("cmpFrames")) $("cmpFrames").value = String(samp.frames);
-    } else if ($("cmpFrames")) {
-      $("cmpFrames").value = "";
+      if ($("cmpFrames")) $("cmpFrames").value = "";
+    } else {
+      setCompareMediaType("image", { save: false });
+      if ($("cmpFrames")) $("cmpFrames").value = "";
     }
     const resArr = Array.isArray(samp.resolution) ? samp.resolution : [];
     const arArr = Array.isArray(samp.aspect_ratios) ? normalizeRatiosClient(samp.aspect_ratios) : ["1:1"];
@@ -2337,10 +2341,12 @@ export function initCompare() {
       $("cmpHeight").value = String(samp.height);
       $("cmpResolution").value = "";
       state.cmpAspectRatios = ["1:1"];
+      state.cmpResolutionMultiple = 64;
     } else {
       setCompareSizeMode("buckets");
       $("cmpResolution").value = resArr.length ? resArr.join(", ") : (samp.width != null ? String(samp.width) : "");
       state.cmpAspectRatios = arArr;
+      state.cmpResolutionMultiple = normalizeResolutionMultipleClient(samp.resolution_multiple || 64);
       $("cmpWidth").value = "";
       $("cmpHeight").value = "";
     }
@@ -2354,6 +2360,7 @@ export function initCompare() {
       if ($(id)) $(id).value = "";
     }
     state.cmpAspectRatios = ["1:1"];
+    state.cmpResolutionMultiple = 64;
     setCompareSizeMode("buckets");
     saveRuntimeSelection();
     updateCompareUI();

@@ -2303,12 +2303,19 @@ def _run_plan(args: argparse.Namespace) -> int:
             if skip_sensitivity:
                 conds = []
                 neg = None
-                # Estimate 512px-equivalent per-step latency from steady-state A1 runs
-                # (run 0 includes cold model load / warmup when multiple runs exist).
+                # Estimate 512px-equivalent (and probe_frames-equivalent for video) per-step latency
+                # from steady-state A1 runs (run 0 includes cold model load / warmup when multiple exist).
                 steady = a1_run_stats[1:] if len(a1_run_stats) >= 2 else a1_run_stats
                 if steady:
+                    from ditquant.timing import video_latent_frames_approx
+
                     probe_area = float(probe_res * probe_res)
-                    scaled = [sec * (probe_area / float(area)) for sec, area in steady]
+                    frame_ratio = 1.0
+                    if frames is not None and probe_frames is not None and int(frames) > 0:
+                        frame_ratio = video_latent_frames_approx(probe_frames) / max(
+                            1.0, video_latent_frames_approx(frames)
+                        )
+                    scaled = [sec * (probe_area / float(area)) * frame_ratio for sec, area in steady]
                     step_sec = sum(scaled) / len(scaled)
                 print(
                     "[plan] max_slowdown=0 (no BPW/VRAM cap): skipping probe trajectory, "

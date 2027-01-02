@@ -308,6 +308,8 @@ def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
         cal_out["steps"] = cal.get("steps")
         cal_out["resolution"] = cal.get("resolution")
         cal_out["aspect_ratios"] = list(cal.get("aspect_ratios") or ["1:1"])
+        if cal.get("resolution_multiple") not in (None, 64):
+            cal_out["resolution_multiple"] = int(cal["resolution_multiple"])
         if cal.get("frames") is not None:
             cal_out["frames"] = int(cal["frames"])
         cal_out["cfg"] = cal.get("cfg")

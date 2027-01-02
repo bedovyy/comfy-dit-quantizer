@@ -943,7 +943,9 @@ def run_sequential(
                             disable_pbar=True,
                         )
                         bars.end()
-                        full_pass_rf_prompts += resolution_factor(wh[0], wh[1])
+                        full_pass_rf_prompts += resolution_factor(
+                            wh[0], wh[1], frames=sampling.get("frames")
+                        )
                     full_pass_sec += time.time() - t_pass0
 
                 disable_replay = os.environ.get("DITQUANT_DISABLE_BLOCK_REPLAY", "").lower() in (

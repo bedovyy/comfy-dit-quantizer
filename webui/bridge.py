@@ -120,6 +120,7 @@ from .services.runs import (  # noqa: F401
     delete_compare_cache,
     delete_compare_runs,
     export_compare_video,
+    export_compare_video_to_file,
     list_compare_cache,
     list_compare_runs,
     load_compare_result,

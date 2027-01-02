@@ -58,8 +58,10 @@ webui/server.py        thin stdlib HTTP + SSE transport delegating to bridge.py 
 webui/index.html       UI shell (links static assets)
 webui/static/          api.js, style.css, js/{main,state,modals,jobs,quantize,layers,plan_modal,compare,results,ab_viewer,ab_export,inspector,patch}.js
 tools/_compare_multigpu.py multi-GPU model/sample-sharded compare worker & orchestrator (`--gpus`)
-tools/_pixel_metrics.py    shared persistent GPU pixel/temporal/audio metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS/t_psnr/aud_snr/aud_stft, micro-batched) & AsyncPngWriter / MP4 muxer
-tools/compare_cache.py     shared content-addressed compare latent/PNG cache + refcount cleanup
+tools/_pixel_metrics.py    shared persistent GPU spatial pixel metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS, micro-batched) & AsyncPngWriter
+tools/video_media.py       chunked video RGB→MP4 encoder (`libx264`/AAC), audio VAE decode/WAV muxer, and chunked temporal/audio metrics (`t_psnr`, `t_err`, `aud_snr`, `aud_stft`)
+tools/export_video.py      composite side-by-side / 16:9 multi-row H.264 MP4 & lossy Animated WebP exporter (CPU cached clips or isolated GPU latent re-decode)
+tools/compare_cache.py     shared content-addressed compare latent/PNG/MP4 cache + refcount cleanup
 tools/custom_loaders.py    opt-in third-party ComfyUI model loader plugins (`--loader auto`, Type A/B/C)
 tools/inspect_models.py    zero-torch safetensors & GGUF header layer inspector and multi-model diff
 tools/patch_checkpoint.py  zero-requantization streaming safetensors checkpoint patcher (`main.py patch`)

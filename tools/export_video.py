@@ -456,7 +456,10 @@ def export_composite_from_clips(
             audio_clip=audio_clip,
             audio_wav=audio_wav,
         )
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("ffmpeg video export timed out (>600s)") from None
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(f"ffmpeg video export failed (exit {proc.returncode}): {err[:600]}")
@@ -470,24 +473,12 @@ def export_composite_from_clips(
 # ---------------------------------------------------------------------------
 def _encode_lossless_rgb_clip(frames_nchw, dst_path: Path, fps: float, ffmpeg_bin: str) -> None:
     """Encode `[T, 3, H, W]` float frames in `[0, 1]` to a mathematically lossless MKV clip."""
-    import torch
+    from tools.video_media import all_decoded_frames_nchw, pipe_rgb_frames_to_ffmpeg
 
-    from tools.video_media import all_decoded_frames_nchw
-
-    frames = all_decoded_frames_nchw(frames_nchw)
+    frames = all_decoded_frames_nchw(frames_nchw, as_float=False)
     n_frames, _, h, w = (int(d) for d in frames.shape)
     if n_frames <= 0:
         raise ValueError("decoded latent yielded zero frames")
-    rgb = (
-        frames.permute(0, 2, 3, 1)
-        .mul(255.0)
-        .round()
-        .clamp_(0, 255)
-        .to(torch.uint8)
-        .cpu()
-        .contiguous()
-        .numpy()
-    )
     cmd = [
         ffmpeg_bin,
         "-y",
@@ -512,9 +503,8 @@ def _encode_lossless_rgb_clip(frames_nchw, dst_path: Path, fps: float, ffmpeg_bi
         "-an",
         str(dst_path),
     ]
-    proc = subprocess.run(cmd, input=rgb.tobytes(), capture_output=True)
-    if proc.returncode != 0:
-        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+    rc, err = pipe_rgb_frames_to_ffmpeg(frames, cmd, timeout=600.0)
+    if rc != 0:
         raise RuntimeError(f"lossless temp clip encode failed: {err[:400]}")
 
 

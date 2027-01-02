@@ -24,6 +24,7 @@ from ..policy import Plan
 from ..safetensors_meta import (
     BASE_RULES_VERSION,
     DEFAULT_ASPECT_RATIO,
+    DEFAULT_RESOLUTION_MULTIPLE,
     arch_hash16,
     bucket_counts,
     bucket_for_prompt,
@@ -481,8 +482,16 @@ def verify_bundle(meta: dict, identity: dict, quiet: bool = False) -> None:
         if have is not None and want is not None and have != want:
             odd.append(f"measured with {key}={have}, this run uses {want}")
     if meta.get("resolution") is not None and identity.get("resolution") is not None:
-        have_rk = canonical_resolution_key(meta.get("resolution"), meta.get("aspect_ratios"))
-        want_rk = canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
+        have_rk = canonical_resolution_key(
+            meta.get("resolution"),
+            meta.get("aspect_ratios"),
+            multiple=meta.get("resolution_multiple"),
+        )
+        want_rk = canonical_resolution_key(
+            identity.get("resolution"),
+            identity.get("aspect_ratios"),
+            multiple=identity.get("resolution_multiple"),
+        )
         if have_rk != want_rk:
             odd.append(f"measured with resolution={have_rk}, this run uses {want_rk}")
     have_f = normalize_frames(meta.get("frames"))
@@ -596,8 +605,16 @@ def _manifest_matches_amax_settings(meta: dict, identity: dict) -> bool:
             return False
     if (
         meta.get("resolution") is None
-        or canonical_resolution_key(meta.get("resolution"), meta.get("aspect_ratios"))
-        != canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
+        or canonical_resolution_key(
+            meta.get("resolution"),
+            meta.get("aspect_ratios"),
+            multiple=meta.get("resolution_multiple"),
+        )
+        != canonical_resolution_key(
+            identity.get("resolution"),
+            identity.get("aspect_ratios"),
+            multiple=identity.get("resolution_multiple"),
+        )
     ):
         return False
     if normalize_frames(meta.get("frames")) != normalize_frames(identity.get("frames")):
@@ -712,6 +729,7 @@ def _save_input_amax_cache(
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
         **({"aspect_ratios": sampling["aspect_ratios"]} if sampling.get("aspect_ratios") != [DEFAULT_ASPECT_RATIO] else {}),
+        **({"resolution_multiple": sampling["resolution_multiple"]} if sampling.get("resolution_multiple") not in (None, DEFAULT_RESOLUTION_MULTIPLE) else {}),
         **({"frames": sampling["frames"]} if sampling.get("frames") is not None else {}),
         "cfg": sampling["cfg"],
         "seed": sampling["seed"],
@@ -894,6 +912,7 @@ def _awq_manifest(
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
         **({"aspect_ratios": sampling["aspect_ratios"]} if sampling.get("aspect_ratios") != [DEFAULT_ASPECT_RATIO] else {}),
+        **({"resolution_multiple": sampling["resolution_multiple"]} if sampling.get("resolution_multiple") not in (None, DEFAULT_RESOLUTION_MULTIPLE) else {}),
         **({"frames": sampling["frames"]} if sampling.get("frames") is not None else {}),
         "cfg": sampling["cfg"],
         "seed": sampling["seed"],
@@ -945,8 +964,16 @@ def verify_awq_cache(
             return False
     if (
         meta.get("resolution") is None
-        or canonical_resolution_key(meta.get("resolution"), meta.get("aspect_ratios"))
-        != canonical_resolution_key(identity.get("resolution"), identity.get("aspect_ratios"))
+        or canonical_resolution_key(
+            meta.get("resolution"),
+            meta.get("aspect_ratios"),
+            multiple=meta.get("resolution_multiple"),
+        )
+        != canonical_resolution_key(
+            identity.get("resolution"),
+            identity.get("aspect_ratios"),
+            multiple=identity.get("resolution_multiple"),
+        )
     ):
         return False
     if normalize_frames(meta.get("frames")) != normalize_frames(identity.get("frames")):
@@ -1548,6 +1575,7 @@ def _manifest(
         "steps": sampling["steps"],
         "resolution": sampling["resolution"],
         **({"aspect_ratios": sampling["aspect_ratios"]} if sampling.get("aspect_ratios") != [DEFAULT_ASPECT_RATIO] else {}),
+        **({"resolution_multiple": sampling["resolution_multiple"]} if sampling.get("resolution_multiple") not in (None, DEFAULT_RESOLUTION_MULTIPLE) else {}),
         **({"frames": sampling["frames"]} if sampling.get("frames") is not None else {}),
         "cfg": sampling["cfg"],
         "seed": sampling["seed"],

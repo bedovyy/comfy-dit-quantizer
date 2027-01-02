@@ -808,4 +808,117 @@ def test_minimax_h3_presets_rich_audio_and_typography():
         assert sum("non_diegetic_music: N/A" not in p for p in group) >= 26
 
 
+def test_resolution_multiple_persisted_in_manifests_yaml_and_hints(tmp_path: Path):
+    import json
+
+    import safetensors.torch as st
+    import yaml
+
+    from ditquant import config as cfgmod
+    from ditquant import memory as memmod
+    from ditquant import provenance as prov
+    from ditquant import safetensors_meta as sm
+    from ditquant.ptq import calibration as calmod
+
+    prompts_file = tmp_path / "prompts.txt"
+    prompts_file.write_text("a sunlit harbor\na snowy mountain\n", encoding="utf-8")
+    cfg = cfgmod.parse({
+        "algorithm": "ldlq",
+        "scale": "mse",
+        "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+        "calibration": {
+            "mode": "global",
+            "prompts": str(prompts_file),
+            "steps": 8,
+            "cfg": 1.0,
+            "resolution": 640,
+            "aspect_ratios": ["2:3", "16:9"],
+            "resolution_multiple": 32,
+            "frames": 39,
+            "global": {"hessian_block": 256, "hessian_dtype": "corr16"},
+        },
+    })
+
+    # 1. Embedded ditquant_config YAML must preserve resolution_multiple=32
+    yml_text = prov.build_config_yaml(cfg)
+    parsed_yml = yaml.safe_load(yml_text)
+    assert parsed_yml["calibration"]["resolution_multiple"] == 32
+    assert parsed_yml["calibration"]["frames"] == 39
+
+    # 2. Bundle, AWQ, and input_amax manifests all persist resolution_multiple=32 and match _identity()
+    fake_src = tmp_path / "model.safetensors"
+    st.save_file({"blocks.0.attn.qkv_proj.weight": torch.zeros((64, 64), dtype=torch.bfloat16)}, str(fake_src))
+    ident = calmod._identity(cfg, str(fake_src), None, {"blocks.0.attn.qkv_proj": (64, 64)})
+    assert ident["resolution_multiple"] == 32
+
+    meta = calmod._manifest(cfg, ident, {"blocks.0.attn.qkv_proj": None}, [], 2)
+    assert meta["resolution_multiple"] == 32
+    assert sm.hessian_settings_key_from_manifest(meta) == ident["settings_key"]
+    assert calmod._manifest_matches_amax_settings(meta, ident) is True
+
+    # Mismatched alignment multiple (64 vs 32) must be rejected by amax & AWQ verification
+    meta_64 = {k: v for k, v in meta.items() if k != "resolution_multiple"}
+    assert sm.hessian_settings_key_from_manifest(meta_64) != ident["settings_key"]
+    assert calmod._manifest_matches_amax_settings(meta_64, ident) is False
+
+    awq_meta = calmod._awq_manifest(cfg, ident, 2)
+    awq_meta["layers"] = ["blocks.0.attn.qkv_proj"]
+    assert awq_meta["resolution_multiple"] == 32
+    assert calmod.verify_awq_cache(awq_meta, ident, cfgmod.calibration_settings(cfg)["awq"], {"blocks.0.attn.qkv_proj"}) is True
+    awq_meta_64 = {k: v for k, v in awq_meta.items() if k != "resolution_multiple"}
+    assert calmod.verify_awq_cache(awq_meta_64, ident, cfgmod.calibration_settings(cfg)["awq"], {"blocks.0.attn.qkv_proj"}) is False
+
+    amax_p = tmp_path / "amax.json"
+    calmod._save_input_amax_cache(amax_p, cfg, ident, 2, {"blocks.0.attn.qkv_proj": 4.0}, [])
+    saved_amax = json.loads(amax_p.read_text(encoding="utf-8"))
+    assert saved_amax["resolution_multiple"] == 32
+    assert calmod._manifest_matches_amax_settings(saved_amax, ident) is True
+
+    # 3. WebUI read_model_hints extracts resolution_multiple from checkpoint metadata
+    quant_ckpt = tmp_path / "quant.safetensors"
+    dq_meta = {
+        "calibration": {
+            "steps": 8,
+            "cfg": 1.0,
+            "resolution": 640,
+            "aspect_ratios": ["2:3", "16:9"],
+            "resolution_multiple": 32,
+            "frames": 39,
+            "sampler": "euler",
+            "scheduler": "simple",
+        }
+    }
+    st.save_file(
+        {"w": torch.zeros((4, 4), dtype=torch.bfloat16)},
+        str(quant_ckpt),
+        metadata={"ditquant": json.dumps(dq_meta)},
+    )
+    bcfg = wenv.BridgeConfig(
+        repo_root=Path(__file__).resolve().parents[1],
+        models_dir=tmp_path,
+        results_dir=tmp_path,
+    )
+    hints = wenv.read_model_hints(bcfg, [quant_ckpt.name])
+    assert hints["sampling"]["resolution_multiple"] == 32
+    assert hints["sampling"]["frames"] == 39
+
+    # 4. Video activation margin scales cleanly with latent frames while preserving 1024px image value
+    assert memmod._activation_margin(1024, frames=None) == 2 * memmod.GIB
+    assert memmod._activation_margin(640, frames=39) > 3 * memmod._activation_margin(640, frames=None)
+
+
+def test_chunked_temporal_video_metrics_matches_full_tensor():
+    from tools import video_media as vmed
+
+    g = torch.Generator().manual_seed(7)
+    ref = torch.rand((37, 3, 24, 32), generator=g, dtype=torch.float16)
+    cand = (ref + 0.04 * torch.randn((37, 3, 24, 32), generator=g, dtype=torch.float16)).clamp(0, 1)
+
+    m_full = vmed.temporal_video_metrics(ref, cand, chunk_frames=100)
+    m_chunk = vmed.temporal_video_metrics(ref, cand, chunk_frames=5)
+    assert abs(m_full["px_temp_err"] - m_chunk["px_temp_err"]) < 1e-6
+    assert abs(m_full["px_temp_psnr"] - m_chunk["px_temp_psnr"]) < 1e-5
+
+
+
 

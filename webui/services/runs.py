@@ -284,13 +284,15 @@ def _video_file_rel(res: dict[str, Any], model: str, sample: str) -> tuple[str |
     return None, 24.0
 
 
-def export_compare_video(
+def export_compare_video_to_file(
     cfg: BridgeConfig,
     payload: dict[str, Any],
-) -> tuple[bytes | None, str | None, str | None, str | None, int]:
-    """Export a side-by-side H.264 MP4 or lossy Animated WebP for a video compare sample.
+    dest_dir: Path,
+) -> tuple[Path | None, str | None, str | None, str | None, int]:
+    """Export a side-by-side H.264 MP4 or lossy Animated WebP directly to a file in *dest_dir*.
 
-    Returns `(data_bytes, content_type, filename, error_msg, http_status)`.
+    Returns `(out_path, content_type, filename, error_msg, http_status)` so HTTP
+    handlers can stream the file without buffering the entire export in RAM.
     """
     run = str(payload.get("run") or "").strip()
     sample = str(payload.get("sample") or "").strip()
@@ -415,33 +417,32 @@ def export_compare_video(
             rel, _ = _video_file_rel(res, audio_model, sample)
             audio_clip = resolve_compare_image(cfg, run, rel) if rel else None
 
-        with tempfile.TemporaryDirectory(prefix="dq_exp_out_") as td_str:
-            out_path = Path(td_str) / f"out.{ext}"
-            try:
-                ev.export_composite_from_clips(
-                    model_clips=model_clips,
-                    out_path=out_path,
-                    fmt=fmt,
-                    tile_w=tile_w,
-                    tile_h=tile_h,
-                    gap=gap,
-                    cols=cols,
-                    src_fps=src_fps,
-                    webp_fps=webp_fps,
-                    header_png_b64=header_png_b64,
-                    row_header_pngs_b64=row_header_pngs_b64,
-                    diff=diff,
-                    ref_idx=ref_idx,
-                    ref_clip=ref_clip,
-                    diff_header_png_b64=diff_header_png_b64,
-                    ref_info_png_b64=ref_info_png_b64,
-                    audio_clip=audio_clip,
-                )
-                return out_path.read_bytes(), ctype, fname, None, 200
-            except ValueError as exc:
-                return None, None, None, str(exc), 400
-            except Exception as exc:
-                return None, None, None, str(exc), 500
+        out_path = Path(dest_dir) / f"out.{ext}"
+        try:
+            ev.export_composite_from_clips(
+                model_clips=model_clips,
+                out_path=out_path,
+                fmt=fmt,
+                tile_w=tile_w,
+                tile_h=tile_h,
+                gap=gap,
+                cols=cols,
+                src_fps=src_fps,
+                webp_fps=webp_fps,
+                header_png_b64=header_png_b64,
+                row_header_pngs_b64=row_header_pngs_b64,
+                diff=diff,
+                ref_idx=ref_idx,
+                ref_clip=ref_clip,
+                diff_header_png_b64=diff_header_png_b64,
+                ref_info_png_b64=ref_info_png_b64,
+                audio_clip=audio_clip,
+            )
+            return out_path, ctype, fname, None, 200
+        except ValueError as exc:
+            return None, None, None, str(exc), 400
+        except Exception as exc:
+            return None, None, None, str(exc), 500
 
     # Lossless latent re-decode path (isolated GPU subprocess)
     if not cfg.comfyui:
@@ -484,53 +485,64 @@ def export_compare_video(
             return None, None, None, f"cached latent missing for reference {ref_name!r}", 404
         ref_entry = {"name": ref_name, "sha16": ref_sha}
 
-    with tempfile.TemporaryDirectory(prefix="dq_exp_lat_") as td_str:
-        td = Path(td_str)
-        out_path = td / f"out.{ext}"
-        manifest_path = td / "manifest.json"
-        manifest = {
-            "comfyui": str(cfg.comfyui),
-            "vae_path": vae_path,
-            "audio_vae_path": audio_vae_path,
-            "cache_dir": str(cache_dir),
-            "sample_key": sample_key,
-            "step": step,
-            "models": model_entries,
-            "ref_idx": ref_idx,
-            "ref_entry": ref_entry,
-            "audio_model": audio_model,
-            "format": fmt,
-            "out_path": str(out_path),
-            "src_fps": src_fps,
-            "webp_fps": webp_fps,
-            "tile_w": tile_w,
-            "tile_h": tile_h,
-            "gap": gap,
-            "cols": cols,
-            "diff": diff,
-            "header_png_b64": header_png_b64,
-            "row_header_pngs_b64": row_header_pngs_b64,
-            "diff_header_png_b64": diff_header_png_b64,
-            "ref_info_png_b64": ref_info_png_b64,
-        }
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-m", "tools.export_video", "--decode-manifest", str(manifest_path)],
-                cwd=str(cfg.repo_root),
-                capture_output=True,
-                text=True,
-                timeout=600,
-            )
-        except subprocess.TimeoutExpired:
-            return None, None, None, "latent decode video export timed out (>600s)", 504
-        if proc.returncode != 0:
-            err_txt = (proc.stderr or proc.stdout or "").strip()
-            lines = [ln.strip() for ln in err_txt.splitlines() if ln.strip()]
-            msg = lines[-1] if lines else f"latent decode failed (exit {proc.returncode})"
-            return None, None, None, msg[:600], 500
-        if not out_path.is_file() or out_path.stat().st_size == 0:
-            return None, None, None, "latent decode produced empty output", 500
-        return out_path.read_bytes(), ctype, fname, None, 200
+    td = Path(dest_dir)
+    out_path = td / f"out.{ext}"
+    manifest_path = td / "manifest.json"
+    manifest = {
+        "comfyui": str(cfg.comfyui),
+        "vae_path": vae_path,
+        "audio_vae_path": audio_vae_path,
+        "cache_dir": str(cache_dir),
+        "sample_key": sample_key,
+        "step": step,
+        "models": model_entries,
+        "ref_idx": ref_idx,
+        "ref_entry": ref_entry,
+        "audio_model": audio_model,
+        "format": fmt,
+        "out_path": str(out_path),
+        "src_fps": src_fps,
+        "webp_fps": webp_fps,
+        "tile_w": tile_w,
+        "tile_h": tile_h,
+        "gap": gap,
+        "cols": cols,
+        "diff": diff,
+        "header_png_b64": header_png_b64,
+        "row_header_pngs_b64": row_header_pngs_b64,
+        "diff_header_png_b64": diff_header_png_b64,
+        "ref_info_png_b64": ref_info_png_b64,
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "tools.export_video", "--decode-manifest", str(manifest_path)],
+            cwd=str(cfg.repo_root),
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        return None, None, None, "latent decode video export timed out (>600s)", 504
+    if proc.returncode != 0:
+        err_txt = (proc.stderr or proc.stdout or "").strip()
+        lines = [ln.strip() for ln in err_txt.splitlines() if ln.strip()]
+        msg = lines[-1] if lines else f"latent decode failed (exit {proc.returncode})"
+        return None, None, None, msg[:600], 500
+    if not out_path.is_file() or out_path.stat().st_size == 0:
+        return None, None, None, "latent decode produced empty output", 500
+    return out_path, ctype, fname, None, 200
+
+
+def export_compare_video(
+    cfg: BridgeConfig,
+    payload: dict[str, Any],
+) -> tuple[bytes | None, str | None, str | None, str | None, int]:
+    """Export a side-by-side H.264 MP4 or lossy Animated WebP and return raw bytes."""
+    with tempfile.TemporaryDirectory(prefix="dq_exp_out_") as td_str:
+        out_path, ctype, fname, err, status = export_compare_video_to_file(cfg, payload, Path(td_str))
+        if err is not None or out_path is None:
+            return None, ctype, fname, err, status
+        return out_path.read_bytes(), ctype, fname, None, status
 
 

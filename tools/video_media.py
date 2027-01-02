@@ -19,20 +19,11 @@ from typing import Any
 import numpy as np
 import torch
 
+from tools.compare_cache import is_valid_mp4_file  # noqa: F401 (shared zero-torch check)
 
 # ---------------------------------------------------------------------------
-# Fast container validation & FPS inference (stdlib only, safe for WebUI)
+# FPS inference & Audio VAE discovery
 # ---------------------------------------------------------------------------
-def is_valid_mp4_file(path: Path) -> bool:
-    """Quick header check verifying an MP4 file exists and has an ISO BMFF `ftyp` box."""
-    try:
-        if not path.is_file() or path.stat().st_size < 64:
-            return False
-        with path.open("rb") as f:
-            head = f.read(16)
-        return len(head) >= 12 and head[4:8] == b"ftyp"
-    except OSError:
-        return False
 
 
 def infer_video_fps(
@@ -122,8 +113,16 @@ def auto_detect_audio_vae(comfyui: str | Path | None, vae_path: str | None) -> s
 # ---------------------------------------------------------------------------
 # Tensor normalization & audio VAE decoding
 # ---------------------------------------------------------------------------
-def all_decoded_frames_nchw(pixels: torch.Tensor) -> torch.Tensor:
-    """Normalize any ComfyUI decoded video/image tensor to `[T, 3, H, W]` FP32 in `[0, 1]`."""
+def all_decoded_frames_nchw(
+    pixels: torch.Tensor,
+    *,
+    as_float: bool = True,
+) -> torch.Tensor:
+    """Normalize any ComfyUI decoded video/image tensor to `[T, 3, H, W]`.
+
+    When `as_float=False`, returns a zero-copy permuted view without full-video
+    FP32/contiguous duplication (callers stream or slice in chunks).
+    """
     t = pixels.detach()
     if t.ndim == 5:
         if t.shape[-1] in (1, 3, 4):
@@ -148,7 +147,9 @@ def all_decoded_frames_nchw(pixels: torch.Tensor) -> torch.Tensor:
         t = t.expand(-1, 3, -1, -1)
     elif t.shape[1] > 3:
         t = t[:, :3]
-    return t.float().clamp(0.0, 1.0).contiguous()
+    if not as_float:
+        return t
+    return t.float().clamp(0.0, 1.0)
 
 
 def decode_audio_waveform(
@@ -203,8 +204,70 @@ def write_wav_pcm16(wav_cl: torch.Tensor, sample_rate: int, path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Browser-playable H.264/AAC MP4 encoding (atomic replace)
+# Chunked RGB24 -> ffmpeg piping & H.264/AAC MP4 encoding (atomic replace)
 # ---------------------------------------------------------------------------
+def pipe_rgb_frames_to_ffmpeg(
+    frames_nchw: torch.Tensor,
+    cmd: list[str],
+    *,
+    chunk_frames: int = 16,
+    timeout: float = 600.0,
+) -> tuple[int, str]:
+    """Stream `[T, 3, H, W]` float frames in small chunks as raw RGB24 into *cmd* (`ffmpeg`).
+
+    Avoids materializing a full-video uint8 copy plus `tobytes()` duplicate in host RAM.
+    """
+    frames = all_decoded_frames_nchw(frames_nchw, as_float=False)
+    n_frames = int(frames.shape[0])
+    step = max(1, int(chunk_frames))
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdin is not None
+        for i in range(0, n_frames, step):
+            chunk = frames[i : i + step].permute(0, 2, 3, 1)
+            arr = (
+                chunk.to(dtype=torch.float32)
+                .clamp(0.0, 1.0)
+                .mul_(255.0)
+                .round_()
+                .to(torch.uint8)
+                .cpu()
+                .contiguous()
+                .numpy()
+            )
+            try:
+                proc.stdin.write(memoryview(arr))
+            except BrokenPipeError:
+                break
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.stdin = None
+        _out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError(f"ffmpeg timed out after {int(timeout)}s") from None
+    except BaseException:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            proc.stdin = None
+        proc.kill()
+        proc.communicate()
+        raise
+    return int(proc.returncode), (err or b"").decode("utf-8", errors="replace").strip()
+
+
 def encode_video_mp4(
     frames_nchw: torch.Tensor,
     path: Path,
@@ -213,25 +276,14 @@ def encode_video_mp4(
     audio_wav: torch.Tensor | None = None,
     audio_sr: int = 32000,
     crf: int = 16,
+    timeout: float = 600.0,
 ) -> dict[str, Any]:
     """Encode `[T, 3, H, W]` float frames (+ optional `[C, L]` audio) into a faststart H.264 MP4."""
-    frames = all_decoded_frames_nchw(frames_nchw)
+    frames = all_decoded_frames_nchw(frames_nchw, as_float=False)
     n_frames, _, h, w = (int(d) for d in frames.shape)
     if n_frames <= 0:
         raise ValueError("encode_video_mp4 received zero frames")
     fps_val = float(fps) if (math.isfinite(fps) and fps > 0) else 24.0
-
-    # Convert to uint8 RGB24 [T, H, W, 3] on GPU before PCIe transfer when on CUDA.
-    rgb = (
-        frames.permute(0, 2, 3, 1)
-        .mul(255.0)
-        .round()
-        .clamp_(0, 255)
-        .to(torch.uint8)
-        .cpu()
-        .contiguous()
-        .numpy()
-    )
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_mp4 = path.with_name(f".{path.name}.tmp.{os.getpid()}.mp4")
@@ -290,16 +342,9 @@ def encode_video_mp4(
             cmd += ["-an"]
         cmd.append(str(tmp_mp4))
 
-        proc = subprocess.run(
-            cmd,
-            input=rgb.tobytes(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        if proc.returncode != 0 or not is_valid_mp4_file(tmp_mp4):
-            err_txt = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg failed (exit {proc.returncode}): {err_txt[:400]}")
+        rc, err_txt = pipe_rgb_frames_to_ffmpeg(frames, cmd, timeout=timeout)
+        if rc != 0 or not is_valid_mp4_file(tmp_mp4):
+            raise RuntimeError(f"ffmpeg failed (exit {rc}): {err_txt[:400]}")
         os.replace(tmp_mp4, path)
     finally:
         if tmp_mp4.exists():
@@ -330,29 +375,41 @@ def encode_video_mp4(
 def temporal_video_metrics(
     ref_frames: torch.Tensor,
     cand_frames: torch.Tensor,
+    *,
+    chunk_frames: int = 16,
 ) -> dict[str, float]:
     """Compare consecutive frame-to-frame temporal deltas `(I[t+1] - I[t])` across a full video.
 
     Catches temporal flicker, shimmer, and motion divergence missed by per-frame spatial metrics.
     When `T >= 3`, starts from frame 1 so any I2V/Ref2V anchor at frame 0 does not dilute errors.
+    Processes in overlapping chunks to keep peak host/device RAM bounded (<80 MiB even at 120f).
     """
-    a = all_decoded_frames_nchw(ref_frames)
-    b = all_decoded_frames_nchw(cand_frames)
+    a = all_decoded_frames_nchw(ref_frames, as_float=False)
+    b = all_decoded_frames_nchw(cand_frames, as_float=False)
     t_len = min(int(a.shape[0]), int(b.shape[0]))
     if t_len < 2:
         return {}
     start = 1 if t_len >= 3 else 0
-    a = a[start:t_len]
-    b = b[start:t_len]
-    if b.device != a.device:
-        b = b.to(a.device)
-    if a.shape[0] < 2:
+    if t_len - start < 2:
         return {}
-    da = a[1:] - a[:-1]
-    db = b[1:] - b[:-1]
-    diff = db - da
-    temp_err = float(diff.abs().mean().item())
-    mse = float(diff.pow(2).mean().item())
+
+    step = max(1, int(chunk_frames))
+    sum_abs = 0.0
+    sum_sq = 0.0
+    n_elems = 0
+    dev = a.device
+    for i in range(start, t_len - 1, step):
+        end = min(t_len, i + step + 1)
+        ca = a[i:end].to(device=dev, dtype=torch.float32).clamp(0.0, 1.0)
+        cb = b[i:end].to(device=dev, dtype=torch.float32).clamp(0.0, 1.0)
+        diff = (cb[1:] - cb[:-1]) - (ca[1:] - ca[:-1])
+        sum_abs += float(diff.abs().sum().item())
+        sum_sq += float(diff.pow(2).sum().item())
+        n_elems += int(diff.numel())
+    if n_elems <= 0:
+        return {}
+    temp_err = sum_abs / n_elems
+    mse = sum_sq / n_elems
     temp_psnr = 99.0 if mse <= 0.0 else float(-10.0 * math.log10(max(mse, 1e-30)))
     return {
         "px_temp_err": temp_err,

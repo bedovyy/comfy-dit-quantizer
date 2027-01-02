@@ -43,6 +43,8 @@ from .jobs import JobConflictError, JobManager, JobRecord  # noqa: E402, F401
 # ---------------------------------------------------------------------------
 JOBS = JobManager()
 CFG = argparse.Namespace()
+_GPU_OP_LOCK = threading.Lock()
+_LATENT_EXPORT_ACTIVE = 0
 
 MODEL_DIRS = bridge.MODEL_DIRS_DEFAULT
 CLIP_DIRS = bridge.CLIP_DIRS_DEFAULT
@@ -921,35 +923,63 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(res, status)
 
     def _api_compare_export_video(self) -> None:
+        global _LATENT_EXPORT_ACTIVE
         payload, err = self._read_json_body()
         if err:
             return self._json(*err)
-        if bool(payload.get("from_latent", False)):
-            cur_job = JOBS.current
-            if cur_job is not None and cur_job.status == "running" and cur_job.kind in ("quantize", "plan", "compare"):
-                return self._json(
-                    {
-                        "error": (
-                            f"cannot decode from latent while a {cur_job.kind} job is running; "
-                            "uncheck 'Decode from latent' to export from cached MP4 on CPU"
-                        )
-                    },
-                    409,
+        want_latent = bool(payload.get("from_latent", False))
+        if want_latent:
+            with _GPU_OP_LOCK:
+                cur_job = JOBS.current
+                if cur_job is not None and cur_job.status == "running" and cur_job.kind in ("quantize", "plan", "compare"):
+                    return self._json(
+                        {
+                            "error": (
+                                f"cannot decode from latent while a {cur_job.kind} job is running; "
+                                "uncheck 'Decode from latent' to export from cached MP4 on CPU"
+                            )
+                        },
+                        409,
+                    )
+                if _LATENT_EXPORT_ACTIVE > 0:
+                    return self._json(
+                        {
+                            "error": (
+                                "another latent GPU video export is already running; "
+                                "wait for it to finish or uncheck 'Decode from latent'"
+                            )
+                        },
+                        409,
+                    )
+                _LATENT_EXPORT_ACTIVE += 1
+        try:
+            with tempfile.TemporaryDirectory(prefix="dq_exp_srv_") as td_str:
+                out_path, ctype, fname, err_msg, status = bridge.export_compare_video_to_file(
+                    _bridge_cfg(), payload, Path(td_str)
                 )
-        data, ctype, fname, err_msg, status = bridge.export_compare_video(_bridge_cfg(), payload)
-        if err_msg is not None or data is None or ctype is None:
-            return self._json({"error": err_msg or "video export failed"}, status)
-        safe_fn = (fname or "export.bin").replace('"', "").replace("\r", "").replace("\n", "")
-        self._drain_unread_body()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Content-Disposition", f'attachment; filename="{safe_fn}"')
-        self.send_header("Cache-Control", "no-store")
-        if self.close_connection:
-            self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(data)
+                if err_msg is not None or out_path is None or ctype is None or not out_path.is_file():
+                    return self._json({"error": err_msg or "video export failed"}, status)
+                size = out_path.stat().st_size
+                safe_fn = (fname or "export.bin").replace('"', "").replace("\r", "").replace("\n", "")
+                self._drain_unread_body()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_fn}"')
+                self.send_header("Cache-Control", "no-store")
+                if self.close_connection:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                with out_path.open("rb") as fp:
+                    while True:
+                        chunk = fp.read(262144)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+        finally:
+            if want_latent:
+                with _GPU_OP_LOCK:
+                    _LATENT_EXPORT_ACTIVE = max(0, _LATENT_EXPORT_ACTIVE - 1)
 
     def _api_preview(self) -> None:
         payload, err = self._read_json_body()
@@ -1245,13 +1275,19 @@ class Handler(BaseHTTPRequestHandler):
             start_kw: dict[str, Any] = {"meta": meta, "cleanup": cleanup}
             if on_complete is not None:
                 start_kw["on_complete"] = on_complete
-            job = JOBS.start(
-                kind,
-                argv,
-                b.repo_root,
-                bridge.subprocess_env(b),
-                **start_kw,
-            )
+            with _GPU_OP_LOCK:
+                if kind in ("quantize", "plan", "compare") and _LATENT_EXPORT_ACTIVE > 0:
+                    return self._json(
+                        {"error": "cannot start GPU job while a latent video export is running"},
+                        409,
+                    )
+                job = JOBS.start(
+                    kind,
+                    argv,
+                    b.repo_root,
+                    bridge.subprocess_env(b),
+                    **start_kw,
+                )
         except JobConflictError as exc:
             return self._json({"error": str(exc)}, 409)
         except OSError as exc:

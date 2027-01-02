@@ -306,13 +306,17 @@ def _read_header(path: str | Path) -> dict[str, tuple[str, tuple[int, ...], int]
     return out
 
 
-def _activation_margin(resolution: int) -> int:
-    """VRAM headroom for the sampling pass: 2 GiB at 1024 px, at least 1 GiB."""
+def _activation_margin(resolution: int, frames: int | None = None) -> int:
+    """VRAM headroom for the sampling pass: 2 GiB at 1024 px (1f), scaling with video latent frames."""
+    from .timing import video_latent_frames_approx
+
     try:
         res = float(resolution)
     except (TypeError, ValueError):
         res = 1024.0
-    return int(max(GIB, 2 * GIB * (res / 1024.0) ** 2))
+    t_lat = video_latent_frames_approx(frames)
+    # 0.5 GiB fixed workspace + 1.5 GiB spatial-temporal activation term (= 2.0 GiB at 1024px image).
+    return int(max(GIB, int(0.5 * GIB) + int(1.5 * GIB * ((res / 1024.0) ** 2) * t_lat)))
 
 
 def _block_key(layer: str) -> str:
@@ -513,12 +517,18 @@ def estimate_memory(
     except Exception:
         dynamic = False
     from .safetensors_meta import effective_resolution_stats, format_resolution_display
+    from .timing import video_latent_frames_approx
 
     raw_res = cal.get("resolution", 1024)
     raw_ratios = cal.get("aspect_ratios")
-    resolution, mean_res, _buckets = effective_resolution_stats(raw_res, raw_ratios)
-    res_disp = format_resolution_display(raw_res, raw_ratios)
-    margin = _activation_margin(resolution)
+    raw_mult = cal.get("resolution_multiple")
+    raw_frames = cal.get("frames")
+    t_lat = video_latent_frames_approx(raw_frames)
+    resolution, mean_res, _buckets = effective_resolution_stats(raw_res, raw_ratios, multiple=raw_mult)
+    res_disp = format_resolution_display(raw_res, raw_ratios, multiple=raw_mult)
+    if raw_frames is not None:
+        res_disp = f"{res_disp} · {int(raw_frames)}f"
+    margin = _activation_margin(resolution, frames=raw_frames)
     base_layers = {
         layer: shape
         for layer, (shape, _dtype, _n) in layers.items()
@@ -672,7 +682,7 @@ def estimate_memory(
                     per_block = None
             if per_block:
                 steps = int(cal.get("steps", 8))
-                tokens = max(1, (mean_res // 16) ** 2)
+                tokens = max(1, int(round(((mean_res // 16) ** 2) * t_lat)))
                 # NativeCapture keeps native dtype (2 B for BF16/FP16, 4 B for FP32).
                 elem_bytes = 4 if has_fp32_cal else 2
                 cap_est = int(per_block) * steps * tokens * elem_bytes * max(group_k.values(), default=0)
