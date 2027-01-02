@@ -326,6 +326,11 @@ def validate_plan(
                 "block and never reuses a bundle; drop calibration.global.hessian_dir "
                 "or use mode: global"
             )
+        if cal.get("channel_balance"):
+            raise ConfigError(
+                "calibration.ptq.channel_balance is currently supported with "
+                "calibration.mode: global only"
+            )
     ao_mode = cal.get("actorder", False)
     if not cal.get("carry", True) and ao_mode:
         limited = _limited_formats(cfg, group_mode=(ao_mode == "group"))
@@ -941,6 +946,47 @@ def run(
                 for idx_src, src in enumerate(srcs):
                     want_sha = idx_src == 0 and not provenance.has_cached_sha16(src)
                     with Source(src, compute_sha=want_sha) as s:
+                        cb_cfg = cal.get("channel_balance")
+                        cb_plan = None
+                        if cb_cfg and not hess:
+                            log(
+                                "channel_balance: skipped (requires a calibrated Hessian bundle)",
+                                quiet,
+                            )
+                        elif cb_cfg and hess:
+                            from .ptq.channel_balance import (
+                                apply_down_weight_scale,
+                                apply_up_bias_scale,
+                                apply_up_weight_scale,
+                                build_channel_balance_plan,
+                                scale_hessian_diag_conj,
+                            )
+
+                            cb_plan = build_channel_balance_plan(
+                                s,
+                                plan,
+                                hess,
+                                alpha=float(cb_cfg["alpha"]),
+                                max_scale=float(cb_cfg["max_scale"]),
+                                mode=str(cb_cfg["mode"]),
+                                nonlinear=nonlinear,
+                                unseen=unseen,
+                            )
+                            st = cb_plan.summary_stats()
+                            if st["pairs"]:
+                                log(
+                                    f"channel_balance: {st['pairs']} gated-MLP pair(s) "
+                                    f"(mode={cb_cfg['mode']}, alpha={cb_cfg['alpha']}, "
+                                    f"s=[{st['s_min']:.3f}, {st['s_max']:.3f}])",
+                                    quiet,
+                                )
+                            else:
+                                sk = ", ".join(f"{k}={v}" for k, v in sorted(cb_plan.skipped.items()))
+                                log(
+                                    "channel_balance: 0 eligible gated-MLP pairs"
+                                    + (f" (skipped: {sk})" if sk else ""),
+                                    quiet,
+                                )
                         group_source = hess if hess is not None else (
                             awq_stats if hasattr(awq_stats, "canonical") else None
                         )
@@ -1031,7 +1077,13 @@ def run(
                                     dropped.append(key)
                                     continue
                                 if not key.endswith(".weight"):
-                                    writer.add_plain(key, _downcast(s.get(key), cfg))
+                                    t_plain = s.get(key)
+                                    if cb_plan is not None and key.endswith(".bias"):
+                                        b_info = cb_plan.up_scales.get(key[: -len(".bias")])
+                                        if b_info is not None:
+                                            t_plain = apply_up_bias_scale(t_plain, *b_info)
+                                    writer.add_plain(key, _downcast(t_plain, cfg))
+                                    del t_plain
                                     continue
                                 done += 1
                                 bar.step()
@@ -1056,6 +1108,8 @@ def run(
                                         _drop_canon(canon)
                                     continue
                                 prefetched_w, prefetched_h = prefetcher.take(key)
+                                cb_up = cb_plan.up_scales.get(layer) if cb_plan is not None else None
+                                cb_down = cb_plan.down_scales.get(layer) if cb_plan is not None else None
                                 if layer in s.conf:
                                     del prefetched_w
                                     w = s.dequantize(layer)
@@ -1063,6 +1117,10 @@ def run(
                                     if qtype is None or why:
                                         if why:
                                             kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
+                                        if cb_up is not None:
+                                            w = apply_up_weight_scale(w, *cb_up).to(w.dtype)
+                                        elif cb_down is not None:
+                                            w = apply_down_weight_scale(w, cb_down).to(w.dtype)
                                         writer.add_plain(key, _downcast(w, cfg))
                                         del w, prefetched_h
                                         if not has_more_sibs:
@@ -1083,6 +1141,10 @@ def run(
                                         if why:
                                             kept[why.split("=")[0]] = kept.get(why.split("=")[0], 0) + 1
                                         w_plain = prefetched_w if prefetched_w is not None else s.get(key)
+                                        if cb_up is not None:
+                                            w_plain = apply_up_weight_scale(w_plain, *cb_up).to(w_plain.dtype)
+                                        elif cb_down is not None:
+                                            w_plain = apply_down_weight_scale(w_plain, cb_down).to(w_plain.dtype)
                                         writer.add_plain(key, _downcast(w_plain, cfg))
                                         del w_plain, prefetched_w, prefetched_h
                                         if not has_more_sibs:
@@ -1093,6 +1155,11 @@ def run(
                                         del prefetched_w
                                     else:
                                         w = s.get_on_device(key, device)
+
+                                if cb_up is not None:
+                                    w = apply_up_weight_scale(w, *cb_up)
+                                elif cb_down is not None:
+                                    w = apply_down_weight_scale(w, cb_down)
 
                                 if named:
                                     _warn_named_denied(layer, shape, quiet)
@@ -1150,6 +1217,9 @@ def run(
                                     )
                                     if best_alpha > 0.0:
                                         pqs_bf16 = cand_pqs
+                                H_eff = H_gpu
+                                if cb_down is not None and H_eff is not None:
+                                    H_eff = scale_hessian_diag_conj(H_eff, 1.0 / cb_down)
                                 qt = _quantize(
                                     w,
                                     qtype,
@@ -1159,11 +1229,12 @@ def run(
                                     cfg,
                                     device,
                                     quiet,
-                                    H_preloaded=H_gpu,
+                                    H_preloaded=H_eff,
                                     state_cache=state_cache,
-                                    canon_key=canon,
-                                    cache_state=has_more_sibs,
+                                    canon_key=None if cb_down is not None else canon,
+                                    cache_state=False if cb_down is not None else has_more_sibs,
                                     pre_quant_scale=pqs_bf16,
+                                    orig_dtype=w_dtype,
                                 )
                                 extra_tensors: dict[str, torch.Tensor] = {}
                                 conf_extra: dict | None = None
@@ -1205,16 +1276,16 @@ def run(
                                         ).to(w.dtype)
                                     if metrics_mode == "summary":
                                         pending_metrics.append(
-                                            (layer, measure_async(w, deq, storage_bits(qt, w.numel()), H_gpu))
+                                            (layer, measure_async(w, deq, storage_bits(qt, w.numel()), H_eff))
                                         )
                                     else:
-                                        m = measure(w, deq, storage_bits(qt, w.numel()), H_gpu)
+                                        m = measure(w, deq, storage_bits(qt, w.numel()), H_eff)
                                         rows.append((layer, m))
                                         log(f"  {layer}: {m.row()}", quiet)
                                     del deq
                                 if not bar.enabled and not bar.json_progress and done % PROGRESS_EVERY == 0:
                                     progress(done, total, layer)
-                                del w, qt, H_gpu, pqs_bf16, layer_awq
+                                del w, qt, H_gpu, H_eff, pqs_bf16, layer_awq
                                 if not has_more_sibs and canon is not None:
                                     if h_cache_key == canon:
                                         h_cache_key = None

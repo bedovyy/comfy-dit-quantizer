@@ -350,6 +350,8 @@ def build_config_yaml(cfg, *, calibration: dict | None = None) -> str:
                 ptq_out["carry"] = cal.get("carry")
             if cal.get("rtn_frozen"):
                 ptq_out["rtn_frozen"] = True
+            if cal.get("channel_balance"):
+                ptq_out["channel_balance"] = dict(cal["channel_balance"])
             cal_out["ptq"] = ptq_out
         if feat["uses_gptaq"]:
             cal_out["gptaq"] = {

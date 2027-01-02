@@ -134,12 +134,79 @@ def normalize_refit_channel(value) -> str | None:
     )
 
 
+CHANNEL_BALANCE_MODES = ("rms", "amax", "act_only")
+CHANNEL_BALANCE_KEYS = ("enabled", "alpha", "max_scale", "mode")
+
+
+def normalize_channel_balance(value) -> dict | None:
+    """Resolve `calibration.ptq.channel_balance` to `None` or `{alpha, max_scale, mode}`."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        return {"alpha": 0.5, "max_scale": 16.0, "mode": "rms"}
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        a = float(value)
+        if not math.isfinite(a) or not (0.0 < a <= 1.0):
+            raise ConfigError(
+                f"calibration.ptq.channel_balance: alpha must be in (0, 1], got {value!r}"
+            )
+        return {"alpha": a, "max_scale": 16.0, "mode": "rms"}
+    if isinstance(value, dict):
+        _unknown("calibration.ptq.channel_balance", value, CHANNEL_BALANCE_KEYS)
+        enabled = value.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigError(
+                f"calibration.ptq.channel_balance.enabled: expected true or false, got {enabled!r}"
+            )
+        if not enabled:
+            return None
+        alpha = value.get("alpha", 0.5)
+        if (
+            isinstance(alpha, bool)
+            or not isinstance(alpha, (int, float))
+            or not math.isfinite(float(alpha))
+            or not (0.0 < float(alpha) <= 1.0)
+        ):
+            raise ConfigError(
+                f"calibration.ptq.channel_balance.alpha: expected a number in (0, 1], got {alpha!r}"
+            )
+        max_scale = value.get("max_scale", 16.0)
+        if (
+            isinstance(max_scale, bool)
+            or not isinstance(max_scale, (int, float))
+            or not math.isfinite(float(max_scale))
+            or float(max_scale) < 1.0
+        ):
+            raise ConfigError(
+                f"calibration.ptq.channel_balance.max_scale: expected a number >= 1, got {max_scale!r}"
+            )
+        mode = value.get("mode", "rms")
+        if not isinstance(mode, str) or mode not in CHANNEL_BALANCE_MODES:
+            raise ConfigError(
+                f"calibration.ptq.channel_balance.mode: expected one of {list(CHANNEL_BALANCE_MODES)}, got {mode!r}"
+            )
+        return {"alpha": float(alpha), "max_scale": float(max_scale), "mode": mode}
+    raise ConfigError(
+        "calibration.ptq.channel_balance: expected false, true, alpha in (0, 1], or mapping "
+        f"{list(CHANNEL_BALANCE_KEYS)}, got {value!r}"
+    )
+
+
 # Keys scoped to a specific mode or algorithm family live strictly under their
 # own sub-block so a config file shows at a glance which phase reads each knob.
 SUBBLOCK_KEYS = {
     "global": ("hessian_dir", "hessian_dtype", "hessian_block", "groups"),
     "sequential": ("per_block",),
-    "ptq": ("damp", "hessian_shrinkage", "actorder", "block", "carry", "refit_channel", "rtn_frozen"),
+    "ptq": (
+        "damp",
+        "hessian_shrinkage",
+        "actorder",
+        "block",
+        "carry",
+        "refit_channel",
+        "rtn_frozen",
+        "channel_balance",
+    ),
     "gptaq": ("alpha", "trust"),
 }
 AWQ_KEYS = ("alpha_step", "tokens_per_step", "max_calls")
@@ -182,6 +249,7 @@ CALIBRATION_DEFAULTS = {
     "refit_channel": False,
     "trust": True,
     "rtn_frozen": False,
+    "channel_balance": False,
     "hessian_dtype": "fp32",
     "hessian_block": None,
     "compute_dtype": "auto",
@@ -477,6 +545,9 @@ def _check_calibration(cal) -> None:
             raise ConfigError(f"calibration.ptq.{key}: expected true or false")
     normalize_actorder(ptq.get("actorder", CALIBRATION_DEFAULTS["actorder"]))
     normalize_refit_channel(ptq.get("refit_channel", CALIBRATION_DEFAULTS["refit_channel"]))
+    normalize_channel_balance(
+        ptq.get("channel_balance", CALIBRATION_DEFAULTS["channel_balance"])
+    )
     alpha = gptaq.get("alpha", CALIBRATION_DEFAULTS["alpha"])
     if (
         isinstance(alpha, bool)
@@ -552,6 +623,7 @@ def calibration_settings(cfg: Config) -> dict:
     )
     cal["hessian_block"] = normalize_hessian_block(cal.get("hessian_block"))
     cal["hessian_shrinkage"] = normalize_hessian_shrinkage(cal.get("hessian_shrinkage"))
+    cal["channel_balance"] = normalize_channel_balance(cal.get("channel_balance"))
     cal["frames"] = normalize_frames(cal.get("frames"))
     cal["awq"] = {**AWQ_DEFAULTS, **awq_raw}
     return cal

@@ -92,13 +92,16 @@ def _quantize(
     canon_key: Any = None,
     cache_state: bool = False,
     pre_quant_scale: torch.Tensor | None = None,
+    orig_dtype: torch.dtype | None = None,
 ):
     cal = calibration_settings(cfg)
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     with torch.no_grad():
-        if compute_dtype == "bf16" and w.dtype == torch.float32:
+        eff_orig_dtype = w.dtype if orig_dtype is None else orig_dtype
+        if compute_dtype == "bf16" and eff_orig_dtype == torch.float32:
             w = w.to(torch.bfloat16)
-        orig_dtype = w.dtype
+            eff_orig_dtype = torch.bfloat16
+        orig_dtype = eff_orig_dtype
         pqs_f = (
             pre_quant_scale.to(device=w.device, dtype=torch.float32).clamp(min=1e-6)
             if pre_quant_scale is not None
