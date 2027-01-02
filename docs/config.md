@@ -34,6 +34,8 @@ calibration:
   cfg: 1.0                      # CFG scale (use 1.0 for distilled/turbo models; default 5.0 doubles step cost)
   steps: 4                      # sampling steps per calibration prompt
   max_prompts: 16               # use the first 16 prompts of the bundled prompt file
+  # resolution_multiple: 32     # optional bucket alignment multiple (16 | 32 | 64; default 64)
+  # frames: 39                  # optional video frame count for video/AV models (omit for images)
 ```
 
 ```bash

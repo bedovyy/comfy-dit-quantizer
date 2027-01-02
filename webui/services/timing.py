@@ -163,10 +163,11 @@ def estimate_quantize_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any
         steps = 8
     raw_res = _pick(flags.get("calib_resolution"), eff_cal.get("resolution"), default=1024)
     raw_ratios = _pick(flags.get("calib_ratios"), eff_cal.get("aspect_ratios"))
+    raw_mult = _pick(flags.get("calib_multiple"), eff_cal.get("resolution_multiple"), default=64)
     try:
         res_val = parse_resolutions_arg(raw_res) if isinstance(raw_res, str) else raw_res
         rat_val = parse_aspect_ratios_arg(raw_ratios) if isinstance(raw_ratios, str) else raw_ratios
-        _max_res, res, res_buckets = effective_resolution_stats(res_val, rat_val)
+        _max_res, res, res_buckets = effective_resolution_stats(res_val, rat_val, multiple=raw_mult)
     except ValueError:
         res = 1024
         res_buckets = [(1024, 1024)]
@@ -546,11 +547,17 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
     has_buckets = bool(res_str or ar_str)
     explicit_buckets: list[tuple[int, int]] | None = None
     ratios_list: list[str] | None = None
+    res_mult = 64
     if has_buckets:
+        from ditquant.safetensors_meta import normalize_resolution_multiple
+
         try:
+            res_mult = normalize_resolution_multiple(payload.get("resolution_multiple"))
             ratios_list = parse_aspect_ratios_arg(ar_str) if ar_str else None
             if res_str:
-                explicit_buckets = resolution_buckets(parse_resolutions_arg(res_str), ratios_list)
+                explicit_buckets = resolution_buckets(
+                    parse_resolutions_arg(res_str), ratios_list, multiple=res_mult
+                )
         except ValueError:
             has_buckets = False
 
@@ -570,7 +577,9 @@ def estimate_compare_preview(cfg: BridgeConfig, payload: dict) -> dict[str, Any]
                 base_w = int(s.get("width") or def_w)
                 base_h = int(s.get("height") or def_h)
                 base_r = max(16, int(round(math.sqrt(max(1, base_w) * max(1, base_h)))))
-                sw, sh = bucket_for_prompt(resolution_buckets([base_r], ratios_list), orig_idx)
+                sw, sh = bucket_for_prompt(
+                    resolution_buckets([base_r], ratios_list, multiple=res_mult), orig_idx
+                )
         else:
             sw = int(payload.get("width") or s.get("width") or def_w)
             sh = int(payload.get("height") or s.get("height") or def_h)

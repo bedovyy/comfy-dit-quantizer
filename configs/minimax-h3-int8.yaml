@@ -1,0 +1,30 @@
+# MiniMax H3 (T2VA / FL2VA) — High-Quality INT8 (ConvRot-256 + Global LDLQ B=256 OAS)
+# Empirically tuned at 480p-ish (32px multiple) 120f: 39f × 8s @ 640px is the temporal/shift Pareto knee;
+# 16p × 8s yields +4.7 dB latent SNR and -57% LPIPS vs. RTN int8_convrot at identical size & speed.
+scale: mse
+scope: ["blocks."]
+rules:
+  - {match: [""], policy: "int8_tensorwise"}
+algorithm: ldlq
+calibration:
+  mode: global
+  prompts: prompts/minimax-h3-default-32.txt
+  max_prompts: 16
+  steps: 8
+  cfg: 1.0
+  resolution: 640
+  aspect_ratios: ["2:3", "16:9"]
+  resolution_multiple: 32
+  frames: 39
+  clip:
+    path: qwen3vl_32b_minimax_h3_bf16.safetensors
+    type: minimax
+  vae:
+    path: minimax_h3_video_vae_fp16.safetensors
+  max_ram_gb: 24
+  global:
+    hessian_block: 256
+    hessian_dtype: corr16
+  ptq:
+    actorder: true
+    hessian_shrinkage: auto

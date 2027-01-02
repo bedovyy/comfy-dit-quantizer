@@ -1,6 +1,10 @@
 /**
- * Visual A/B composite PNG exporter (white-background header/labels,
- * A/B or All-models horizontal strip, optional bottom 5x diff vs BF16 ref).
+ * Visual A/B composite exporter:
+ * - Lossless PNG (client canvas): white header/labels, A/B or All-models strip,
+ *   optional bottom 5x diff vs BF16 ref.
+ * - Video samples: adds lossy Animated WebP and H.264 MP4 (with active A/B audio),
+ *   using cached CRF 16 MP4s via server-side ffmpeg by default or optional lossless
+ *   GPU re-decode from cached latents.
  */
 import { api } from "../api.js";
 import { $, fix, isNil, state } from "./state.js";
@@ -8,6 +12,8 @@ import { showErrorModal } from "./modals.js";
 
 const EXPORT_OPTS_KEY = "dq_ab_export_opts";
 const MAX_CANVAS_W = 16384;
+const WEBP_MAX_W = 2560;
+const MP4_MAX_W = 8192;
 const EXT_RE = /\.(safetensors|gguf|ckpt|pt|pth|bin)$/i;
 const FONT_SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans KR", sans-serif';
 const FONT_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
@@ -29,9 +35,13 @@ function stripExt(name) {
 
 function refModelName(res) {
   const imgs = (res && res.images) || {};
-  const withImgs = Object.keys(imgs).filter((m) => Object.keys(imgs[m] || {}).length > 0);
-  if (res && res.reference && withImgs.includes(res.reference)) return res.reference;
-  return withImgs[0] || (res && res.reference) || "";
+  const vids = (res && res.videos) || {};
+  const withMedia = new Set([
+    ...Object.keys(imgs).filter((m) => Object.keys(imgs[m] || {}).length > 0),
+    ...Object.keys(vids).filter((m) => Object.keys(vids[m] || {}).length > 0),
+  ]);
+  if (res && res.reference && withMedia.has(res.reference)) return res.reference;
+  return [...withMedia][0] || (res && res.reference) || "";
 }
 
 function displayModelLabel(res, model, ref) {
@@ -47,14 +57,15 @@ function displayModelLabel(res, model, ref) {
   return stripExt(model);
 }
 
-function orderedAllModels(res, sample, step, findImageFile) {
+function orderedAllModels(res, sample, step, hasMediaForModel) {
   const imgs = (res && res.images) || {};
+  const vids = (res && res.videos) || {};
   const ref = refModelName(res);
   const seen = new Set();
   const list = [];
   const push = (m) => {
     if (!m || seen.has(m)) return;
-    if (findImageFile(res, m, sample, step)) {
+    if (hasMediaForModel(res, m, sample, step)) {
       seen.add(m);
       list.push(m);
     }
@@ -63,31 +74,42 @@ function orderedAllModels(res, sample, step, findImageFile) {
   for (const m of res.models || []) {
     push(typeof m === "object" && m ? m.name : String(m));
   }
-  for (const m of Object.keys(imgs).sort()) push(m);
+  for (const m of [...new Set([...Object.keys(imgs), ...Object.keys(vids)])].sort()) push(m);
   return list;
 }
 
-function resolveModels(res, opts, findImageFile) {
+function resolveModels(res, opts, hasMediaForModel) {
   const { sample, step, modelA, modelB } = state.ab;
-  if (opts.scope === "all") return orderedAllModels(res, sample, step, findImageFile);
+  if (opts.scope === "all") return orderedAllModels(res, sample, step, hasMediaForModel);
   const out = [];
   for (const m of [modelA, modelB]) {
-    if (m && !out.includes(m) && findImageFile(res, m, sample, step)) out.push(m);
+    if (m && !out.includes(m) && hasMediaForModel(res, m, sample, step)) out.push(m);
   }
   return out;
 }
 
-function computeLayout(cols, natW, natH, opts) {
+function computeLayout(cols, natW, natH, opts, maxW = MAX_CANVAS_W) {
   if (!cols || !natW || !natH) return null;
   const rawGap = Math.max(2, Math.round(4 * Math.max(0.75, Math.min(1.5, natW / 1024))));
   const rawW = cols * natW + (cols - 1) * rawGap;
-  const scaleDown = rawW > MAX_CANVAS_W ? MAX_CANVAS_W / rawW : 1.0;
-  const tw = Math.max(64, Math.floor(natW * scaleDown));
-  const th = Math.max(64, Math.floor(natH * scaleDown));
+  const capW = maxW || MAX_CANVAS_W;
+  const scaleDown = rawW > capW ? capW / rawW : 1.0;
+  let tw = Math.max(64, Math.floor(natW * scaleDown));
+  let th = Math.max(64, Math.floor(natH * scaleDown));
+  // Keep tiles even-sized for clean video scaling and chroma alignment.
+  if (capW < MAX_CANVAS_W) {
+    tw = Math.max(64, tw - (tw % 2));
+    th = Math.max(64, th - (th % 2));
+  }
   const u = Math.max(0.75, Math.min(1.5, tw / 1024));
-  const gap = Math.max(2, Math.round(4 * u));
-  const hdrH = Math.round((opts.metrics ? 68 : 44) * u);
-  const diffHdrH = opts.diff ? Math.round(32 * u) : 0;
+  let gap = Math.max(2, Math.round(4 * u));
+  if (capW < MAX_CANVAS_W && gap % 2 === 1) gap += 1;
+  let hdrH = Math.round((opts.metrics ? 68 : 44) * u);
+  let diffHdrH = opts.diff ? Math.round(32 * u) : 0;
+  if (capW < MAX_CANVAS_W) {
+    if (hdrH % 2 === 1) hdrH += 1;
+    if (diffHdrH % 2 === 1) diffHdrH += 1;
+  }
   const totalW = cols * tw + (cols - 1) * gap;
   const totalH = hdrH + th + (opts.diff ? diffHdrH + th : 0);
   return { cols, tw, th, u, gap, hdrH, diffHdrH, totalW, totalH, scaled: scaleDown < 0.999 };
@@ -181,6 +203,124 @@ function drawRefDiffInfoTile(ctx, x, y, tw, th, u, sample, step, natW, natH, pro
   }
 }
 
+function drawHeaderCell(ctx, res, m, idx, ref, lay, { sample, step, natW, natH, exportFrame, metrics, lookupMetrics }) {
+  const x = idx * (lay.tw + lay.gap);
+  const cx = x + lay.tw / 2;
+  const pad = Math.round(12 * lay.u);
+  const maxW = lay.tw - pad * 2;
+  const isRef = m === ref;
+
+  if (idx > 0) {
+    ctx.fillStyle = "#e5e7eb";
+    ctx.fillRect(x - lay.gap, 0, lay.gap, lay.hdrH);
+  }
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#111827";
+  const title = displayModelLabel(res, m, ref);
+  const titleY = metrics ? Math.round(22 * lay.u) : Math.round(lay.hdrH / 2);
+  drawFittedText(ctx, title, cx, titleY, maxW, Math.round(20 * lay.u), FONT_SANS, "700", 12);
+
+  if (metrics) {
+    let sub = "";
+    if (isRef) {
+      const fBit = exportFrame !== null && exportFrame !== undefined ? ` · f${exportFrame}` : "";
+      sub = `${sample} · step ${step}${fBit} · ${natW}×${natH}`;
+    } else {
+      const mm = lookupMetrics(res, m, sample, step);
+      const parts = [];
+      if (mm.px) {
+        if (!isNil(mm.px.px_psnr)) parts.push(`PSNR↑ ${fix(mm.px.px_psnr, 1)}`);
+        if (!isNil(mm.px.px_ms_ssim)) parts.push(`MS-SSIM↑ ${fix(mm.px.px_ms_ssim, 3)}`);
+        if (!isNil(mm.px.px_lpips)) parts.push(`LPIPS↓ ${fix(mm.px.px_lpips, 3)}`);
+        if (!isNil(mm.px.px_dists)) parts.push(`DISTS↓ ${fix(mm.px.px_dists, 3)}`);
+      }
+      if (!parts.length && mm.lat && !isNil(mm.lat.snr_db)) {
+        parts.push(`SNR↑ ${fix(mm.lat.snr_db, 1)}`);
+      }
+      sub = parts.join(" · ") || `${sample} · step ${step}`;
+    }
+    ctx.fillStyle = "#4b5563";
+    drawFittedText(ctx, sub, cx, Math.round(49 * lay.u), maxW, Math.round(15 * lay.u), FONT_MONO, "500", 10);
+  }
+  ctx.fillStyle = "#e5e7eb";
+  ctx.fillRect(x, lay.hdrH - 1, lay.tw, 1);
+}
+
+function drawDiffHeaderCell(ctx, m, idx, ref, lay, stripY) {
+  const x = idx * (lay.tw + lay.gap);
+  const cx = x + lay.tw / 2;
+  const pad = Math.round(12 * lay.u);
+  const maxW = lay.tw - pad * 2;
+  const isRef = m === ref;
+
+  if (idx > 0) {
+    ctx.fillStyle = "#e5e7eb";
+    ctx.fillRect(x - lay.gap, stripY, lay.gap, lay.diffHdrH);
+  }
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(x, stripY, lay.tw, lay.diffHdrH);
+  ctx.fillStyle = "#e5e7eb";
+  ctx.fillRect(x, stripY, lay.tw, 1);
+  ctx.fillStyle = "#374151";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const lbl = isRef ? "5× Diff Reference" : "5× diff vs ref";
+  drawFittedText(ctx, lbl, cx, stripY + Math.round(lay.diffHdrH / 2), maxW, Math.round(14 * lay.u), FONT_MONO, "600", 11);
+  if (isRef) {
+    ctx.fillStyle = "#e5e7eb";
+    ctx.fillRect(x, stripY + lay.diffHdrH - 1, lay.tw, 1);
+  }
+}
+
+function renderVideoOverlayStrips(res, validModels, ref, lay, { sample, step, natW, natH, metrics, diff, lookupMetrics }) {
+  const hdrC = document.createElement("canvas");
+  hdrC.width = lay.totalW;
+  hdrC.height = lay.hdrH;
+  const hctx = hdrC.getContext("2d");
+  hctx.fillStyle = "#ffffff";
+  hctx.fillRect(0, 0, lay.totalW, lay.hdrH);
+  validModels.forEach((m, idx) => {
+    drawHeaderCell(hctx, res, m, idx, ref, lay, {
+      sample,
+      step,
+      natW,
+      natH,
+      exportFrame: null,
+      metrics,
+      lookupMetrics,
+    });
+  });
+  const header_png_b64 = hdrC.toDataURL("image/png");
+
+  let diff_header_png_b64 = null;
+  let ref_info_png_b64 = null;
+  if (diff) {
+    const dhC = document.createElement("canvas");
+    dhC.width = lay.totalW;
+    dhC.height = lay.diffHdrH;
+    const dctx = dhC.getContext("2d");
+    dctx.fillStyle = "#ffffff";
+    dctx.fillRect(0, 0, lay.totalW, lay.diffHdrH);
+    validModels.forEach((m, idx) => {
+      drawDiffHeaderCell(dctx, m, idx, ref, lay, 0);
+    });
+    diff_header_png_b64 = dhC.toDataURL("image/png");
+
+    if (validModels.includes(ref)) {
+      const promptObj = (res.samples || []).find((s) => s.name === sample);
+      const promptText = promptObj ? promptObj.prompt : "";
+      const infoC = document.createElement("canvas");
+      infoC.width = lay.tw;
+      infoC.height = lay.th;
+      const ictx = infoC.getContext("2d");
+      drawRefDiffInfoTile(ictx, 0, 0, lay.tw, lay.th, lay.u, sample, step, natW, natH, promptText);
+      ref_info_png_b64 = infoC.toDataURL("image/png");
+    }
+  }
+  return { header_png_b64, diff_header_png_b64, ref_info_png_b64 };
+}
+
 function makeDiffTileCanvas(refImg, candImg, w, h) {
   const c = document.createElement("canvas");
   c.width = w;
@@ -196,14 +336,45 @@ function makeDiffTileCanvas(refImg, candImg, w, h) {
   return c;
 }
 
-export function initABExport({ findImageFile, lookupMetrics, preloadImage, getABNaturalDims }) {
-  const opts = { scope: "ab", diff: false, metrics: true };
+function triggerBlobDownload(blob, fname) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fname;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+export function initABExport({
+  findImageFile,
+  findVideoMeta = null,
+  lookupMetrics,
+  preloadImage,
+  getABNaturalDims,
+  getExportFrame = null,
+}) {
+  const resolveFrame = () => (typeof getExportFrame === "function" ? getExportFrame() : state.ab.frame);
+  const getVidMeta = (res, m, s) => (typeof findVideoMeta === "function" ? findVideoMeta(res, m, s) : null);
+
+  const opts = {
+    scope: "ab",
+    diff: false,
+    metrics: true,
+    format: "png",
+    webpFps: "12",
+    fromLatent: false,
+  };
   try {
     const raw = JSON.parse(localStorage.getItem(EXPORT_OPTS_KEY) || "null");
     if (raw && typeof raw === "object") {
       if (raw.scope === "ab" || raw.scope === "all") opts.scope = raw.scope;
       if (typeof raw.diff === "boolean") opts.diff = raw.diff;
       if (typeof raw.metrics === "boolean") opts.metrics = raw.metrics;
+      if (raw.format === "png" || raw.format === "webp" || raw.format === "mp4") opts.format = raw.format;
+      if (raw.webpFps === "12" || raw.webpFps === "orig") opts.webpFps = raw.webpFps;
+      if (typeof raw.fromLatent === "boolean") opts.fromLatent = raw.fromLatent;
     }
   } catch (_) {}
 
@@ -218,6 +389,33 @@ export function initABExport({ findImageFile, lookupMetrics, preloadImage, getAB
   const EXPORT_LBL = exportBtn ? exportBtn.textContent : "⬇ Export";
   let exporting = false;
   let savedTimer = null;
+
+  const sampleHasVideo = (res, sample) => {
+    if (!res || !sample) return false;
+    const vids = res.videos || {};
+    return Object.keys(vids).some((m) => Boolean(getVidMeta(res, m, sample)));
+  };
+
+  const effectiveFormat = (res) => {
+    const isVid = sampleHasVideo(res, state.ab.sample);
+    return isVid ? opts.format : "png";
+  };
+
+  const activeAudioInfo = (res, models) => {
+    const sample = state.ab.sample;
+    const anyAudio = models.some((m) => Boolean(getVidMeta(res, m, sample)?.has_audio));
+    if (!anyAudio) return { model: null, label: "" };
+    const src = state.ab.audioSource || "a";
+    if (src === "mute") return { model: null, label: "🔇 Mute" };
+    if (src === "b" && state.ab.modelB && getVidMeta(res, state.ab.modelB, sample)?.has_audio) {
+      return { model: state.ab.modelB, label: "🔊 B" };
+    }
+    if (state.ab.modelA && getVidMeta(res, state.ab.modelA, sample)?.has_audio) {
+      return { model: state.ab.modelA, label: "🔊 A" };
+    }
+    const firstAud = models.find((m) => Boolean(getVidMeta(res, m, sample)?.has_audio)) || null;
+    return { model: firstAud, label: firstAud ? "🔊 Audio" : "" };
+  };
 
   const isOpen = () => pop && !pop.classList.contains("hidden");
   const close = () => {
@@ -234,7 +432,11 @@ export function initABExport({ findImageFile, lookupMetrics, preloadImage, getAB
 
   const refreshUI = () => {
     const res = state.selectedResult;
+    const isVid = sampleHasVideo(res, state.ab.sample);
+    const fmt = effectiveFormat(res);
+    const isVideoFmt = fmt === "webp" || fmt === "mp4";
     const isAll = opts.scope === "all";
+
     $("abExpScopeAB").classList.toggle("active-toggle", !isAll);
     $("abExpScopeAB").setAttribute("aria-checked", String(!isAll));
     $("abExpScopeAll").classList.toggle("active-toggle", isAll);
@@ -242,32 +444,214 @@ export function initABExport({ findImageFile, lookupMetrics, preloadImage, getAB
     $("abExpDiff").checked = opts.diff;
     $("abExpMetrics").checked = opts.metrics;
 
-    const abCount = res ? resolveModels(res, { ...opts, scope: "ab" }, findImageFile).length : 0;
-    const allCount = res ? resolveModels(res, { ...opts, scope: "all" }, findImageFile).length : 0;
-    $("abExpScopeAB").textContent = abCount ? `A/B (${abCount})` : "A/B only";
-    $("abExpScopeAll").textContent = allCount ? `All (${allCount})` : "All models";
+    $("abExpVideoOpts")?.classList.toggle("hidden", !isVid);
+    for (const [id, val] of [["abExpFmtPng", "png"], ["abExpFmtWebp", "webp"], ["abExpFmtMp4", "mp4"]]) {
+      const el = $(id);
+      if (el) {
+        el.classList.toggle("active-toggle", fmt === val);
+        el.setAttribute("aria-checked", String(fmt === val));
+      }
+    }
+    $("abExpWebpFpsRow")?.classList.toggle("hidden", fmt !== "webp");
+    for (const [id, val] of [["abExpFps12", "12"], ["abExpFpsOrig", "orig"]]) {
+      const el = $(id);
+      if (el) {
+        el.classList.toggle("active-toggle", opts.webpFps === val);
+        el.setAttribute("aria-checked", String(opts.webpFps === val));
+      }
+    }
+    $("abExpLatentWrap")?.classList.toggle("hidden", !isVideoFmt);
+    const latChk = $("abExpFromLatent");
+    const canLatent = Boolean(state.env && state.env.comfyui && res && res.vae && res.vae.path);
+    if (latChk) {
+      latChk.disabled = !canLatent;
+      latChk.checked = canLatent && opts.fromLatent;
+    }
 
-    const cols = isAll ? allCount : abCount;
+    const mediaCheck = isVideoFmt
+      ? (r, m, s) => Boolean(getVidMeta(r, m, s)) || (canLatent && opts.fromLatent && Boolean(findImageFile(r, m, s, state.ab.step)))
+      : (r, m, s, st) => Boolean(findImageFile(r, m, s, st));
+
+    const abModels = res ? resolveModels(res, { ...opts, scope: "ab" }, mediaCheck) : [];
+    const allModels = res ? resolveModels(res, { ...opts, scope: "all" }, mediaCheck) : [];
+    $("abExpScopeAB").textContent = abModels.length ? `A/B (${abModels.length})` : "A/B only";
+    $("abExpScopeAll").textContent = allModels.length ? `All (${allModels.length})` : "All models";
+
+    const chosenModels = isAll ? allModels : abModels;
+    const cols = chosenModels.length;
     const { w, h } = getABNaturalDims();
-    const lay = computeLayout(cols, w, h, opts);
+    const maxW = fmt === "webp" ? WEBP_MAX_W : (fmt === "mp4" ? MP4_MAX_W : MAX_CANVAS_W);
+    const lay = computeLayout(cols, w, h, opts, maxW);
+
+    const aud = fmt === "mp4" ? activeAudioInfo(res, chosenModels) : { model: null, label: "" };
+    const vidHint = $("abExpVideoHint");
+    if (vidHint && isVideoFmt) {
+      const bits = [];
+      bits.push(opts.fromLatent && canLatent ? "Source: latent VAE (GPU)" : "Source: cached CRF 16 MP4 (CPU)");
+      if (fmt === "mp4" && aud.label) bits.push(aud.label);
+      if (fmt === "webp") bits.push(opts.webpFps === "12" ? "lossy 12fps" : "lossy orig fps");
+      vidHint.textContent = bits.join(" · ");
+    }
+
     $("abExpSizeHint").textContent = lay
       ? `${lay.totalW}×${lay.totalH}px${lay.scaled ? " (scaled)" : ""}`
       : `${cols} model(s)`;
 
+    dlBtn.textContent = fmt === "mp4" ? "Download MP4" : (fmt === "webp" ? "Download WebP" : "Download PNG");
+
     const tags = [isAll ? "All" : "A/B"];
+    if (fmt === "png") {
+      const expFr = resolveFrame();
+      if (expFr !== null && expFr !== undefined) tags.push(`lossless f${expFr}`);
+    } else if (fmt === "webp") {
+      tags.push(opts.webpFps === "12" ? "WebP 12fps" : "WebP");
+      if (opts.fromLatent && canLatent) tags.push("latent");
+    } else {
+      tags.push("H.264");
+      if (aud.label) tags.push(aud.label);
+      if (opts.fromLatent && canLatent) tags.push("latent");
+    }
     if (opts.diff) tags.push("+5× diff");
     if (opts.metrics) tags.push("metrics");
-    exportBtn.title = `Export PNG (${tags.join(" · ")})`;
+    const fmtTitle = fmt === "mp4" ? "H.264 MP4" : (fmt === "webp" ? "Animated WebP" : "lossless PNG");
+    exportBtn.title = `Export ${fmtTitle} (${tags.join(" · ")})`;
     exportBtn.disabled = exporting || cols === 0;
     dlBtn.disabled = exporting || cols === 0;
+  };
+
+  const runVideoExport = async (res, run, fmt) => {
+    const canLatent = Boolean(state.env && state.env.comfyui && res && res.vae && res.vae.path);
+    const fromLatent = canLatent && opts.fromLatent;
+    const mediaCheck = (r, m, s) =>
+      Boolean(getVidMeta(r, m, s)) || (fromLatent && Boolean(findImageFile(r, m, s, state.ab.step)));
+    const models = resolveModels(res, opts, mediaCheck);
+    if (!models.length) return;
+
+    const { sample, step } = state.ab;
+    const ref = refModelName(res);
+    const vMeta = getVidMeta(res, models[0], sample);
+    const dims = getABNaturalDims();
+    const natW = (vMeta && vMeta.width) || dims.w;
+    const natH = (vMeta && vMeta.height) || dims.h;
+    if (!natW || !natH) throw new Error("Unable to determine video dimensions for export.");
+
+    const maxW = fmt === "webp" ? WEBP_MAX_W : MP4_MAX_W;
+    const lay = computeLayout(models.length, natW, natH, opts, maxW);
+    const overlays = renderVideoOverlayStrips(res, models, ref, lay, {
+      sample,
+      step,
+      natW,
+      natH,
+      metrics: opts.metrics,
+      diff: opts.diff,
+      lookupMetrics,
+    });
+    const aud = fmt === "mp4" ? activeAudioInfo(res, models) : { model: null };
+
+    exportBtn.textContent = fromLatent ? "Decoding…" : "Exporting…";
+    const { blob, filename } = await api.exportCompareVideo({
+      run,
+      sample,
+      step,
+      scope: opts.scope,
+      format: fmt,
+      models,
+      diff: opts.diff,
+      webp_fps: fmt === "webp" ? (opts.webpFps === "12" ? 12 : "orig") : null,
+      from_latent: fromLatent,
+      audio_model: aud.model,
+      tile_w: lay.tw,
+      tile_h: lay.th,
+      gap: lay.gap,
+      header_png_b64: overlays.header_png_b64,
+      diff_header_png_b64: overlays.diff_header_png_b64,
+      ref_info_png_b64: overlays.ref_info_png_b64,
+    });
+
+    const safe = (s) => String(s || "").replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+    const fallbackName = `${safe(run)}_${safe(sample)}_s${step}_${opts.scope}${opts.diff ? "_diff5x" : ""}.${fmt}`;
+    triggerBlobDownload(blob, filename || fallbackName);
+  };
+
+  const runPngExport = async (res, run) => {
+    const models = resolveModels(res, opts, findImageFile);
+    if (!models.length) return;
+
+    const { sample, step } = state.ab;
+    const exportFrame = resolveFrame();
+    const ref = refModelName(res);
+    const loadSet = new Set(models);
+    if (opts.diff && ref) loadSet.add(ref);
+    const loaded = new Map();
+    await Promise.all([...loadSet].map(async (m) => {
+      const f = findImageFile(res, m, sample, step, exportFrame);
+      const im = f ? await preloadImage(api.compareImageUrl(run, f)) : null;
+      if (im && im.naturalWidth) loaded.set(m, im);
+    }));
+
+    const validModels = models.filter((m) => loaded.has(m));
+    if (!validModels.length) throw new Error("No decoded images found for this sample.");
+
+    const firstImg = loaded.get(validModels[0]);
+    const natW = firstImg.naturalWidth;
+    const natH = firstImg.naturalHeight;
+    const lay = computeLayout(validModels.length, natW, natH, opts);
+    const canvas = document.createElement("canvas");
+    canvas.width = lay.totalW;
+    canvas.height = lay.totalH;
+    const ctx = canvas.getContext("2d");
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, lay.totalW, lay.totalH);
+
+    const refImg = loaded.get(ref) || null;
+    const promptObj = (res.samples || []).find((s) => s.name === sample);
+    const promptText = promptObj ? promptObj.prompt : "";
+
+    validModels.forEach((m, idx) => {
+      const x = idx * (lay.tw + lay.gap);
+      const isRef = m === ref;
+      if (idx > 0) {
+        ctx.fillStyle = "#e5e7eb";
+        ctx.fillRect(x - lay.gap, 0, lay.gap, lay.totalH);
+      }
+      drawHeaderCell(ctx, res, m, idx, ref, lay, {
+        sample,
+        step,
+        natW,
+        natH,
+        exportFrame,
+        metrics: opts.metrics,
+        lookupMetrics,
+      });
+      ctx.drawImage(loaded.get(m), x, lay.hdrH, lay.tw, lay.th);
+
+      if (opts.diff) {
+        const stripY = lay.hdrH + lay.th;
+        const diffY = stripY + lay.diffHdrH;
+        drawDiffHeaderCell(ctx, m, idx, ref, lay, stripY);
+        if (isRef || !refImg) {
+          drawRefDiffInfoTile(ctx, x, diffY, lay.tw, lay.th, lay.u, sample, step, natW, natH, promptText);
+        } else {
+          const diffC = makeDiffTileCanvas(refImg, loaded.get(m), natW, natH);
+          ctx.drawImage(diffC, x, diffY, lay.tw, lay.th);
+        }
+      }
+    });
+
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error("Failed to encode PNG.");
+    const safe = (s) => String(s || "").replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+    const fPart = exportFrame !== null && exportFrame !== undefined ? `_f${exportFrame}` : "";
+    const fname = `${safe(run)}_${safe(sample)}_s${step}${fPart}_${opts.scope}${opts.diff ? "_diff5x" : ""}.png`;
+    triggerBlobDownload(blob, fname);
   };
 
   const runExport = async () => {
     const res = state.selectedResult;
     const run = state.selectedRun;
     if (!res || !run || exporting) return;
-    const models = resolveModels(res, opts, findImageFile);
-    if (!models.length) return;
+    const fmt = effectiveFormat(res);
 
     exporting = true;
     clearTimeout(savedTimer);
@@ -276,130 +660,17 @@ export function initABExport({ findImageFile, lookupMetrics, preloadImage, getAB
     close();
 
     try {
-      const { sample, step } = state.ab;
-      const ref = refModelName(res);
-      const loadSet = new Set(models);
-      if (opts.diff && ref) loadSet.add(ref);
-      const loaded = new Map();
-      await Promise.all([...loadSet].map(async (m) => {
-        const f = findImageFile(res, m, sample, step);
-        const im = f ? await preloadImage(api.compareImageUrl(run, f)) : null;
-        if (im && im.naturalWidth) loaded.set(m, im);
-      }));
-
-      const validModels = models.filter((m) => loaded.has(m));
-      if (!validModels.length) throw new Error("No decoded images found for this sample.");
-
-      const firstImg = loaded.get(validModels[0]);
-      const natW = firstImg.naturalWidth;
-      const natH = firstImg.naturalHeight;
-      const lay = computeLayout(validModels.length, natW, natH, opts);
-      const canvas = document.createElement("canvas");
-      canvas.width = lay.totalW;
-      canvas.height = lay.totalH;
-      const ctx = canvas.getContext("2d");
-
-      // Pure white background behind all headers, separators, and reference info cards
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, lay.totalW, lay.totalH);
-
-      const refImg = loaded.get(ref) || null;
-      const promptObj = (res.samples || []).find((s) => s.name === sample);
-      const promptText = promptObj ? promptObj.prompt : "";
-
-      validModels.forEach((m, idx) => {
-        const x = idx * (lay.tw + lay.gap);
-        const cx = x + lay.tw / 2;
-        const pad = Math.round(12 * lay.u);
-        const maxW = lay.tw - pad * 2;
-        const isRef = m === ref;
-
-        // Vertical column separator
-        if (idx > 0) {
-          ctx.fillStyle = "#e5e7eb";
-          ctx.fillRect(x - lay.gap, 0, lay.gap, lay.totalH);
-        }
-
-        // Top white header: model name + optional metrics line
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillStyle = "#111827";
-        const title = displayModelLabel(res, m, ref);
-        const titleY = opts.metrics ? Math.round(22 * lay.u) : Math.round(lay.hdrH / 2);
-        drawFittedText(ctx, title, cx, titleY, maxW, Math.round(20 * lay.u), FONT_SANS, "700", 12);
-
-        if (opts.metrics) {
-          let sub = "";
-          if (isRef) {
-            const fBit = state.ab.frame !== null && state.ab.frame !== undefined ? ` · f${state.ab.frame}` : "";
-            sub = `${sample} · step ${step}${fBit} · ${natW}×${natH}`;
-          } else {
-            const mm = lookupMetrics(res, m, sample, step);
-            const parts = [];
-            if (mm.px) {
-              if (!isNil(mm.px.px_psnr)) parts.push(`PSNR↑ ${fix(mm.px.px_psnr, 1)}`);
-              if (!isNil(mm.px.px_ms_ssim)) parts.push(`MS-SSIM↑ ${fix(mm.px.px_ms_ssim, 3)}`);
-              if (!isNil(mm.px.px_lpips)) parts.push(`LPIPS↓ ${fix(mm.px.px_lpips, 3)}`);
-              if (!isNil(mm.px.px_dists)) parts.push(`DISTS↓ ${fix(mm.px.px_dists, 3)}`);
-            }
-            if (!parts.length && mm.lat && !isNil(mm.lat.snr_db)) {
-              parts.push(`SNR↑ ${fix(mm.lat.snr_db, 1)}`);
-            }
-            sub = parts.join(" · ") || `${sample} · step ${step}`;
-          }
-          ctx.fillStyle = "#4b5563";
-          drawFittedText(ctx, sub, cx, Math.round(49 * lay.u), maxW, Math.round(15 * lay.u), FONT_MONO, "500", 10);
-        }
-
-        // Header bottom hairline + main image
-        ctx.fillStyle = "#e5e7eb";
-        ctx.fillRect(x, lay.hdrH - 1, lay.tw, 1);
-        ctx.drawImage(loaded.get(m), x, lay.hdrH, lay.tw, lay.th);
-
-        // Optional bottom 5x diff row
-        if (opts.diff) {
-          const stripY = lay.hdrH + lay.th;
-          const diffY = stripY + lay.diffHdrH;
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(x, stripY, lay.tw, lay.diffHdrH);
-          ctx.fillStyle = "#e5e7eb";
-          ctx.fillRect(x, stripY, lay.tw, 1);
-          ctx.fillStyle = "#374151";
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          const lbl = isRef ? "5× Diff Reference" : "5× diff vs ref";
-          drawFittedText(ctx, lbl, cx, stripY + Math.round(lay.diffHdrH / 2), maxW, Math.round(14 * lay.u), FONT_MONO, "600", 11);
-
-          if (isRef || !refImg) {
-            ctx.fillStyle = "#e5e7eb";
-            ctx.fillRect(x, diffY - 1, lay.tw, 1);
-            drawRefDiffInfoTile(ctx, x, diffY, lay.tw, lay.th, lay.u, sample, step, natW, natH, promptText);
-          } else {
-            const diffC = makeDiffTileCanvas(refImg, loaded.get(m), natW, natH);
-            ctx.drawImage(diffC, x, diffY, lay.tw, lay.th);
-          }
-        }
-      });
-
-      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
-      if (!blob) throw new Error("Failed to encode PNG.");
-      const safe = (s) => String(s || "").replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
-      const fPart = state.ab.frame !== null && state.ab.frame !== undefined ? `_f${state.ab.frame}` : "";
-      const fname = `${safe(run)}_${safe(sample)}_s${step}${fPart}_${opts.scope}${opts.diff ? "_diff5x" : ""}.png`;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = fname;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
-
+      if (fmt === "mp4" || fmt === "webp") {
+        await runVideoExport(res, run, fmt);
+      } else {
+        await runPngExport(res, run);
+      }
       exportBtn.textContent = "Saved ✓";
       savedTimer = setTimeout(() => { exportBtn.textContent = EXPORT_LBL; }, 1400);
     } catch (err) {
       exportBtn.textContent = EXPORT_LBL;
-      showErrorModal({ title: "Export PNG failed", errors: [err.message || String(err)] });
+      const label = fmt === "mp4" ? "Export H.264 failed" : (fmt === "webp" ? "Export WebP failed" : "Export PNG failed");
+      showErrorModal({ title: label, errors: [err.message || String(err)] });
     } finally {
       exporting = false;
       refreshUI();
@@ -418,6 +689,16 @@ export function initABExport({ findImageFile, lookupMetrics, preloadImage, getAB
 
   $("abExpScopeAB").addEventListener("click", () => { opts.scope = "ab"; saveOpts(); refreshUI(); });
   $("abExpScopeAll").addEventListener("click", () => { opts.scope = "all"; saveOpts(); refreshUI(); });
+  $("abExpFmtPng")?.addEventListener("click", () => { opts.format = "png"; saveOpts(); refreshUI(); });
+  $("abExpFmtWebp")?.addEventListener("click", () => { opts.format = "webp"; saveOpts(); refreshUI(); });
+  $("abExpFmtMp4")?.addEventListener("click", () => { opts.format = "mp4"; saveOpts(); refreshUI(); });
+  $("abExpFps12")?.addEventListener("click", () => { opts.webpFps = "12"; saveOpts(); refreshUI(); });
+  $("abExpFpsOrig")?.addEventListener("click", () => { opts.webpFps = "orig"; saveOpts(); refreshUI(); });
+  $("abExpFromLatent")?.addEventListener("change", () => {
+    opts.fromLatent = Boolean($("abExpFromLatent").checked);
+    saveOpts();
+    refreshUI();
+  });
   $("abExpDiff").addEventListener("change", () => { opts.diff = $("abExpDiff").checked; saveOpts(); refreshUI(); });
   $("abExpMetrics").addEventListener("change", () => { opts.metrics = $("abExpMetrics").checked; saveOpts(); refreshUI(); });
 

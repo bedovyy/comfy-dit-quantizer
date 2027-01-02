@@ -62,6 +62,7 @@ from ditquant.config import CALIBRATION_DEFAULTS  # noqa: E402
 from ditquant.config import parse as parse_config  # noqa: E402
 from ditquant.metrics import storage_bits  # noqa: E402
 from ditquant.policy import Plan  # noqa: E402
+from ditquant.ptq import latents as latmod  # noqa: E402
 from ditquant.ptq.comfy_env import (  # noqa: E402
     ComfyEnv,
     normalize_attention,
@@ -79,7 +80,6 @@ from ditquant.ptq.hooks import (  # noqa: E402
     enable_force_forward,
     linear_like,
 )
-from ditquant.ptq import latents as latmod  # noqa: E402
 from ditquant.ptq.inputs import empty_latent, encode  # noqa: E402
 from ditquant.quant_type import QuantContext  # noqa: E402
 from ditquant.quant_type import get as get_qt  # noqa: E402
@@ -766,6 +766,50 @@ def _convrot_w4_act_err(
     return acc / float(m)
 
 
+@torch.no_grad()
+def _nvfp4_act_err(
+    x2d: torch.Tensor,
+    *,
+    scale_mult: float = 1.0,
+    chunk_rows: int = 2048,
+) -> torch.Tensor | None:
+    """Per-token mean-squared NVFP4 E2M1 activation quantization error `[K]` on CPU.
+
+    Matches `TensorCoreNVFP4Layout` runtime activation quantization: per-tensor
+    FP32 scale `scale_mult * amax(|x|) / (6 * 448)`, per-16-element FP8 E4M3FN
+    block scales, and exact FP4 E2M1 rounding (`{0, 0.5, 1, 1.5, 2, 3, 4, 6}`).
+    """
+    if x2d.ndim != 2 or x2d.shape[0] <= 0 or x2d.shape[1] <= 0 or x2d.shape[1] % 16 != 0:
+        return None
+    m, k = x2d.shape
+    amax = float(x2d.abs().amax().item())
+    if not math.isfinite(amax) or amax <= 0.0:
+        return torch.zeros((k,), dtype=torch.float64, device="cpu")
+    g_scale = max(amax * float(scale_mult), 1e-12) / (6.0 * 448.0)
+    acc = torch.zeros((k,), dtype=torch.float64, device="cpu")
+    for i0 in range(0, m, chunk_rows):
+        xf = x2d[i0 : i0 + chunk_rows].float()
+        xg = xf.view(-1, k // 16, 16)
+        blk_amax = xg.abs().amax(dim=-1, keepdim=True)
+        blk_s_fp8 = (blk_amax / (6.0 * g_scale)).clamp(max=448.0).to(torch.float8_e4m3fn).float()
+        eff_s = (blk_s_fp8 * g_scale).clamp(min=1e-30)
+        v = (xg / eff_s).clamp(-6.0, 6.0)
+        av = v.abs()
+        q_abs = torch.where(
+            av < 2.0,
+            (av * 2.0).round() * 0.5,
+            torch.where(
+                av < 4.0,
+                av.round(),
+                torch.where(av < 5.0, torch.full_like(av, 4.0), torch.full_like(av, 6.0)),
+            ),
+        )
+        vq = torch.where(blk_s_fp8 > 0.0, q_abs * v.sign() * eff_s, torch.zeros_like(xg))
+        err = (vq - xg).reshape(-1, k).pow_(2).sum(dim=0, dtype=torch.float64).cpu()
+        acc.add_(err)
+    return acc / float(m)
+
+
 def _score_layer_format(
     w_fp32: torch.Tensor,
     wq_fp32: torch.Tensor,
@@ -775,12 +819,14 @@ def _score_layer_format(
     *,
     act_err_rot: torch.Tensor | None = None,
     convrot_groupsize: int | None = None,
+    act_err_plain: torch.Tensor | None = None,
 ) -> float:
     """Compute 1-Backward Fisher output perturbation `sum_n om[n] * E_token[Δy_n^2]`.
 
     Rescales bundle `H` (`sum X^T X`) to per-token scale via `tr(ain) / tr(H)` so
     weight error is commensurable across layers with different token counts and
-    with per-token rotated activation quantization noise `act_err_rot`.
+    with per-token activation quantization noise (`act_err_rot` for rotated W4A4
+    or `act_err_plain` for NVFP4 E2M1 activations).
     """
     d = w_fp32 - wq_fp32
     if H is not None:
@@ -798,6 +844,9 @@ def _score_layer_format(
         wq_rot = rotate_weight(wq_fp32, convrot_groupsize)
         ae = act_err_rot.to(device=wq_rot.device, dtype=torch.float32)
         row_err = row_err + (wq_rot.pow(2) * ae[None, :]).sum(dim=1)
+    if act_err_plain is not None and act_err_plain.numel() == wq_fp32.shape[1]:
+        ae = act_err_plain.to(device=wq_fp32.device, dtype=torch.float32)
+        row_err = row_err + (wq_fp32.pow(2) * ae[None, :]).sum(dim=1)
     return float((om * row_err).sum(dtype=torch.float64).item())
 
 
@@ -1358,6 +1407,29 @@ def _compact_match_list(
     return patterns
 
 
+def _resolve_plan_prompts(
+    prompts_arg: str | None,
+    *,
+    frames: int | None = None,
+    clip_type: str | None = None,
+) -> str | None:
+    """Auto-select a built-in video prompt preset when probing video models without explicit --prompts."""
+    if prompts_arg:
+        return prompts_arg
+    if frames is None or int(frames) < 2:
+        return None
+    ct = (clip_type or "").strip().lower()
+    candidates = (
+        ("prompts/minimax-h3-default-32.txt", "prompts/video-default-32.txt")
+        if ct == "minimax"
+        else ("prompts/video-default-32.txt",)
+    )
+    for rel in candidates:
+        if (_REPO / rel).is_file():
+            return rel
+    return None
+
+
 def recommend_calibration_recipe(
     *,
     profile: str,
@@ -1373,16 +1445,25 @@ def recommend_calibration_recipe(
     step_sec: float | None = None,
     bundle_meta: dict[str, Any] | None = None,
     n_buckets: int = 1,
+    frames: int | None = None,
+    resolutions: list[int] | None = None,
 ) -> dict[str, Any]:
     """Select a concrete Pareto-optimal PTQ calibration recipe from hardware and model facts.
 
-    Grounded in the 3-GPU empirical Pareto frontiers (`spec_docs/ptq-efficiency-guide.md`):
+    Grounded in the 3-GPU empirical Pareto frontiers (`spec_docs/ptq-efficiency-guide.md`)
+    and video calibration sweeps (`spec_docs/video-benchmarks.md`):
       - Reuses an explicit `--hessian` bundle layout/dtype when supplied.
       - Uses 0-SYRK 1-D `diag` (`4p×4s`, `<5 MiB`) when tight VRAM + large model would
-        otherwise heavily thrash offload or multi-pass budgets.
-      - Uses `B=256 + corr16 + OAS auto` across 8–32+ GiB GPUs (single pass even up to 12B),
-        sizing `(max_prompts, calib_steps)` to the empirical Pareto knee for the allocated
-        formats, VRAM headroom, and workload cost.
+        otherwise heavily thrash offload or multi-pass budgets (never on unrotated `nvfp4`,
+        where 1-D diag without LDLQ off-diagonal feedback regresses below RTN on outlier models).
+      - Uses `B=256 + corr16 + OAS auto` across 8–32+ GiB GPUs (single pass even up to 20B),
+        sizing `(max_prompts, calib_steps, calib_frames)` to the empirical Pareto knee for the
+        allocated formats, VRAM headroom, and workload cost.
+      - For video workloads (`frames >= 2`), caps calibration length at the empirically proven
+        `39f` temporal knee (`5f`/`22f` under-calibrate temporal correlations; `73f` saturates),
+        caps calibration resolution at `<= 640px` (`r1024` costs `+71%` time and hurts NVFP4),
+        keeps `calib_steps = min(steps, 8)` under `B=256` to cover high-shift low-noise steps,
+        and switches NVFP4 to dynamic activation scaling (`input_scale: false`, `awq: false`).
     """
     from ditquant.ptq.block_diag import block_tril_len, diag_bytes
     from ditquant.ptq.dedup import estimate_hessian_gpu_bytes, sibling_units
@@ -1397,6 +1478,13 @@ def recommend_calibration_recipe(
     uses_4bit = uses_nvfp4 or uses_w4a4 or ("asym_w4a8_int8" in fmts)
     actorder: str | bool = "group" if (uses_nvfp4 or "asym_w4a8_int8" in fmts) else True
     workload_steps = max(1, int(steps))
+    is_video = frames is not None and int(frames) >= 2
+    video_calib_frames: int | None = min(int(frames), 39) if is_video else None
+    video_calib_resolutions: list[int] | None = None
+    if is_video:
+        src_res = [int(r) for r in resolutions] if resolutions else [int(CALIBRATION_DEFAULTS["resolution"])]
+        if any(r > 640 for r in src_res):
+            video_calib_resolutions = sorted({min(r, 640) for r in src_res})
 
     def _footprint(hb: int | str | None, hdtype: str) -> tuple[float, float]:
         if not layer_shapes:
@@ -1435,11 +1523,15 @@ def recommend_calibration_recipe(
         shrink: str | float,
         n_p: int,
         n_s: int,
+        n_f: int | None = None,
+        calib_res: list[int] | None = None,
     ) -> str:
         hb_s = "diag" if hb == "diag" else (f"B={hb}" if isinstance(hb, int) else "full")
         dt_s = f"({hdtype})" if hb != "diag" else "(fp32)"
         sh_s = f" · OAS {shrink}" if shrink not in (None, 0, 0.0) else ""
-        return f"ldlq · {hb_s} {dt_s}{sh_s} · {n_p}p×{n_s}s"
+        fr_s = f" · {n_f}f" if n_f is not None else ""
+        res_s = f" · ≤{max(calib_res)}px" if calib_res else ""
+        return f"ldlq · {hb_s} {dt_s}{sh_s} · {n_p}p×{n_s}s{fr_s}{res_s}"
 
     # 1. Explicit cached Hessian bundle provided: inherit its exact structure for instant cache reuse.
     if isinstance(bundle_meta, dict) and bundle_meta:
@@ -1457,6 +1549,9 @@ def recommend_calibration_recipe(
         shrink: str | float = "auto" if isinstance(hb, int) else 0.0
         n_p = max(1, int(bundle_meta.get("n_prompts") or 8))
         n_s = max(1, int(bundle_meta.get("steps") or workload_steps))
+        raw_bf = bundle_meta.get("frames")
+        n_f = int(raw_bf) if (isinstance(raw_bf, int) and raw_bf >= 2) else video_calib_frames
+        bun_is_video = n_f is not None and n_f >= 2
         acc_g, disk_m = _footprint(hb, hdtype)
         return {
             "algorithm": "ldlq",
@@ -1465,13 +1560,16 @@ def recommend_calibration_recipe(
             "hessian_shrinkage": shrink,
             "max_prompts": n_p,
             "calib_steps": n_s,
+            "calib_frames": n_f,
+            "calib_resolutions": None,
             "actorder": actorder,
             "scale_override": "amax" if (hb == "diag" and not uses_4bit) else None,
-            "nvfp4_awq": bool(uses_nvfp4 and hb != "diag"),
+            "nvfp4_awq": bool(uses_nvfp4 and hb != "diag" and not bun_is_video),
+            "nvfp4_input_scale": False if bun_is_video else 1.25,
             "est_acc_gib": acc_g,
             "est_disk_mib": disk_m,
             "tier": "bundle_reuse",
-            "summary": _format_summary(hb, hdtype, shrink, n_p, n_s),
+            "summary": _format_summary(hb, hdtype, shrink, n_p, n_s, n_f),
             "reason": "matched provided cached Hessian bundle",
         }
 
@@ -1485,7 +1583,10 @@ def recommend_calibration_recipe(
     )
 
     # 2. Ultra-tight VRAM + mid/large model -> 0-SYRK 1-D diag knee (4p x <=4s)
-    use_diag = (
+    # Never route unrotated NVFP4 to 1-D diag: without LDLQ off-diagonal feedback,
+    # diagonal-only D_jj weighting overfits outlier channels and can regress below RTN
+    # (MiniMax H3: -0.45 dB vs RTN), whereas B=256 only needs ~0.3-0.7 GiB VRAM.
+    use_diag = (not uses_nvfp4) and (
         (vram_gib <= 9.0 and model_gib >= 6.0)
         or (vram_gib <= 12.5 and model_gib >= 14.0)
         or (not dynamic_vram and is_offload and model_gib >= 9.0)
@@ -1494,7 +1595,7 @@ def recommend_calibration_recipe(
         hb = "diag"
         hdtype = "fp32"
         shrink = 0.0
-        n_p = 4
+        n_p = 8 if is_video else 4
         n_s = min(workload_steps, 4)
         acc_g, disk_m = _footprint(hb, hdtype)
         return {
@@ -1504,17 +1605,23 @@ def recommend_calibration_recipe(
             "hessian_shrinkage": shrink,
             "max_prompts": n_p,
             "calib_steps": n_s,
+            "calib_frames": video_calib_frames,
+            "calib_resolutions": video_calib_resolutions,
             "actorder": actorder,
-            # Post-345933b: scale: mse wins strongly on 4-bit convrot_w4a4 under diag;
-            # amax is slightly faster with tighter tail on pure INT8.
+            # Post-345933b & H3 sweep: scale: mse wins strongly on 4-bit convrot_w4a4 under diag;
+            # amax is faster with tighter tails (+1.1 dB on H3 INT8) on pure INT8.
             "scale_override": "amax" if not uses_4bit else None,
-            # Empirically: nvfp4 + diag performs better & faster without AWQ.
             "nvfp4_awq": False,
+            "nvfp4_input_scale": False if is_video else 1.25,
             "est_acc_gib": acc_g,
             "est_disk_mib": disk_m,
             "tier": "ultra_fast_diag",
-            "summary": _format_summary(hb, hdtype, shrink, n_p, n_s),
-            "reason": f"0-SYRK diag knee for {model_gib:.1f} GiB model on {vram_gib:.0f} GiB GPU",
+            "summary": _format_summary(hb, hdtype, shrink, n_p, n_s, video_calib_frames, video_calib_resolutions),
+            "reason": (
+                f"0-SYRK diag video knee ({video_calib_frames}f, {model_gib:.1f} GiB on {vram_gib:.0f} GiB GPU)"
+                if is_video
+                else f"0-SYRK diag knee for {model_gib:.1f} GiB model on {vram_gib:.0f} GiB GPU"
+            ),
         }
 
     # 3. Consumer & workstation Pareto sweet spot: B=256 + corr16 + per-block OAS auto shrinkage
@@ -1528,6 +1635,13 @@ def recommend_calibration_recipe(
         n_p, n_s = 8, min(workload_steps, 4)
         tier = "sweet_spot_b256_fast"
         reason = "native W4A4 saturates at B=256 8p×4s (OAS auto)"
+    elif is_video and vram_gib > 13.0:
+        # Video temporal/high-shift knee (empirically verified on MiniMax H3 120f/20s):
+        # capping frames at <=39f saves ~3x wall time while keeping calib_steps=min(steps, 8)
+        # avoids the severe high-shift 4-step under-sampling (-0.93 dB on NVFP4).
+        n_p, n_s = 8, min(workload_steps, 8)
+        tier = "sweet_spot_b256_video"
+        reason = f"B=256 + OAS auto video knee ({video_calib_frames}f × {n_s}s, {acc_g:.2f} GiB acc)"
     elif vram_gib <= 13.0 or is_offload or (is_slow_workload and profile == "speed"):
         n_p, n_s = 8, min(workload_steps, 4)
         tier = "sweet_spot_b256_fast"
@@ -1548,15 +1662,15 @@ def recommend_calibration_recipe(
         tier = "sweet_spot_b256"
         reason = f"B=256 + OAS auto standard knee ({acc_g:.2f} GiB acc, {disk_m:.0f} MiB disk)"
 
-    # Multi-bucket low-step floor: when calib_steps <= 4 across >=4 resolution/AR buckets
-    # (e.g. CFG speed profile at 6 buckets), keep >=2 prompts/bucket (capped at 16) so
-    # static input_scale / AWQ / block statistics are not under-sampled (e.g. Anima Aes +0.51 dB).
+    # Multi-bucket prompt floor: when calib_steps <= 4 (or video with >13 GiB VRAM) across >=4
+    # resolution/AR buckets, keep >=2 prompts/bucket (capped at 16) so per-bucket statistics are
+    # not under-sampled (e.g. Anima Aes +0.51 dB; H3 multi-AR coverage).
     eff_buckets = max(1, int(n_buckets))
     if (
-        n_s <= 4
+        (n_s <= 4 or (is_video and vram_gib > 13.0))
         and eff_buckets >= 4
         and not uses_w4a4_i4
-        and (uses_nvfp4 or (vram_gib > 13.0 and not is_offload))
+        and (uses_nvfp4 or is_video or (vram_gib > 13.0 and not is_offload))
     ):
         min_p = min(16, 2 * eff_buckets)
         if min_p > n_p:
@@ -1570,13 +1684,18 @@ def recommend_calibration_recipe(
         "hessian_shrinkage": shrink,
         "max_prompts": n_p,
         "calib_steps": n_s,
+        "calib_frames": video_calib_frames,
+        "calib_resolutions": video_calib_resolutions,
         "actorder": actorder,
         "scale_override": None,
-        "nvfp4_awq": bool(uses_nvfp4),
+        # Video models (long sequences S >= 10k, large cross-step activation swings) lose
+        # quality under static input_scale & AWQ while paying ~1.4% for dynamic input_scale.
+        "nvfp4_awq": bool(uses_nvfp4 and not is_video),
+        "nvfp4_input_scale": False if is_video else 1.25,
         "est_acc_gib": acc_g,
         "est_disk_mib": disk_m,
         "tier": tier,
-        "summary": _format_summary(hb, hdtype, shrink, n_p, n_s),
+        "summary": _format_summary(hb, hdtype, shrink, n_p, n_s, video_calib_frames, video_calib_resolutions),
         "reason": reason,
     }
 
@@ -1592,6 +1711,7 @@ def build_yaml_config(
     vae_path: str | None = None,
     resolutions: list[int] | None = None,
     aspect_ratios: list[str] | None = None,
+    resolution_multiple: int = 64,
     frames: int | None = None,
     cfg_scale: float = 1.0,
     steps: int = 8,
@@ -1632,10 +1752,19 @@ def build_yaml_config(
             if top_scale != "amax":
                 entry["scale"] = "amax"
             if eff_algo != "rtn":
-                opts: dict[str, Any] = {"input_scale": 1.25}
+                is_vid = frames is not None and int(frames) >= 2
+                nv_in_scale = (
+                    calibration_recipe.get("nvfp4_input_scale", False if is_vid else 1.25)
+                    if calibration_recipe
+                    else (False if is_vid else 1.25)
+                )
+                opts: dict[str, Any] = {}
+                if nv_in_scale:
+                    opts["input_scale"] = nv_in_scale
                 if calibration_recipe and calibration_recipe.get("nvfp4_awq"):
                     opts["awq"] = True
-                entry["options"] = opts
+                if opts:
+                    entry["options"] = opts
             return entry
         return {"match": match_list, "policy": fmt}
 
@@ -1686,14 +1815,26 @@ def build_yaml_config(
             cal["scheduler"] = scheduler
         if negative is not None and float(cfg_scale) > 1.0 and negative != CALIBRATION_DEFAULTS["negative"]:
             cal["negative"] = negative
-        if resolutions:
-            res_val: int | list[int] = resolutions[0] if len(resolutions) == 1 else list(resolutions)
+        eff_resolutions = (
+            list(calibration_recipe["calib_resolutions"])
+            if (calibration_recipe and calibration_recipe.get("calib_resolutions"))
+            else resolutions
+        )
+        if eff_resolutions:
+            res_val: int | list[int] = eff_resolutions[0] if len(eff_resolutions) == 1 else list(eff_resolutions)
             if res_val != CALIBRATION_DEFAULTS["resolution"]:
                 cal["resolution"] = res_val
         if aspect_ratios and list(aspect_ratios) != [DEFAULT_ASPECT_RATIO]:
             cal["aspect_ratios"] = list(aspect_ratios)
-        if frames is not None and int(frames) >= 2:
-            cal["frames"] = int(frames)
+        if int(resolution_multiple or 64) != 64:
+            cal["resolution_multiple"] = int(resolution_multiple)
+        eff_frames = (
+            calibration_recipe.get("calib_frames")
+            if (calibration_recipe and calibration_recipe.get("calib_frames") is not None)
+            else frames
+        )
+        if eff_frames is not None and int(eff_frames) >= 2:
+            cal["frames"] = int(eff_frames)
         portable_prompts = _portable_prompts_path(prompts_path)
         if portable_prompts and portable_prompts != "prompts/default-64.txt":
             cal["prompts"] = portable_prompts
@@ -1870,10 +2011,15 @@ def _run_plan(args: argparse.Namespace) -> int:
     if comfy_path is None or not comfy_path.is_dir():
         raise SystemExit("error: --comfyui PATH or COMFYUI_PATH is required for `main.py plan`")
 
+    from ditquant.safetensors_meta import normalize_frames, normalize_resolution_multiple
+
     res_list = normalize_resolutions(parse_resolutions_arg(args.resolution))
     ratio_list = parse_aspect_ratios_arg(args.aspect_ratios)
-    buckets = resolution_buckets(res_list, ratio_list)
-    from ditquant.safetensors_meta import normalize_frames
+    try:
+        res_multiple = normalize_resolution_multiple(getattr(args, "resolution_multiple", None))
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from None
+    buckets = resolution_buckets(res_list, ratio_list, multiple=res_multiple)
 
     try:
         frames = normalize_frames(getattr(args, "frames", None))
@@ -1885,7 +2031,8 @@ def _run_plan(args: argparse.Namespace) -> int:
         )
     except ValueError as exc:
         raise SystemExit(f"error: {exc}") from None
-    prompt_lines = load_prompts(args.prompts)
+    eff_prompts_path = _resolve_plan_prompts(args.prompts, frames=frames, clip_type=args.clip_type)
+    prompt_lines = load_prompts(eff_prompts_path)
     sel_prompts = prompt_lines[: max(1, int(args.num_prompts))]
     probe_res = int(args.probe_resolution)
     probe_steps = max(1, int(args.probe_steps))
@@ -1960,12 +2107,17 @@ def _run_plan(args: argparse.Namespace) -> int:
 
     attn_backend = normalize_attention(args.attention)
     loaders = cl.registry_from_args(args)
-    specs = _fmt_specs(use_nvfp4_input_scale=(args.algorithm != "rtn"))
+    is_video_workload = frames is not None and int(frames) >= 2
+    use_static_nvfp4_scale = (args.algorithm != "rtn") and not is_video_workload
+    specs = _fmt_specs(use_nvfp4_input_scale=use_static_nvfp4_scale)
 
     # Phase A: ComfyUI load, target-resolution shape capture, and 1-Backward Fisher
     omega_cpu: dict[str, torch.Tensor] = {}
     in_cpu: dict[str, torch.Tensor] = {}
     act_err_w4_cpu: dict[str, torch.Tensor] = {}
+    act_err_nvfp4_cpu: dict[str, torch.Tensor] = {}
+    nvfp4_act_mult = 1.25 if use_static_nvfp4_scale else 1.0
+    track_nvfp4_act = False
     # layer -> list over A1 runs of list of (M, N, K) calls observed during 1 denoising step
     step_calls_by_layer: dict[str, list[list[ShapeCallKey]]] = defaultdict(list)
     layer_shapes: dict[str, tuple[int, int]] = {}
@@ -2056,6 +2208,7 @@ def _run_plan(args: argparse.Namespace) -> int:
             if args.profile in ("speed", "both")
             else False
         )
+        track_nvfp4_act = bool(nvfp4_fast_matmul and args.profile in ("speed", "both"))
         w4_tag = f" | convrot_w4a4_int4_act={convrot_w4a4_int4_act}" if args.profile in ("speed", "both") else ""
         print(
             f"[plan] GPU: {gpu_name} | dynamic_vram={env_dynamic} | "
@@ -2241,12 +2394,21 @@ def _run_plan(args: argparse.Namespace) -> int:
                     calls_list: list[tuple[Any, Any]],
                     *,
                     use_ckpt: bool,
-                ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
+                ) -> tuple[
+                    dict[str, torch.Tensor],
+                    dict[str, torch.Tensor],
+                    dict[str, torch.Tensor],
+                    dict[str, torch.Tensor],
+                    float,
+                    float,
+                ]:
                     om_acc: dict[str, torch.Tensor] = {}
                     ia_acc: dict[str, torch.Tensor] = {}
                     ae_acc: dict[str, torch.Tensor] = {}
+                    nv_ae_acc: dict[str, torch.Tensor] = {}
                     fwd_calls: dict[str, int] = defaultdict(int)
                     ae_calls: dict[str, int] = defaultdict(int)
+                    nv_ae_calls: dict[str, int] = defaultdict(int)
                     handles = []
                     state = {"in_backward": False}
 
@@ -2273,6 +2435,13 @@ def _run_plan(args: argparse.Namespace) -> int:
                                 if ae is not None:
                                     ae_acc[name] = ae_acc[name].add_(ae) if name in ae_acc else ae
                                     ae_calls[name] += 1
+                            if track_nvfp4_act:
+                                nae = _nvfp4_act_err(x2, scale_mult=nvfp4_act_mult)
+                                if nae is not None:
+                                    nv_ae_acc[name] = (
+                                        nv_ae_acc[name].add_(nae) if name in nv_ae_acc else nae
+                                    )
+                                    nv_ae_calls[name] += 1
 
                         return _fn
 
@@ -2386,7 +2555,8 @@ def _run_plan(args: argparse.Namespace) -> int:
                     om_norm = {k: (val / max(1, n_done)).float() for k, val in om_acc.items()}
                     ia_norm = {k: (val / max(1, fwd_calls[k])).float() for k, val in ia_acc.items()}
                     ae_norm = {k: (val / max(1, ae_calls[k])).float() for k, val in ae_acc.items()}
-                    return om_norm, ia_norm, ae_norm, elapsed, peak
+                    nv_ae_norm = {k: (val / max(1, nv_ae_calls[k])).float() for k, val in nv_ae_acc.items()}
+                    return om_norm, ia_norm, ae_norm, nv_ae_norm, elapsed, peak
 
                 # Large models (>60% of total GPU VRAM) cannot hold both all pinned weights
                 # and full activation graphs simultaneously — start directly with block
@@ -2398,13 +2568,13 @@ def _run_plan(args: argparse.Namespace) -> int:
                 )
                 if prefer_ckpt:
                     used_checkpointing = True
-                    omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
+                    omega_cpu, in_cpu, act_err_w4_cpu, act_err_nvfp4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
                         dm, target_mods, captured_calls, use_ckpt=True
                     )
                 else:
                     oom = False
                     try:
-                        omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
+                        omega_cpu, in_cpu, act_err_w4_cpu, act_err_nvfp4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
                             dm, target_mods, captured_calls, use_ckpt=False
                         )
                     except (torch.OutOfMemoryError, SystemError) as exc:
@@ -2424,7 +2594,7 @@ def _run_plan(args: argparse.Namespace) -> int:
                             flush=True,
                         )
                         used_checkpointing = True
-                        omega_cpu, in_cpu, act_err_w4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
+                        omega_cpu, in_cpu, act_err_w4_cpu, act_err_nvfp4_cpu, t_bwd, peak_vram_gib = _run_backward_probes(
                             dm, target_mods, captured_calls, use_ckpt=True
                         )
 
@@ -2617,6 +2787,11 @@ def _run_plan(args: argparse.Namespace) -> int:
                             if fmt == "convrot_w4a4"
                             else None
                         ),
+                        act_err_plain=(
+                            act_err_nvfp4_cpu.get(lname)
+                            if (fmt == "nvfp4" and track_nvfp4_act)
+                            else None
+                        ),
                     )
                     bits_map[fmt] = round(storage_bits(q, n * k), 4)
                     del q, wq_f
@@ -2652,6 +2827,7 @@ def _run_plan(args: argparse.Namespace) -> int:
         "convrot_w4a4_int4_act": convrot_w4a4_int4_act,
         "resolutions": res_list,
         "aspect_ratios": ratio_list,
+        "resolution_multiple": res_multiple,
         "frames": frames,
         "buckets": [list(b) for b in buckets],
         "cfg": cfg_scale,
@@ -2697,6 +2873,8 @@ def _run_plan(args: argparse.Namespace) -> int:
                 step_sec=step_sec,
                 bundle_meta=bundle_meta_snap,
                 n_buckets=len(buckets),
+                frames=frames,
+                resolutions=res_list,
             )
             summary["calibration_recipe"] = cal_rec
         _, yaml_text = build_yaml_config(
@@ -2709,13 +2887,14 @@ def _run_plan(args: argparse.Namespace) -> int:
             vae_path=args.vae,
             resolutions=res_list,
             aspect_ratios=ratio_list,
+            resolution_multiple=res_multiple,
             frames=frames,
             cfg_scale=cfg_scale,
             steps=steps,
             sampler=args.sampler,
             scheduler=args.scheduler,
             negative=args.negative,
-            prompts_path=args.prompts,
+            prompts_path=eff_prompts_path,
             gpu_name=gpu_name,
             model_name=model_path.name,
             calibration_recipe=cal_rec,
@@ -2806,11 +2985,22 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--clip", required=True, help="CLIP / text encoder filename or path for probing")
     ap.add_argument("--clip-type", default="", help="ComfyUI CLIP type (e.g. qwen_image, moss_image, flux2)")
     ap.add_argument("--vae", default="", help="Optional VAE filename to record in emitted calibration YAML")
-    ap.add_argument("--prompts", default=None, help="Prompt file for probing (default: prompts/default-64.txt)")
+    ap.add_argument(
+        "--prompts",
+        default=None,
+        help="Prompt file for probing (default: prompts/default-64.txt; auto-selects prompts/minimax-h3-default-32.txt or prompts/video-default-32.txt when --frames >= 2)",
+    )
     ap.add_argument("--num-prompts", type=int, default=2, help="Number of prompts for Fisher probing (default: 2)")
     ap.add_argument("--negative", default=None, help="Negative prompt for CFG > 1 probing (default: calibration default)")
     ap.add_argument("--resolution", default="1024", help="Target resolution(s) for latency profiling, e.g. 1024 or 1024,1536")
     ap.add_argument("--aspect-ratios", default="1:1", help="Target aspect ratio(s), e.g. 1:1 or 1:1,2:3,3:2 (default: 1:1)")
+    ap.add_argument(
+        "--resolution-multiple",
+        type=int,
+        choices=(16, 32, 64),
+        default=64,
+        help="Pixel alignment multiple for non-square buckets (16, 32, or 64; default: 64)",
+    )
     ap.add_argument("--frames", type=int, default=None, help="Video frame count for video/AV models (e.g. 21 for Wan, 22/39 for MiniMax H3; omit for images)")
     ap.add_argument("--probe-resolution", type=int, default=512, help="Spatial resolution for backward Fisher probe (default: 512)")
     ap.add_argument("--probe-frames", type=int, default=None, help="Video frame count for backward Fisher probe (default: min(frames, 21) when --frames is set)")

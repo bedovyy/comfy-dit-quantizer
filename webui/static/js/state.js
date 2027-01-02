@@ -48,6 +48,7 @@ export const state = {
   cmpSpecMode: "gui",  // "gui" | "raw"
   cmpSizeMode: "buckets", // "buckets" | "fixed"
   cmpAspectRatios: ["1:1"],
+  cmpResolutionMultiple: 64,
   inspector: {
     ref: "",
     candidates: [],   // array of model paths (1..N)
@@ -675,11 +676,19 @@ export function normalizeRatiosClient(raw) {
   return out.length ? out : ["1:1"];
 }
 
-export function computeClientBuckets(resList, ratios) {
+export const VALID_RESOLUTION_MULTIPLES = [16, 32, 64];
+
+export function normalizeResolutionMultipleClient(raw) {
+  const n = Number(raw);
+  return VALID_RESOLUTION_MULTIPLES.includes(n) ? n : 64;
+}
+
+export function computeClientBuckets(resList, ratios, multiple = 64) {
+  const mult = normalizeResolutionMultipleClient(multiple);
   const buckets = [];
   const seen = new Set();
   for (const r of resList) {
-    const step = r >= 128 ? 64 : 16;
+    const step = r >= 128 ? mult : Math.min(mult, 16);
     for (const ratio of ratios) {
       const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(ratio);
       if (!m) continue;
@@ -705,12 +714,17 @@ export function computeClientBuckets(resList, ratios) {
 export function renderRatioChipsControl(box, previewEl, {
   ratios,
   resolution,
+  multiple = 64,
   promptCount = 0,
   onChange = null,
+  multipleBox = null,
+  onMultipleChange = null,
 } = {}) {
   if (!box) return;
   const presets = (state.schema && state.schema.aspect_ratio_presets) || DEFAULT_RATIO_PRESETS;
   const active = normalizeRatiosClient(ratios);
+  const mult = normalizeResolutionMultipleClient(multiple);
+  const hasNonSquare = active.some((r) => r !== "1:1");
   const allRatios = [...presets];
   for (const r of active) {
     if (!allRatios.includes(r)) allRatios.push(r);
@@ -741,17 +755,39 @@ export function renderRatioChipsControl(box, previewEl, {
     });
   }
 
+  if (multipleBox) {
+    const tip = "Bucket pixel alignment multiple — 16px: Flux.1/Wan2.1/Anima/SD3 · 32px: MiniMax H3/Flux.2/Wan2.2/LTX · 64px: SDXL/universal safest default";
+    multipleBox.innerHTML =
+      `<span class="ratio-lbl" title="${esc(tip)}">Align</span>` +
+      `<div class="seg-toggle bucket-mult-seg" role="radiogroup" aria-label="Resolution bucket alignment" title="${esc(tip)}">` +
+      VALID_RESOLUTION_MULTIPLES.map((m) => {
+        const on = mult === m;
+        return `<button type="button" class="xs${on ? " active-toggle" : ""}" data-mult="${m}" role="radio" aria-checked="${on}">${m}</button>`;
+      }).join("") +
+      `</div>`;
+    multipleBox.classList.toggle("dimmed", !hasNonSquare);
+    if (typeof onMultipleChange === "function") {
+      multipleBox.querySelectorAll("button[data-mult]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const next = normalizeResolutionMultipleClient(btn.dataset.mult);
+          if (next !== mult) onMultipleChange(next);
+        });
+      });
+    }
+  }
+
   if (previewEl) {
     const resList = parseResolutionInput(resolution);
     if (!resList) {
       previewEl.textContent = "invalid resolution (enter int >= 16, e.g. 1024 or 1024, 1536)";
       return;
     }
-    const buckets = computeClientBuckets(resList, active);
+    const buckets = computeClientBuckets(resList, active, mult);
     if (buckets.length === 1 && buckets[0][0] === buckets[0][1]) {
       previewEl.textContent = "";
       return;
     }
+    const mTag = mult !== 64 ? ` · ×${mult}` : "";
     if (promptCount > 0) {
       const counts = new Map(buckets.map(([w, h]) => [`${w}x${h}`, 0]));
       const b = buckets.length;
@@ -763,9 +799,9 @@ export function renderRatioChipsControl(box, previewEl, {
       const parts = buckets
         .map(([w, h]) => `${w}×${h} (${counts.get(`${w}x${h}`) || 0})`)
         .filter((x) => !x.endsWith("(0)"));
-      previewEl.textContent = `${buckets.length} buckets (${promptCount}p): ${parts.join(", ")}`;
+      previewEl.textContent = `${buckets.length} buckets (${promptCount}p${mTag}): ${parts.join(", ")}`;
     } else {
-      previewEl.textContent = `${buckets.length} buckets: ${buckets.map(([w, h]) => `${w}×${h}`).join(", ")}`;
+      previewEl.textContent = `${buckets.length} buckets${mTag}: ${buckets.map(([w, h]) => `${w}×${h}`).join(", ")}`;
     }
   }
 }

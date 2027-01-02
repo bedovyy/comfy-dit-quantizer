@@ -38,6 +38,7 @@ import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -566,7 +567,7 @@ def decode_pixel_frames(
     """
     from ditquant.ptq import latents as latmod
 
-    mf = latmod.DEFAULT_COMPARE_FRAMES if max_frames is None else int(max_frames)
+    mf = None if max_frames is None else int(max_frames)
     with torch.inference_mode():
         pixels = _decode(vae, latent, device)
         frames, indices = latmod.extract_decoded_frames(pixels, max_frames=mf, skip_first=True)
@@ -947,6 +948,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="also compare decoded pixels (needs 'vae'): psnr, ms-ssim (mean/min), "
              "lpips/dists (mean/max), localized patch_lpips, and paired head-to-head win-rates",
     )
+    ap.add_argument(
+        "--video-frames",
+        type=int,
+        default=None,
+        metavar="N",
+        help="number of evenly spaced lossless PNG frames to extract per video clip for pixel metrics & Visual A/B "
+             "(default: auto — 8 for <=32f clips, 16 for 33..160f clips, 24 for >160f)",
+    )
     add_sampling_overrides(ap)
     ap.add_argument(
         "--max-samples",
@@ -1179,6 +1188,8 @@ def _write_and_print_results(
         cmp_cfg["resolution"] = str(args.resolution)
     if getattr(args, "aspect_ratios", None):
         cmp_cfg["aspect_ratios"] = str(args.aspect_ratios)
+    if getattr(args, "resolution_multiple", None) is not None and int(args.resolution_multiple) != 64:
+        cmp_cfg["resolution_multiple"] = int(args.resolution_multiple)
     if getattr(args, "size", None) is not None:
         cmp_cfg["width"] = int(args.size)
         cmp_cfg["height"] = int(args.size)
@@ -1538,6 +1549,7 @@ def main(argv=None) -> int:
                     need_all_steps=need_all_steps,
                     decode_pngs=decode_pngs,
                     decode_all_steps=decode_all_steps,
+                    video_frames=getattr(args, "video_frames", None),
                     use_cache_read=use_cache_read,
                     attention=args.attention,
                     comfyui=args.comfyui,
@@ -1896,13 +1908,20 @@ def main(argv=None) -> int:
             )
             return ([cpath], [rel]) if (cpath is not None and rel is not None) else ([], [])
 
+        req_video_frames = getattr(args, "video_frames", None)
+
         def _expected_min_cached_frames(sample_name: str) -> int:
             from ditquant.ptq import latents as _latmod
 
             s_obj = sample_by_name.get(sample_name) or {}
             fr = s_obj.get("frames")
             if fr is not None and int(fr) >= 16:
-                return _latmod.DEFAULT_COMPARE_FRAMES
+                target = (
+                    max(1, int(req_video_frames))
+                    if req_video_frames is not None
+                    else _latmod.auto_compare_frame_count(int(fr))
+                )
+                return min(target, max(1, int(fr) - 1))
             return 1
 
         def _has_cached_img(model_name: str, sample_name: str, step: int) -> bool:
@@ -2199,7 +2218,7 @@ def main(argv=None) -> int:
             all_frames = _vmed.all_decoded_frames_nchw(raw_pixels)
             del raw_pixels
             pix, frame_indices = _latmod.extract_decoded_frames(
-                all_frames, max_frames=_latmod.DEFAULT_COMPARE_FRAMES, skip_first=True
+                all_frames, max_frames=req_video_frames, skip_first=True
             )
             pix = pix.to(device=pixel_device, dtype=torch.float32, non_blocking=True).clamp_(0, 1)
 
@@ -2310,7 +2329,7 @@ def main(argv=None) -> int:
             assert latent is not None, f"missing latent for {model_name}/{sample_name} step {step}"
             is_multi = _is_multi_frame_step(sample_name, step)
             pix, frame_indices = decode_pixel_frames(
-                ensure_vae(), latent, pixel_device, max_frames=None if is_multi else 1
+                ensure_vae(), latent, pixel_device, max_frames=req_video_frames if is_multi else 1
             )
             _save_decoded_stack(
                 model_name, sample_name, step, pix, frame_indices, save_to_out=save_to_out

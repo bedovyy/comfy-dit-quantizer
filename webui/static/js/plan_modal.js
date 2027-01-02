@@ -9,8 +9,8 @@
 import { api } from "../api.js";
 import {
   $, applyAssetSelects, esc, fillGroupedAssetSelect, fillModelSelect, fillNamedFileSelect,
-  hooks, lookupModelAssets, normalizeRatiosClient, parseResolutionInput,
-  renderAssetMemoryBadge, renderPreflight, renderRatioChipsControl, state,
+  hooks, lookupModelAssets, normalizeRatiosClient, normalizeResolutionMultipleClient,
+  parseResolutionInput, renderAssetMemoryBadge, renderPreflight, renderRatioChipsControl, state,
 } from "./state.js";
 import { handleCancel, runPlanJob } from "./jobs.js";
 import { bindBackdropClose, showErrorModal } from "./modals.js";
@@ -19,6 +19,8 @@ let _viewMode = "config"; // "config" | "running" | "result"
 let _bundles = [];
 let _lastConfiguredModel = null;
 let _planRatios = ["1:1"];
+let _planResMultiple = 64;
+let _planPromptsAutoManaged = true;
 const _PLAN_AUTO_STORAGE_KEY = "dq_plan_algo_auto";
 
 function _readPlanAlgoAutoPref() {
@@ -148,8 +150,11 @@ function _syncDropdowns({ resetFields = false } = {}) {
   const promptSel = $("planPrompts");
   if (promptSel) {
     fillGroupedAssetSelect(promptSel, state.prompts || [], { preserveValue: !resetFields });
-    if (resetFields && [...promptSel.options].some((o) => o.value === "default-64.txt")) {
-      promptSel.value = "default-64.txt";
+    if (resetFields) {
+      _planPromptsAutoManaged = true;
+      if ([...promptSel.options].some((o) => o.value === "default-64.txt")) {
+        promptSel.value = "default-64.txt";
+      }
     }
   }
 
@@ -171,6 +176,7 @@ function _syncDropdowns({ resetFields = false } = {}) {
     if ($("planMaxSlowdown")) $("planMaxSlowdown").value = "0.05";
     if ($("planRes")) $("planRes").value = "1024";
     _planRatios = ["1:1"];
+    _planResMultiple = 64;
     if ($("planCfg")) $("planCfg").value = "1.0";
     if ($("planSteps")) $("planSteps").value = "8";
     if ($("planFrames")) $("planFrames").value = "";
@@ -186,15 +192,45 @@ function _syncDropdowns({ resetFields = false } = {}) {
   } else if (!$("planClip")?.value) {
     _applyRememberedPlanAssets(curModel, { force: false });
   }
+  _syncAutoPlanPrompts();
   _renderPlanRatioChips();
+}
+
+function _syncAutoPlanPrompts() {
+  if (!_planPromptsAutoManaged) return;
+  const promptSel = $("planPrompts");
+  if (!promptSel) return;
+  const framesRaw = ($("planFrames")?.value || "").trim();
+  const framesVal = framesRaw ? Number(framesRaw) : null;
+  const isVideo = Boolean(framesVal && Number.isInteger(framesVal) && framesVal >= 2);
+  const clipType = ($("planClipType")?.value || "").trim().toLowerCase();
+  const candidates = isVideo
+    ? (clipType === "minimax"
+        ? ["minimax-h3-default-32.txt", "video-default-32.txt", "default-64.txt"]
+        : ["video-default-32.txt", "default-64.txt"])
+    : ["default-64.txt"];
+  const optVals = new Set([...promptSel.options].map((o) => o.value));
+  for (const cand of candidates) {
+    if (optVals.has(cand)) {
+      promptSel.value = cand;
+      return;
+    }
+  }
 }
 
 function _renderPlanRatioChips() {
   renderRatioChipsControl($("planRatioChips"), $("planBucketPreview"), {
     ratios: _planRatios,
     resolution: $("planRes")?.value || "1024",
+    multiple: _planResMultiple,
+    multipleBox: $("planBucketMult"),
     onChange: (next) => {
       _planRatios = normalizeRatiosClient(next);
+      _renderPlanRatioChips();
+      updatePlanUI();
+    },
+    onMultipleChange: (nextMult) => {
+      _planResMultiple = normalizeResolutionMultipleClient(nextMult);
       _renderPlanRatioChips();
       updatePlanUI();
     },
@@ -287,6 +323,7 @@ function _collectPayload() {
     vae: $("planVae").value || "",
     resolution: $("planRes").value.trim() || "1024",
     aspect_ratios: normalizeRatiosClient(_planRatios).join(","),
+    resolution_multiple: _planResMultiple,
     cfg: Number($("planCfg").value === "" ? 1.0 : $("planCfg").value),
     steps: Number($("planSteps").value === "" ? 8 : $("planSteps").value),
     sampler: "euler",
@@ -606,7 +643,15 @@ export function initPlanModal() {
     if (!$("planClip").value.trim() && $("planClipType")) $("planClipType").value = "";
     updatePlanUI();
   });
-  $("planClipType")?.addEventListener("change", () => $("planAssetMemBadge")?.classList.add("hidden"));
+  $("planClipType")?.addEventListener("change", () => {
+    $("planAssetMemBadge")?.classList.add("hidden");
+    _syncAutoPlanPrompts();
+  });
+  $("planFrames")?.addEventListener("input", _syncAutoPlanPrompts);
+  $("planFrames")?.addEventListener("change", _syncAutoPlanPrompts);
+  $("planPrompts")?.addEventListener("change", () => {
+    _planPromptsAutoManaged = false;
+  });
   $("planVae")?.addEventListener("change", () => $("planAssetMemBadge")?.classList.add("hidden"));
   $("planRes")?.addEventListener("input", () => {
     _renderPlanRatioChips();

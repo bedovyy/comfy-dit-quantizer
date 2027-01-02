@@ -30,6 +30,14 @@ def add_sampling_overrides(ap: argparse.ArgumentParser) -> argparse.ArgumentPars
         help="aspect ratio bucket(s) paired with --resolution (or spec size), e.g. 1:1,2:3,3:2",
     )
     ap.add_argument(
+        "--resolution-multiple",
+        type=int,
+        choices=(16, 32, 64),
+        default=None,
+        metavar="N",
+        help="pixel alignment multiple for non-square buckets (16, 32, or 64; default: 64)",
+    )
+    ap.add_argument(
         "--frames",
         type=int,
         metavar="N",
@@ -64,15 +72,20 @@ def apply_overrides(
 
     explicit_buckets: list[tuple[int, int]] | None = None
     ratios_list: list[str] | None = None
+    res_multiple: int | None = None
     if has_buckets:
         from ditquant.safetensors_meta import (
             bucket_for_prompt,
+            normalize_resolution_multiple,
             parse_aspect_ratios_arg,
             parse_resolutions_arg,
             resolution_buckets,
         )
 
         try:
+            res_multiple = normalize_resolution_multiple(
+                getattr(args, "resolution_multiple", None)
+            )
             ratios_list = (
                 parse_aspect_ratios_arg(str(raw_ratios))
                 if (raw_ratios is not None and str(raw_ratios).strip())
@@ -80,7 +93,9 @@ def apply_overrides(
             )
             if raw_res is not None and str(raw_res).strip():
                 res_list = parse_resolutions_arg(str(raw_res))
-                explicit_buckets = resolution_buckets(res_list, ratios_list)
+                explicit_buckets = resolution_buckets(
+                    res_list, ratios_list, multiple=res_multiple
+                )
         except ValueError as exc:
             raise SystemExit(f"error: {exc}") from exc
 
@@ -106,7 +121,9 @@ def apply_overrides(
                     16,
                     int(round(math.sqrt(max(1, int(s["width"])) * max(1, int(s["height"]))))),
                 )
-                per_buckets = resolution_buckets([base_r], ratios_list)
+                per_buckets = resolution_buckets(
+                    [base_r], ratios_list, multiple=res_multiple
+                )
                 w, h = bucket_for_prompt(per_buckets, orig_idx)
             s["width"] = w
             s["height"] = h

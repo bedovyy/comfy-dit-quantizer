@@ -314,7 +314,11 @@ def _identity(cfg: Config, src: str, comfyui, shapes: dict[str, tuple[int, ...]]
 
     arch = _arch(_base_targets(src))
     sampling = inputs.sampling(cal)
-    buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
+    buckets = resolution_buckets(
+        sampling["resolution"],
+        sampling.get("aspect_ratios"),
+        multiple=sampling.get("resolution_multiple"),
+    )
     compute_dtype = str(cal.get("compute_dtype", "auto"))
     hessian_block = cal.get("hessian_block")
     parts = _settings_parts({
@@ -802,7 +806,11 @@ def calibrate_input_amax(
         collector.attach(model)
         from .progress import Bars
 
-        buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
+        buckets = resolution_buckets(
+            sampling["resolution"],
+            sampling.get("aspect_ratios"),
+            multiple=sampling.get("resolution_multiple"),
+        )
         bars = Bars(len(prompts), sampling["steps"], desc="input_scale")
         order = _bucket_grouped_order(buckets, range(len(prompts)))
         try:
@@ -1051,7 +1059,11 @@ def calibrate_awq(
         collector.attach(model)
         from .progress import Bars
 
-        buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
+        buckets = resolution_buckets(
+            sampling["resolution"],
+            sampling.get("aspect_ratios"),
+            multiple=sampling.get("resolution_multiple"),
+        )
         bars = Bars(len(prompts), sampling["steps"], desc="awq")
         order = _bucket_grouped_order(buckets, range(len(prompts)))
         try:
@@ -1158,8 +1170,16 @@ def _collect(
     if prompts is None:
         prompts = inputs.calibration_prompts(cal)
     indices = list(prompt_indices) if prompt_indices is not None else list(range(len(prompts)))
-    buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
-    res_disp = format_resolution_display(sampling["resolution"], sampling.get("aspect_ratios"))
+    buckets = resolution_buckets(
+        sampling["resolution"],
+        sampling.get("aspect_ratios"),
+        multiple=sampling.get("resolution_multiple"),
+    )
+    res_disp = format_resolution_display(
+        sampling["resolution"],
+        sampling.get("aspect_ratios"),
+        multiple=sampling.get("resolution_multiple"),
+    )
     frames_disp = f", {sampling['frames']} frame(s)" if sampling.get("frames") else ""
     log(
         f"  sampling: cfg {sampling['cfg']}, {sampling['steps']} step(s), "
@@ -1755,7 +1775,11 @@ def find_projectable_bundle(
     cal = calibration_settings(cfg)
     prompts = inputs.calibration_prompts(cal)
     sampling_cfg = inputs.sampling(cal)
-    buckets = resolution_buckets(sampling_cfg["resolution"], sampling_cfg.get("aspect_ratios"))
+    buckets = resolution_buckets(
+        sampling_cfg["resolution"],
+        sampling_cfg.get("aspect_ratios"),
+        multiple=sampling_cfg.get("resolution_multiple"),
+    )
     run_hashes = prompt_hashes_for_buckets(prompts, buckets)
     prompts_hash = identity["prompts"]
     needed_layers = set(identity["shapes"])
@@ -1838,7 +1862,11 @@ def prepare_bundle(
     log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
     prompts = inputs.calibration_prompts(cal)
     sampling_cfg = inputs.sampling(cal)
-    buckets = resolution_buckets(sampling_cfg["resolution"], sampling_cfg.get("aspect_ratios"))
+    buckets = resolution_buckets(
+        sampling_cfg["resolution"],
+        sampling_cfg.get("aspect_ratios"),
+        multiple=sampling_cfg.get("resolution_multiple"),
+    )
     run_hashes = prompt_hashes_for_buckets(prompts, buckets)
     out_dtype = (
         "fp32"

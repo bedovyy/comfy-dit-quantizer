@@ -10,7 +10,8 @@ import pytest
 import torch
 
 from ditquant import cli, config, provenance
-from ditquant.ptq import inputs, latents as latmod
+from ditquant.ptq import inputs
+from ditquant.ptq import latents as latmod
 from ditquant.safetensors_meta import (
     hessian_settings_key,
     hessian_settings_parts,
@@ -18,7 +19,9 @@ from ditquant.safetensors_meta import (
     normalize_frames,
 )
 from tools import compare_cache, compare_latents, plan_mixed, sampling
-from webui.services import config_cli, env as wenv, inspect as winspect
+from webui.services import config_cli
+from webui.services import env as wenv
+from webui.services import inspect as winspect
 
 
 # ---------------------------------------------------------------------------
@@ -326,19 +329,26 @@ def test_select_video_frame_indices_skips_frame_zero(t, expected):
         assert got[-1] == t - 1
 
 
-def test_default_compare_frames_is_8_and_superset_of_4():
+def test_default_compare_frames_adaptive_and_superset_of_4_and_8():
     assert latmod.DEFAULT_COMPARE_FRAMES == 8
+    assert latmod.auto_compare_frame_count(22) == 8
+    assert latmod.auto_compare_frame_count(32) == 8
+    assert latmod.auto_compare_frame_count(96) == 16
+    assert latmod.auto_compare_frame_count(120) == 16
+    assert latmod.auto_compare_frame_count(200) == 24
     assert latmod.select_video_frame_indices(5) == [1, 2, 3, 4]
     assert latmod.select_video_frame_indices(9) == [1, 2, 3, 4, 5, 6, 7, 8]
     assert latmod.select_video_frame_indices(22) == [3, 5, 8, 10, 13, 16, 18, 21]
-    assert latmod.select_video_frame_indices(96) == [12, 24, 36, 48, 59, 71, 83, 95]
-    # Upgrading from 4 frames to 8 frames preserves every old index for all clip lengths
-    for t in (17, 21, 22, 39, 81, 96, 124):
+    assert len(latmod.select_video_frame_indices(96)) == 16
+    assert len(latmod.select_video_frame_indices(120)) == 16
+    # Upgrading 4 -> 8 -> 16 frames preserves every old index for all clip lengths
+    for t in (17, 21, 22, 39, 81, 96, 120, 124):
         f4 = set(latmod.select_video_frame_indices(t, max_frames=4, skip_first=True))
-        f8 = set(latmod.select_video_frame_indices(t))
-        assert len(f8) == 8
-        assert 0 not in f8
-        assert f4.issubset(f8)
+        f8 = set(latmod.select_video_frame_indices(t, max_frames=8, skip_first=True))
+        f16 = set(latmod.select_video_frame_indices(t, max_frames=16, skip_first=True))
+        assert len(f8) == 8 and len(f16) == 16
+        assert 0 not in f8 and 0 not in f16
+        assert f4.issubset(f8) and f8.issubset(f16)
 
 
 def test_multiframe_cache_and_batched_pixel_metrics(tmp_path: Path):
@@ -599,6 +609,7 @@ def test_webui_error_modal_stacks_above_feature_modals():
 # ---------------------------------------------------------------------------
 def test_video_media_metrics_and_mp4_roundtrip(tmp_path: Path):
     import shutil
+
     from tools import compare_cache as cc
     from tools import video_media as vmed
 
@@ -673,6 +684,7 @@ def test_compare_audio_vae_argv_and_http_range_serving(tmp_path: Path):
     import http.client
     import threading
     from http.server import ThreadingHTTPServer
+
     from webui import server as wserver
 
     repo = Path(__file__).resolve().parents[1]
@@ -717,5 +729,83 @@ def test_compare_audio_vae_argv_and_http_range_serving(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         wserver.CFG._bridge = prev_bridge
+
+
+def test_resolution_multiple_16_32_64_across_stack(tmp_path: Path):
+    import argparse
+
+    from ditquant import config as cfgmod
+    from ditquant import safetensors_meta as sm
+    from tools import sampling as tsamp
+
+    assert sm.resolution_buckets(640, ["16:9"], multiple=64) == [(832, 512)]
+    assert sm.resolution_buckets(640, ["16:9"], multiple=32) == [(864, 480)]
+    assert sm.resolution_buckets(640, ["16:9"], multiple=16) == [(848, 480)]
+    # Cache key stays 100% backward-compatible for default 64 and for 1:1
+    assert sm.canonical_resolution_key(640, ["16:9"], multiple=64) == "640@16:9"
+    assert sm.canonical_resolution_key(640, ["16:9"], multiple=32) == "640@16:9%32"
+    assert sm.canonical_resolution_key(640, ["1:1"], multiple=32) == "640"
+
+    # Config parsing accepts 16/32/64 and rejects invalid multiples
+    cfg = cfgmod.parse({
+        "algorithm": "ldlq",
+        "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+        "calibration": {"resolution": 640, "aspect_ratios": ["16:9"], "resolution_multiple": 32},
+    })
+    assert cfg.calibration["resolution_multiple"] == 32
+    with pytest.raises(cfgmod.ConfigError):
+        cfgmod.parse({
+            "algorithm": "ldlq",
+            "rules": [{"match": [""], "policy": "int8_tensorwise"}],
+            "calibration": {"resolution_multiple": 24},
+        })
+
+    # tools/sampling.py applies --resolution-multiple
+    ap = argparse.ArgumentParser()
+    tsamp.add_sampling_overrides(ap)
+    ns = ap.parse_args(["--resolution", "640", "--aspect-ratios", "16:9", "--resolution-multiple", "32"])
+    samples = [{"name": "s0", "width": 1024, "height": 1024, "steps": 8, "cfg": 1.0}]
+    tsamp.apply_overrides(samples, ns)
+    assert (samples[0]["width"], samples[0]["height"]) == (864, 480)
+
+    # WebUI CLI builder passes --resolution-multiple when != 64
+    repo = Path(__file__).resolve().parents[1]
+    bcfg = wenv.BridgeConfig(
+        repo_root=repo,
+        models_dir=tmp_path,
+        results_dir=tmp_path / "results",
+        compare_cache_dir=tmp_path / "cache",
+        comfyui=tmp_path / "comfy",
+    )
+    argv_32 = config_cli._compare_option_args(
+        bcfg, {"resolution": "640", "aspect_ratios": ["16:9"], "resolution_multiple": 32}, None
+    )
+    assert "--resolution-multiple" in argv_32 and "32" in argv_32
+    argv_64 = config_cli._compare_option_args(
+        bcfg, {"resolution": "640", "aspect_ratios": ["16:9"], "resolution_multiple": 64}, None
+    )
+    assert "--resolution-multiple" not in argv_64
+
+
+def test_minimax_h3_presets_rich_audio_and_typography():
+    import json
+
+    from ditquant.sample_input import load_prompts
+
+    repo = Path(__file__).resolve().parents[1]
+    prompts = load_prompts(repo / "prompts" / "minimax-h3-default-32.txt")
+    spec = json.loads((repo / "samples" / "minimax-h3-default-32.json").read_text(encoding="utf-8"))
+    sample_prompts = [s["prompt"] for s in spec["samples"]]
+
+    assert len(prompts) == 32
+    assert len(sample_prompts) == 32
+    assert set(prompts).isdisjoint(set(sample_prompts))
+    assert "Hatsune Miku" in sample_prompts[0]
+    for group in (prompts, sample_prompts):
+        assert sum("violin" in p.lower() for p in group) >= 10
+        assert sum("<d>[" in p for p in group) >= 8
+        assert sum("subtitle" in p.lower() or "reading \"" in p.lower() or 'reading "' in p.lower() for p in group) >= 14
+        assert sum("non_diegetic_music: N/A" not in p for p in group) >= 26
+
 
 

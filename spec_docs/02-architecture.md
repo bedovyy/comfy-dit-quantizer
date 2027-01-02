@@ -25,7 +25,7 @@ ditquant/
   memory.py            VRAM/RAM estimate, warnings, peak tracker (torch-free import)
   timing.py            zero-torch 2-tier runtime estimator + local EMA history (`timing_history.json`)
   safetensors_meta.py  zero-torch safetensors header reader, canonical sidecar suffixes, and `_sha_index.json` cache
-prompts/default-64.txt 64 default calibration prompts (plus danbooru/illustration/photo/sdxl-short)
+prompts/default-64.txt 64 default calibration prompts (plus anime/illustration/photo/sdxl-short/video-default/minimax-h3)
 samples/               model-agnostic evaluation sample presets (`*.json`)
 ditquant/
   scale/__init__.py    amax | percentile | mse (scalar/rowwise; 25-point 0.40..1.00 grid, optional 1-D D_jj or 2-D H weighting)
@@ -40,8 +40,9 @@ ditquant/
     _cal_worker.py     multi-GPU prompt-sharded calibration worker & FP32 shard merger (`--gpus`)
     awq.py             NVFP4 AWQ-Lite (`pre_quant_scale`) alpha grid search under W4A4 output MSE
     cumulative.py      cumulative bundle identity and prompt-subset merge
-    comfy_env.py       sys.path insertion, args_parsing=False, load/unload
-    inputs.py          empty_latent / sample / encode (via comfy.sample)
+    comfy_env.py       sys.path insertion, args_parsing=False, load/unload, ROCm/CUDA pinned-memory & async-offload env guards
+    inputs.py          empty_latent / sample / encode (via comfy.sample; image, 5-D video, joint AV)
+    latents.py         unified 4-D image / 5-D video / joint AV NestedTensor latent helpers, adaptive compare frame sampling (8/16/24)
     hooks.py           forward_pre_hook → packed lower-triangle SYRK + shared-input
                        dedup + ref-counted `comfy_force_forward` + `input_amax`; `InputAmaxCollector`; `AWQCollector`; `NativeCapture`
     hessian.py         bundle save/load with `aliases` dedup, PackedTriangle, GPU/CPU triangle pack/unpack
@@ -57,7 +58,7 @@ webui/server.py        thin stdlib HTTP + SSE transport delegating to bridge.py 
 webui/index.html       UI shell (links static assets)
 webui/static/          api.js, style.css, js/{main,state,modals,jobs,quantize,layers,plan_modal,compare,results,ab_viewer,ab_export,inspector,patch}.js
 tools/_compare_multigpu.py multi-GPU model/sample-sharded compare worker & orchestrator (`--gpus`)
-tools/_pixel_metrics.py    shared persistent GPU pixel metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS + ref feature cache) & AsyncPngWriter
+tools/_pixel_metrics.py    shared persistent GPU pixel/temporal/audio metrics (PSNR/MS-SSIM/LPIPS/patch_lp/DISTS/t_psnr/aud_snr/aud_stft, micro-batched) & AsyncPngWriter / MP4 muxer
 tools/compare_cache.py     shared content-addressed compare latent/PNG cache + refcount cleanup
 tools/custom_loaders.py    opt-in third-party ComfyUI model loader plugins (`--loader auto`, Type A/B/C)
 tools/inspect_models.py    zero-torch safetensors & GGUF header layer inspector and multi-model diff

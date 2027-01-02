@@ -6,8 +6,9 @@ import { api } from "../api.js";
 import {
   $, appendLog, applyAssetSelects, bindPersistentDrawer, esc, fillGroupedAssetSelect,
   fillNamedFileSelect, fix, formatAssetMemoryMeta, hooks, isNil, isUserAsset,
-  lookupModelAssets, normalizeRatiosClient, parseResolutionInput, renderAssetMemoryBadge,
-  renderPreflight, renderRatioChipsControl, renderTimeEstBox, state, stripUserPrefix,
+  lookupModelAssets, normalizeRatiosClient, normalizeResolutionMultipleClient,
+  parseResolutionInput, renderAssetMemoryBadge, renderPreflight, renderRatioChipsControl,
+  renderTimeEstBox, state, stripUserPrefix,
 } from "./state.js";
 import {
   confirmOverwrite, confirmUnsavedAction, openHessianModal, showErrorModal,
@@ -183,24 +184,38 @@ function scheduleInspect() {
   );
 }
 
-function formatResSummary(resVal, ratiosVal) {
+function formatResSummary(resVal, ratiosVal, multVal = 64) {
   const resList = parseResolutionInput(resVal) || [1024];
   const ratios = normalizeRatiosClient(ratiosVal);
+  const mult = normalizeResolutionMultipleClient(multVal);
   const rStr = resList.join(",");
   if (ratios.length === 1 && ratios[0] === "1:1") return `${rStr}px`;
-  return `${rStr}px (${ratios.join(", ")})`;
+  const mTag = mult !== 64 ? `, ×${mult}` : "";
+  return `${rStr}px (${ratios.join(", ")}${mTag})`;
 }
 
 function renderRatioChipsAndPreview(s) {
   renderRatioChipsControl($("cfgRatioChips"), $("cfgBucketPreview"), {
     ratios: s.effCal && s.effCal.aspect_ratios,
     resolution: s.effCal && s.effCal.resolution,
+    multiple: s.effCal && s.effCal.resolution_multiple,
+    multipleBox: $("cfgBucketMult"),
     promptCount: s.effPromptCount || 0,
     onChange: (next) => {
       if (!state.cfgObj) return;
       if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") state.cfgObj.calibration = {};
       if (next.length === 1 && next[0] === "1:1") delete state.cfgObj.calibration.aspect_ratios;
       else state.cfgObj.calibration.aspect_ratios = next;
+      if (!Object.keys(state.cfgObj.calibration).length) delete state.cfgObj.calibration;
+      commitCfgGuiChange({ rerenderGui: false });
+      updatePromptCountDisplays();
+      renderRatioChipsAndPreview(effectiveQuantizeState());
+    },
+    onMultipleChange: (nextMult) => {
+      if (!state.cfgObj) return;
+      if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") state.cfgObj.calibration = {};
+      if (nextMult === 64) delete state.cfgObj.calibration.resolution_multiple;
+      else state.cfgObj.calibration.resolution_multiple = nextMult;
       if (!Object.keys(state.cfgObj.calibration).length) delete state.cfgObj.calibration;
       commitCfgGuiChange({ rerenderGui: false });
       updatePromptCountDisplays();
@@ -227,7 +242,7 @@ function updatePromptCountDisplays() {
   const sumEl = $("cfgSamplingSummary");
   if (sumEl && s.effCal) {
     const pStr = pCount ? (maxP ? ` · ${pCount} prompts (max ${maxP})` : ` · ${pCount} prompts`) : "";
-    const resStr = formatResSummary(s.effCal.resolution, s.effCal.aspect_ratios);
+    const resStr = formatResSummary(s.effCal.resolution, s.effCal.aspect_ratios, s.effCal.resolution_multiple);
     const frStr = s.effCal.frames ? ` · ${s.effCal.frames}f` : "";
     const txt = `${s.effCal.steps} steps · ${resStr}${frStr} · cfg ${s.effCal.cfg}${pStr}`;
     sumEl.textContent = txt;
@@ -656,6 +671,9 @@ async function applyCachedSettings(settings) {
   const ratios = normalizeRatiosClient(settings.aspect_ratios);
   if (ratios.length === 1 && ratios[0] === "1:1") delete cal.aspect_ratios;
   else cal.aspect_ratios = ratios;
+  const rm = normalizeResolutionMultipleClient(settings.resolution_multiple);
+  if (rm === 64) delete cal.resolution_multiple;
+  else cal.resolution_multiple = rm;
   setCalOrDel("frames", settings.frames, null);
   setCalOrDel("cfg", settings.cfg, defs.cfg ?? 5.0);
   setCalOrDel("seed", settings.seed, defs.seed ?? 39);

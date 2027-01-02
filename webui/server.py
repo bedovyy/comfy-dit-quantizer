@@ -521,6 +521,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_compare_delete_preview()
         if url.path == "/api/compare/delete":
             return self._api_compare_delete()
+        if url.path == "/api/compare/export-video":
+            return self._api_compare_export_video()
         if url.path == "/api/model-hints":
             return self._api_model_hints()
         if url.path == "/api/preview":
@@ -917,6 +919,37 @@ class Handler(BaseHTTPRequestHandler):
         )
         status = 200 if res["deleted"] else 404
         return self._json(res, status)
+
+    def _api_compare_export_video(self) -> None:
+        payload, err = self._read_json_body()
+        if err:
+            return self._json(*err)
+        if bool(payload.get("from_latent", False)):
+            cur_job = JOBS.current
+            if cur_job is not None and cur_job.status == "running" and cur_job.kind in ("quantize", "plan", "compare"):
+                return self._json(
+                    {
+                        "error": (
+                            f"cannot decode from latent while a {cur_job.kind} job is running; "
+                            "uncheck 'Decode from latent' to export from cached MP4 on CPU"
+                        )
+                    },
+                    409,
+                )
+        data, ctype, fname, err_msg, status = bridge.export_compare_video(_bridge_cfg(), payload)
+        if err_msg is not None or data is None or ctype is None:
+            return self._json({"error": err_msg or "video export failed"}, status)
+        safe_fn = (fname or "export.bin").replace('"', "").replace("\r", "").replace("\n", "")
+        self._drain_unread_body()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", f'attachment; filename="{safe_fn}"')
+        self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _api_preview(self) -> None:
         payload, err = self._read_json_body()

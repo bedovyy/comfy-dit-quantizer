@@ -1,0 +1,34 @@
+# MiniMax H3 (T2VA / FL2VA) — Fast Low-VRAM All-NVFP4 (11.67 GiB, 2.05× BF16 on Blackwell SM 12.0+)
+# Quantizes all 200 DiT block linears to NVFP4 with dynamic activation scaling (no static input_scale,
+# no AWQ — avoids SwiGLU fc2 outlier clipping at ~1.4% cost).
+# 16-sample RTX 5090: +1.19 dB** SNR, -12.4% LPIPS* vs. NVFP4 RTN at identical 11.67 GiB & 2.05× speed.
+# Note: for a 15–16 GiB mid-tier checkpoint, prefer configs/minimax-h3-w6a8.yaml (15.45 GiB, ~4 dB
+# higher SNR than 15.60 GiB NVFP4-Mixed while also running fast on Ampere/RDNA4).
+# Reuses the exact same 39f × 8s B=256 Hessian bundle as configs/minimax-h3-int8.yaml.
+scale: amax
+scope: ["blocks."]
+rules:
+  - {match: [""], policy: "nvfp4"}
+algorithm: ldlq
+calibration:
+  mode: global
+  prompts: prompts/minimax-h3-default-32.txt
+  max_prompts: 16
+  steps: 8
+  cfg: 1.0
+  resolution: 640
+  aspect_ratios: ["2:3", "16:9"]
+  resolution_multiple: 32
+  frames: 39
+  clip:
+    path: qwen3vl_32b_minimax_h3_bf16.safetensors
+    type: minimax
+  vae:
+    path: minimax_h3_video_vae_fp16.safetensors
+  max_ram_gb: 24
+  global:
+    hessian_block: 256
+    hessian_dtype: corr16
+  ptq:
+    actorder: group
+    hessian_shrinkage: auto

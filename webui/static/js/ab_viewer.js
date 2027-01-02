@@ -12,10 +12,27 @@ let abExport = null;
 let abVideoRaf = null;
 let abFrameTimer = null;
 let abScrubbing = false;
+let abLastSyncFixMs = 0;
 let abActiveVideoMeta = { a: null, b: null, fps: 24, frames: 0, hasAudio: false };
 let abActiveExtractedFrames = []; // [{ frame, urlA, urlB }]
 
 const FRAME_PLAY_BASE_MS = 700;
+
+function nearestExtractedFrameForVideo() {
+  if (!abActiveExtractedFrames.length) return state.ab.frame;
+  const vidA = $("abVidA");
+  const fps = abActiveVideoMeta.fps || 24;
+  const curF = Math.round(((vidA && Number.isFinite(vidA.currentTime)) ? vidA.currentTime : 0) * fps);
+  const best = abActiveExtractedFrames.reduce((acc, cur) => (
+    !acc || Math.abs(cur.frame - curF) < Math.abs(acc.frame - curF) ? cur : acc
+  ), null);
+  return best ? best.frame : state.ab.frame;
+}
+
+function getExportFrame() {
+  if (isVideoViewActive()) return nearestExtractedFrameForVideo();
+  return state.ab.frame;
+}
 
 // ---------------------------------------------------------------------------
 // Video / Media Helpers
@@ -62,7 +79,7 @@ function updatePlayButtonUI() {
   const playing = Boolean(state.ab.playing);
   btn.textContent = playing ? "❚❚ Pause" : "▶ Play";
   btn.classList.toggle("playing", playing);
-  btn.title = playing ? "Pause playback (K)" : "Play (K)";
+  btn.title = playing ? "Pause playback (Space)" : "Play (Space)";
 }
 
 export function pauseABPlayback() {
@@ -97,11 +114,9 @@ function applyAudioStateUI() {
   $("abAudioB")?.classList.toggle("audio-active", hasAudio && src === "b");
   $("abAudioMute")?.classList.toggle("audio-muted", !hasAudio || src === "mute");
 
-  // Non-occluding outer indicator borders matching the active audio button color.
+  // Non-occluding outer pane border matching the active audio button color.
   $("abSidePaneA")?.classList.toggle("audio-active", hasAudio && isSide && src === "a");
-  $("abSideLayerA")?.classList.toggle("audio-active", hasAudio && isSide && src === "a");
   $("abSidePaneB")?.classList.toggle("audio-active", hasAudio && isSide && src === "b");
-  $("abSideLayerB")?.classList.toggle("audio-active", hasAudio && isSide && src === "b");
 
   const splitCanvas = $("abSplitCanvas");
   if (splitCanvas) {
@@ -129,6 +144,7 @@ function applyAudioStateUI() {
     tagB.textContent = `${audPrefixB}B: ${mB}`;
     tagB.classList.toggle("audio-active", hasAudio && mode !== "diff" && src === "b");
   }
+  if (abExport) abExport.refreshUI();
 }
 
 function setAudioSource(next) {
@@ -285,17 +301,27 @@ function videoSyncTick() {
     pauseABPlayback();
     return;
   }
-  if (vidA.ended) {
+  if (vidA.ended || vidB.ended) {
+    abLastSyncFixMs = performance.now();
     try { vidA.currentTime = 0; } catch (_) {}
     try { vidB.currentTime = 0; } catch (_) {}
     vidA.play().catch(() => {});
     vidB.play().catch(() => {});
-  } else if (Number.isFinite(vidA.currentTime) && Number.isFinite(vidB.currentTime)) {
+  } else if (
+    !vidA.seeking
+    && !vidB.seeking
+    && vidA.readyState >= 2
+    && vidB.readyState >= 2
+    && Number.isFinite(vidA.currentTime)
+    && Number.isFinite(vidB.currentTime)
+  ) {
+    const now = performance.now();
     const drift = Math.abs(vidB.currentTime - vidA.currentTime);
-    if (drift > 0.045) {
+    if (drift > 0.08 && now - abLastSyncFixMs > 250) {
+      abLastSyncFixMs = now;
       try { vidB.currentTime = vidA.currentTime; } catch (_) {}
     }
-    if (vidB.paused && !vidA.paused && vidB.readyState >= 2) {
+    if (vidB.paused && !vidA.paused) {
       vidB.play().catch(() => {});
     }
   }
@@ -330,6 +356,34 @@ function scheduleNextFrameTick() {
   }, delayMs);
 }
 
+function seekVideoTo(videoEl, targetSec) {
+  if (!videoEl || !Number.isFinite(targetSec)) return Promise.resolve();
+  const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : null;
+  const clamped = dur !== null ? Math.max(0, Math.min(Math.max(0, dur - 0.005), targetSec)) : Math.max(0, targetSec);
+  if (!videoEl.seeking && Math.abs((videoEl.currentTime || 0) - clamped) < 0.01) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      videoEl.removeEventListener("seeked", finish);
+      videoEl.removeEventListener("error", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, 400);
+    videoEl.addEventListener("seeked", finish, { once: true });
+    videoEl.addEventListener("error", finish, { once: true });
+    try {
+      videoEl.currentTime = clamped;
+    } catch (_) {
+      finish();
+    }
+  });
+}
+
 function startABPlayback() {
   if (isVideoViewActive()) {
     const vidA = $("abVidA");
@@ -338,19 +392,47 @@ function startABPlayback() {
     const speed = Math.max(0.1, Number(state.ab.playSpeed) || 1.0);
     vidA.playbackRate = speed;
     vidB.playbackRate = speed;
-    if (vidA.ended || (Number.isFinite(vidA.duration) && vidA.currentTime >= vidA.duration - 0.02)) {
-      try { vidA.currentTime = 0; } catch (_) {}
-      try { vidB.currentTime = 0; } catch (_) {}
-    } else if (Number.isFinite(vidA.currentTime)) {
-      try { vidB.currentTime = vidA.currentTime; } catch (_) {}
-    }
+    const atEnd = (
+      vidA.ended
+      || vidB.ended
+      || (Number.isFinite(vidA.duration) && vidA.duration > 0 && vidA.currentTime >= vidA.duration - 0.04)
+    );
+    const targetT = atEnd ? 0 : (Number.isFinite(vidA.currentTime) ? vidA.currentTime : 0);
     state.ab.playing = true;
+    abLastSyncFixMs = performance.now();
     applyAudioStateUI();
     updatePlayButtonUI();
-    vidA.play().catch(() => {});
-    vidB.play().catch(() => {});
     stopPlaybackTimers();
-    abVideoRaf = requestAnimationFrame(videoSyncTick);
+    const playSeq = state.abLoadSeq;
+    const waitReady = (v) => (
+      v.readyState >= 2
+        ? Promise.resolve()
+        : new Promise((resolve) => {
+            const done = () => {
+              clearTimeout(t);
+              v.removeEventListener("loadeddata", done);
+              v.removeEventListener("canplay", done);
+              v.removeEventListener("error", done);
+              resolve();
+            };
+            const t = setTimeout(done, 1500);
+            v.addEventListener("loadeddata", done, { once: true });
+            v.addEventListener("canplay", done, { once: true });
+            v.addEventListener("error", done, { once: true });
+          })
+    );
+    Promise.all([waitReady(vidA), waitReady(vidB)])
+      .then(() => {
+        if (!state.ab.playing || playSeq !== state.abLoadSeq) return null;
+        return Promise.all([seekVideoTo(vidA, targetT), seekVideoTo(vidB, targetT)]);
+      })
+      .then((res) => {
+        if (res === null || !state.ab.playing || playSeq !== state.abLoadSeq) return;
+        abLastSyncFixMs = performance.now();
+        vidA.play().catch(() => {});
+        vidB.play().catch(() => {});
+        abVideoRaf = requestAnimationFrame(videoSyncTick);
+      });
   } else if (abActiveExtractedFrames.length > 1) {
     state.ab.playing = true;
     updatePlayButtonUI();
@@ -1046,7 +1128,7 @@ function renderABHudAndCard(res, mA, mB, sample, step) {
   }
   const hasVidBar = !$("abVideoBar")?.classList.contains("hidden");
   const vidHint = hasVidBar
-    ? (` · K: play/pause · [/]: frame` + (abActiveVideoMeta.hasAudio && vidMode ? " · A: audio A/B · M: mute" : ""))
+    ? (` · Space: play/pause · [ ]: prev/next frame` + (abActiveVideoMeta.hasAudio && vidMode ? " · A: audio A/B · M: mute" : ""))
     : "";
   card += `<div class="ab-controls-hint">Ctrl+Wheel: zoom · Space+Drag: pan<br>Double-click / 0: Fit · ←/→: sample${vidHint} · F: Fullscreen · Esc: Back</div>`;
   $("abMetricsCard").innerHTML = card;
@@ -1087,11 +1169,14 @@ function preloadImage(url) {
 
 function loadVideoElement(videoEl, url) {
   if (!videoEl || !url) return Promise.resolve(false);
-  if (videoEl.dataset.loadedUrl === url && videoEl.readyState >= 1) {
+  if (videoEl.dataset.loadedUrl === url && videoEl.readyState >= 2) {
     return Promise.resolve(true);
   }
   return new Promise((resolve) => {
+    let settled = false;
     const done = (ok) => {
+      if (settled) return;
+      settled = true;
       videoEl.removeEventListener("loadeddata", onOk);
       videoEl.removeEventListener("canplay", onOk);
       videoEl.removeEventListener("error", onErr);
@@ -1102,9 +1187,11 @@ function loadVideoElement(videoEl, url) {
     videoEl.addEventListener("loadeddata", onOk, { once: true });
     videoEl.addEventListener("canplay", onOk, { once: true });
     videoEl.addEventListener("error", onErr, { once: true });
-    videoEl.dataset.loadedUrl = url;
-    videoEl.src = url;
-    videoEl.load();
+    if (videoEl.dataset.loadedUrl !== url || videoEl.readyState === 0) {
+      videoEl.dataset.loadedUrl = url;
+      videoEl.src = url;
+      videoEl.load();
+    }
   });
 }
 
@@ -1200,25 +1287,41 @@ function renderABStage({ preservePlayback = false } = {}) {
     const vidB = $("abVidB");
     const urlA = api.compareImageUrl(run, vMetaA.file);
     const urlB = api.compareImageUrl(run, vMetaB.file);
-    Promise.all([loadVideoElement(vidA, urlA), loadVideoElement(vidB, urlB)]).then(() => {
-      if (seq !== state.abLoadSeq) return;
-      if (state.ab.fitMode) {
-        state.ab.panX = 0;
-        state.ab.panY = 0;
-      }
-      vidA.playbackRate = state.ab.playSpeed;
-      vidB.playbackRate = state.ab.playSpeed;
-      applyAudioStateUI();
-      requestAnimationFrame(() => {
-        if (seq !== state.abLoadSeq) return;
-        applySplitPosition(state.ab.splitPct);
-        applyABTransform();
-        updateVideoScrubUI();
-        if (state.ab.mode === "diff" && vidA.videoWidth && vidB.videoWidth) {
-          render5xDiffCanvas(vidA, vidB);
+    const shouldResetTime = changedContent && !preservePlayback;
+    if (shouldResetTime) {
+      // Immediately reflect frame 0 on scrub bar symmetrically for both A and B switches.
+      try { if (vidA.readyState >= 1) vidA.currentTime = 0; } catch (_) {}
+      try { if (vidB.readyState >= 1) vidB.currentTime = 0; } catch (_) {}
+      updateVideoScrubUI();
+    }
+    Promise.all([loadVideoElement(vidA, urlA), loadVideoElement(vidB, urlB)])
+      .then(() => {
+        if (seq !== state.abLoadSeq) return null;
+        if (shouldResetTime) {
+          return Promise.all([seekVideoTo(vidA, 0), seekVideoTo(vidB, 0)]);
         }
+        return Promise.resolve();
+      })
+      .then((res) => {
+        if (res === null || seq !== state.abLoadSeq) return;
+        if (state.ab.fitMode) {
+          state.ab.panX = 0;
+          state.ab.panY = 0;
+        }
+        vidA.playbackRate = state.ab.playSpeed;
+        vidB.playbackRate = state.ab.playSpeed;
+        applyAudioStateUI();
+        requestAnimationFrame(() => {
+          if (seq !== state.abLoadSeq) return;
+          applySplitPosition(state.ab.splitPct);
+          applyABTransform();
+          updateVideoScrubUI();
+          if (state.ab.mode === "diff" && vidA.videoWidth && vidB.videoWidth) {
+            render5xDiffCanvas(vidA, vidB);
+          }
+          if (abExport) abExport.refreshUI();
+        });
       });
-    });
     return;
   }
 
@@ -1282,9 +1385,12 @@ function updateScrubHoverPreview(clientX) {
   if (img.src !== url) img.src = url;
   lbl.textContent = tag;
   const wrapRect = $("abScrubWrap").getBoundingClientRect();
-  const relX = Math.max(76, Math.min(wrapRect.width - 76, clientX - wrapRect.left));
-  pop.style.left = `${relX}px`;
   pop.classList.remove("hidden");
+  const popH = Math.max(pop.offsetHeight || 0, 126);
+  const halfW = Math.max(76, (pop.offsetWidth || 152) / 2);
+  pop.classList.toggle("below", wrapRect.top < popH + 12);
+  const relX = Math.max(halfW, Math.min(wrapRect.width - halfW, clientX - wrapRect.left));
+  pop.style.left = `${relX}px`;
 }
 
 export function initABViewer() {
@@ -1320,6 +1426,7 @@ export function initABViewer() {
     const wantPan = state.ab.spaceDown || e.button === 1 || state.ab.mode !== "split";
     if (wantPan) {
       e.preventDefault();
+      if (state.ab.spaceDown) state.ab.spacePanned = true;
       state.ab.panning = true;
       state.ab.panStartX = e.clientX;
       state.ab.panStartY = e.clientY;
@@ -1411,8 +1518,14 @@ export function initABViewer() {
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
     if (e.code === "Space") {
       e.preventDefault();
-      state.ab.spaceDown = true;
-      vp.classList.add("pan-ready");
+      if (document.activeElement?.tagName === "BUTTON") {
+        document.activeElement.blur();
+      }
+      if (!e.repeat) {
+        state.ab.spaceDown = true;
+        state.ab.spacePanned = false;
+        vp.classList.add("pan-ready");
+      }
     } else if (e.key === "ArrowLeft") {
       stepSample(-1);
     } else if (e.key === "ArrowRight") {
@@ -1421,11 +1534,6 @@ export function initABViewer() {
       stepFrame(-1);
     } else if (e.key === "]") {
       stepFrame(1);
-    } else if (e.key === "k" || e.key === "K") {
-      if (!$("abVideoBar")?.classList.contains("hidden")) {
-        e.preventDefault();
-        toggleABPlayback();
-      }
     } else if (e.key === "a" || e.key === "A") {
       if (isVideoViewActive() && abActiveVideoMeta.hasAudio) {
         e.preventDefault();
@@ -1447,8 +1555,20 @@ export function initABViewer() {
   });
   document.addEventListener("keyup", (e) => {
     if (e.code === "Space") {
+      const wasDown = state.ab.spaceDown;
+      const didPan = Boolean(state.ab.spacePanned);
       state.ab.spaceDown = false;
+      state.ab.spacePanned = false;
       vp.classList.remove("pan-ready");
+      if (
+        wasDown
+        && !didPan
+        && state.view === "results"
+        && state.ab.view === "compare"
+        && !$("abVideoBar")?.classList.contains("hidden")
+      ) {
+        toggleABPlayback();
+      }
     }
   });
 
@@ -1555,5 +1675,12 @@ export function initABViewer() {
   });
   $("abZoomFit").addEventListener("click", setABFitMode);
   $("abFullscreenBtn").addEventListener("click", toggleABFullscreen);
-  abExport = initABExport({ findImageFile, lookupMetrics, preloadImage, getABNaturalDims });
+  abExport = initABExport({
+    findImageFile,
+    findVideoMeta,
+    lookupMetrics,
+    preloadImage,
+    getABNaturalDims,
+    getExportFrame,
+  });
 }

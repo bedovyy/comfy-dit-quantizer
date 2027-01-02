@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -257,5 +260,267 @@ def delete_compare_cache(
         prune_unused=prune_unused,
         min_age_sec=min_age_sec,
     )
+
+
+def _export_video_mod(cfg: BridgeConfig):
+    root_str = str(cfg.repo_root)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    from tools import export_video as ev
+
+    return ev
+
+
+def _video_file_rel(res: dict[str, Any], model: str, sample: str) -> tuple[str | None, float]:
+    by_m = (res.get("videos") or {}).get(model)
+    if not isinstance(by_m, dict):
+        return None, 24.0
+    info = by_m.get(sample)
+    if isinstance(info, dict):
+        fps = float(info.get("fps") or 24.0)
+        return (str(info.get("file") or "").strip() or None), (fps if math.isfinite(fps) and fps > 0 else 24.0)
+    if isinstance(info, str) and info.strip():
+        return info.strip(), 24.0
+    return None, 24.0
+
+
+def export_compare_video(
+    cfg: BridgeConfig,
+    payload: dict[str, Any],
+) -> tuple[bytes | None, str | None, str | None, str | None, int]:
+    """Export a side-by-side H.264 MP4 or lossy Animated WebP for a video compare sample.
+
+    Returns `(data_bytes, content_type, filename, error_msg, http_status)`.
+    """
+    run = str(payload.get("run") or "").strip()
+    sample = str(payload.get("sample") or "").strip()
+    fmt = str(payload.get("format") or "mp4").strip().lower()
+    if fmt not in ("mp4", "webp"):
+        return None, None, None, f"format must be 'mp4' or 'webp', got {fmt!r}", 400
+    if not run or not sample:
+        return None, None, None, "run and sample are required", 400
+
+    raw_models = payload.get("models")
+    if not isinstance(raw_models, list) or not raw_models:
+        return None, None, None, "models must be a non-empty list", 400
+    models = [str(m).strip() for m in raw_models if str(m).strip()]
+    if not models:
+        return None, None, None, "models must be a non-empty list", 400
+    if len(models) > 32:
+        return None, None, None, "too many models (max 32)", 400
+
+    res, err = load_compare_result(cfg, run)
+    if err is not None or res is None:
+        return None, None, None, err or "result not found", 404
+
+    diff = bool(payload.get("diff", False))
+    from_latent = bool(payload.get("from_latent", False))
+    scope = str(payload.get("scope") or ("all" if len(models) > 2 else "ab")).strip().lower()
+    audio_model = str(payload.get("audio_model") or "").strip() or None
+
+    try:
+        tile_w = int(payload.get("tile_w") or 0)
+        tile_h = int(payload.get("tile_h") or 0)
+        gap = int(payload.get("gap") if payload.get("gap") is not None else 4)
+        step = int(payload.get("step") or 0)
+    except (TypeError, ValueError):
+        return None, None, None, "tile_w, tile_h, gap, and step must be integers", 400
+    if tile_w < 32 or tile_h < 32 or tile_w > 4096 or tile_h > 4096:
+        return None, None, None, "tile_w and tile_h must be between 32 and 4096", 400
+    if gap < 0 or gap > 64:
+        return None, None, None, "gap must be between 0 and 64", 400
+
+    webp_fps_raw = payload.get("webp_fps")
+    webp_fps: float | None = None
+    if webp_fps_raw is not None and str(webp_fps_raw).strip().lower() not in ("", "orig", "none", "null"):
+        try:
+            webp_fps = float(webp_fps_raw)
+        except (TypeError, ValueError):
+            return None, None, None, "webp_fps must be a positive number or 'orig'", 400
+        if not math.isfinite(webp_fps) or webp_fps <= 0 or webp_fps > 120:
+            return None, None, None, "webp_fps must be between 1 and 120", 400
+
+    header_png_b64 = payload.get("header_png_b64")
+    diff_header_png_b64 = payload.get("diff_header_png_b64")
+    ref_info_png_b64 = payload.get("ref_info_png_b64")
+
+    ev = _export_video_mod(cfg)
+    ref_name = str(res.get("reference") or "").strip()
+    if not ref_name:
+        r_models = res.get("models") or []
+        if r_models:
+            first = r_models[0]
+            ref_name = str(first.get("name") if isinstance(first, dict) else first).strip()
+    ref_idx = models.index(ref_name) if (ref_name and ref_name in models) else None
+
+    # Infer source fps from video metadata if available.
+    src_fps = 24.0
+    for m in models:
+        _, f_fps = _video_file_rel(res, m, sample)
+        if f_fps > 0:
+            src_fps = f_fps
+            break
+    if step <= 0:
+        ccfg = res.get("compare_config") or {}
+        step = int(ccfg.get("steps") or 20)
+
+    ext = "mp4" if fmt == "mp4" else "webp"
+    ctype = "video/mp4" if fmt == "mp4" else "image/webp"
+    fps_tag = f"_{int(round(webp_fps))}fps" if (fmt == "webp" and webp_fps) else ""
+    lat_tag = "_latent" if from_latent else ""
+    fname = (
+        f"{ev.sanitize_filename_part(run)}_{ev.sanitize_filename_part(sample)}"
+        f"_s{step}_{ev.sanitize_filename_part(scope)}"
+        f"{'_diff5x' if diff else ''}{fps_tag}{lat_tag}.{ext}"
+    )
+
+    if not from_latent:
+        model_clips: list[Path] = []
+        for m in models:
+            rel, _ = _video_file_rel(res, m, sample)
+            p = resolve_compare_image(cfg, run, rel) if rel else None
+            if p is None:
+                return (
+                    None,
+                    None,
+                    None,
+                    f"cached MP4 not found for model {m!r} / sample {sample!r}; enable 'Decode from latent' to decode directly from cached latents",
+                    404,
+                )
+            model_clips.append(p)
+
+        ref_clip: Path | None = None
+        if diff and ref_idx is None:
+            if not ref_name:
+                return None, None, None, "reference model unknown; cannot compute 5x diff", 400
+            rel, _ = _video_file_rel(res, ref_name, sample)
+            ref_clip = resolve_compare_image(cfg, run, rel) if rel else None
+            if ref_clip is None:
+                return (
+                    None,
+                    None,
+                    None,
+                    f"cached reference MP4 not found for {ref_name!r}; cannot compute 5x diff",
+                    404,
+                )
+
+        audio_clip: Path | None = None
+        if fmt == "mp4" and audio_model:
+            rel, _ = _video_file_rel(res, audio_model, sample)
+            audio_clip = resolve_compare_image(cfg, run, rel) if rel else None
+
+        with tempfile.TemporaryDirectory(prefix="dq_exp_out_") as td_str:
+            out_path = Path(td_str) / f"out.{ext}"
+            try:
+                ev.export_composite_from_clips(
+                    model_clips=model_clips,
+                    out_path=out_path,
+                    fmt=fmt,
+                    tile_w=tile_w,
+                    tile_h=tile_h,
+                    gap=gap,
+                    src_fps=src_fps,
+                    webp_fps=webp_fps,
+                    header_png_b64=header_png_b64,
+                    diff=diff,
+                    ref_idx=ref_idx,
+                    ref_clip=ref_clip,
+                    diff_header_png_b64=diff_header_png_b64,
+                    ref_info_png_b64=ref_info_png_b64,
+                    audio_clip=audio_clip,
+                )
+                return out_path.read_bytes(), ctype, fname, None, 200
+            except ValueError as exc:
+                return None, None, None, str(exc), 400
+            except Exception as exc:
+                return None, None, None, str(exc), 500
+
+    # Lossless latent re-decode path (isolated GPU subprocess)
+    if not cfg.comfyui:
+        return None, None, None, "Decode from latent requires --comfyui (ComfyUI path not configured)", 400
+    vae_info = res.get("vae")
+    vae_path = str(vae_info.get("path") if isinstance(vae_info, dict) else (vae_info or "")).strip()
+    if not vae_path:
+        return None, None, None, "compare result has no recorded VAE path; cannot decode from latent", 400
+    audio_vae_info = res.get("audio_vae")
+    audio_vae_path = (
+        str(audio_vae_info.get("path") if isinstance(audio_vae_info, dict) else (audio_vae_info or "")).strip()
+        or None
+    )
+
+    cache_dir = effective_compare_cache_dir(cfg)
+    cc = _compare_cache_mod(cfg)
+    sample_key = ev.resolve_sample_key(res, models[0], sample)
+    if not sample_key:
+        return None, None, None, f"cannot determine cache sample key for sample {sample!r}", 404
+
+    model_entries: list[dict[str, str]] = []
+    for m in models:
+        sha16 = ev.resolve_model_sha16(res, m)
+        if not sha16:
+            return None, None, None, f"missing sha16 cache id for model {m!r}", 404
+        lat_p = cc.safe_cache_path(cache_dir, cc.latent_rel_path(sha16, sample_key))
+        if lat_p is None or not lat_p.is_file():
+            return None, None, None, f"cached latent missing for model {m!r} (may have been pruned)", 404
+        model_entries.append({"name": m, "sha16": sha16})
+
+    ref_entry: dict[str, str] | None = None
+    if diff and ref_idx is None:
+        if not ref_name:
+            return None, None, None, "reference model unknown; cannot compute 5x diff", 400
+        ref_sha = ev.resolve_model_sha16(res, ref_name)
+        if not ref_sha:
+            return None, None, None, f"missing sha16 cache id for reference {ref_name!r}", 404
+        lat_p = cc.safe_cache_path(cache_dir, cc.latent_rel_path(ref_sha, sample_key))
+        if lat_p is None or not lat_p.is_file():
+            return None, None, None, f"cached latent missing for reference {ref_name!r}", 404
+        ref_entry = {"name": ref_name, "sha16": ref_sha}
+
+    with tempfile.TemporaryDirectory(prefix="dq_exp_lat_") as td_str:
+        td = Path(td_str)
+        out_path = td / f"out.{ext}"
+        manifest_path = td / "manifest.json"
+        manifest = {
+            "comfyui": str(cfg.comfyui),
+            "vae_path": vae_path,
+            "audio_vae_path": audio_vae_path,
+            "cache_dir": str(cache_dir),
+            "sample_key": sample_key,
+            "step": step,
+            "models": model_entries,
+            "ref_idx": ref_idx,
+            "ref_entry": ref_entry,
+            "audio_model": audio_model,
+            "format": fmt,
+            "out_path": str(out_path),
+            "src_fps": src_fps,
+            "webp_fps": webp_fps,
+            "tile_w": tile_w,
+            "tile_h": tile_h,
+            "gap": gap,
+            "diff": diff,
+            "header_png_b64": header_png_b64,
+            "diff_header_png_b64": diff_header_png_b64,
+            "ref_info_png_b64": ref_info_png_b64,
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "tools.export_video", "--decode-manifest", str(manifest_path)],
+                cwd=str(cfg.repo_root),
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+        except subprocess.TimeoutExpired:
+            return None, None, None, "latent decode video export timed out (>600s)", 504
+        if proc.returncode != 0:
+            err_txt = (proc.stderr or proc.stdout or "").strip()
+            lines = [ln.strip() for ln in err_txt.splitlines() if ln.strip()]
+            msg = lines[-1] if lines else f"latent decode failed (exit {proc.returncode})"
+            return None, None, None, msg[:600], 500
+        if not out_path.is_file() or out_path.stat().st_size == 0:
+            return None, None, None, "latent decode produced empty output", 500
+        return out_path.read_bytes(), ctype, fname, None, 200
 
 

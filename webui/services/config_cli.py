@@ -213,6 +213,13 @@ def inspect_config_text(
             normalize_aspect_ratios(cal_raw["aspect_ratios"])
         except ValueError as exc:
             schema_errors.append(str(exc))
+    if "resolution_multiple" in cal_raw:
+        from ditquant.safetensors_meta import normalize_resolution_multiple
+
+        try:
+            normalize_resolution_multiple(cal_raw["resolution_multiple"])
+        except ValueError as exc:
+            schema_errors.append(str(exc))
     if "frames" in cal_raw:
         from ditquant.safetensors_meta import normalize_frames
 
@@ -748,6 +755,10 @@ def _compare_option_args(cfg: BridgeConfig, payload: dict, dest: Path | None) ->
         argv += ["--resolution", res_str]
     if ar_str and not (res_str and ar_items == ["1:1"]):
         argv += ["--aspect-ratios", ar_str]
+    if has_buckets:
+        rm_raw = payload.get("resolution_multiple")
+        if _is_set(rm_raw) and str(rm_raw).strip() in ("16", "32", "64") and str(rm_raw).strip() != "64":
+            argv += ["--resolution-multiple", str(rm_raw).strip()]
     attn = str(payload.get("attention") or "").strip().lower()
     if attn in ("sdpa", "flash", "ck", "sage"):
         argv += ["--attention", attn]
@@ -1088,7 +1099,16 @@ def build_plan_argv(
         except (TypeError, ValueError):
             return None, {"error": "seed must be an integer"}
 
-    from ditquant.safetensors_meta import normalize_frames
+    from ditquant.safetensors_meta import normalize_frames, normalize_resolution_multiple
+
+    raw_rm = payload.get("resolution_multiple")
+    if raw_rm is not None and str(raw_rm).strip() != "":
+        try:
+            rm_val = normalize_resolution_multiple(raw_rm)
+        except ValueError as exc:
+            return None, {"error": str(exc)}
+        if rm_val != 64:
+            argv += ["--resolution-multiple", str(rm_val)]
 
     for f_key, f_flag in (("frames", "--frames"), ("probe_frames", "--probe-frames")):
         raw_fv = payload.get(f_key)

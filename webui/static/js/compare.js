@@ -7,8 +7,9 @@ import { api } from "../api.js";
 import {
   $, appendLog, applyAssetSelects, computeClientBuckets, DEFAULT_RATIO_PRESETS, esc,
   fillGroupedAssetSelect, fillNamedFileSelect, fillSelectOptions, hooks, isUserAsset,
-  lookupModelAssets, normalizeRatiosClient, parseResolutionInput, renderPreflight,
-  renderRatioChipsControl, renderTimeEstBox, state, stepOf, stripUserPrefix,
+  lookupModelAssets, normalizeRatiosClient, normalizeResolutionMultipleClient,
+  parseResolutionInput, renderPreflight, renderRatioChipsControl, renderTimeEstBox,
+  state, stepOf, stripUserPrefix, VALID_RESOLUTION_MULTIPLES,
 } from "./state.js";
 import { confirmUnsavedAction, showErrorModal } from "./modals.js";
 import { handleCancel, runCompareJob } from "./jobs.js";
@@ -60,11 +61,13 @@ function setCompareSizeMode(mode) {
   $("cmpSizeBuckets")?.setAttribute("aria-checked", String(isBuckets));
   $("cmpFixedSizeWrap")?.classList.toggle("hidden", isBuckets);
   $("cmpBucketSizeWrap")?.classList.toggle("hidden", !isBuckets);
+  $("cmpBucketMult")?.classList.toggle("hidden", !isBuckets);
 }
 
 function effectiveCompareBuckets() {
+  const mult = normalizeResolutionMultipleClient(state.cmpResolutionMultiple);
   if (state.cmpSizeMode !== "buckets") {
-    return { active: false, valid: true, buckets: null, resStr: "", ratios: ["1:1"], error: null };
+    return { active: false, valid: true, buckets: null, resStr: "", ratios: ["1:1"], multiple: mult, error: null };
   }
   const resStr = ($("cmpResolution")?.value || "").trim();
   const ratios = normalizeRatiosClient(state.cmpAspectRatios);
@@ -78,20 +81,22 @@ function effectiveCompareBuckets() {
         buckets: null,
         resStr,
         ratios,
+        multiple: mult,
         error: "Invalid resolution (enter integer >= 16, e.g. 1024 or 1024, 1536).",
       };
     }
     return {
       active: true,
       valid: true,
-      buckets: computeClientBuckets(resList, ratios),
+      buckets: computeClientBuckets(resList, ratios, mult),
       resStr,
       ratios,
+      multiple: mult,
       error: null,
     };
   }
   if (!nonDefaultRatios) {
-    return { active: false, valid: true, buckets: null, resStr: "", ratios, error: null };
+    return { active: false, valid: true, buckets: null, resStr: "", ratios, multiple: mult, error: null };
   }
   const sp = state.sampleSpec || {};
   const dw = Number(sp.width) || 1024;
@@ -100,9 +105,10 @@ function effectiveCompareBuckets() {
   return {
     active: true,
     valid: true,
-    buckets: computeClientBuckets([baseRes], ratios),
+    buckets: computeClientBuckets([baseRes], ratios, mult),
     resStr: "",
     ratios,
+    multiple: mult,
     error: null,
   };
 }
@@ -115,8 +121,15 @@ function renderCompareRatioChips() {
   renderRatioChipsControl(box, null, {
     ratios: state.cmpAspectRatios,
     resolution: ($("cmpResolution")?.value || "").trim() || "1024",
+    multiple: state.cmpResolutionMultiple,
+    multipleBox: $("cmpBucketMult"),
     onChange: (next) => {
       state.cmpAspectRatios = next;
+      saveRuntimeSelection();
+      updateCompareUI();
+    },
+    onMultipleChange: (nextMult) => {
+      state.cmpResolutionMultiple = nextMult;
       saveRuntimeSelection();
       updateCompareUI();
     },
@@ -131,6 +144,7 @@ function renderCompareRatioChips() {
     return;
   }
   const buckets = eff.buckets;
+  const mTag = eff.multiple !== 64 ? ` · ×${eff.multiple}` : "";
   const activeIdxs = collectAllActiveOrigIndices();
   if (activeIdxs.length > 0 && buckets.length > 1) {
     const b = buckets.length;
@@ -143,9 +157,9 @@ function renderCompareRatioChips() {
     const parts = buckets
       .map(([w, h]) => `${w}×${h} (${counts.get(`${w}x${h}`) || 0})`)
       .filter((x) => !x.endsWith("(0)"));
-    prev.textContent = `${buckets.length} buckets (${activeIdxs.length}s): ${parts.join(", ")}`;
+    prev.textContent = `${buckets.length} buckets (${activeIdxs.length}s${mTag}): ${parts.join(", ")}`;
   } else {
-    prev.textContent = `${buckets.length} bucket${buckets.length === 1 ? "" : "s"}: ${buckets.map(([w, h]) => `${w}×${h}`).join(", ")}`;
+    prev.textContent = `${buckets.length} bucket${buckets.length === 1 ? "" : "s"}${mTag}: ${buckets.map(([w, h]) => `${w}×${h}`).join(", ")}`;
   }
 }
 
@@ -164,6 +178,7 @@ function saveRuntimeSelection() {
       height: $("cmpHeight").value.trim(),
       resolution: ($("cmpResolution")?.value || "").trim(),
       aspect_ratios: normalizeRatiosClient(state.cmpAspectRatios),
+      resolution_multiple: normalizeResolutionMultipleClient(state.cmpResolutionMultiple),
       sampler: $("cmpSampler").value.trim(),
       scheduler: $("cmpScheduler").value.trim(),
       attention: $("cmpAttention").value || "default",
@@ -205,6 +220,9 @@ export function restoreSavedCompareRuntime() {
   }
   if (saved.aspect_ratios) {
     state.cmpAspectRatios = normalizeRatiosClient(saved.aspect_ratios);
+  }
+  if (saved.resolution_multiple != null) {
+    state.cmpResolutionMultiple = normalizeResolutionMultipleClient(saved.resolution_multiple);
   }
   for (const [id, key] of [
     ["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpFrames", "frames"], ["cmpWidth", "width"],
@@ -1171,35 +1189,42 @@ function _uniformSampleField(samples, key) {
 
 function _inferBucketGrid(uniqueDims) {
   const presets = (state.schema && state.schema.aspect_ratio_presets) || DEFAULT_RATIO_PRESETS;
-  const resSet = new Set();
-  const ratioSet = new Set();
-  for (const [w, h] of uniqueDims) {
-    const areaRoot = Math.sqrt(w * h);
-    const candRes = [...new Set([
-      Math.max(64, Math.round(areaRoot / 64) * 64),
-      Math.max(64, Math.round(areaRoot / 32) * 32),
-    ])];
-    let matched = false;
-    for (const r of candRes) {
-      for (const ratio of presets) {
-        const [bw, bh] = computeClientBuckets([r], [ratio])[0];
-        if (bw === w && bh === h) {
-          resSet.add(r);
-          ratioSet.add(ratio);
-          matched = true;
-          break;
+  for (const mult of [...VALID_RESOLUTION_MULTIPLES].reverse()) {
+    const resSet = new Set();
+    const ratioSet = new Set();
+    let allOk = true;
+    for (const [w, h] of uniqueDims) {
+      const areaRoot = Math.sqrt(w * h);
+      const candRes = [...new Set([
+        Math.max(mult, Math.round(areaRoot / 64) * 64),
+        Math.max(mult, Math.round(areaRoot / 32) * 32),
+        Math.max(mult, Math.round(areaRoot / 16) * 16),
+      ])];
+      let matched = false;
+      for (const r of candRes) {
+        for (const ratio of presets) {
+          const [bw, bh] = computeClientBuckets([r], [ratio], mult)[0];
+          if (bw === w && bh === h) {
+            resSet.add(r);
+            ratioSet.add(ratio);
+            matched = true;
+            break;
+          }
         }
+        if (matched) break;
       }
-      if (matched) break;
+      if (!matched) { allOk = false; break; }
     }
-    if (!matched) return null;
+    if (!allOk) continue;
+    const resList = [...resSet].sort((a, b) => a - b);
+    const ratios = presets.filter((r) => ratioSet.has(r));
+    if (!resList.length || !ratios.length) continue;
+    const grid = new Set(computeClientBuckets(resList, ratios, mult).map(([w, h]) => `${w}x${h}`));
+    if (uniqueDims.every(([w, h]) => grid.has(`${w}x${h}`))) {
+      return { resList, ratios, multiple: mult };
+    }
   }
-  const resList = [...resSet].sort((a, b) => a - b);
-  const ratios = presets.filter((r) => ratioSet.has(r));
-  if (!resList.length || !ratios.length) return null;
-  const grid = new Set(computeClientBuckets(resList, ratios).map(([w, h]) => `${w}x${h}`));
-  if (!uniqueDims.every(([w, h]) => grid.has(`${w}x${h}`))) return null;
-  return { resList, ratios };
+  return null;
 }
 
 function _applySizeFromResult(cmpCfg, runSamples) {
@@ -1209,6 +1234,7 @@ function _applySizeFromResult(cmpCfg, runSamples) {
     state.cmpAspectRatios = cmpCfg.aspect_ratios
       ? normalizeRatiosClient(String(cmpCfg.aspect_ratios).split(","))
       : ["1:1"];
+    state.cmpResolutionMultiple = normalizeResolutionMultipleClient(cmpCfg.resolution_multiple);
     $("cmpWidth").value = "";
     $("cmpHeight").value = "";
     return;
@@ -1253,6 +1279,7 @@ function _applySizeFromResult(cmpCfg, runSamples) {
       setCompareSizeMode("buckets");
       $("cmpResolution").value = grid.resList.join(", ");
       state.cmpAspectRatios = normalizeRatiosClient(grid.ratios);
+      state.cmpResolutionMultiple = normalizeResolutionMultipleClient(grid.multiple);
       $("cmpWidth").value = "";
       $("cmpHeight").value = "";
       return;
@@ -1263,6 +1290,7 @@ function _applySizeFromResult(cmpCfg, runSamples) {
   $("cmpWidth").value = "";
   $("cmpHeight").value = "";
   state.cmpAspectRatios = ["1:1"];
+  state.cmpResolutionMultiple = 64;
 }
 
 /**
@@ -1722,6 +1750,9 @@ function comparePayload() {
       if (eff.resStr) p.resolution = eff.resStr;
       if (!(eff.ratios.length === 1 && eff.ratios[0] === "1:1")) {
         p.aspect_ratios = eff.ratios;
+      }
+      if (eff.multiple !== 64) {
+        p.resolution_multiple = eff.multiple;
       }
     }
   }

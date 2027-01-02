@@ -192,6 +192,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="calibration resolution(s) in px, e.g. 1024 or 1024,1536")
     p.add_argument("--calib-ratios", type=str, metavar="W:H[,W:H...]",
                    help="calibration aspect ratios, e.g. 1:1,2:3,3:2 (default: 1:1)")
+    p.add_argument("--calib-multiple", type=int, choices=(16, 32, 64), metavar="N",
+                   help="pixel alignment multiple for non-square calibration buckets (16, 32, or 64; default: 64)")
     p.add_argument("--calib-frames", type=int, metavar="N",
                    help="video frame count for video/AV models, e.g. 21 for Wan or 22/39 for MiniMax H3 (omit for images)")
     p.add_argument("--comfyui", metavar="DIR",
@@ -263,6 +265,14 @@ def _calibration_overrides(cfg, args):
 
         try:
             cal["aspect_ratios"] = parse_aspect_ratios_arg(args.calib_ratios)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+    if getattr(args, "calib_multiple", None) is not None:
+        from .config import ConfigError
+        from .safetensors_meta import normalize_resolution_multiple
+
+        try:
+            cal["resolution_multiple"] = normalize_resolution_multiple(args.calib_multiple)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
     if getattr(args, "calib_frames", None) is not None:

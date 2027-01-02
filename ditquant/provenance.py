@@ -420,6 +420,11 @@ def build(cfg, src: str | Path | None = None, extra: dict | None = None,
                 if cal.get("aspect_ratios") not in (None, ["1:1"])
                 else {}
             ),
+            **(
+                {"resolution_multiple": int(cal["resolution_multiple"])}
+                if cal.get("resolution_multiple") not in (None, 64)
+                else {}
+            ),
             **({"frames": int(cal["frames"])} if cal.get("frames") is not None else {}),
             "cfg": cal.get("cfg"),
             "seed": cal.get("seed"),

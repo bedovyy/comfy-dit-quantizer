@@ -135,37 +135,77 @@ class PixelMetricEngine:
             self._dists_beta = tuple(torch.split(net.beta / w_sum, net.chns, dim=1))
             self._dists_net = net
 
+    _MICRO_BATCH = 4
+
     @torch.inference_mode()
     def encode_ref(self, a: torch.Tensor) -> RefFeatures:
         """Precompute backbone features of reference `a` (`[K, 3, H, W]` in `[0, 1]`)."""
         ref = RefFeatures()
+        k_tot = int(a.shape[0])
         if "px_cos" in self.keys:
             fa = a.double().flatten(1)
             ref.a_flat = fa
             ref.a_norm = fa.norm(dim=1)
         if self._lpips_net is not None:
-            a_in = self._lpips_net.scaling_layer(a * 2.0 - 1.0)
-            outs = self._lpips_net.net(a_in)
-            ref.lpips_feats = [F.normalize(f, p=2, dim=1, eps=1e-10) for f in outs]
+            if k_tot <= self._MICRO_BATCH:
+                a_in = self._lpips_net.scaling_layer(a * 2.0 - 1.0)
+                outs = self._lpips_net.net(a_in)
+                ref.lpips_feats = [F.normalize(f, p=2, dim=1, eps=1e-10) for f in outs]
+            else:
+                acc_lp: list[list[torch.Tensor]] | None = None
+                for i in range(0, k_tot, self._MICRO_BATCH):
+                    a_in = self._lpips_net.scaling_layer(a[i : i + self._MICRO_BATCH] * 2.0 - 1.0)
+                    outs = self._lpips_net.net(a_in)
+                    normed = [F.normalize(f, p=2, dim=1, eps=1e-10) for f in outs]
+                    if acc_lp is None:
+                        acc_lp = [[t] for t in normed]
+                    else:
+                        for lst, t in zip(acc_lp, normed):
+                            lst.append(t)
+                ref.lpips_feats = [torch.cat(lst, dim=0) for lst in (acc_lp or [])]
         if self._dists_net is not None:
-            feats = self._dists_net.forward_once(a)
-            cached: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-            for fx in feats:
-                xm = fx.mean([2, 3], keepdim=True)
-                xv = (fx - xm).pow(2).mean([2, 3], keepdim=True)
-                cached.append((fx, xm, xv))
-            ref.dists_feats = cached
+            if k_tot <= self._MICRO_BATCH:
+                feats = self._dists_net.forward_once(a)
+                cached: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                for fx in feats:
+                    xm = fx.mean([2, 3], keepdim=True)
+                    xv = (fx - xm).pow(2).mean([2, 3], keepdim=True)
+                    cached.append((fx, xm, xv))
+                ref.dists_feats = cached
+            else:
+                acc_d: list[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] | None = None
+                for i in range(0, k_tot, self._MICRO_BATCH):
+                    feats = self._dists_net.forward_once(a[i : i + self._MICRO_BATCH])
+                    chunk_d = []
+                    for fx in feats:
+                        xm = fx.mean([2, 3], keepdim=True)
+                        xv = (fx - xm).pow(2).mean([2, 3], keepdim=True)
+                        chunk_d.append((fx, xm, xv))
+                    if acc_d is None:
+                        acc_d = [[t] for t in chunk_d]
+                    else:
+                        for lst, t in zip(acc_d, chunk_d):
+                            lst.append(t)
+                ref.dists_feats = [
+                    (
+                        torch.cat([x[0] for x in lst], dim=0),
+                        torch.cat([x[1] for x in lst], dim=0),
+                        torch.cat([x[2] for x in lst], dim=0),
+                    )
+                    for lst in (acc_d or [])
+                ]
         return ref
 
     @torch.inference_mode()
     def score(
         self, a: torch.Tensor, b: torch.Tensor, ref: RefFeatures | None = None
     ) -> dict[str, float]:
-        """Compute all active pixel metrics for `b` vs `a` (`[1, 3, H, W]` in `[0, 1]`)."""
+        """Compute all active pixel metrics for `b` vs `a` (`[K, 3, H, W]` in `[0, 1]`)."""
         if ref is None:
             ref = self.encode_ref(a)
         out: dict[str, float] = {}
         want = set(self.keys)
+        k_tot = int(b.shape[0])
 
         if "px_psnr" in want:
             mse_f = (b.float() - a.float()).pow(2).mean(dim=(1, 2, 3))
@@ -177,52 +217,72 @@ class PixelMetricEngine:
             out["px_psnr"] = float(psnr_f.mean())
 
         if self._ssim is not None:
-            self._ssim.update(b, a)
+            for i in range(0, k_tot, self._MICRO_BATCH):
+                self._ssim.update(b[i : i + self._MICRO_BATCH], a[i : i + self._MICRO_BATCH])
             out["px_ssim"] = float(self._ssim.compute())
             self._ssim.reset()
 
         if self._ms_ssim is not None:
-            self._ms_ssim.update(b, a)
+            for i in range(0, k_tot, self._MICRO_BATCH):
+                self._ms_ssim.update(b[i : i + self._MICRO_BATCH], a[i : i + self._MICRO_BATCH])
             out["px_ms_ssim"] = float(self._ms_ssim.compute())
             self._ms_ssim.reset()
 
         if self._lpips_net is not None and ref.lpips_feats is not None:
-            b_in = self._lpips_net.scaling_layer(b * 2.0 - 1.0)
-            outs_b = self._lpips_net.net(b_in)
-            val_lp: torch.Tensor | None = None
             want_patch = "px_lpips_patch" in want
-            smap: torch.Tensor | None = None
-            for kk in range(self._lpips_net.L):
-                fb = F.normalize(outs_b[kk], p=2, dim=1, eps=1e-10)
-                d = self._lpips_net.lins[kk]((ref.lpips_feats[kk] - fb).pow(2))
-                layer_mean = d.mean()
-                val_lp = layer_mean if val_lp is None else (val_lp + layer_mean)
-                if want_patch:
-                    up = F.interpolate(d, size=(64, 64), mode="bilinear", align_corners=False)
-                    smap = up if smap is None else (smap + up)
-            if "px_lpips" in want and val_lp is not None:
-                out["px_lpips"] = float(val_lp)
-            if want_patch and smap is not None:
+            lp_sum = 0.0
+            patch_max: float | None = None
+            for i in range(0, k_tot, self._MICRO_BATCH):
+                j = min(k_tot, i + self._MICRO_BATCH)
+                n_c = j - i
+                b_in = self._lpips_net.scaling_layer(b[i:j] * 2.0 - 1.0)
+                outs_b = self._lpips_net.net(b_in)
+                val_lp: torch.Tensor | None = None
+                smap: torch.Tensor | None = None
+                for kk in range(self._lpips_net.L):
+                    fb = F.normalize(outs_b[kk], p=2, dim=1, eps=1e-10)
+                    d = self._lpips_net.lins[kk]((ref.lpips_feats[kk][i:j] - fb).pow(2))
+                    layer_mean = d.mean()
+                    val_lp = layer_mean if val_lp is None else (val_lp + layer_mean)
+                    if want_patch:
+                        up = F.interpolate(d, size=(64, 64), mode="bilinear", align_corners=False)
+                        smap = up if smap is None else (smap + up)
+                if val_lp is not None:
+                    lp_sum += float(val_lp) * n_c
+                if want_patch and smap is not None:
+                    c_max = float(F.avg_pool2d(smap, kernel_size=16, stride=4).max())
+                    patch_max = c_max if patch_max is None else max(patch_max, c_max)
+            if "px_lpips" in want:
+                out["px_lpips"] = lp_sum / max(1, k_tot)
+            if want_patch and patch_max is not None:
                 # Worst 1/4 x 1/4 window (256x256 on 1024px) catches localized face/eye/hand collapse.
-                out["px_lpips_patch"] = float(F.avg_pool2d(smap, kernel_size=16, stride=4).max())
+                out["px_lpips_patch"] = patch_max
 
         if self._dists_net is not None and ref.dists_feats is not None:
-            feats_b = self._dists_net.forward_once(b)
             assert self._dists_alpha is not None and self._dists_beta is not None
-            dist1 = torch.tensor(0.0, device=self.device)
-            dist2 = torch.tensor(0.0, device=self.device)
+            dists_sum = 0.0
             c1, c2 = 1e-6, 1e-6
-            for (fx, xm, xv), fy, ak, bk in zip(
-                ref.dists_feats, feats_b, self._dists_alpha, self._dists_beta
-            ):
-                ym = fy.mean([2, 3], keepdim=True)
-                s1 = (2.0 * xm * ym + c1) / (xm.pow(2) + ym.pow(2) + c1)
-                dist1 = dist1 + (ak * s1).sum(1, keepdim=True)
-                yv = (fy - ym).pow(2).mean([2, 3], keepdim=True)
-                xy_cov = (fx * fy).mean([2, 3], keepdim=True) - xm * ym
-                s2 = (2.0 * xy_cov + c2) / (xv + yv + c2)
-                dist2 = dist2 + (bk * s2).sum(1, keepdim=True)
-            out["px_dists"] = float((1.0 - (dist1 + dist2)).mean())
+            for i in range(0, k_tot, self._MICRO_BATCH):
+                j = min(k_tot, i + self._MICRO_BATCH)
+                n_c = j - i
+                feats_b = self._dists_net.forward_once(b[i:j])
+                dist1 = torch.tensor(0.0, device=self.device)
+                dist2 = torch.tensor(0.0, device=self.device)
+                for (fx_all, xm_all, xv_all), fy, ak, bk in zip(
+                    ref.dists_feats, feats_b, self._dists_alpha, self._dists_beta
+                ):
+                    fx = fx_all[i:j]
+                    xm = xm_all[i:j]
+                    xv = xv_all[i:j]
+                    ym = fy.mean([2, 3], keepdim=True)
+                    s1 = (2.0 * xm * ym + c1) / (xm.pow(2) + ym.pow(2) + c1)
+                    dist1 = dist1 + (ak * s1).sum(1, keepdim=True)
+                    yv = (fy - ym).pow(2).mean([2, 3], keepdim=True)
+                    xy_cov = (fx * fy).mean([2, 3], keepdim=True) - xm * ym
+                    s2 = (2.0 * xy_cov + c2) / (xv + yv + c2)
+                    dist2 = dist2 + (bk * s2).sum(1, keepdim=True)
+                dists_sum += float((1.0 - (dist1 + dist2)).mean()) * n_c
+            out["px_dists"] = dists_sum / max(1, k_tot)
 
         if "px_cos" in want and ref.a_flat is not None and ref.a_norm is not None:
             fb = b.double().flatten(1)

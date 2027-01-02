@@ -5,6 +5,7 @@ Empirically measured speed-vs-quality Pareto frontiers, VRAM-tier calibration pa
 - **Inference hardware latency & kernel support**: [gpu-benchmarks.md](gpu-benchmarks.md)
 - **Full 64-sample per-model quality tables**: [model-benchmarks.md](model-benchmarks.md)
 - **Pipeline, solver & shrinkage ablations**: [ptq-optimization-benchmarks.md](ptq-optimization-benchmarks.md)
+- **Video & audio-video calibration sweeps (`MiniMax H3` 20B)**: [video-benchmarks.md](video-benchmarks.md)
 - **Reproducible runner & archived datasets**: [benchmarks/tools/bench_ptq_pareto.py](benchmarks/tools/bench_ptq_pareto.py), [benchmarks/results/pareto-3gpu-2026-12-31.json](benchmarks/results/pareto-3gpu-2026-12-31.json), [benchmarks/results/generalization-3gpu-2027-01-01.json](benchmarks/results/generalization-3gpu-2027-01-01.json)
 
 ---
@@ -172,7 +173,7 @@ Cross-checked across **3 GPU families (RTX 5090, 4× AMD R9700, 4× RTX 3090)** 
 | `Krea2 Turbo 13B` (`n=60`) | `7.54 / .2814` (`2.26s`) | — | **`7.59 / .2785`** (`2.26s`, photo `+0.76 dB`) | — | `7.68 / .2775` (`2.46s`, `+9%`) |
 | **Mean Δ vs. `1.0×`** | `0.00 / .0000` (`+0%`) | `+0.01 / -.0017` | **`+0.08 / -.0051` (5/6 SNR wins, `0%` cost)** | **`+0.19 / -.0072` (5/5 SNR wins, `0%` cost)** | `+0.04 / -.0039` (**`+9.1%` slower**) |
 
-- **Takeaway (adopted in Auto-Plan)**: Static **`1.25×`–`1.5×`** headroom prevents OOD activation clipping with **zero speed overhead** and **zero regressions** across all 6 architectures, whereas `off (dynamic)` incurs `+8.6%` to `+13.2%` latency overhead (`+9.1%` mean) for extra per-linear `amax` reductions while still trailing static `1.25×/1.5×` on `Klein 4B` and `Anima Aesthetic`. `tools/plan_mixed.py` now defaults NVFP4 rules to `input_scale: 1.25`.
+- **Takeaway (adopted in Auto-Plan)**: On **image DiTs** (`S ≤ 4096`), static **`1.25×`–`1.5×`** headroom prevents OOD activation clipping with **zero speed overhead** and **zero regressions** across all 6 architectures, whereas `off (dynamic)` incurs `+8.6%` to `+13.2%` latency overhead (`+9.1%` mean). On **long-sequence video / AV DiTs** (`S ≥ 10k`, e.g. MiniMax H3 120f where `mlp.fc2` swings `2.3×` across prompts up to `311k`), the trade-off flips: dynamic `input_scale: false` costs only `+1.4%` (`+0.73 s` at 120f) while beating static `1.25×` by `+0.54 dB SNR / -0.036 LPIPS` (see [video-benchmarks.md](video-benchmarks.md)). `tools/plan_mixed.py` therefore emits `input_scale: 1.25` for image workloads and dynamic `input_scale` (`false`) for video workloads (`frames >= 2`).
 
 ### 5.2 Multi-Bucket (6-Bucket) `max_prompts` Convergence & Low-Step Floor
 

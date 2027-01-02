@@ -106,6 +106,7 @@ def run_compare_multigpu(
     decode_pngs: bool,
     decode_all_steps: bool,
     use_cache_read: bool,
+    video_frames: int | None = None,
     attention: str,
     comfyui: str,
     loader_args: list[str],
@@ -212,6 +213,7 @@ def run_compare_multigpu(
                     "need_all_steps": bool(need_all_steps),
                     "decode_pngs": bool(decode_pngs),
                     "decode_all_steps": bool(decode_all_steps),
+                    "video_frames": video_frames,
                     "use_cache_read": bool(use_cache_read),
                     "attention": attention,
                     "comfyui": comfyui,
@@ -340,6 +342,7 @@ def _run_worker(spec_path: Path) -> int:
     need_all_steps = bool(spec["need_all_steps"])
     decode_pngs = bool(spec["decode_pngs"])
     decode_all_steps = bool(spec["decode_all_steps"])
+    video_frames = spec.get("video_frames")
     use_cache_read = bool(spec["use_cache_read"])
     clip_spec = spec.get("clip_spec") or {}
     vae_spec = spec.get("vae_spec") or {}
@@ -473,7 +476,15 @@ def _run_worker(spec_path: Path) -> int:
                 if use_cache_read:
                     if is_multi:
                         hits = cc.find_cached_image_frames(cache_dir, mid, vae_id, skey, st)
-                        min_frames = latmod.DEFAULT_COMPARE_FRAMES if frames_val >= 16 else 1
+                        if frames_val >= 16:
+                            target_f = (
+                                max(1, int(video_frames))
+                                if video_frames is not None
+                                else latmod.auto_compare_frame_count(frames_val)
+                            )
+                            min_frames = min(target_f, max(1, frames_val - 1))
+                        else:
+                            min_frames = 1
                         if len(hits) >= min_frames:
                             cache_refs.update(rel for _, rel, _ in hits)
                             decoded_pngs.append([mname, sname, st])
@@ -496,7 +507,7 @@ def _run_worker(spec_path: Path) -> int:
                     while pending_dec:
                         mname, mid, sname, skey, st, lat, is_multi, existing_hits = pending_dec.pop(0)
                         pix, frame_indices = decode_pixel_frames(
-                            vae, lat, pixel_device, max_frames=None if is_multi else 1
+                            vae, lat, pixel_device, max_frames=video_frames if is_multi else 1
                         )
                         del lat
                         use_multi = bool(frame_indices) and is_multi

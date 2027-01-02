@@ -32,6 +32,7 @@ Most users should stay in **`mode: global`** with **`algorithm: ldlq`** and pick
 - **`nvfp4` / `asym_w4a8_int8`**: `actorder: group` keeps on-the-fly `fit_group` active. Under `diag`, keep `nvfp4` `awq: false`; under `B=256` / `Full`, `input_scale: 1.25` prevents out-of-distribution clipping at zero speed cost (`awq: true` helps models with separate Q/K/V and MLP projections, while `Auto-Plan` skips AWQ automatically on fused-QKV/MLP architectures where plain `input_scale` matches or beats it).
 - **`convrot_w4a4`**: always pair with `scale: mse` (even under `diag`, where `mse` adds +21 pp LPIPS capture over `amax`). Native `linear_dtype: int4` saturates by `B=256 8p×4s`; `linear_dtype: int8` benefits up to `B=256 16p×8s`.
 - **High-step CFG models (`steps: 20–50`, `cfg > 1`)**: keep native `cfg`, shorten calibration `steps` to **`4–8`** (fast) or **`8–15`** (release). Never lower `cfg` to `1.0` just to save time — cutting `steps` at native `cfg` beats `cfg=1.0` at the same wall-clock budget.
+- **Video & audio-video models (`calibration.frames`)**: cap calibration frames at **`~39f`** (~1.5–2 s / ≥3 temporal VAE cycles; `5f` and `22f` under-calibrate temporal correlations while `73f+` saturates at higher cost) and calibration resolution at **`≤640px`** (`r1024` adds `+71%` wall time and hurts NVFP4 by `-0.77 dB`), use **`steps: 8`** under `B=256 + OAS auto` (`4s` misses low-noise steps on high-shift schedules like `shift=12`), set `resolution_multiple` to match native VAE×patch alignment (`32` for MiniMax H3 / Wan 2.2 / Flux.2 / LTX; `16` for Wan 2.1 / Flux.1), prefer **`w6a8_int8` (`group_size: 16`, `actorder: group`)** for 16 GB-VRAM-friendly builds at INT8-class speed across NVIDIA & AMD, and on **video NVFP4** prefer **dynamic `input_scale` (`false`)** + **`awq: false`** (never `1D diag` on unrotated NVFP4; `1D diag` + `scale: amax` works great on ConvRot INT8). See [spec_docs/video-benchmarks.md](../spec_docs/video-benchmarks.md).
 
 For full 3-GPU Pareto tables (`RTX 5090`, `RTX 3090`, `AMD R9700`), Capture % curves, and the 2B–12B × 8–32 GB VRAM pass matrix, see [spec_docs/ptq-efficiency-guide.md](../spec_docs/ptq-efficiency-guide.md). Full 64-sample per-model tables live in [spec_docs/model-benchmarks.md](../spec_docs/model-benchmarks.md).
 
@@ -102,6 +103,8 @@ calibration:
   steps: 8                      # int >= 1 — sampling steps (4–8 fast, 8–15 release)
   resolution: 1024              # int >= 16 or list (e.g. [1024, 1536])
   aspect_ratios: ["1:1"]        # list of "W:H" ratios (e.g. ["1:1", "2:3", "3:2"])
+  resolution_multiple: 64       # 16 | 32 | 64 — bucket spatial alignment (e.g. 32 for MiniMax H3/Flux.2)
+  frames: null                  # null (image) | int >= 2 — video frames (cap ~39f for calibration)
   cfg: 5.0                      # float >= 0 — set 1.0 for distilled/turbo models
   sampler: euler                # ComfyUI sampler name
   scheduler: simple             # ComfyUI scheduler name
@@ -166,7 +169,9 @@ Inactive mode blocks (e.g. `sequential:` under `mode: global`) are ignored and o
 | `negative` | built-in default | Unconditional prompt (ignored at `cfg: 1.0`). |
 | `steps` | `8` | Sampling steps during calibration (`4–8` fast, `8–15` release even for 20–50 step CFG models). |
 | `resolution` | `1024` | Calibration resolution in pixels: single integer (e.g. `1024`) or list (e.g. `[1024, 1536]`). |
-| `aspect_ratios` | `["1:1"]` | Aspect ratio bucket list (`"W:H"`, e.g. `["1:1", "2:3", "3:2"]`). Combined with `resolution` into 64px-aligned area-preserving buckets distributed evenly across prompts. |
+| `aspect_ratios` | `["1:1"]` | Aspect ratio bucket list (`"W:H"`, e.g. `["1:1", "2:3", "3:2"]`). Combined with `resolution` into aligned area-preserving buckets distributed evenly across prompts. |
+| `resolution_multiple` | `64` | Spatial alignment multiple (`16`, `32`, or `64`) for non-square buckets (`--calib-multiple`). Use `32` for MiniMax H3 / Wan 2.2 / Flux.2 / LTX, `16` for Wan 2.1 / Flux.1 / Anima, `64` for SDXL / universal compatibility. |
+| `frames` | `null` (image) | Video frame count for video / audio-video models (`--calib-frames`). Omit for image models; for long 5-second video models (`81–120f`), `~39f` is the empirical calibration knee. |
 | `sampler` | `euler` | ComfyUI sampler name. |
 | `scheduler` | `simple` | ComfyUI scheduler name. |
 | `seed` | `39` | Noise seed used per prompt (included in bundle key). |

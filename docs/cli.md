@@ -65,6 +65,8 @@ Only read when a rule uses a calibrated algorithm (`gptq`, `ldlq`, `gptaq`) or a
 | `--calib-steps N` | Sampling steps used during calibration. |
 | `--calib-resolution N[,N...]` | Calibration resolution(s) in pixels (e.g. `1024` or `1024,1536`). |
 | `--calib-ratios W:H[,W:H...]` | Calibration aspect ratio buckets (e.g. `1:1,2:3,3:2`; default `1:1`). |
+| `--calib-multiple {16,32,64}` | Spatial pixel alignment multiple for non-square calibration buckets (`16`, `32`, or `64`; default `64`). |
+| `--calib-frames N` | Video frame count for video / audio-video models (e.g. `21` for Wan, `39` for MiniMax H3; omit for images). |
 | `--actorder / --no-actorder / --actorder-group` | Column order (`true` global, `false` sequential, `group` group-preserving with on-the-fly `fit_group`; overrides `calibration.ptq.actorder`). |
 | `--comfyui DIR` | ComfyUI checkout path for this run (overrides `COMFYUI_PATH`). |
 
@@ -98,8 +100,9 @@ Measure 1-Backward Fisher output sensitivity and real target-GPU per-shape GEMM 
 |---|---|
 | `--profile {quality,speed,both}` | Target profile(s) to emit (default `both`). |
 | `--max-slowdown F` | Allowed GEMM slowdown fraction vs. peak speed (default `0.05`, i.e. 5%). |
-| `--algorithm {ldlq,gptq,gptaq,rtn}` | Target algorithm written to the YAML (default `ldlq`; `--hessian` scores with actual `ldlq`/`gptq`). |
-| `--resolution N[,N...]` / `--aspect-ratios W:H[,...]` | Target inference resolution(s) and aspect ratios for shape/latency capture (default `1024`, `1:1`). |
+| `--algorithm {auto,ldlq,gptq,gptaq,rtn}` | Target algorithm written to the YAML (default `ldlq`; `auto` picks Pareto-optimal PTQ settings from GPU VRAM, model size, and video/image workload; `--hessian` scores with actual `ldlq`/`gptq`). |
+| `--resolution N[,N...]` / `--aspect-ratios W:H[,...]` / `--resolution-multiple {16,32,64}` | Target inference resolution(s), aspect ratios, and bucket alignment multiple for shape/latency capture (default `1024`, `1:1`, `64`). |
+| `--frames N` | Video frame count for video / audio-video models. Under `--algorithm auto`, automatically caps emitted calibration at `≤39f`, `≤640px`, `≤8s`, dynamic NVFP4 (`input_scale: false`, `awq: false`), enforces `≥2 prompts/bucket` on `≥4` buckets, and auto-selects `prompts/minimax-h3-default-32.txt` (when `--clip-type minimax`) or `prompts/video-default-32.txt` if `--prompts` is omitted. |
 | `--cfg F` / `--steps N` / `--attention {default,sdpa,flash,ck,sage}` | Workload settings used for shape capture and YAML calibration block. |
 | `--max-vram-gb GB` / `--target-bpw F` | Optional file/VRAM size cap or average bit-width budget. |
 | `--hessian BUNDLE` | Optional cached Hessian bundle for exact Hessian-weighted Fisher & PTQ scoring. |
@@ -117,14 +120,14 @@ Evaluate one or more quantized checkpoints against a reference checkpoint (`ORIG
 |---|---|
 | `--input FILE` | Sample spec JSON (e.g. `samples/default-64.json`, required). |
 | `--comfyui DIR` | ComfyUI checkout path (default: `COMFYUI_PATH`). |
-| `--clip FILE` / `--clip-type TYPE` / `--vae FILE` | Override CLIP / CLIP type / VAE (omittable when recorded in quantized checkpoint metadata). |
-| `--pixels {none,final,all}` | Compute decoded pixel metrics (`psnr`, `ms_ssim`, `lpips`, `dists`, `patch_lp`; default `none`). Prefer `final`. |
-| `--cache-dir DIR` / `--no-cache` | Reuse content-addressed per-model latents and images; `--no-cache` forces fresh sampling. |
-| `--images DIR` / `--images-steps {auto,final,all}` | Save decoded images (PNG by default; lossless WebP with `DITQUANT_COMPARE_WEBP=1`) to `DIR` (or `cache` with `--cache-dir`). |
+| `--clip FILE` / `--clip-type TYPE` / `--vae FILE` / `--audio-vae FILE` | Override CLIP / CLIP type / VAE / Audio VAE (for joint AV models such as MiniMax H3; omittable when recorded in quantized checkpoint metadata). |
+| `--pixels {none,final,all}` | Compute decoded pixel metrics (`psnr`, `ms_ssim`, `lpips`, `dists`, `patch_lp`, plus video `t_psnr`/`t_err` and audio `aud_snr`/`aud_stft`; default `none`). Prefer `final`. |
+| `--cache-dir DIR` / `--no-cache` | Reuse content-addressed per-model latents, extracted frames, and MP4 previews; `--no-cache` forces fresh sampling. |
+| `--images DIR` / `--images-steps {auto,final,all}` / `--video-frames N` | Save decoded images (PNG by default; lossless WebP with `DITQUANT_COMPARE_WEBP=1`) and MP4 previews to `DIR` (or `cache` with `--cache-dir`). `--video-frames` overrides the adaptive lossless frame count extracted per video (default: `8` for `≤32f`, `16` for `33–160f`, `24` for `>160f`, skipping frame 0). |
 | `--calib-prompts FILE` | Warn if any evaluation prompt also appears in this calibration prompt file. |
 | `--json FILE` / `--force` | Write the full comparison report JSON (`--force` overwrites an existing file). |
 | `--max-samples N` / `--sample-order {sequential,random}` / `--samples NAMES` | Select a subset of samples from the spec. |
-| `--steps N` / `--cfg F` / `--width PX` / `--height PX` / `--size PX` / `--resolution PX[,PX]` / `--aspect-ratios R[,R]` / `--sampler S` / `--scheduler S` / `--seed N` | Override sampling parameters without editing `samples/*.json`. `--resolution` + `--aspect-ratios` assign area-preserving buckets by each sample's original spec index (cache-invariant across `--max-samples` / `--sample-order`; mutually exclusive with `--width`/`--height`/`--size`). |
+| `--steps N` / `--cfg F` / `--width PX` / `--height PX` / `--size PX` / `--resolution PX[,PX]` / `--aspect-ratios R[,R]` / `--resolution-multiple {16,32,64}` / `--frames N` / `--sampler S` / `--scheduler S` / `--seed N` | Override sampling parameters without editing `samples/*.json`. `--resolution` + `--aspect-ratios` + `--resolution-multiple` assign aligned area-preserving buckets by each sample's original spec index (cache-invariant across `--max-samples` / `--sample-order`; mutually exclusive with `--width`/`--height`/`--size`). `--frames` sets the video length (for video/AV models). |
 | `--attention {default,sdpa,flash,ck,sage}` | Select ComfyUI attention backend (`default`/`sdpa`: PyTorch SDPA; `ck`: `--use-ck-attention` INT8; `flash`: `--use-flash-attention`; `sage`: `--use-sage-attention`). Non-default backends isolate `--cache-dir` keys automatically. Also supported on `time-inference`. |
 | `--gpus SPEC` | GPU ID(s) to use (`0,1,2,3`, `0,2`, `1`, or `all`). With ≥2 GPUs, shards models (when active models ≥ GPUs) or samples across parallel workers, running diffusion sampling and VAE decoding concurrently into the shared cache. |
 | `--loader SPEC` | Opt-in third-party custom-node loader (`auto`, `NodeDir`, `NodeDir:Class`, or plugin `.py`; see [Custom loaders](#custom-loaders-compare-check-load-time-inference)). |
@@ -243,6 +246,9 @@ python main.py time-inference orig.safetensors model-Q4_K_M.gguf \
 | `DITQUANT_DISABLE_CUDA_MALLOC=1` | Disable automatic `cudaMallocAsync` allocator (fallback to PyTorch's default caching allocator on driver/GPU issues; mirrors ComfyUI's `--disable-cuda-malloc`). |
 | `DITQUANT_DISABLE_TRITON=1` | Force PyTorch fallback for Triton SYRK and PTQ block kernels (troubleshooting or verifying numerical parity without Triton). |
 | `DITQUANT_DISABLE_DYNAMIC_VRAM=1` | Disable `comfy-aimdo` DynamicVRAM inside `ComfyEnv` (fallback to standard ComfyUI memory loading if DynamicVRAM causes issues). |
+| `DITQUANT_DISABLE_PINNED_MEMORY=1` | Disable pinned host memory in ComfyUI (`--disable-pinned-memory`); recommended on multi-GPU ROCm hosts when offloading large video checkpoints (>VRAM) to avoid pinned-RAM exhaustion. |
+| `DITQUANT_MAX_PINNED_GB=N` | Cap ComfyUI pinned host memory to `N` GiB (`--max-pinned-memory`) as a softer alternative to disabling pinned memory completely. |
+| `DITQUANT_ASYNC_OFFLOAD=N` | Enable ComfyUI async offloading streams (`--async-offload N`, e.g. `2`) for large offloaded models. |
 | `DITQUANT_DISABLE_BLOCK_CHAIN=1` | Disable auto-chained block-to-block propagation in sequential mode (re-capture per block for debugging or custom branching architectures). |
 | `DITQUANT_DISABLE_BLOCK_REPLAY=1` | Disable isolated single-block replay in sequential GPTAQ (use full-model stage passes for troubleshooting). |
 | `DITQUANT_DISABLE_PREFETCH=1` | Disable 1-slot CPU NVMe prefetching of next-layer weights and packed Hessians during CUDA quantization. |

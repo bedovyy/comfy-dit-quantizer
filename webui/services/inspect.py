@@ -636,7 +636,11 @@ def _build_apply_settings(
     m: dict[str, Any], known_presets: list[tuple[str, list[str], list[str]]]
 ) -> dict[str, Any] | None:
     """Build one-click UI settings payload from a reusable bundle manifest."""
-    from ditquant.safetensors_meta import normalize_frames, resolution_buckets
+    from ditquant.safetensors_meta import (
+        normalize_frames,
+        normalize_resolution_multiple,
+        resolution_buckets,
+    )
 
     raw_dt = str(m.get("dtype") or "fp32")
     if raw_dt == "fp16":
@@ -650,12 +654,16 @@ def _build_apply_settings(
         frames_m = normalize_frames(m.get("frames"))
     except ValueError:
         frames_m = None
+    try:
+        rm_m = normalize_resolution_multiple(m.get("resolution_multiple"))
+    except ValueError:
+        rm_m = 64
     dt_m = raw_dt if raw_dt in ("fp32", "corr16") else "fp32"
     phs_m = m.get("prompt_hashes") if isinstance(m.get("prompt_hashes"), list) else None
     b_bk = None
     if m.get("resolution") is not None:
         try:
-            b_bk = resolution_buckets(m.get("resolution"), m.get("aspect_ratios"))
+            b_bk = resolution_buckets(m.get("resolution"), m.get("aspect_ratios"), multiple=rm_m)
         except ValueError:
             b_bk = None
     preset_m = _identify_prompt_preset(phs_m, known_presets, buckets=b_bk)
@@ -672,6 +680,7 @@ def _build_apply_settings(
         "steps": st_m,
         "resolution": m.get("resolution"),
         "aspect_ratios": m.get("aspect_ratios") or ["1:1"],
+        "resolution_multiple": rm_m,
         "frames": frames_m,
         "cfg": cfg_m,
         "seed": m.get("seed"),
@@ -1100,6 +1109,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     from ditquant.safetensors_meta import (
         canonical_resolution_key,
         format_resolution_display,
+        normalize_resolution_multiple,
         parse_aspect_ratios_arg,
         parse_resolutions_arg,
         prompt_hashes_for_buckets,
@@ -1109,15 +1119,18 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
     steps = int(flags.get("calib_steps") or eff_cal.get("steps") or 8)
     raw_res = flags.get("calib_resolution") or eff_cal.get("resolution") or 1024
     raw_ratios = flags.get("calib_ratios") or eff_cal.get("aspect_ratios")
+    raw_mult = flags.get("calib_multiple") or eff_cal.get("resolution_multiple")
     try:
         resolution = parse_resolutions_arg(raw_res) if isinstance(raw_res, str) else raw_res
         aspect_ratios = parse_aspect_ratios_arg(raw_ratios) if isinstance(raw_ratios, str) else raw_ratios
-        want_res_key = canonical_resolution_key(resolution, aspect_ratios)
-        want_res_disp = format_resolution_display(resolution, aspect_ratios)
-        buckets = resolution_buckets(resolution, aspect_ratios)
+        want_res_mult = normalize_resolution_multiple(raw_mult)
+        want_res_key = canonical_resolution_key(resolution, aspect_ratios, multiple=want_res_mult)
+        want_res_disp = format_resolution_display(resolution, aspect_ratios, multiple=want_res_mult)
+        buckets = resolution_buckets(resolution, aspect_ratios, multiple=want_res_mult)
     except ValueError:
         resolution = 1024
         aspect_ratios = None
+        want_res_mult = 64
         want_res_key = "1024"
         want_res_disp = "1024px"
         buckets = [(1024, 1024)]
@@ -1160,6 +1173,7 @@ def check_hessian_cache(cfg: BridgeConfig, payload: dict) -> dict[str, Any]:
         aspect_ratios=aspect_ratios,
         hessian_block=want_hessian_block,
         frames=want_frames,
+        resolution_multiple=want_res_mult,
     )
     settings_key = hessian_settings_key(parts)
     exact_key = hessian_exact_key(parts, prompts_hash)
@@ -1312,7 +1326,11 @@ def list_hessian_bundles(cfg: BridgeConfig) -> dict[str, Any]:
                 try:
                     from ditquant.safetensors_meta import resolution_buckets
 
-                    b_buckets = resolution_buckets(m.get("resolution"), m.get("aspect_ratios"))
+                    b_buckets = resolution_buckets(
+                        m.get("resolution"),
+                        m.get("aspect_ratios"),
+                        multiple=m.get("resolution_multiple"),
+                    )
                 except ValueError:
                     b_buckets = None
             preset = _identify_prompt_preset(phs, known_presets, buckets=b_buckets)

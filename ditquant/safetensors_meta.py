@@ -440,21 +440,49 @@ def parse_aspect_ratios_arg(text: str) -> list[str]:
     return normalize_aspect_ratios(str(text or ""))
 
 
+DEFAULT_RESOLUTION_MULTIPLE = 64
+VALID_RESOLUTION_MULTIPLES: tuple[int, ...] = (16, 32, 64)
+
+
+def normalize_resolution_multiple(value: Any) -> int:
+    """Validate and normalize pixel alignment multiple for resolution buckets (`16`, `32`, or `64`)."""
+    if value is None or value == "":
+        return DEFAULT_RESOLUTION_MULTIPLE
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return DEFAULT_RESOLUTION_MULTIPLE
+        try:
+            value = int(s)
+        except ValueError:
+            raise ValueError(
+                f"resolution_multiple: expected one of {VALID_RESOLUTION_MULTIPLES}, got {value!r}"
+            ) from None
+    if isinstance(value, bool) or not isinstance(value, int) or value not in VALID_RESOLUTION_MULTIPLES:
+        raise ValueError(
+            f"resolution_multiple: expected one of {VALID_RESOLUTION_MULTIPLES}, got {value!r}"
+        )
+    return int(value)
+
+
 def resolution_buckets(
     resolution: Any,
     aspect_ratios: Any = None,
+    *,
+    multiple: int | None = None,
 ) -> list[tuple[int, int]]:
     """Expand `(resolution, aspect_ratios)` into deduplicated `(width, height)` pixel buckets.
 
     Square `1:1` preserves exact `(R, R)`. Non-square ratios preserve area `R^2`
-    rounded to 64px alignment (16px for synthetic resolutions < 128).
+    rounded to *multiple* px alignment (default 64px; 16px for synthetic resolutions < 128).
     """
     res_list = normalize_resolutions(resolution)
     rat_list = normalize_aspect_ratios(aspect_ratios)
+    mult = normalize_resolution_multiple(multiple)
     buckets: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
     for r in res_list:
-        step = 64 if r >= 128 else 16
+        step = mult if r >= 128 else min(mult, 16)
         for ratio in rat_list:
             m = _RATIO_RE.match(ratio)
             assert m is not None
@@ -501,37 +529,56 @@ def bucket_counts(
     return [(wh, counts[wh]) for wh in buckets if counts[wh] > 0]
 
 
-def canonical_resolution_key(resolution: Any, aspect_ratios: Any = None) -> str:
-    """Stable cache-key token for `(resolution, aspect_ratios)`.
+def canonical_resolution_key(
+    resolution: Any,
+    aspect_ratios: Any = None,
+    *,
+    multiple: int | None = None,
+) -> str:
+    """Stable cache-key token for `(resolution, aspect_ratios[, multiple])`.
 
     Single square resolution (`1024`, `['1:1']`) returns `'1024'` for 100%
     backward compatibility with existing Hessian / AWQ / input_amax caches.
+    Non-default `multiple` (`16` or `32`) is encoded only when non-square ratios
+    are active (since `1:1` buckets are unaffected by alignment).
     """
     res_list = normalize_resolutions(resolution)
     rat_list = normalize_aspect_ratios(aspect_ratios)
+    mult = normalize_resolution_multiple(multiple)
     if len(res_list) == 1 and rat_list == [DEFAULT_ASPECT_RATIO]:
         return str(res_list[0])
     res_s = ",".join(str(r) for r in res_list)
     rat_s = ",".join(rat_list)
-    return f"{res_s}@{rat_s}"
+    has_non_square = any(r != DEFAULT_ASPECT_RATIO for r in rat_list)
+    suffix = f"%{mult}" if (has_non_square and mult != DEFAULT_RESOLUTION_MULTIPLE) else ""
+    return f"{res_s}@{rat_s}{suffix}"
 
 
-def format_resolution_display(resolution: Any, aspect_ratios: Any = None) -> str:
+def format_resolution_display(
+    resolution: Any,
+    aspect_ratios: Any = None,
+    *,
+    multiple: int | None = None,
+) -> str:
     """Human-readable summary string for logs and UI."""
     res_list = normalize_resolutions(resolution)
     rat_list = normalize_aspect_ratios(aspect_ratios)
+    mult = normalize_resolution_multiple(multiple)
     res_s = ",".join(str(r) for r in res_list)
     if rat_list == [DEFAULT_ASPECT_RATIO]:
         return f"{res_s}px"
-    return f"{res_s}px ({', '.join(rat_list)})"
+    m_tag = f", ×{mult}" if mult != DEFAULT_RESOLUTION_MULTIPLE else ""
+    return f"{res_s}px ({', '.join(rat_list)}{m_tag})"
 
 
 def effective_resolution_stats(
     resolution: Any,
     aspect_ratios: Any = None,
+    *,
+    multiple: int | None = None,
 ) -> tuple[int, int, list[tuple[int, int]]]:
     """Return `(max_eff_res, mean_eff_res, buckets)` for memory and timing estimators."""
-    buckets = resolution_buckets(resolution, aspect_ratios)
+    buckets = resolution_buckets(resolution, aspect_ratios, multiple=multiple)
     areas = [w * h for w, h in buckets]
     max_eff = max(16, int(round(math.sqrt(max(areas)))))
     mean_eff = max(16, int(round(math.sqrt(sum(areas) / len(areas)))))
@@ -619,6 +666,7 @@ def hessian_settings_parts(
     aspect_ratios: list[str] | str | None = None,
     hessian_block: int | None = None,
     frames: int | None = None,
+    resolution_multiple: int | None = None,
 ) -> list[str]:
     """Canonical prompt-free Hessian settings tuple shared by core PTQ and WebUI."""
     clip = clip_rec or {}
@@ -628,6 +676,7 @@ def hessian_settings_parts(
         else canonical_resolution_key(
             parse_resolutions_arg(resolution) if isinstance(resolution, str) else resolution,
             aspect_ratios,
+            multiple=resolution_multiple,
         )
     )
     parts = [
@@ -676,6 +725,7 @@ def hessian_settings_parts_from_dict(record: dict[str, Any]) -> list[str]:
         aspect_ratios=record.get("aspect_ratios"),
         hessian_block=record.get("hessian_block"),
         frames=record.get("frames"),
+        resolution_multiple=record.get("resolution_multiple"),
     )
 
 

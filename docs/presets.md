@@ -19,6 +19,9 @@ without editing it.
 | `flux2-klein-int8.yaml` | Flux 2 Klein: `int8_tensorwise` + sequential GPTQ (`per_block: 1`, `actorder: true`, 4 steps, `cfg: 1.0`). |
 | `moss-int8.yaml` | MOSS-Image / MOSS-TARD: `int8_tensorwise` (`scale: mse`) + global LDLQ (`actorder: true`, `steps: 16`, `[1024, 1536]`, `layers.0` and non-block layers kept in BF16). |
 | `moss-nvfp4.yaml` | MOSS-Image / MOSS-TARD mixed NVFP4 + INT8 (HQ): middle `ffn_up_gate` (`3..36`) in NVFP4 (`input_scale: true`, `actorder: group`), rest in INT8 `mse` (remove the `proj.qkv` rule to switch middle `3..36` QKV layers to NVFP4 for faster speed). |
+| `minimax-h3-int8.yaml` | MiniMax H3 (T2VA / FL2VA) **Tier 1 HQ** (`19.53 GiB`): `int8_tensorwise` (`convrot: 256`, `scale: mse`) + global LDLQ `B=256` OAS (`corr16`, `actorder: true`, `640px` `2:3/16:9` × `32px`, `39f`, `16p×8s`, `cfg: 1.0`, `minimax-h3-default-32.txt`). |
+| `minimax-h3-w6a8.yaml` | MiniMax H3 **Tier 2 Compact HQ** (`15.45 GiB`, fits 16 GB VRAM): all 200 `blocks.` in `w6a8_int8` (`group_size: 16`, `convrot: 256`, `actorder: group`) + `token_refiner.` in INT8 `mse` RTN. Reuses the exact same `39f×8s` `B=256` Hessian bundle; runs at INT8 speed across Blackwell, Ampere, and RDNA4. |
+| `minimax-h3-nvfp4.yaml` | MiniMax H3 **Tier 3 Fast Low-VRAM** (`11.67 GiB`, `2.05×` BF16 on Blackwell SM 12.0+): all 200 `blocks.` in `nvfp4` with dynamic activation scaling (no static `input_scale`, no AWQ) + `actorder: group`. Reuses the same `39f×8s` `B=256` Hessian bundle (prefer `minimax-h3-w6a8.yaml` in the 15–16 GiB bracket). |
 
 *(CLI RTN quantization of Hugging Face text encoders via `replace_names` and multi-shard merging remains supported; see [spec_docs/03-config.md](../spec_docs/03-config.md#text-encoder-cli-notes) for a reference recipe.)*
 
@@ -71,5 +74,7 @@ Every `prompts/*.txt` and `samples/*.json` pair is strictly disjoint (zero scene
 | **`anime-natural-64`** | Clean natural-language anime captions (diverse camera framings, cel-shaded/painterly/graphic-poster styles, character+scenery & character+animal, natural signage/clothing typography) for modern natural-caption anime DiTs (Krea2, MossYume, Z-Image, Qwen-Image, Anima). |
 | **`anime-danbooru-64`** | Curated, clean Danbooru general tags in canonical Anima order (`[quality/meta/year/safety], [1girl/1boy/no humans], [general tags]`, lowercase + spaces, explicit `safe`, free of `score_*` / meta / white-background spam) for tag-based anime models (Anima, Illustrious, NoobAI, Pony, MossYume). |
 | **`sdxl-short-64`** | Concise CLIP-77-safe prompts (<55 words / ≤50 tokens) for SDXL and shorter-caption checkpoints (`samples/sdxl-short-64.json` covers mixed photo + anime). |
+| **`video-default-32`** | 32 diverse 5-second general-purpose T2V prompts/samples (8 categories round-robin: anime, portrait, action/sports, wildlife, food/macro, architecture, sci-fi/VFX, street/signage typography) without model-specific shot tags, suitable for Wan 2.1/2.2, LTX, and general video DiTs. |
+| **`minimax-h3-default-32`** | 32 MiniMax H3 audio-video prompts/samples following the official H3 prompt guide (`[Shot N]` structure, rich BGM/violin/foley cues, multilingual `<d>[EN/JA/KO]` dialogue, on-screen subtitles & signage typography; `anime-00` Hatsune Miku dancing/V-sign preserved first in `samples/`). |
 
 *(Legacy preset names `danbooru-64.txt`, `dit-natural-64.json`, and `sdxl-mixed-64.json` remain transparently resolved as aliases so existing configs and scripts keep working.)*

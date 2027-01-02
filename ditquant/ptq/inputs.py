@@ -136,11 +136,18 @@ def sampling(cal: dict) -> dict:
     apart and the bundle key cannot name settings a run did not use.
     """
     from ..config import CALIBRATION_DEFAULTS as D
-    from ..safetensors_meta import normalize_aspect_ratios, normalize_frames, normalize_resolutions
+    from ..safetensors_meta import (
+        DEFAULT_RESOLUTION_MULTIPLE,
+        normalize_aspect_ratios,
+        normalize_frames,
+        normalize_resolution_multiple,
+        normalize_resolutions,
+    )
 
     res_list = normalize_resolutions(cal.get("resolution", D["resolution"]))
     res_val: int | list[int] = res_list[0] if len(res_list) == 1 else res_list
     ratios = normalize_aspect_ratios(cal.get("aspect_ratios", D["aspect_ratios"]))
+    res_mult = normalize_resolution_multiple(cal.get("resolution_multiple", D["resolution_multiple"]))
     nf = normalize_frames(cal.get("frames", D["frames"]))
     out = {
         "steps": int(cal.get("steps", D["steps"])),
@@ -152,6 +159,8 @@ def sampling(cal: dict) -> dict:
         "negative": str(cal.get("negative", D["negative"]) or ""),
         "seed": int(cal.get("seed", D["seed"])),
     }
+    if res_mult != DEFAULT_RESOLUTION_MULTIPLE:
+        out["resolution_multiple"] = res_mult
     if nf is not None:
         out["frames"] = nf
     return out

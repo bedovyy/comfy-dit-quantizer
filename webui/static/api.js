@@ -43,6 +43,32 @@ async function requestText(url) {
   return txt;
 }
 
+async function postBlob(url, body, extra = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+    ...extra,
+  });
+  if (!res.ok) {
+    const ct = res.headers.get("Content-Type") || "";
+    let data = null;
+    if (ct.includes("application/json")) {
+      data = await res.json().catch(() => null);
+    } else {
+      const txt = await res.text().catch(() => "");
+      try { data = JSON.parse(txt); } catch (_) { data = { error: txt }; }
+    }
+    const msg = (data && (data.error || (Array.isArray(data.errors) ? data.errors.join("\n") : null)))
+      || `${url} failed (${res.status})`;
+    throw new ApiError(res.status, msg, data);
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get("Content-Disposition") || "";
+  const m = disp.match(/filename="([^"]+)"/i);
+  return { blob, filename: m ? m[1] : null };
+}
+
 function postJSON(url, body, extra = {}) {
   return requestJSON(url, {
     method: "POST",
@@ -184,6 +210,7 @@ export const api = {
   previewDeleteCompareRuns: (names) => postJSON("/api/compare/delete-preview", { names }),
   deleteCompareRuns: (names, { deleteOrphans = false } = {}) =>
     postJSON("/api/compare/delete", { names, delete_orphans: Boolean(deleteOrphans) }),
+  exportCompareVideo: (payload) => postBlob("/api/compare/export-video", payload),
   compareImageUrl: (run, file) =>
     `/api/compare/image?run=${encodeURIComponent(run)}&file=${encodeURIComponent(file)}`,
 };

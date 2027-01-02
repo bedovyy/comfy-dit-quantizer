@@ -1232,6 +1232,32 @@ button.active-toggle { background: var(--accent-soft); border-color: var(--accen
   align-items: center;
   gap: 6px 8px;
 }
+.cmp-res-header {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cmp-res-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.bucket-mult-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: opacity 0.15s ease;
+}
+.bucket-mult-wrap.dimmed {
+  opacity: 0.55;
+}
+.bucket-mult-seg button {
+  min-width: 28px;
+  padding: 2px 6px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
 .ratio-lbl {
   font-size: 11px;
   color: var(--muted);
@@ -1576,7 +1602,7 @@ pre.cmdpreview {
   right: 0;
   top: calc(100% + 4px);
   z-index: 40;
-  min-width: 232px;
+  min-width: 256px;
   padding: 10px;
   background: var(--panel);
   border: 1px solid var(--border-strong);
@@ -1589,6 +1615,23 @@ pre.cmdpreview {
 .ab-exp-lbl { font-size: 11px; color: var(--muted); }
 .ab-exp-seg { display: flex; }
 .ab-exp-seg button { flex: 1 1 0; }
+.ab-exp-video-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.ab-exp-fps-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ab-exp-fps-seg button { min-width: 48px; }
+.ab-exp-latent-wrap { display: flex; flex-direction: column; gap: 3px; }
+.ab-exp-vid-hint { font-size: 10.5px; line-height: 1.35; }
 .ab-exp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 6px; border-top: 1px solid var(--border); }
 .ab-divider-v { width: 1px; height: 14px; background: var(--border); margin: 0 2px; }
 .ab-zoom-badge { min-width: 46px; font-family: var(--mono); }
@@ -1766,10 +1809,6 @@ pre.cmdpreview {
   transform-origin: center center;
   will-change: transform;
 }
-.ab-side-layer.audio-active {
-  outline: 3px solid var(--audio-accent, #f59e0b);
-  outline-offset: 2px;
-}
 .ab-side-layer img,
 .ab-side-layer video { display: block; max-width: none; max-height: none; pointer-events: none; }
 
@@ -1826,7 +1865,11 @@ pre.cmdpreview {
   align-items: center;
   gap: 2px;
   pointer-events: none;
-  z-index: 25;
+  z-index: 40;
+}
+.ab-scrub-preview.below {
+  bottom: auto;
+  top: calc(100% + 8px);
 }
 .ab-scrub-preview img {
   display: block;
@@ -1864,6 +1907,8 @@ pre.cmdpreview {
 
 /* ---------- A/B Fullscreen Viewer ---------- */
 .ab-top-bars {
+  position: relative;
+  z-index: 30;
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;

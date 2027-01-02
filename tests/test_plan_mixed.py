@@ -976,6 +976,141 @@ def test_max_slowdown_zero_fast_path_matches_full_fisher_allocation(
     assert sum_fast["pred_gemm_ms"] == sum_real["pred_gemm_ms"]
 
 
+def test_recommend_calibration_recipe_video_knee_and_nvfp4_guards() -> None:
+    """Video models cap calib_frames at 39f and resolution at <=640px, keep 8s under B=256, disable static input_scale/AWQ, and never use diag for NVFP4."""
+    from tools.plan_mixed import _resolve_plan_prompts, recommend_calibration_recipe
+
+    gib = 1 << 30
+    shapes = {f"blocks.{i}.mlp.fc1": (2048, 2048) for i in range(16)}
+    alloc_int8 = {k: "int8_tensorwise" for k in shapes}
+    alloc_nvfp4 = {k: "nvfp4" for k in shapes}
+
+    # 1. Offloaded 20B video model (37.5 GiB on 32 GB RTX 5090, 120f, 20s, 1024px) -> 39f x 8s <=640px B=256, dynamic NVFP4
+    r_vid_nv = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc_nvfp4,
+        model_bytes=int(37.5 * gib),
+        layer_shapes=shapes,
+        vram_total_bytes=32 * gib,
+        steps=20,
+        frames=120,
+        resolutions=[1024],
+    )
+    assert r_vid_nv["hessian_block"] == 256
+    assert r_vid_nv["calib_frames"] == 39
+    assert r_vid_nv["calib_resolutions"] == [640]
+    assert (r_vid_nv["max_prompts"], r_vid_nv["calib_steps"]) == (8, 8)
+    assert r_vid_nv["nvfp4_awq"] is False
+    assert r_vid_nv["nvfp4_input_scale"] is False
+    assert "39f" in r_vid_nv["summary"] and "≤640px" in r_vid_nv["summary"]
+
+    # 2. Shorter video (21f Wan @ 480px) keeps 21f and leaves resolution uncapped
+    r_wan = recommend_calibration_recipe(
+        profile="quality",
+        alloc=alloc_int8,
+        model_bytes=int(14.0 * gib),
+        layer_shapes=shapes,
+        vram_total_bytes=24 * gib,
+        steps=20,
+        frames=21,
+        resolutions=[480],
+    )
+    assert r_wan["hessian_block"] == 256
+    assert r_wan["calib_frames"] == 21
+    assert r_wan["calib_resolutions"] is None
+    assert r_wan["calib_steps"] == 8
+
+    # 2b. Video multi-bucket floor: 6 buckets on 32 GB bumps 8p -> 12p (>=2 prompts/bucket)
+    r_vid_mb = recommend_calibration_recipe(
+        profile="quality",
+        alloc=alloc_int8,
+        model_bytes=int(37.5 * gib),
+        layer_shapes=shapes,
+        vram_total_bytes=32 * gib,
+        steps=20,
+        frames=120,
+        n_buckets=6,
+        resolutions=[640, 1024],
+    )
+    assert (r_vid_mb["max_prompts"], r_vid_mb["calib_steps"]) == (12, 8)
+    assert r_vid_mb["calib_resolutions"] == [640]
+
+    # 2c. Video prompt auto-selection when --prompts is omitted
+    assert _resolve_plan_prompts(None, frames=None, clip_type="minimax") is None
+    assert _resolve_plan_prompts(None, frames=120, clip_type="minimax") == "prompts/minimax-h3-default-32.txt"
+    assert _resolve_plan_prompts(None, frames=81, clip_type="wan") == "prompts/video-default-32.txt"
+    assert _resolve_plan_prompts("prompts/custom.txt", frames=120, clip_type="minimax") == "prompts/custom.txt"
+
+    # 3. Unrotated NVFP4 never falls back to 1D diag even on tight 8 GB GPU
+    r_8g_nv = recommend_calibration_recipe(
+        profile="speed",
+        alloc=alloc_nvfp4,
+        model_bytes=int(7.2 * gib),
+        layer_shapes=shapes,
+        vram_total_bytes=8 * gib,
+        steps=8,
+    )
+    assert r_8g_nv["hessian_block"] == 256
+    assert r_8g_nv["hessian_shrinkage"] == "auto"
+
+    # 4. build_yaml_config emits capped calib_frames=39, resolution=640, and omits static input_scale/awq for video NVFP4
+    rows = [
+        _mk_row(
+            ln,
+            ms={"bf16": 2.0, "int8_tensorwise": 1.0, "nvfp4": 0.6},
+            score={"bf16": 0.0, "int8_tensorwise": 1.0, "nvfp4": 5.0},
+        )
+        for ln in shapes
+    ]
+    alloc, summary = allocate_profile(rows, profile="speed", max_slowdown=0.05, nvfp4_fast_matmul=True)
+    raw, _text = build_yaml_config(
+        alloc,
+        summary,
+        algorithm="auto",
+        clip_path="clip.safetensors",
+        clip_type="minimax",
+        resolutions=[1024],
+        frames=120,
+        steps=20,
+        resolution_multiple=32,
+        prompts_path="prompts/minimax-h3-default-32.txt",
+        calibration_recipe=r_vid_nv,
+    )
+    assert raw["calibration"]["frames"] == 39
+    assert raw["calibration"]["resolution"] == 640
+    assert raw["calibration"]["steps"] == 8
+    assert raw["calibration"]["resolution_multiple"] == 32
+    assert raw["calibration"]["prompts"] == "prompts/minimax-h3-default-32.txt"
+    nv_rules = [r for r in raw["rules"] if r.get("policy") == "nvfp4"]
+    assert nv_rules and all("options" not in r for r in nv_rules)
+    parsed = parse_config(raw)
+    assert parsed.calibration["frames"] == 39
+    assert parsed.calibration["resolution"] == 640
+
+
+def test_nvfp4_act_err_and_score_layer_format_plain_act_noise() -> None:
+    """_nvfp4_act_err returns finite per-channel E2M1 activation MSE and lifts _score_layer_format."""
+    import torch
+
+    from tools.plan_mixed import _nvfp4_act_err, _score_layer_format
+
+    torch.manual_seed(0)
+    x = torch.randn(64, 32, dtype=torch.float32) * 3.0
+    ae = _nvfp4_act_err(x, scale_mult=1.0)
+    assert ae is not None
+    assert tuple(ae.shape) == (32,)
+    assert torch.isfinite(ae).all() and float(ae.mean()) > 0.0
+
+    w = torch.randn(16, 32, dtype=torch.float32) * 0.05
+    wq = w + torch.randn_like(w) * 0.002
+    om = torch.ones(16, dtype=torch.float32)
+    ain = x.pow(2).mean(dim=0)
+    s_no_act = _score_layer_format(w, wq, om, ain)
+    s_with_act = _score_layer_format(w, wq, om, ain, act_err_plain=ae)
+    assert s_with_act > s_no_act
+
+
+
 
 
 

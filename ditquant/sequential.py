@@ -784,9 +784,15 @@ def run_sequential(
                 resolution_buckets,
             )
 
-            buckets = resolution_buckets(sampling["resolution"], sampling.get("aspect_ratios"))
+            buckets = resolution_buckets(
+                sampling["resolution"],
+                sampling.get("aspect_ratios"),
+                multiple=sampling.get("resolution_multiple"),
+            )
             res_disp = format_resolution_display(
-                sampling["resolution"], sampling.get("aspect_ratios")
+                sampling["resolution"],
+                sampling.get("aspect_ratios"),
+                multiple=sampling.get("resolution_multiple"),
             )
             log(
                 f"sequential: {total} layers in {len(order)} groups, "

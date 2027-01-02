@@ -119,6 +119,7 @@ from .services.runs import (  # noqa: F401
     _short_cand_label,
     delete_compare_cache,
     delete_compare_runs,
+    export_compare_video,
     list_compare_cache,
     list_compare_runs,
     load_compare_result,

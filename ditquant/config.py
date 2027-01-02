@@ -48,6 +48,7 @@ CALIBRATION_KEYS = {
     "steps",
     "resolution",
     "aspect_ratios",
+    "resolution_multiple",
     "frames",
     "sampler",
     "scheduler",
@@ -162,6 +163,7 @@ CALIBRATION_DEFAULTS = {
     "frames": None,
     "resolution": 1024,
     "aspect_ratios": ["1:1"],
+    "resolution_multiple": 64,
     "sampler": "euler",
     "scheduler": "simple",
     "negative": "worst quality, blurry, jittery, artifacts, distorted",
@@ -398,7 +400,12 @@ def _check_calibration(cal) -> None:
     steps = cal.get("steps", CALIBRATION_DEFAULTS["steps"])
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
         raise ConfigError(f"calibration.steps: expected an integer >= 1, got {steps!r}")
-    from .safetensors_meta import normalize_aspect_ratios, normalize_frames, normalize_resolutions
+    from .safetensors_meta import (
+        normalize_aspect_ratios,
+        normalize_frames,
+        normalize_resolution_multiple,
+        normalize_resolutions,
+    )
 
     resolution = cal.get("resolution", CALIBRATION_DEFAULTS["resolution"])
     try:
@@ -410,6 +417,11 @@ def _check_calibration(cal) -> None:
         normalize_aspect_ratios(aspect_ratios)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+    if "resolution_multiple" in cal:
+        try:
+            normalize_resolution_multiple(cal.get("resolution_multiple"))
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
     if "frames" in cal:
         try:
             normalize_frames(cal.get("frames"))

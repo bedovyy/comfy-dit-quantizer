@@ -311,11 +311,20 @@ class ComfyEnv:
         import comfy.options
 
         comfy.options.args_parsing = False
-        if not self._has_gpu_accelerator() and "comfy.model_management" not in sys.modules:
+        if "comfy.model_management" not in sys.modules:
             try:
                 import comfy.cli_args as cli_args
 
-                cli_args.args.cpu = True
+                if not self._has_gpu_accelerator():
+                    cli_args.args.cpu = True
+                if os.environ.get("DITQUANT_DISABLE_PINNED_MEMORY", "").strip().lower() in ("1", "true", "yes"):
+                    cli_args.args.disable_pinned_memory = True
+                raw_ao = os.environ.get("DITQUANT_ASYNC_OFFLOAD", "").strip()
+                if raw_ao:
+                    try:
+                        cli_args.args.async_offload = int(raw_ao)
+                    except ValueError:
+                        pass
             except Exception:
                 pass
         self._configure_attention()
@@ -328,6 +337,14 @@ class ComfyEnv:
 
         self._load_extra_paths()
         self._cm = __import__("comfy.model_management", fromlist=["x"])
+        raw_max_pin = os.environ.get("DITQUANT_MAX_PINNED_GB", "").strip()
+        if raw_max_pin and hasattr(self._cm, "MAX_PINNED_MEMORY"):
+            try:
+                cap_bytes = int(float(raw_max_pin) * (1 << 30))
+                if cap_bytes >= 0 and (self._cm.MAX_PINNED_MEMORY < 0 or cap_bytes < self._cm.MAX_PINNED_MEMORY):
+                    self._cm.MAX_PINNED_MEMORY = cap_bytes
+            except ValueError:
+                pass
         self._dynamic = self._enable_dynamic_vram() if aimdo_ready else False
         return self
 

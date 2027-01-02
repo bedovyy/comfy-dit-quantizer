@@ -973,6 +973,7 @@ def estimate_compare_time(
     total_pairs = 0
     total_imgs_decode = 0
     vae_frame_mult = 1.0
+    max_vid_frames = 0
     cal_models = 0
     active_models = 0
     notes: list[str] = []
@@ -981,6 +982,8 @@ def estimate_compare_time(
         unc = max(0, int(m.get("uncached_samples") or 0))
         cac = max(0, int(m.get("cached_samples") or 0))
         m_frames = m.get("frames")
+        if m_frames is not None and int(m_frames) > max_vid_frames:
+            max_vid_frames = int(m_frames)
         t_lat = video_latent_frames_approx(m_frames)
         if t_lat > vae_frame_mult:
             vae_frame_mult = t_lat
@@ -1062,8 +1065,9 @@ def estimate_compare_time(
         n_vae = total_imgs_decode
         n_pix_pairs = max(0, total_pairs - (total_pairs // max(1, len(models)))) if pixels_mode != "none" else 0
         vae_s = n_vae * 0.45 * vae_frame_mult * gfac
-        # Matches latents.DEFAULT_COMPARE_FRAMES (8 extracted frames per video).
-        pix_frame_mult = min(8.0, vae_frame_mult) if vae_frame_mult > 1.0 else 1.0
+        # Matches latents.auto_compare_frame_count (8 frames <= 32f, 16 frames <= 160f, 24 > 160f).
+        _pix_cap = 24.0 if max_vid_frames > 160 else (16.0 if max_vid_frames > 32 else 8.0)
+        pix_frame_mult = min(_pix_cap, vae_frame_mult) if vae_frame_mult > 1.0 else 1.0
         pix_s = n_pix_pairs * 0.18 * pix_frame_mult * gfac + (2.0 if n_pix_pairs > 0 else 0.0)
         p_mid = vae_s + pix_s
         if p_mid >= 0.4:

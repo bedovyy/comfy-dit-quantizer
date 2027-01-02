@@ -18,6 +18,28 @@ import torch
 
 _STEP_STREAM_RE = re.compile(r"^s(\d+)(?:__s(\d+))?$")
 DEFAULT_COMPARE_FRAMES = 8
+DEFAULT_COMPARE_FRAMES_LONG = 16
+MAX_AUTO_COMPARE_FRAMES = 24
+
+
+def auto_compare_frame_count(num_frames: int) -> int:
+    """Adaptive extracted lossless-PNG frame count for video comparison.
+
+    - Short previews (`T <= 32`, e.g. 21f–22f): 8 frames (~every 2–3 frames)
+    - Standard clips (`33 <= T <= 160`, e.g. 81f, 96f, 120f): 16 frames (~every 5–7 frames)
+    - Long clips (`T > 160`): 24 frames (capped to bound storage & metric compute)
+
+    Note: 16-frame indices are an exact mathematical superset of 8-frame and
+    4-frame indices for every clip length `T`, so upgrading preserves legacy refs.
+    """
+    t = max(1, int(num_frames))
+    if t <= 1:
+        return 1
+    if t <= 32:
+        return DEFAULT_COMPARE_FRAMES
+    if t <= 160:
+        return DEFAULT_COMPARE_FRAMES_LONG
+    return MAX_AUTO_COMPARE_FRAMES
 
 
 class NestedLatent:
@@ -191,20 +213,22 @@ def build_video_latent(
 # ---------------------------------------------------------------------------
 def select_video_frame_indices(
     num_frames: int,
-    max_frames: int = DEFAULT_COMPARE_FRAMES,
+    max_frames: int | None = None,
     *,
     skip_first: bool = True,
 ) -> list[int]:
     """Select up to *max_frames* evenly spaced frame indices from a decoded clip.
 
+    When `max_frames is None` (default), uses `auto_compare_frame_count(num_frames)`
+    (8 frames for `T <= 32`, 16 for `33 <= T <= 160`, 24 for `T > 160`).
     When `skip_first=True` (default) and `num_frames >= 2`, frame 0 is omitted
     because I2V / Ref2V models pin frame 0 directly to the input reference image.
     Indices partition `(0, T - 1]` uniformly (e.g. `T=21, k=4 -> [5, 10, 15, 20]`,
-    `T=22, k=4 -> [5, 10, 16, 21]`, `T=5, k=4 -> [1, 2, 3, 4]`), always
-    including the final frame where temporal drift is largest.
+    `T=22, k=8 -> [3, 5, 8, 10, 13, 16, 18, 21]`, `T=120, k=16` -> 16 frames every ~7.5f),
+    always including the final frame where temporal drift is largest.
     """
     t = max(1, int(num_frames))
-    k = max(1, int(max_frames))
+    k = auto_compare_frame_count(t) if max_frames is None else max(1, int(max_frames))
     if t <= 1:
         return [0]
     if skip_first:
@@ -226,7 +250,7 @@ def select_video_frame_indices(
 
 def extract_decoded_frames(
     pixels: torch.Tensor,
-    max_frames: int = DEFAULT_COMPARE_FRAMES,
+    max_frames: int | None = None,
     *,
     skip_first: bool = True,
 ) -> tuple[torch.Tensor, list[int]]:
