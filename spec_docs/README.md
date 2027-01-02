@@ -59,6 +59,7 @@ Chronological experiment logs and per-task studies kept for design provenance (n
 | [history/11-gptq-hessian-factor.md](history/11-gptq-hessian-factor.md) | Upper-triangular Hessian factor derivation and `carry` fix | [ptq-optimization-benchmarks.md §4](ptq-optimization-benchmarks.md#4-calibration-sensitivity--early-algorithm-diagnostics) |
 | [history/16-global-hessian-opt.md](history/16-global-hessian-opt.md) | `feat/global-hessian-opt` Phase 0 & Phase 1 ablation log (`A-1`..`A-5`, `B-1`, `B-2`, `C`) | [ptq-optimization-benchmarks.md §1](ptq-optimization-benchmarks.md#1-global-hessian-calibration-phase-0--ptq-solver-phase-1-optimizations) |
 | [history/17-next-gen-ptq-opt.md](history/17-next-gen-ptq-opt.md) | Next-gen PTQ efficiency (`corr16`, `refit_channel`, shared CLIP) & format ablations (`Q1`–`Q3`) | [ptq-optimization-benchmarks.md §2–§3](ptq-optimization-benchmarks.md#2-storage-caching--host-ram-optimizations) |
+| [history/18-swiglu-channel-balance.md](history/18-swiglu-channel-balance.md) | Experimental study (parked branch): offline SwiGLU Static-Dynamic Channel Balancing & `fc2 = mxfp8` hybrid on MiniMax H3 | [video-benchmarks.md](video-benchmarks.md) |
 
 ### External Baseline Comparisons
 | File | Scope | Consolidated Data |
