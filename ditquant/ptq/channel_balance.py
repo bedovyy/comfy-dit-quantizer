@@ -425,9 +425,9 @@ def build_channel_balance_plan(
             if pair.down_layer in getattr(source, "conf", {})
             else source.get(f"{pair.down_layer}.weight")
         )
-        # For NVFP4 `up_layer`, guard `min_scale_floor=0.5` so multiplying `W_up`
-        # rows by `1/s_j` cannot inflate the shared tensor `global_scale` > 2x.
-        min_floor = 0.5 if up_guard == "nvfp4" else None
+        # For NVFP4 `up_layer`, guard `min_scale_floor=1.0` (attenuate-only) so
+        # dividing `W_up` rows by `s_j` never inflates the shared tensor `global_scale`.
+        min_floor = 1.0 if up_guard == "nvfp4" else None
         s = compute_channel_balance_scale(
             h_diag,
             w_down,
