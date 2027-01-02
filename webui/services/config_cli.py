@@ -339,6 +339,7 @@ def build_flag_args(flags: dict | None) -> list[str]:
         ("calib_steps", "--calib-steps"),
         ("calib_resolution", "--calib-resolution"),
         ("calib_ratios", "--calib-ratios"),
+        ("calib_multiple", "--calib-multiple"),
         ("calib_frames", "--calib-frames"),
         ("gpus", "--gpus"),
         ("metrics", "--metrics"),

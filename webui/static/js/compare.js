@@ -15,6 +15,7 @@ import { confirmUnsavedAction, showErrorModal } from "./modals.js";
 import { handleCancel, runCompareJob } from "./jobs.js";
 
 const RUNTIME_STORAGE_KEY = "dq_cmp_runtime";
+const DEFAULT_COMPARE_VIDEO_FRAMES = 120;
 let _cmpLastRefModel = "";
 
 export function applyRememberedCompareAssets(refPath, { force = false } = {}) {
@@ -50,6 +51,44 @@ function readSavedRuntime() {
   } catch (_) {
     return null;
   }
+}
+
+function syncSpecFramesVisibility() {
+  const show = state.cmpMediaType === "video" || Number(state.sampleSpec?.frames) >= 2;
+  $("spDefFramesWrap")?.classList.toggle("hidden", !show);
+  const grid = $("spDefGrid");
+  if (grid) {
+    grid.classList.toggle("grid6", show);
+    grid.classList.toggle("grid5", !show);
+  }
+}
+
+function setCompareMediaType(type, { save = true } = {}) {
+  state.cmpMediaType = type === "video" ? "video" : "image";
+  const isVideo = state.cmpMediaType === "video";
+  const imgBtn = $("cmpMediaImage");
+  const vidBtn = $("cmpMediaVideo");
+  if (imgBtn) {
+    imgBtn.classList.toggle("active-toggle", !isVideo);
+    imgBtn.setAttribute("aria-checked", String(!isVideo));
+  }
+  if (vidBtn) {
+    vidBtn.classList.toggle("active-toggle", isVideo);
+    vidBtn.classList.toggle("video-active", isVideo);
+    vidBtn.setAttribute("aria-checked", String(isVideo));
+  }
+  $("cmpMediaTypeRow")?.classList.toggle("is-video", isVideo);
+  $("cmpFramesWrap")?.classList.toggle("hidden", !isVideo);
+  $("cmpAudioVaeWrap")?.classList.toggle("hidden", !isVideo);
+  const vaeRow = $("cmpVaeRow");
+  if (vaeRow) vaeRow.classList.toggle("grid2", isVideo);
+  const basicRow = $("cmpSampleBasicRow");
+  if (basicRow) {
+    basicRow.classList.toggle("grid3", isVideo);
+    basicRow.classList.toggle("grid2", !isVideo);
+  }
+  syncSpecFramesVisibility();
+  if (save) saveRuntimeSelection();
 }
 
 function setCompareSizeMode(mode) {
@@ -166,6 +205,7 @@ function renderCompareRatioChips() {
 function saveRuntimeSelection() {
   try {
     localStorage.setItem(RUNTIME_STORAGE_KEY, JSON.stringify({
+      media_type: state.cmpMediaType,
       clip: $("cmpClipPath").value.trim(),
       clip_type: $("cmpClipType").value.trim(),
       vae: $("cmpVaePath").value.trim(),
@@ -214,6 +254,13 @@ export function restoreSavedCompareRuntime() {
   }
   if (saved.loader_mode && ["auto", "native", "custom"].includes(saved.loader_mode)) {
     $("cmpLoaderMode").value = saved.loader_mode;
+  }
+  if (saved.media_type === "video" || saved.media_type === "image") {
+    setCompareMediaType(saved.media_type, { save: false });
+  } else if (saved.frames != null && Number(saved.frames) >= 2) {
+    setCompareMediaType("video", { save: false });
+  } else {
+    setCompareMediaType("image", { save: false });
   }
   if (saved.size_mode === "buckets" || saved.size_mode === "fixed") {
     setCompareSizeMode(saved.size_mode);
@@ -599,6 +646,9 @@ export async function activateSampleSpec(name) {
   _saveActiveToCache();
   await fetchSpecIntoCache(name);
   _loadActiveFromCache(name);
+  if (Number(state.sampleSpec?.frames) >= 2 && state.cmpMediaType !== "video") {
+    setCompareMediaType("video");
+  }
   renderSampleSpecControls();
   renderSpecGui();
   updateCompareUI();
@@ -615,6 +665,9 @@ export async function addSampleSpec(name) {
   state.cmpInputs = [...state.cmpInputs, name];
   state.cmpRandomSelected = null;
   _loadActiveFromCache(name);
+  if (Number(state.sampleSpec?.frames) >= 2 && state.cmpMediaType !== "video") {
+    setCompareMediaType("video");
+  }
   renderSampleSpecControls();
   renderMaxSamplesMenu();
   renderSpecGui();
@@ -667,6 +720,9 @@ export async function loadSampleSpec(name, { force = false } = {}) {
     state.cmpInputs = [name];
   }
   _loadActiveFromCache(name);
+  if (Number(state.sampleSpec?.frames) >= 2 && state.cmpMediaType !== "video") {
+    setCompareMediaType("video");
+  }
   if (!force) {
     const totalN = state.cmpInputs.reduce((acc, sn) => acc + _samplesForSpec(sn).length, 0);
     state.cmpCustomSelected = null;
@@ -1134,6 +1190,9 @@ export function handoffFromQuantize(build = null) {
     if (hVae) {
       fillNamedFileSelect($("cmpVaePath"), state.vaes, hVae, "(from spec / metadata)");
     }
+    const qIsVideo = state.qMediaType === "video" || Number(cal.frames) >= 2;
+    setCompareMediaType(qIsVideo ? "video" : "image", { save: false });
+    if ($("cmpFrames")) $("cmpFrames").value = "";
   }
   _cmpLastRefModel = $("cmpRef").value || "";
   saveRuntimeSelection();
@@ -1436,11 +1495,16 @@ export async function loadResultIntoCompare(res, runName = "") {
   const steps = cmpCfg.steps ?? _uniformSampleField(runSamples, "steps");
   const cfgVal = cmpCfg.cfg ?? _uniformSampleField(runSamples, "cfg");
   const framesVal = cmpCfg.frames ?? _uniformSampleField(runSamples, "frames");
+  const runIsVideo = Boolean(
+    (framesVal != null && Number(framesVal) >= 2)
+    || (res.videos && typeof res.videos === "object" && Object.keys(res.videos).length > 0)
+  );
+  setCompareMediaType(runIsVideo ? "video" : "image", { save: false });
   const sampler = cmpCfg.sampler ?? _uniformSampleField(runSamples, "sampler");
   const scheduler = cmpCfg.scheduler ?? _uniformSampleField(runSamples, "scheduler");
   $("cmpSteps").value = steps != null ? String(steps) : "";
   $("cmpCfg").value = cfgVal != null ? String(cfgVal) : "";
-  if ($("cmpFrames")) $("cmpFrames").value = framesVal != null ? String(framesVal) : "";
+  if ($("cmpFrames")) $("cmpFrames").value = (runIsVideo && framesVal != null) ? String(framesVal) : "";
   $("cmpSampler").value = sampler ? String(sampler) : "";
   $("cmpScheduler").value = scheduler ? String(scheduler) : "";
   $("cmpSeed").value = cmpCfg.seed != null ? String(cmpCfg.seed) : "";
@@ -1528,6 +1592,7 @@ function renderSpecGui() {
   $("spDefH").value = sp.height ?? "";
   $("spDefCfg").value = sp.cfg ?? "";
   if ($("spDefFrames")) $("spDefFrames").value = sp.frames ?? "";
+  syncSpecFramesVisibility();
   $("spDefSampler").value = sp.sampler ?? "";
   $("spDefNeg").value = sp.negative ?? "";
 
@@ -1708,10 +1773,11 @@ function comparePayload() {
     no_cache: $("cmpNoCache").checked,
     force: $("cmpForce").checked,
   };
+  const isVideo = state.cmpMediaType === "video";
   const clipP = $("cmpClipPath").value.trim();
   const clipT = $("cmpClipType").value.trim();
   const vaeP = $("cmpVaePath").value.trim();
-  const audioVaeP = ($("cmpAudioVaePath")?.value || "").trim();
+  const audioVaeP = isVideo ? ($("cmpAudioVaePath")?.value || "").trim() : "";
   if (clipP) p.clip = clipP;
   if (clipT) p.clip_type = clipT;
   if (vaeP) p.vae = vaeP;
@@ -1738,11 +1804,23 @@ function comparePayload() {
   const rn = $("cmpRunName").value.trim();
   if (rn) p.run = rn;
   const numKeys = state.cmpSizeMode === "buckets"
-    ? [["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpFrames", "frames"], ["cmpSeed", "seed"]]
-    : [["cmpSteps", "steps"], ["cmpWidth", "width"], ["cmpHeight", "height"], ["cmpCfg", "cfg"], ["cmpFrames", "frames"], ["cmpSeed", "seed"]];
+    ? [["cmpSteps", "steps"], ["cmpCfg", "cfg"], ["cmpSeed", "seed"]]
+    : [["cmpSteps", "steps"], ["cmpWidth", "width"], ["cmpHeight", "height"], ["cmpCfg", "cfg"], ["cmpSeed", "seed"]];
   for (const [elId, key] of numKeys) {
     const v = ($(elId)?.value || "").trim();
     if (v) p[key] = Number(v);
+  }
+  if (isVideo) {
+    const fv = ($("cmpFrames")?.value || "").trim();
+    if (fv) {
+      p.frames = Number(fv);
+    } else {
+      const allSpecsHaveFrames = state.cmpInputs.length > 0 && state.cmpInputs.every((sn) => {
+        const ent = state.cmpSpecCache.get(sn);
+        return Number(ent?.obj?.frames) >= 2;
+      });
+      if (!allSpecsHaveFrames) p.frames = DEFAULT_COMPARE_VIDEO_FRAMES;
+    }
   }
   if (state.cmpSizeMode === "buckets") {
     const eff = effectiveCompareBuckets();
@@ -1853,25 +1931,26 @@ export function updateCompareUI() {
   updateSampleCounters();
   renderCompareRatioChips();
 
-  // Dynamic `default: N` placeholder on #cmpFrames based on selected sample spec(s).
+  // Dynamic `default: N` placeholder on #cmpFrames based on selected sample spec(s) (Video mode).
+  syncSpecFramesVisibility();
+  const specFrames = [];
+  for (const sn of state.cmpInputs) {
+    const ent = state.cmpSpecCache.get(sn);
+    const fr = ent && ent.obj && ent.obj.frames != null ? Number(ent.obj.frames) : null;
+    if (fr && Number.isFinite(fr) && fr >= 2) specFrames.push(fr);
+  }
+  if (!specFrames.length && state.sampleSpec && state.sampleSpec.frames >= 2) {
+    specFrames.push(Number(state.sampleSpec.frames));
+  }
   const frEl = $("cmpFrames");
   if (frEl) {
-    const specFrames = [];
-    for (const sn of state.cmpInputs) {
-      const ent = state.cmpSpecCache.get(sn);
-      const fr = ent && ent.obj && ent.obj.frames != null ? Number(ent.obj.frames) : null;
-      if (fr && Number.isFinite(fr) && fr >= 2) specFrames.push(fr);
-    }
-    if (!specFrames.length && state.sampleSpec && state.sampleSpec.frames >= 2) {
-      specFrames.push(Number(state.sampleSpec.frames));
-    }
     const uniqFr = [...new Set(specFrames)];
     if (uniqFr.length === 1) {
       frEl.placeholder = `default: ${uniqFr[0]}`;
     } else if (uniqFr.length > 1) {
       frEl.placeholder = `default: ${uniqFr.join("/")}`;
     } else {
-      frEl.placeholder = "default: image";
+      frEl.placeholder = `default: ${DEFAULT_COMPARE_VIDEO_FRAMES}`;
     }
   }
 
@@ -1914,6 +1993,9 @@ export function updateCompareUI() {
   }
   if (dirtySpecs.length) {
     warns.push(`Unsaved edits in ${dirtySpecs.join(", ")} (Run will ask to Save or Run Temporary).`);
+  }
+  if (state.cmpMediaType !== "video" && specFrames.length > 0) {
+    warns.push("Selected sample spec defines video frames — switch Model type to Video or pick an image sample spec.");
   }
   const hasVae = Boolean(effectiveCompareVae() || (state.cmpModelHints && state.cmpModelHints.vae));
   if (($("cmpPixels").value !== "none" || $("cmpImages").checked) && !hasVae) {
@@ -2240,7 +2322,12 @@ export function initCompare() {
     if (!samp) return;
     if (samp.steps != null) $("cmpSteps").value = String(samp.steps);
     if (samp.cfg != null) $("cmpCfg").value = String(samp.cfg);
-    if ($("cmpFrames")) $("cmpFrames").value = samp.frames != null ? String(samp.frames) : "";
+    if (samp.frames != null && Number(samp.frames) >= 2) {
+      setCompareMediaType("video", { save: false });
+      if ($("cmpFrames")) $("cmpFrames").value = String(samp.frames);
+    } else if ($("cmpFrames")) {
+      $("cmpFrames").value = "";
+    }
     const resArr = Array.isArray(samp.resolution) ? samp.resolution : [];
     const arArr = Array.isArray(samp.aspect_ratios) ? normalizeRatiosClient(samp.aspect_ratios) : ["1:1"];
     const isExplicitFixedRect = !resArr.length && samp.width != null && samp.height != null && samp.width !== samp.height;
@@ -2271,6 +2358,15 @@ export function initCompare() {
     saveRuntimeSelection();
     updateCompareUI();
   });
+  $("cmpMediaImage")?.addEventListener("click", () => {
+    setCompareMediaType("image");
+    updateCompareUI();
+  });
+  $("cmpMediaVideo")?.addEventListener("click", () => {
+    setCompareMediaType("video");
+    updateCompareUI();
+  });
+  setCompareMediaType(state.cmpMediaType, { save: false });
   $("cmpSizeFixed")?.addEventListener("click", () => {
     setCompareSizeMode("fixed");
     saveRuntimeSelection();

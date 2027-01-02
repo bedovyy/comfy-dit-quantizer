@@ -20,7 +20,9 @@ let _bundles = [];
 let _lastConfiguredModel = null;
 let _planRatios = ["1:1"];
 let _planResMultiple = 64;
+let _planMediaType = "image"; // "image" | "video"
 let _planPromptsAutoManaged = true;
+const DEFAULT_PLAN_VIDEO_FRAMES = 120;
 const _PLAN_AUTO_STORAGE_KEY = "dq_plan_algo_auto";
 
 function _readPlanAlgoAutoPref() {
@@ -179,7 +181,8 @@ function _syncDropdowns({ resetFields = false } = {}) {
     _planResMultiple = 64;
     if ($("planCfg")) $("planCfg").value = "1.0";
     if ($("planSteps")) $("planSteps").value = "8";
-    if ($("planFrames")) $("planFrames").value = "";
+    _planMediaType = state.qMediaType === "video" ? "video" : "image";
+    if ($("planFrames")) $("planFrames").value = _planMediaType === "video" ? String(DEFAULT_PLAN_VIDEO_FRAMES) : "";
     if ($("planAttn")) $("planAttn").value = "default";
     if ($("planTargetBpw")) $("planTargetBpw").value = "";
     if ($("planMaxVram")) $("planMaxVram").value = "";
@@ -192,17 +195,53 @@ function _syncDropdowns({ resetFields = false } = {}) {
   } else if (!$("planClip")?.value) {
     _applyRememberedPlanAssets(curModel, { force: false });
   }
+  _syncPlanMediaTypeUI();
   _syncAutoPlanPrompts();
   _renderPlanRatioChips();
+}
+
+function _syncPlanMediaTypeUI() {
+  const isVideo = _planMediaType === "video";
+  const imgBtn = $("planMediaImage");
+  const vidBtn = $("planMediaVideo");
+  if (imgBtn) {
+    imgBtn.classList.toggle("active-toggle", !isVideo);
+    imgBtn.setAttribute("aria-checked", String(!isVideo));
+  }
+  if (vidBtn) {
+    vidBtn.classList.toggle("active-toggle", isVideo);
+    vidBtn.classList.toggle("video-active", isVideo);
+    vidBtn.setAttribute("aria-checked", String(isVideo));
+  }
+  $("planFramesWrap")?.classList.toggle("hidden", !isVideo);
+  $("planProbeFramesWrap")?.classList.toggle("hidden", !isVideo);
+  const sRow = $("planSampleRow");
+  if (sRow) {
+    sRow.classList.toggle("grid4", isVideo);
+    sRow.classList.toggle("grid3", !isVideo);
+  }
+  const pRow = $("planProbeRow");
+  if (pRow) {
+    pRow.classList.toggle("grid4", isVideo);
+    pRow.classList.toggle("grid3", !isVideo);
+  }
+}
+
+function setPlanMediaType(type) {
+  _planMediaType = type === "video" ? "video" : "image";
+  if (_planMediaType === "video" && $("planFrames") && !$("planFrames").value.trim()) {
+    $("planFrames").value = String(DEFAULT_PLAN_VIDEO_FRAMES);
+  }
+  _syncPlanMediaTypeUI();
+  _syncAutoPlanPrompts();
+  updatePlanUI();
 }
 
 function _syncAutoPlanPrompts() {
   if (!_planPromptsAutoManaged) return;
   const promptSel = $("planPrompts");
   if (!promptSel) return;
-  const framesRaw = ($("planFrames")?.value || "").trim();
-  const framesVal = framesRaw ? Number(framesRaw) : null;
-  const isVideo = Boolean(framesVal && Number.isInteger(framesVal) && framesVal >= 2);
+  const isVideo = _planMediaType === "video";
   const clipType = ($("planClipType")?.value || "").trim().toLowerCase();
   const candidates = isVideo
     ? (clipType === "minimax"
@@ -270,19 +309,21 @@ export function updatePlanUI() {
   if (!Number.isFinite(msVal) || msVal < 0) errs.push("Max slowdown must be >= 0 (e.g. 0.05 for +5%).");
   const resText = ($("planRes")?.value || "1024").trim();
   if (!parseResolutionInput(resText)) errs.push("Target resolution must be integer(s) >= 16 (e.g. 1024 or 1024, 1536).");
+  const isVideo = _planMediaType === "video";
   const framesRaw = ($("planFrames")?.value || "").trim();
   const framesVal = framesRaw ? Number(framesRaw) : null;
-  if (framesRaw && (!Number.isInteger(framesVal) || framesVal < 2)) {
-    errs.push("Frames must be blank (image) or an integer >= 2.");
+  if (isVideo && framesRaw && (!Number.isInteger(framesVal) || framesVal < 2)) {
+    errs.push("Frames must be blank (default: 120) or an integer >= 2.");
   }
+  const effFrames = isVideo ? (framesVal && Number.isInteger(framesVal) && framesVal >= 2 ? framesVal : DEFAULT_PLAN_VIDEO_FRAMES) : null;
   if ($("planProbeFrames")) {
-    $("planProbeFrames").placeholder = (framesVal && Number.isInteger(framesVal) && framesVal >= 2)
-      ? `default: ${Math.min(framesVal, 21)}`
+    $("planProbeFrames").placeholder = effFrames
+      ? `default: ${Math.min(effFrames, 21)}`
       : "auto";
   }
   const pFramesRaw = ($("planProbeFrames")?.value || "").trim();
   const pFramesVal = pFramesRaw ? Number(pFramesRaw) : null;
-  if (pFramesRaw && (!Number.isInteger(pFramesVal) || pFramesVal < 2)) {
+  if (isVideo && pFramesRaw && (!Number.isInteger(pFramesVal) || pFramesVal < 2)) {
     errs.push("Probe frames must be blank (auto) or an integer >= 2.");
   }
 
@@ -294,7 +335,7 @@ export function updatePlanUI() {
     warns.push("RTN target: emits calibration-free YAML and benchmarks NVFP4 without calibrated input_scale.");
   }
   const ratiosTag = _planRatios.length === 1 && _planRatios[0] === "1:1" ? "" : ` (${_planRatios.join(",")})`;
-  const framesTag = framesVal && framesVal >= 2 ? `, ${framesVal}f` : "";
+  const framesTag = effFrames ? `, ${effFrames}f` : "";
   const autoTag = isAlgoAuto ? ", auto PTQ recipe" : "";
   const okTxt = `Ready (~10–35s single-GPU probe @ ${resText}px${ratiosTag}${framesTag}, max slowdown +${Math.round(Math.max(0, msVal) * 100)}%${autoTag})`;
   renderPreflight(pre, errs, warns, okTxt);
@@ -335,10 +376,12 @@ function _collectPayload() {
     probe_steps: Number($("planProbeSteps").value === "" ? 4 : $("planProbeSteps").value),
     negative: $("planNegative").value || "",
   };
-  const frames = ($("planFrames")?.value || "").trim();
-  if (frames !== "") payload.frames = Number(frames);
-  const pFrames = ($("planProbeFrames")?.value || "").trim();
-  if (pFrames !== "") payload.probe_frames = Number(pFrames);
+  if (_planMediaType === "video") {
+    const frames = ($("planFrames")?.value || "").trim();
+    payload.frames = frames !== "" ? Number(frames) : DEFAULT_PLAN_VIDEO_FRAMES;
+    const pFrames = ($("planProbeFrames")?.value || "").trim();
+    if (pFrames !== "") payload.probe_frames = Number(pFrames);
+  }
   const bpw = $("planTargetBpw").value.trim();
   if (bpw !== "") payload.target_bpw = Number(bpw);
   const vram = $("planMaxVram").value.trim();
@@ -643,12 +686,12 @@ export function initPlanModal() {
     if (!$("planClip").value.trim() && $("planClipType")) $("planClipType").value = "";
     updatePlanUI();
   });
+  $("planMediaImage")?.addEventListener("click", () => setPlanMediaType("image"));
+  $("planMediaVideo")?.addEventListener("click", () => setPlanMediaType("video"));
   $("planClipType")?.addEventListener("change", () => {
     $("planAssetMemBadge")?.classList.add("hidden");
     _syncAutoPlanPrompts();
   });
-  $("planFrames")?.addEventListener("input", _syncAutoPlanPrompts);
-  $("planFrames")?.addEventListener("change", _syncAutoPlanPrompts);
   $("planPrompts")?.addEventListener("change", () => {
     _planPromptsAutoManaged = false;
   });

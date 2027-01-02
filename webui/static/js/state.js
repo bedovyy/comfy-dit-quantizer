@@ -34,6 +34,7 @@ export const state = {
   qLastBuild: null,
   qRightTab: "editor", // "editor" | "prompts" | "output"
   qCfgMode: "gui",     // "gui" | "raw"
+  qMediaType: "image", // "image" | "video"
   cmpCandidates: [],
   cmpInputs: [],         // ordered list of selected sample spec names (1..N)
   cmpActiveSpec: "",     // sample spec name currently open in the right-pane editor
@@ -46,6 +47,7 @@ export const state = {
   cmpDetectedLoaders: null,
   cmpRightTab: "editor",
   cmpSpecMode: "gui",  // "gui" | "raw"
+  cmpMediaType: "image", // "image" | "video"
   cmpSizeMode: "buckets", // "buckets" | "fixed"
   cmpAspectRatios: ["1:1"],
   cmpResolutionMultiple: 64,

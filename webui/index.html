@@ -90,6 +90,14 @@
           <input id="modelFilter" class="filter-input" placeholder="filter models…" spellcheck="false">
           <div class="pick-list" id="qModelList" role="listbox" aria-label="Source models"><div class="pick-empty">Loading models…</div></div>
 
+          <div class="media-type-row mt-sm" id="qMediaTypeRow">
+            <span class="media-type-lbl">Model type</span>
+            <div class="seg-toggle media-seg" role="radiogroup" aria-label="Quantize model type">
+              <button type="button" class="xs active-toggle" id="qMediaImage" role="radio" aria-checked="true">Image</button>
+              <button type="button" class="xs" id="qMediaVideo" role="radio" aria-checked="false">Video</button>
+            </div>
+          </div>
+
           <div id="dstWrap">
             <label class="field-lbl">
               <span>Output path</span>
@@ -353,8 +361,8 @@
                     <div class="bucket-mult-wrap" id="cfgBucketMult"></div>
                     <span class="hint" id="cfgBucketPreview"></span>
                   </div>
-                  <div class="grid4 mt-sm">
-                    <div><label class="field-lbl" title="Video frame count (blank = image; e.g. 21 for Wan, 22 for MiniMax H3)"><span>Frames</span></label><input id="cfgFrames" type="number" min="2" placeholder="image"></div>
+                  <div class="grid3 mt-sm" id="cfgSamplingMetaRow">
+                    <div id="cfgFramesWrap" class="hidden"><label class="field-lbl" title="Video calibration frame count (default: 39; Ultra-Fast/Fast default to 39, Release preserves your value)"><span>Frames</span></label><input id="cfgFrames" type="number" min="2" placeholder="39"></div>
                     <div><label class="field-lbl"><span>Seed</span></label><input id="cfgSeed" type="number" min="0" placeholder="39"></div>
                     <div><label class="field-lbl"><span>Max prompts</span></label><input id="cfgMaxPrompts" type="number" min="1" placeholder="all"></div>
                     <div><label class="field-lbl" title="Host CPU RAM cap (GiB) for CPU Hessian accumulators and GPTAQ reference captures"><span>Max RAM (GiB)</span></label><input id="cfgMaxRamGb" type="number" min="1" step="1" placeholder="8"></div>
@@ -487,6 +495,14 @@
           <label class="field-lbl"><span>Reference model (BF16 / original) <span class="req-star">*</span></span></label>
           <select id="cmpRef"></select>
 
+          <div class="media-type-row mt-sm" id="cmpMediaTypeRow">
+            <span class="media-type-lbl">Model type</span>
+            <div class="seg-toggle media-seg" role="radiogroup" aria-label="Compare model type">
+              <button type="button" class="xs active-toggle" id="cmpMediaImage" role="radio" aria-checked="true">Image</button>
+              <button type="button" class="xs" id="cmpMediaVideo" role="radio" aria-checked="false">Video</button>
+            </div>
+          </div>
+
           <label class="field-lbl">
             <span>Candidate models (click to add/remove; 1st = baseline) <span class="req-star">*</span></span>
             <span class="hint" id="cmpCandCount">0 selected</span>
@@ -542,9 +558,9 @@
               <div><label class="field-lbl"><span>CLIP file (ComfyUI)</span></label><select id="cmpClipPath"></select></div>
               <div><label class="field-lbl"><span>CLIP type (ComfyUI)</span></label><select id="cmpClipType"></select></div>
             </div>
-            <div class="grid2 mt-sm">
+            <div class="mt-sm" id="cmpVaeRow">
               <div><label class="field-lbl"><span>VAE file (ComfyUI)</span></label><select id="cmpVaePath"></select></div>
-              <div><label class="field-lbl" title="Audio VAE for 2-stream audio-video models (leave auto to auto-detect matching audio VAE in ComfyUI)"><span>Audio VAE (AV)</span></label><select id="cmpAudioVaePath"></select></div>
+              <div id="cmpAudioVaeWrap" class="hidden"><label class="field-lbl" title="Audio VAE for 2-stream audio-video models (leave auto to auto-detect matching audio VAE in ComfyUI)"><span>Audio VAE (AV)</span></label><select id="cmpAudioVaePath"></select></div>
             </div>
 
             <div class="flex-between mt-sm">
@@ -555,10 +571,10 @@
               <span class="hint-text" id="cmpSamplingHintText"></span>
               <button class="xs" id="cmpApplySamplingHints" type="button" title="Apply sampling settings recorded in checkpoint metadata">Apply</button>
             </div>
-            <div class="grid3 mt-sm">
+            <div class="grid2 mt-sm" id="cmpSampleBasicRow">
               <div><label class="field-lbl"><span>Steps</span></label><input id="cmpSteps" type="number" min="1" placeholder="spec"></div>
               <div><label class="field-lbl"><span>CFG</span></label><input id="cmpCfg" type="number" min="0" step="0.5" placeholder="spec"></div>
-              <div><label class="field-lbl" title="Video frame count (blank = spec default / image; e.g. 81 for Wan 5s, 96 for MiniMax H3 4s)"><span>Frames</span></label><input id="cmpFrames" type="number" min="2" placeholder="default: image"></div>
+              <div id="cmpFramesWrap" class="hidden"><label class="field-lbl" title="Video frame count (blank = spec default or 120; e.g. 81 for Wan 5s, 120 for MiniMax H3 5s)"><span>Frames</span></label><input id="cmpFrames" type="number" min="2" placeholder="default: 120"></div>
             </div>
             <div class="flex-between mt-sm cmp-res-header">
               <span class="muted-sm">Resolution</span>
@@ -715,12 +731,12 @@ Separate multiple specs with `;`. Unscoped specs match candidates only (`ref=...
               <div class="card-head">
                 <h2>Spec Defaults (fallback for blank fields; CLIP/VAE set at runtime on left)</h2>
               </div>
-              <div class="grid6">
+              <div class="grid5" id="spDefGrid">
                 <div><label class="field-lbl"><span>Default steps</span></label><input id="spDefSteps" type="number" min="1" placeholder="8"></div>
                 <div><label class="field-lbl"><span>Default width</span></label><input id="spDefW" type="number" min="64" step="64" placeholder="512"></div>
                 <div><label class="field-lbl"><span>Default height</span></label><input id="spDefH" type="number" min="64" step="64" placeholder="512"></div>
                 <div><label class="field-lbl"><span>Default CFG</span></label><input id="spDefCfg" type="number" min="0" step="0.5" placeholder="1.0"></div>
-                <div><label class="field-lbl" title="Video frame count (blank = image; e.g. 81 for Wan, 96 for MiniMax H3)"><span>Default frames</span></label><input id="spDefFrames" type="number" min="2" placeholder="image"></div>
+                <div id="spDefFramesWrap" class="hidden"><label class="field-lbl" title="Video frame count (blank = image; e.g. 81 for Wan, 120 for MiniMax H3)"><span>Default frames</span></label><input id="spDefFrames" type="number" min="2" placeholder="120"></div>
                 <div><label class="field-lbl"><span>Default sampler</span></label><input id="spDefSampler" placeholder="euler" spellcheck="false"></div>
               </div>
               <label class="field-lbl"><span>Default negative prompt (fallback)</span></label>
@@ -1476,10 +1492,17 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
           Probes <strong>1-Backward Fisher sensitivity</strong> and <strong>target-GPU per-shape latency</strong> in ~10–35s to generate validated <strong>Quality</strong> (INT8+BF16) and <strong>Speed</strong> (4-bit+INT8+BF16) configs.
         </div>
 
-        <div class="grid2">
+        <div class="plan-top-row">
           <div>
             <label class="field-lbl"><span>Source model (.safetensors)</span></label>
             <select id="planModel" autocomplete="off"></select>
+          </div>
+          <div>
+            <label class="field-lbl"><span>Model type</span></label>
+            <div class="seg-toggle media-seg" role="radiogroup" aria-label="Auto-Plan model type">
+              <button type="button" class="xs active-toggle" id="planMediaImage" role="radio" aria-checked="true">Image</button>
+              <button type="button" class="xs" id="planMediaVideo" role="radio" aria-checked="false">Video</button>
+            </div>
           </div>
           <div>
             <label class="field-lbl"><span>Profile</span></label>
@@ -1548,7 +1571,7 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
           </div>
         </div>
 
-        <div class="grid4">
+        <div class="grid3" id="planSampleRow">
           <div>
             <label class="field-lbl"><span>CFG</span></label>
             <input id="planCfg" type="number" min="0" step="0.5" value="1.0">
@@ -1557,9 +1580,9 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
             <label class="field-lbl"><span>Steps</span></label>
             <input id="planSteps" type="number" min="1" value="8">
           </div>
-          <div>
-            <label class="field-lbl" title="Video frame count (blank = image; e.g. 21 for Wan, 22 for MiniMax H3)"><span>Frames</span></label>
-            <input id="planFrames" type="number" min="2" placeholder="image">
+          <div id="planFramesWrap" class="hidden">
+            <label class="field-lbl" title="Target video frame count for inference profiling (default: 120; auto-calibration caps emitted calibration frames at <= 39)"><span>Frames</span></label>
+            <input id="planFrames" type="number" min="2" placeholder="120">
           </div>
           <div>
             <label class="field-lbl"><span>Attention</span></label>
@@ -1601,7 +1624,7 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
                 <input id="planProbeSteps" type="number" min="1" max="16" value="4">
               </div>
             </div>
-            <div class="grid4">
+            <div class="grid3" id="planProbeRow">
               <div>
                 <label class="field-lbl"><span>Prompt preset</span></label>
                 <select id="planPrompts"></select>
@@ -1610,7 +1633,7 @@ Separate multiple specs with `;`. Requires server started with --comfyui.</pre>
                 <label class="field-lbl"><span>Probe resolution (px)</span></label>
                 <input id="planProbeRes" type="number" min="128" step="64" value="512">
               </div>
-              <div>
+              <div id="planProbeFramesWrap" class="hidden">
                 <label class="field-lbl" title="Video frame count for sensitivity backward probes (blank = auto min(frames, 21))"><span>Probe frames</span></label>
                 <input id="planProbeFrames" type="number" min="2" placeholder="auto">
               </div>

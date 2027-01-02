@@ -34,6 +34,7 @@ export {
 
 const SAMPLING_DRAWER_KEY = "dq_q_sampling_open";
 const ADV_PTQ_DRAWER_KEY = "dq_q_adv_ptq_open";
+const DEFAULT_CALIB_VIDEO_FRAMES = 39;
 const NEW_EMPTY_CONFIG_YAML = `default: keep
 scale: mse
 algorithm: rtn
@@ -260,6 +261,8 @@ export async function inspectConfigText(name, text, { syncGui = false } = {}) {
     state.cfgObj = state.cfgInfo && state.cfgInfo.ok && state.cfgInfo.raw
       ? JSON.parse(JSON.stringify(state.cfgInfo.raw))
       : null;
+    const rawFrames = Number(state.cfgObj?.calibration?.frames);
+    state.qMediaType = (Number.isFinite(rawFrames) && rawFrames >= 2) ? "video" : "image";
     renderConfigGui();
   } else {
     updatePromptCountDisplays();
@@ -551,6 +554,64 @@ function renderAdvPtqSummary(s) {
   el.title = txt;
 }
 
+function syncQuantizeMediaTypeUI() {
+  const isVideo = state.qMediaType === "video";
+  const imgBtn = $("qMediaImage");
+  const vidBtn = $("qMediaVideo");
+  if (imgBtn) {
+    imgBtn.classList.toggle("active-toggle", !isVideo);
+    imgBtn.setAttribute("aria-checked", String(!isVideo));
+  }
+  if (vidBtn) {
+    vidBtn.classList.toggle("active-toggle", isVideo);
+    vidBtn.classList.toggle("video-active", isVideo);
+    vidBtn.setAttribute("aria-checked", String(isVideo));
+  }
+  $("qMediaTypeRow")?.classList.toggle("is-video", isVideo);
+  $("cfgFramesWrap")?.classList.toggle("hidden", !isVideo);
+  const row = $("cfgSamplingMetaRow");
+  if (row) {
+    row.classList.toggle("grid4", isVideo);
+    row.classList.toggle("grid3", !isVideo);
+  }
+}
+
+export function setQuantizeMediaType(type, { commit = true } = {}) {
+  state.qMediaType = type === "video" ? "video" : "image";
+  syncQuantizeMediaTypeUI();
+  if (!commit || !state.cfgObj) {
+    renderCalPresetBar(effectiveQuantizeState());
+    return;
+  }
+  const s = effectiveQuantizeState();
+  if (state.qMediaType === "video") {
+    if (s.needsCal) {
+      if (!state.cfgObj.calibration || typeof state.cfgObj.calibration !== "object") {
+        state.cfgObj.calibration = {};
+      }
+      const curFr = Number(state.cfgObj.calibration.frames);
+      if (!Number.isFinite(curFr) || curFr < 2) {
+        state.cfgObj.calibration.frames = DEFAULT_CALIB_VIDEO_FRAMES;
+        if ($("cfgFrames")) $("cfgFrames").value = String(DEFAULT_CALIB_VIDEO_FRAMES);
+      }
+      const nextS = effectiveQuantizeState();
+      updatePromptCountDisplays();
+      renderCalPresetBar(nextS);
+      commitCfgGuiChange({ rerenderGui: false });
+    }
+  } else if (state.cfgObj.calibration && "frames" in state.cfgObj.calibration) {
+    delete state.cfgObj.calibration.frames;
+    if (!Object.keys(state.cfgObj.calibration).length) delete state.cfgObj.calibration;
+    if ($("cfgFrames")) $("cfgFrames").value = "";
+    const nextS = effectiveQuantizeState();
+    updatePromptCountDisplays();
+    renderCalPresetBar(nextS);
+    commitCfgGuiChange({ rerenderGui: false });
+  } else {
+    renderCalPresetBar(s);
+  }
+}
+
 function renderCalPresetBar(s) {
   const bar = $("cfgCalPresetBar");
   if (!bar) return;
@@ -560,19 +621,34 @@ function renderCalPresetBar(s) {
 
   const c = s.effCal || {};
   const isGlobal = s.effMode === "global";
+  const isVideo = state.qMediaType === "video";
   const hb = c.hessian_block != null ? String(c.hessian_block) : "";
   const sh = String(c.hessian_shrinkage ?? "").trim().toLowerCase();
   const shZero = sh === "" || sh === "0" || sh === "0.0" || sh === "false";
   const maxP = Number(c.max_prompts || 0);
   const steps = Number(c.steps || 8);
+  const frames = Number(c.frames || 0);
 
   const matchMap = {
-    ultrafast: isGlobal && hb === "diag" && maxP === 4 && steps === 4,
-    fast: isGlobal && hb === "256" && sh === "auto" && maxP === 8 && steps === 8,
+    ultrafast: isGlobal && hb === "diag" && maxP === 4 && steps === 4 && (!isVideo || frames === DEFAULT_CALIB_VIDEO_FRAMES),
+    fast: isGlobal && hb === "256" && sh === "auto" && maxP === 8 && steps === 8 && (!isVideo || frames === DEFAULT_CALIB_VIDEO_FRAMES),
     release: isGlobal && !hb && shZero && !maxP && steps === 8,
   };
+  const titles = {
+    ultrafast: isVideo
+      ? `Ultra-Fast (1D diag · 4 prompts × 4 steps · ${DEFAULT_CALIB_VIDEO_FRAMES}f · 0 SYRK · <3 MiB)`
+      : "Ultra-Fast (1D diag · 4 prompts × 4 steps · 0 SYRK · <3 MiB)",
+    fast: isVideo
+      ? `Fast Sweet Spot (Block-256 · corr16 · 8 prompts × 8 steps · ${DEFAULT_CALIB_VIDEO_FRAMES}f · OAS shrinkage auto)`
+      : "Fast Sweet Spot (Block-256 · corr16 · 8 prompts × 8 steps · OAS shrinkage auto)",
+    release: isVideo
+      ? "Release Full (Full K×K · corr16 · all prompts × 8 steps · keeps your Frames value)"
+      : "Release Full (Full K×K · corr16 · all prompts × 8 steps · shrinkage 0.0)",
+  };
   bar.querySelectorAll("[data-cal-preset]").forEach((btn) => {
-    btn.classList.toggle("active-toggle", Boolean(matchMap[btn.dataset.calPreset]));
+    const k = btn.dataset.calPreset;
+    btn.classList.toggle("active-toggle", Boolean(matchMap[k]));
+    if (titles[k]) btn.title = titles[k];
   });
 
   const cachedBtn = $("cfgCalPresetCached");
@@ -598,6 +674,7 @@ function applyCalPreset(presetKey) {
     state.cfgObj.calibration = {};
   }
   const cal = state.cfgObj.calibration;
+  const isVideo = state.qMediaType === "video";
   delete cal.mode; // default global
   delete cal.sequential;
   if (!cal.global || typeof cal.global !== "object") cal.global = {};
@@ -609,18 +686,29 @@ function applyCalPreset(presetKey) {
     delete cal.ptq.hessian_shrinkage;
     cal.max_prompts = 4;
     cal.steps = 4;
+    if (isVideo) cal.frames = DEFAULT_CALIB_VIDEO_FRAMES;
+    else delete cal.frames;
   } else if (presetKey === "fast") {
     cal.global.hessian_block = 256;
     cal.global.hessian_dtype = "corr16";
     cal.ptq.hessian_shrinkage = "auto";
     cal.max_prompts = 8;
     cal.steps = 8;
+    if (isVideo) cal.frames = DEFAULT_CALIB_VIDEO_FRAMES;
+    else delete cal.frames;
   } else if (presetKey === "release") {
     delete cal.global.hessian_block;
     cal.global.hessian_dtype = "corr16";
     delete cal.ptq.hessian_shrinkage;
     delete cal.max_prompts;
     cal.steps = 8;
+    if (isVideo) {
+      // Preserve user's custom frames for Release (Full); only initialize if empty.
+      const curFr = Number(cal.frames);
+      if (!Number.isFinite(curFr) || curFr < 2) cal.frames = DEFAULT_CALIB_VIDEO_FRAMES;
+    } else {
+      delete cal.frames;
+    }
   }
   if (!Object.keys(cal.global).length) delete cal.global;
   if (!Object.keys(cal.ptq).length) delete cal.ptq;
@@ -675,6 +763,7 @@ async function applyCachedSettings(settings) {
   if (rm === 64) delete cal.resolution_multiple;
   else cal.resolution_multiple = rm;
   setCalOrDel("frames", settings.frames, null);
+  state.qMediaType = (settings.frames != null && Number(settings.frames) >= 2) ? "video" : "image";
   setCalOrDel("cfg", settings.cfg, defs.cfg ?? 5.0);
   setCalOrDel("seed", settings.seed, defs.seed ?? 39);
   setCalOrDel("sampler", settings.sampler, defs.sampler || "euler");
@@ -972,6 +1061,7 @@ function renderCalibrationGui(raw, s, rules) {
   $("cfgSampler").value = s.effCal.sampler || "";
   $("cfgScheduler").value = s.effCal.scheduler || "";
   if ($("cfgFrames")) $("cfgFrames").value = s.effCal.frames ?? "";
+  syncQuantizeMediaTypeUI();
   $("cfgSeed").value = s.effCal.seed ?? "";
   $("cfgMaxPrompts").value = s.effCal.max_prompts ?? "";
   $("cfgMaxRamGb").value = s.effCal.max_ram_gb ?? "";
@@ -1061,6 +1151,12 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
   }
 
   const s = effectiveQuantizeState();
+  // When switching from RTN to a calibrated algorithm in Video mode, seed default 39f immediately.
+  if (s.needsCal && !wasCalVisible && state.qMediaType === "video") {
+    if (!raw.calibration || typeof raw.calibration !== "object") raw.calibration = {};
+    const curFr = Number(raw.calibration.frames);
+    if (!Number.isFinite(curFr) || curFr < 2) raw.calibration.frames = DEFAULT_CALIB_VIDEO_FRAMES;
+  }
   // Only read calibration inputs when the calibration card was already rendered;
   // when switching from RTN to a calibrated algorithm, let renderConfigGui()
   // populate defaults first instead of scraping uninitialized hidden DOM controls.
@@ -1189,8 +1285,12 @@ function applyCfgGuiToObj({ rerenderGui = false } = {}) {
     setCal("cfg", optFloat("cfgCfg"), defs.cfg ?? 5.0);
     setCal("sampler", $("cfgSampler").value.trim() || defs.sampler, defs.sampler || "euler");
     setCal("scheduler", $("cfgScheduler").value.trim() || defs.scheduler, defs.scheduler || "simple");
-    const frRaw = $("cfgFrames") ? optInt("cfgFrames") : null;
-    setCal("frames", (frRaw === 0 || frRaw === 1) ? null : frRaw, null);
+    if (state.qMediaType === "video") {
+      const frRaw = $("cfgFrames") ? optInt("cfgFrames") : null;
+      cal.frames = frRaw === null ? DEFAULT_CALIB_VIDEO_FRAMES : frRaw;
+    } else {
+      delete cal.frames;
+    }
     setCal("seed", optInt("cfgSeed"), defs.seed ?? 39);
     setCal("max_prompts", optInt("cfgMaxPrompts"), null);
     setCal("max_ram_gb", optFloat("cfgMaxRamGb"), defs.max_ram_gb ?? 8);
@@ -2130,6 +2230,9 @@ export function initQuantize({ onHandoffToCompare }) {
 
   $("modelFilter").addEventListener("input", renderQuantizeModelList);
   $("refreshModels").addEventListener("click", () => hooks.loadModels({ refresh: true }));
+  $("qMediaImage")?.addEventListener("click", () => setQuantizeMediaType("image"));
+  $("qMediaVideo")?.addEventListener("click", () => setQuantizeMediaType("video"));
+  syncQuantizeMediaTypeUI();
 
   const dstDirEl = $("dstDir");
   if (dstDirEl) {
