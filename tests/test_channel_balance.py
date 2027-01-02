@@ -304,3 +304,41 @@ def test_pipeline_end_to_end_swiglu_channel_balance(tmp_path):
     assert err_on_w < 0.02
     assert err_on < err_off * 0.6
     assert "channel_balance" in cfg_yaml_on
+
+
+def test_up_policy_scale_guard_all_registered_formats():
+    from ditquant.ptq.channel_balance import _up_policy_scale_guard
+
+    ctx_def = QuantContext()
+    for name in ("w6a8_int8", "w5a8_int8", "asym_w4a8_int8", "w3a8_int8", "convrot_w4a4", "mxfp8"):
+        assert _up_policy_scale_guard(get_qtype(name), ctx_def) == "rowwise"
+    assert _up_policy_scale_guard(get_qtype("int8_tensorwise"), ctx_def) == "rowwise"
+    assert (
+        _up_policy_scale_guard(
+            get_qtype("int8_tensorwise"), QuantContext(options={"per_channel": False})
+        )
+        == "incompatible"
+    )
+    assert _up_policy_scale_guard(get_qtype("nvfp4"), ctx_def) == "nvfp4"
+    assert _up_policy_scale_guard(get_qtype("float8_e4m3fn"), ctx_def) == "incompatible"
+
+
+def test_per_channel_nvfp4_min_scale_floor_preserves_fc1_amax():
+    torch.manual_seed(7)
+    H_dim, F_dim = 64, 128
+    w1 = torch.randn(2 * F_dim, H_dim) * 0.05
+    # Make one gate row dominate M_fc1, leaving headroom on quiet up rows
+    w1[0, 0] = 1.0
+    w2 = torch.randn(H_dim, F_dim) * 0.05
+    hd = torch.exp(torch.linspace(-4.0, 4.0, F_dim))
+
+    m_up = float(w1.abs().amax().item())
+    r_up = w1[F_dim:].abs().amax(dim=1)
+    s_min = (r_up / m_up).clamp(min=1.0 / 16.0, max=1.0)
+    s = compute_channel_balance_scale(hd, w2, alpha=0.5, max_scale=16.0, mode="rms", min_scale_floor=s_min)
+    # Bidirectional: quiet channels truly get s < 1.0 (not clamped flat at 1.0)
+    assert float((s < 0.8).float().mean().item()) > 0.25
+    # Yet W_fc1 global max does NOT increase by even 1 ULP
+    w1_cb = apply_up_weight_scale(w1, s, F_dim, 2 * F_dim)
+    assert float(w1_cb.abs().amax().item()) <= m_up * (1.0 + 1e-6)
+

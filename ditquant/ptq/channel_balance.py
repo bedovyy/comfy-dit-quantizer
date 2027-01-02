@@ -183,7 +183,17 @@ def _up_policy_scale_guard(qtype: Any, ctx: Any) -> str:
     name = getattr(qtype, "name", "")
     if name == "int8_tensorwise":
         return "rowwise" if bool(ctx.opt("per_channel", True)) else "incompatible"
-    if name in ("w6a8_int8", "w4a8", "asym_w4a8", "w4a6_int8", "convrot_w4a4", "mxfp8"):
+    if name in (
+        "w6a8_int8",
+        "w5a8_int8",
+        "asym_w4a8_int8",
+        "w3a8_int8",
+        "convrot_w4a4",
+        "mxfp8",
+        "mxfp4",
+        "awq_w4a16",
+        "svdquant_w4a4",
+    ):
         return "rowwise"
     if name == "nvfp4":
         return "nvfp4"
@@ -233,7 +243,7 @@ def compute_channel_balance_scale(
     alpha: float = 0.5,
     max_scale: float = 16.0,
     mode: str = "rms",
-    min_scale_floor: float | None = None,
+    min_scale_floor: float | torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute positive per-channel balance scale `s [F]` for `W_down [N, F]`.
 
@@ -291,8 +301,13 @@ def compute_channel_balance_scale(
     hi = float(max_scale)
     lo = 1.0 / hi
     if min_scale_floor is not None:
-        lo = max(lo, float(min_scale_floor))
-    s = s.clamp(min=lo, max=hi)
+        if torch.is_tensor(min_scale_floor):
+            lo_vec = min_scale_floor.detach().to(device=s.device, dtype=torch.float32).clamp(min=lo, max=hi)
+            s = torch.maximum(s, lo_vec).clamp(max=hi)
+        else:
+            s = s.clamp(min=max(lo, float(min_scale_floor)), max=hi)
+    else:
+        s = s.clamp(min=lo, max=hi)
     s = torch.where(active, s, torch.ones_like(s))
     return s.to(dtype=torch.float32)
 
@@ -425,9 +440,25 @@ def build_channel_balance_plan(
             if pair.down_layer in getattr(source, "conf", {})
             else source.get(f"{pair.down_layer}.weight")
         )
-        # For NVFP4 `up_layer`, guard `min_scale_floor=1.0` (attenuate-only) so
-        # dividing `W_up` rows by `s_j` never inflates the shared tensor `global_scale`.
-        min_floor = 1.0 if up_guard == "nvfp4" else None
+        # For NVFP4 `up_layer`, compute exact per-channel lower bound
+        # `s_min[j] = max_k |W_up[j, k]| / max(|W_fc1|)` so dividing rows of
+        # `W_up` by `s` never increases `up_layer`'s shared `global_scale` while
+        # preserving bidirectional balancing on quiet channels (`s < 1`).
+        min_floor: float | torch.Tensor | None = None
+        if up_guard == "nvfp4":
+            w_up_full = (
+                source.dequantize(pair.up_layer)
+                if pair.up_layer in getattr(source, "conf", {})
+                else source.get(f"{pair.up_layer}.weight")
+            )
+            w_up_f = w_up_full.detach().float()
+            m_up = float(w_up_f.abs().amax().item())
+            if m_up > 0.0:
+                r_up = w_up_f[pair.up_start : pair.up_end].abs().amax(dim=1)
+                min_floor = (r_up / m_up).clamp(min=1.0 / float(max_scale), max=1.0)
+            else:
+                min_floor = 1.0
+            del w_up_full, w_up_f
         s = compute_channel_balance_scale(
             h_diag,
             w_down,
